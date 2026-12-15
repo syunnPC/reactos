@@ -75,8 +75,24 @@ MiInitSystemMemoryAreas(VOID)
     MiCreateArm3StaticMemoryArea((PVOID)MI_REAL_SYSTEM_RANGE_START, PTE_BASE - MI_REAL_SYSTEM_RANGE_START, FALSE);
 #endif /* _M_AMD64 */
 
+#ifdef _M_IA64
+    /* Keep firmware, the pinned interrupt translations and both direct
+     * maps outside the range searched for free kernel memory areas. */
+    MiCreateArm3StaticMemoryArea(MmSystemRangeStart, KI_USER_SHARED_DATA - (ULONG_PTR)MmSystemRangeStart, FALSE);
+#endif
+
     // The loader mappings. The only Executable area.
     MiCreateArm3StaticMemoryArea((PVOID)KSEG0_BASE, MmBootImageSize, TRUE);
+
+#ifdef _M_ARM64
+    /* EFI runtime regions can lie beyond the loader image span. Keep the
+     * direct-map window reserved without changing the firmware descriptors. */
+    if (MmBootImageSize < PTE_BASE - KSEG0_BASE)
+    {
+        MiCreateArm3StaticMemoryArea(
+            (PVOID)(KSEG0_BASE + MmBootImageSize), PTE_BASE - KSEG0_BASE - MmBootImageSize, FALSE);
+    }
+#endif
 
     // The PTE base
     MiCreateArm3StaticMemoryArea((PVOID)PTE_BASE, PTE_TOP - PTE_BASE + 1, FALSE);
@@ -100,7 +116,11 @@ MiInitSystemMemoryAreas(VOID)
     MiCreateArm3StaticMemoryArea(MiSystemViewStart, MmSystemViewSize, FALSE);
 
     // Session space
+#ifdef MI_PRIVATE_SESSION_PXE
+    MiCreateArm3StaticMemoryArea(MiPxeToAddress(MiAddressToPxe(MmSessionBase)), 1ULL << PXI_SHIFT, FALSE);
+#else
     MiCreateArm3StaticMemoryArea(MmSessionBase, (ULONG_PTR)MiSessionSpaceEnd - (ULONG_PTR)MmSessionBase, FALSE);
+#endif
 
     // Paged pool
     MiCreateArm3StaticMemoryArea(MmPagedPoolStart, MmSizeOfPagedPoolInBytes, FALSE);
@@ -112,13 +132,20 @@ MiInitSystemMemoryAreas(VOID)
     // Reserved HAL area (includes KUSER_SHARED_DATA and KPCR)
     MiCreateArm3StaticMemoryArea((PVOID)MM_HAL_VA_START, MM_HAL_VA_END - MM_HAL_VA_START + 1, FALSE);
 #else /* _X86_ */
-#ifndef _M_AMD64
+#if _MI_PAGING_LEVELS < 4
     // KPCR, one page per CPU. Only for 32-bit kernel.
     MiCreateArm3StaticMemoryArea(PCR, PAGE_SIZE * KeNumberProcessors, FALSE);
-#endif /* _M_AMD64 */
+#elif defined(_M_ARM64)
+    MiCreateArm3StaticMemoryArea((PVOID)MM_HAL_VA_START, MM_HAL_VA_END - MM_HAL_VA_START + 1, FALSE);
+#endif
 
     // KUSER_SHARED_DATA
+#ifdef _M_IA64
+    /* The system cache working set follows shared data below the loader. */
+    MiCreateArm3StaticMemoryArea((PVOID)KI_USER_SHARED_DATA, KSEG0_BASE - KI_USER_SHARED_DATA, FALSE);
+#else
     MiCreateArm3StaticMemoryArea((PVOID)KI_USER_SHARED_DATA, PAGE_SIZE, FALSE);
+#endif
 #endif /* _X86_ */
 
     MmUnlockAddressSpace(MmGetKernelAddressSpace());
@@ -303,6 +330,12 @@ MmInitSystem(IN ULONG Phase,
     {
         /* Get the data table entry */
         DataTableEntry = CONTAINING_RECORD(ListEntry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+
+#ifdef _M_ARM64
+        /* Images in system PTE space already have their section protections. */
+        if (DataTableEntry->Flags & LDRP_SYSTEM_MAPPED)
+            continue;
+#endif
 
         /* Set up the image protection */
         MiWriteProtectSystemImage(DataTableEntry->DllBase);

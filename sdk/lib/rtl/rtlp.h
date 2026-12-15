@@ -110,6 +110,14 @@ KPROCESSOR_MODE
 NTAPI
 RtlpGetMode(VOID);
 
+NTSTATUS
+NTAPI
+RtlpMapFile(
+    _In_ PUNICODE_STRING Path,
+    _In_ ULONG Attributes,
+    _Out_ PHANDLE Section,
+    _Inout_ PRTL_USER_PROCESS_PARAMETERS *Parameters);
+
 BOOLEAN
 NTAPI
 RtlpCaptureStackLimits(

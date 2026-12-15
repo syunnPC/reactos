@@ -329,7 +329,13 @@ static inline void find_catch_block(EXCEPTION_RECORD *rec, CONTEXT *context,
         catch_record.ExceptionInformation[6] = (ULONG_PTR)rec;
         catch_record.ExceptionInformation[7] = (ULONG_PTR)context;
         catch_record.ExceptionInformation[10] = -1;
+#ifdef __ia64__
+        catch_record.ExceptionInformation[8] = dispatch->EstablisherFrame.BackingStoreFp;
+        catch_record.ExceptionInformation[9] = dispatch->ContextRecord->IntGp;
+        RtlUnwindEx(dispatch->EstablisherFrame, (void *)dispatch->ControlPc, &catch_record, NULL, &ctx, NULL);
+#else
         RtlUnwindEx((void*)frame, (void*)dispatch->ControlPc, &catch_record, NULL, &ctx, NULL);
+#endif
     }
 
     TRACE("no matching catch block found\n");
@@ -495,7 +501,14 @@ static DWORD cxx_frame_handler(EXCEPTION_RECORD *rec, ULONG_PTR frame,
  *		__CxxFrameHandler (MSVCRT.@)
  */
 EXCEPTION_DISPOSITION CDECL __CxxFrameHandler( EXCEPTION_RECORD *rec, ULONG_PTR frame,
-                                               CONTEXT *context, DISPATCHER_CONTEXT *dispatch )
+#ifdef __ia64__
+                                               ULONG_PTR backing_store,
+#endif
+                                               CONTEXT *context, DISPATCHER_CONTEXT *dispatch
+#ifdef __ia64__
+                                               , ULONG_PTR gp
+#endif
+                                               )
 {
     TRACE( "%p %Ix %p %p\n", rec, frame, context, dispatch );
     return cxx_frame_handler( rec, frame, context, dispatch,

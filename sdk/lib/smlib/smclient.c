@@ -10,6 +10,7 @@
 /* INCLUDES *******************************************************************/
 
 #include "precomp.h"
+#include <ndk/psfuncs.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -67,6 +68,7 @@ SmConnectToSm(
     ULONG ConnectInfoLength = sizeof(ConnectInfo);
 
     /* Setup the QoS structure */
+    SecurityQos.Length = sizeof(SecurityQos);
     SecurityQos.ImpersonationLevel = SecurityIdentification;
     SecurityQos.ContextTrackingMode = SECURITY_DYNAMIC_TRACKING;
     SecurityQos.EffectiveOnly = TRUE;
@@ -82,7 +84,8 @@ SmConnectToSm(
             return STATUS_INVALID_PARAMETER_MIX;
 
         /* Validate SbApiPortName's length */
-        if (SbApiPortName->Length >= sizeof(ConnectInfo.SbApiPortName))
+        if (!SbApiPortName->Length || (SbApiPortName->Length % sizeof(WCHAR)) ||
+            SbApiPortName->Length >= sizeof(ConnectInfo.SbApiPortName))
             return STATUS_INVALID_PARAMETER;
 
         /* Copy the client port name, and NULL-terminate it */
@@ -287,9 +290,52 @@ SmExecPgm(
     SmApiMsg.ApiNumber = SmpExecPgmApi;
     Status = SmSendMsgToSm(SmApiPort, &SmApiMsg);
 
-    /* Close the handles that the parent passed in and return status */
+    /* The caller relinquishes the suspended child even if the port disconnects. */
+    if (!NT_SUCCESS(Status))
+        NtTerminateProcess(ProcessInformation->ProcessHandle, Status);
     NtClose(ProcessInformation->ProcessHandle);
     NtClose(ProcessInformation->ThreadHandle);
+    return Status;
+}
+
+/* Start a suspended image and retain its process handle for supervision. */
+NTSTATUS
+NTAPI
+SmResumeUserProcess(
+    _Inout_ PRTL_USER_PROCESS_INFORMATION ProcessInformation)
+{
+    NTSTATUS Status;
+    HANDLE Port;
+    RTL_USER_PROCESS_INFORMATION Request;
+
+    if (ProcessInformation->ImageInformation.SubSystemType == IMAGE_SUBSYSTEM_NATIVE)
+    {
+        Status = NtResumeThread(ProcessInformation->ThreadHandle, NULL);
+    }
+    else
+    {
+        Status = SmConnectToSm(NULL, NULL, 0, &Port);
+        if (NT_SUCCESS(Status))
+        {
+            /* SmExecPgm consumes both handles, including on failure. */
+            Request = *ProcessInformation;
+            Status = NtDuplicateObject(
+                NtCurrentProcess(), ProcessInformation->ProcessHandle, NtCurrentProcess(), &Request.ProcessHandle, 0, 0,
+                DUPLICATE_SAME_ACCESS);
+            if (NT_SUCCESS(Status))
+            {
+                Status = SmExecPgm(Port, &Request, FALSE);
+                ProcessInformation->ThreadHandle = NULL;
+                NtClose(Port);
+                return Status;
+            }
+            NtClose(Port);
+        }
+    }
+    if (!NT_SUCCESS(Status))
+        NtTerminateProcess(ProcessInformation->ProcessHandle, Status);
+    NtClose(ProcessInformation->ThreadHandle);
+    ProcessInformation->ThreadHandle = NULL;
     return Status;
 }
 
@@ -330,7 +376,8 @@ SmLoadDeferedSubsystem(
 #endif
 
     /* Validate DeferedSubsystem's length */
-    if (DeferedSubsystem->Length > sizeof(LoadDefered->Buffer))
+    if (!DeferedSubsystem->Length || (DeferedSubsystem->Length % sizeof(WCHAR)) ||
+        DeferedSubsystem->Length > sizeof(LoadDefered->Buffer))
         return STATUS_INVALID_PARAMETER;
 
     /* Set the message data */

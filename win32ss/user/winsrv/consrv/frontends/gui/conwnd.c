@@ -713,9 +713,6 @@ OnNcCreate(HWND hWnd, LPCREATESTRUCTW Create)
     DPRINT("OnNcCreate - setting start event\n");
     NtSetEvent(GuiData->hGuiInitEvent, NULL);
 
-    /* We accept dropped files */
-    DragAcceptFiles(GuiData->hWindow, TRUE);
-
     return (BOOL)DefWindowProcW(GuiData->hWindow, WM_NCCREATE, 0, (LPARAM)Create);
 }
 
@@ -2211,13 +2208,25 @@ OnMove(PGUI_CONSOLE_DATA GuiData)
 static VOID
 OnDropFiles(PCONSRV_CONSOLE Console, HDROP hDrop)
 {
+    HMODULE Shell;
+    UINT Length;
     LPWSTR pszPath;
     WCHAR szPath[MAX_PATH + 2];
 
-    szPath[0] = L'"';
+    /* Shell support is optional. Resolve the delayed imports only on a drop. */
+    Shell = LoadLibraryW(L"shell32.dll");
+    if (!Shell)
+    {
+        GlobalFree(hDrop);
+        return;
+    }
 
-    DragQueryFileW(hDrop, 0, &szPath[1], ARRAYSIZE(szPath) - 1);
+    szPath[0] = L'"';
+    Length = DragQueryFileW(hDrop, 0, &szPath[1], ARRAYSIZE(szPath) - 1);
     DragFinish(hDrop);
+    FreeLibrary(Shell);
+    if (!Length)
+        return;
 
     if (wcschr(&szPath[1], L' ') != NULL)
     {

@@ -25,6 +25,7 @@
 #define IOCTL_VOLUME_IS_DYNAMIC     CTL_CODE(IOCTL_VOLUME_BASE, 18, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_VOLUME_POST_ONLINE    CTL_CODE(IOCTL_VOLUME_BASE, 25, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
+extern bool shutting_down;
 extern PDRIVER_OBJECT drvobj;
 extern PDEVICE_OBJECT master_devobj;
 extern PDEVICE_OBJECT busobj;
@@ -63,9 +64,6 @@ void free_vol(volume_device_extension* vde) {
 
     ExDeleteResourceLite(&vde->pdode->child_lock);
 
-    if (vde->pdo->AttachedDevice)
-        IoDetachDevice(vde->pdo);
-
     while (!IsListEmpty(&vde->pdode->children)) {
         volume_child* vc = CONTAINING_RECORD(RemoveHeadList(&vde->pdode->children), volume_child, list_entry);
 
@@ -85,10 +83,16 @@ void free_vol(volume_device_extension* vde) {
     if (no_pnp)
         ExFreePool(vde->pdode);
 
+    if (vde->bus_name.Buffer)
+        RtlFreeUnicodeString(&vde->bus_name);
+
     pdo = vde->pdo;
+    if (vde->attached_device)
+        IoDetachDevice(vde->attached_device);
+
     IoDeleteDevice(vde->device);
 
-    if (!no_pnp)
+    if (shutting_down && !no_pnp)
         IoDeleteDevice(pdo);
 }
 
@@ -112,7 +116,8 @@ NTSTATUS vol_close(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
 
     ExAcquireResourceSharedLite(&pdode->child_lock, true);
 
-    if (InterlockedDecrement(&vde->open_count) == 0 && vde->removing) {
+    if (InterlockedDecrement(&vde->open_count) == 0 && vde->removing && (no_pnp || shutting_down))
+    {
         ExReleaseResourceLite(&pdode->child_lock);
 
         free_vol(vde);
@@ -151,6 +156,12 @@ NTSTATUS vol_read(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     PIO_STACK_LOCATION IrpSp, IrpSp2;
 
     TRACE("(%p, %p)\n", DeviceObject, Irp);
+
+    if (vde->removing)
+    {
+        Status = STATUS_DEVICE_REMOVED;
+        goto end;
+    }
 
     ExAcquireResourceSharedLite(&pdode->child_lock, true);
 
@@ -232,6 +243,12 @@ NTSTATUS vol_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     PIO_STACK_LOCATION IrpSp, IrpSp2;
 
     TRACE("(%p, %p)\n", DeviceObject, Irp);
+
+    if (vde->removing)
+    {
+        Status = STATUS_DEVICE_REMOVED;
+        goto end;
+    }
 
     ExAcquireResourceSharedLite(&pdode->child_lock, true);
 
@@ -760,6 +777,9 @@ NTSTATUS vol_device_control(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
 
     Irp->IoStatus.Information = 0;
 
+    if (vde->removing)
+        return STATUS_DEVICE_REMOVED;
+
     switch (IrpSp->Parameters.DeviceIoControl.IoControlCode) {
         case IOCTL_MOUNTDEV_QUERY_DEVICE_NAME:
             return vol_query_device_name(vde, Irp);
@@ -927,8 +947,7 @@ static bool allow_degraded_mount(BTRFS_UUID* uuid) {
         goto end;
     }
 
-    adus.Buffer = L"AllowDegraded";
-    adus.Length = adus.MaximumLength = sizeof(adus.Buffer) - sizeof(WCHAR);
+    RtlInitUnicodeString(&adus, L"AllowDegraded");
 
     if (NT_SUCCESS(ZwQueryValueKey(h, &adus, KeyValueFullInformation, kvfi, kvfilen, &retlen))) {
         if (kvfi->Type == REG_DWORD && kvfi->DataLength >= sizeof(uint32_t)) {
@@ -969,6 +988,13 @@ static void drive_letter_callback2(pdo_device_extension* pdode, PDEVICE_OBJECT m
         drive_letter_removal* dlr;
 
         volume_child* vc = CONTAINING_RECORD(le, volume_child, list_entry);
+
+        // Partition zero is the disk itself, not a mount manager volume.
+        if (vc->part_num == 0 && vc->disk_num != 0xffffffff)
+        {
+            le = le->Flink;
+            continue;
+        }
 
         dlr = ExAllocatePoolWithTag(PagedPool, sizeof(drive_letter_removal), ALLOC_TAG);
         if (!dlr) {
@@ -1074,6 +1100,20 @@ static void __stdcall drive_letter_callback(pdo_device_extension* pdode) {
     ObDereferenceObject(mountmgrfo);
 }
 
+// Mount manager may open and close the volume synchronously.
+void
+enable_volume_interface(volume_device_extension *vde)
+{
+    NTSTATUS Status;
+
+    if (!vde->bus_name.Buffer)
+        return;
+
+    Status = IoSetDeviceInterfaceState(&vde->bus_name, true);
+    if (!NT_SUCCESS(Status))
+        WARN("IoSetDeviceInterfaceState returned %08lx\n", Status);
+}
+
 void add_volume_device(superblock* sb, PUNICODE_STRING devpath, uint64_t length, ULONG disk_num, ULONG part_num) {
     NTSTATUS Status;
     LIST_ENTRY* le;
@@ -1084,7 +1124,8 @@ void add_volume_device(superblock* sb, PUNICODE_STRING devpath, uint64_t length,
     bool inserted = false, new_pdo = false;
     pdo_device_extension* pdode = NULL;
     PDEVICE_OBJECT pdo = NULL;
-    bool process_drive_letters = false;
+    volume_device_extension *vde = NULL;
+    bool process_drive_letters;
 
     if (devpath->Length == 0)
         return;
@@ -1279,14 +1320,15 @@ void add_volume_device(superblock* sb, PUNICODE_STRING devpath, uint64_t length,
             pdode->vde->device->Characteristics |= FILE_REMOVABLE_MEDIA;
     }
 
-    if (pdode->num_children == pdode->children_loaded || (pdode->children_loaded == 1 && allow_degraded_mount(&sb->uuid))) {
-        if ((!new_pdo || !no_pnp) && pdode->vde) {
-            Status = IoSetDeviceInterfaceState(&pdode->vde->bus_name, true);
-            if (!NT_SUCCESS(Status))
-                WARN("IoSetDeviceInterfaceState returned %08lx\n", Status);
-        }
+    process_drive_letters = pdode->num_children == pdode->children_loaded ||
+                            (pdode->children_loaded == 1 && allow_degraded_mount(&sb->uuid));
 
-        process_drive_letters = true;
+    if (process_drive_letters)
+    {
+        pdode->members_ready = true;
+        vde = pdode->vde;
+        if (vde)
+            ObReferenceObject(vde->device);
     }
 
     ExReleaseResourceLite(&pdode->child_lock);
@@ -1297,7 +1339,15 @@ void add_volume_device(superblock* sb, PUNICODE_STRING devpath, uint64_t length,
     ExReleaseResourceLite(&pdo_list_lock);
 
     if (process_drive_letters)
+    {
         drive_letter_callback(pdode);
+
+        if (vde)
+        {
+            enable_volume_interface(vde);
+            ObDereferenceObject(vde->device);
+        }
+    }
 
     if (new_pdo) {
         if (RtlCompareMemory(&sb->uuid, &boot_uuid, sizeof(BTRFS_UUID)) == sizeof(BTRFS_UUID))

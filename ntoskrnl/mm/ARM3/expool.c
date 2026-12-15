@@ -21,6 +21,7 @@
 /* GLOBALS ********************************************************************/
 
 #define POOL_BIG_TABLE_ENTRY_FREE 0x1
+#define POOL_BIG_TABLE_ENTRIES_PER_PAGE (PAGE_SIZE / sizeof(POOL_TRACKER_BIG_PAGES))
 
 /*
  * This defines when we shrink or expand the table.
@@ -1116,32 +1117,15 @@ InitializePool(IN POOL_TYPE PoolType,
         //
         ExpSeedHotTags();
 
-        //
-        // We now do the exact same thing with the tracker table for big pages
-        //
+        /* The big page table uses a mask, so its capacity must be a power
+         * of two. Use the largest such capacity that fits in one page as
+         * the minimum, even when the entries do not divide the page evenly. */
         TableSize = min(PoolBigPageTableSize, MmSizeOfNonPagedPoolInBytes >> 8);
-        for (i = 0; i < 32; i++)
-        {
-            if (TableSize & 1)
-            {
-                ASSERT((TableSize & ~1) == 0);
-                if (!(TableSize & ~1)) break;
-            }
-            TableSize >>= 1;
-        }
-
-        //
-        // For big pages, the default tracker table is 4096 entries, while the
-        // minimum is still 64
-        //
-        if (i == 32)
-        {
-            PoolBigPageTableSize = 4096;
-        }
-        else
-        {
-            PoolBigPageTableSize = max(1 << i, 64);
-        }
+        if (TableSize == 0)
+            TableSize = 4096;
+        ASSERT((TableSize & (TableSize - 1)) == 0);
+        TableSize = max(TableSize, POOL_BIG_TABLE_ENTRIES_PER_PAGE);
+        PoolBigPageTableSize = (SIZE_T)1 << RtlFindMostSignificantBit(TableSize);
 
         //
         // Again, run the exact same loop we ran earlier, but this time for the
@@ -1149,7 +1133,7 @@ InitializePool(IN POOL_TYPE PoolType,
         //
         while (TRUE)
         {
-            if ((PoolBigPageTableSize + 1) > (MAXULONG_PTR / sizeof(POOL_TRACKER_BIG_PAGES)))
+            if (PoolBigPageTableSize > (MAXULONG_PTR / sizeof(POOL_TRACKER_BIG_PAGES)))
             {
                 PoolBigPageTableSize >>= 1;
                 continue;
@@ -1160,7 +1144,8 @@ InitializePool(IN POOL_TYPE PoolType,
                                                    sizeof(POOL_TRACKER_BIG_PAGES));
             if (PoolBigPageTable) break;
 
-            if (PoolBigPageTableSize == 1)
+            /* A smaller table would still require one page. */
+            if (PoolBigPageTableSize <= POOL_BIG_TABLE_ENTRIES_PER_PAGE)
             {
                 KeBugCheckEx(MUST_SUCCEED_POOL_EMPTY,
                              TableSize,
@@ -1470,29 +1455,25 @@ ExpReallocateBigPageTable(
     ULONG i;
     ULONG PagesFreed;
     ULONG Hash;
-    ULONG HashMask;
+    SIZE_T HashMask;
 
     /* Must be holding ExpLargePoolTableLock */
     ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
 
-    /* Make sure we don't overflow */
+    ASSERT((OldSize & (OldSize - 1)) == 0);
+    ASSERT(OldSize > POOL_BIG_TABLE_ENTRIES_PER_PAGE / 2);
+
     if (Shrink)
     {
-        NewSize = OldSize / 2;
-
-        /* Make sure we don't shrink too much. */
-        ASSERT(NewSize >= ExpPoolBigEntriesInUse);
-
-        NewSize = ALIGN_UP_BY(NewSize, PAGE_SIZE / sizeof(POOL_TRACKER_BIG_PAGES));
-        ASSERT(NewSize <= OldSize);
-
-        /* If there is only one page left, then keep it around. Not a failure either. */
-        if (NewSize == OldSize)
+        /* Keep the last page. Only the allocation size is rounded to pages. */
+        if (OldSize <= POOL_BIG_TABLE_ENTRIES_PER_PAGE)
         {
-            ASSERT(NewSize == (PAGE_SIZE / sizeof(POOL_TRACKER_BIG_PAGES)));
             KeReleaseSpinLock(&ExpLargePoolTableLock, OldIrql);
             return TRUE;
         }
+
+        NewSize = OldSize / 2;
+        ASSERT(NewSize >= ExpPoolBigEntriesInUse);
     }
     else
     {
@@ -1503,8 +1484,6 @@ ExpReallocateBigPageTable(
             return FALSE;
         }
 
-        /* Make sure we don't stupidly waste pages */
-        NewSize = ALIGN_DOWN_BY(NewSize, PAGE_SIZE / sizeof(POOL_TRACKER_BIG_PAGES));
         ASSERT(NewSize > OldSize);
     }
 
@@ -1544,7 +1523,7 @@ ExpReallocateBigPageTable(
         }
 
         /* Recalculate the hash due to the new table size */
-        Hash = ExpComputePartialHashForAddress(OldTable[i].Va) % HashMask;
+        Hash = ExpComputePartialHashForAddress(OldTable[i].Va) & HashMask;
 
         /* Find the location in the new table */
         while (!((ULONG_PTR)NewTable[Hash].Va & POOL_BIG_TABLE_ENTRY_FREE))
@@ -1563,15 +1542,15 @@ ExpReallocateBigPageTable(
     /* Activate the new table */
     PoolBigPageTable = NewTable;
     PoolBigPageTableSize = NewSize;
-    PoolBigPageTableHash = PoolBigPageTableSize - 1;
+    PoolBigPageTableHash = HashMask;
 
     /* Release the lock, we're done changing global state */
     KeReleaseSpinLock(&ExpLargePoolTableLock, OldIrql);
 
     /* Free the old table and update our tracker */
     PagesFreed = MiFreePoolPages(OldTable);
-    ExpRemovePoolTracker('looP', PagesFreed << PAGE_SHIFT, 0);
-    ExpInsertPoolTracker('looP', ALIGN_UP_BY(NewSizeInBytes, PAGE_SIZE), 0);
+    ExpRemovePoolTracker('looP', (SIZE_T)PagesFreed << PAGE_SHIFT, NonPagedPool);
+    ExpInsertPoolTracker('looP', ROUND_TO_PAGES(NewSizeInBytes), NonPagedPool);
 
     return TRUE;
 }

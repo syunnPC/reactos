@@ -39,8 +39,10 @@ GENERIC_MAPPING PspThreadMapping =
 };
 
 PVOID PspSystemDllBase;
+SIZE_T PspSystemDllSize;
 PVOID PspSystemDllSection;
 PVOID PspSystemDllEntryPoint;
+PVOID PspUserThreadStart;
 
 UNICODE_STRING PsNtDllPathName =
     RTL_CONSTANT_STRING(L"\\SystemRoot\\System32\\ntdll.dll");
@@ -102,7 +104,8 @@ PspLookupKernelUserEntryPoints(VOID)
                                           &KeRaiseUserExceptionDispatcher);
     if (!NT_SUCCESS(Status)) return Status;
 
-    /* Get user-mode SLIST exception functions for page fault rollback race hack */
+#if defined(_M_IX86) || defined(_M_AMD64)
+    /* x86 SList pop uses fault and restart labels in the assembly routine. */
     Status = PspLookupSystemDllEntryPoint("ExpInterlockedPopEntrySListEnd",
                                           &KeUserPopEntrySListEnd);
     if (!NT_SUCCESS(Status)) { DPRINT1("this not found\n"); return Status; }
@@ -112,6 +115,7 @@ PspLookupKernelUserEntryPoints(VOID)
     Status = PspLookupSystemDllEntryPoint("ExpInterlockedPopEntrySListResume",
                                           &KeUserPopEntrySListResume);
     if (!NT_SUCCESS(Status)) { DPRINT1("this not found\n"); return Status; }
+#endif
 
     /* On x86, there are multiple ways to do a system call, find the right stubs */
 #if defined(_X86_)
@@ -177,7 +181,11 @@ PspMapSystemDll(IN PEPROCESS Process,
     }
 
     /* Write the image base and return status */
-    if (DllBase) *DllBase = ImageBase;
+    if (DllBase)
+    {
+        *DllBase = ImageBase;
+        PspSystemDllSize = ViewSize;
+    }
     return Status;
 }
 
@@ -282,6 +290,10 @@ PspInitializeSystemDll(VOID)
         /* Failed, bugcheck */
         KeBugCheckEx(PROCESS1_INITIALIZATION_FAILED, Status, 7, 0, 0);
     }
+
+    Status = PspLookupSystemDllEntryPoint("RtlUserThreadStart", &PspUserThreadStart);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     /* Get all the other entrypoints */
     Status = PspLookupKernelUserEntryPoints();
@@ -476,7 +488,8 @@ PspInitPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
                               0,
                               0,
                               0,
-                              FALSE);
+                              FALSE,
+                              NULL);
     if (!NT_SUCCESS(Status)) return FALSE;
 
     /* Get a reference to it */

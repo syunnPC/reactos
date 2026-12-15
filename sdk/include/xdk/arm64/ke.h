@@ -23,11 +23,9 @@ $if (_WDMDDK_)
 #define YieldProcessor __yield
 #define PAUSE_PROCESSOR YieldProcessor();
 
-/* FIXME: Based on AMD64 but needed to compile apps */
-#define KERNEL_STACK_SIZE                   12288
+#define KERNEL_STACK_SIZE                   0x6000
 #define KERNEL_LARGE_STACK_SIZE             61440
 #define KERNEL_LARGE_STACK_COMMIT KERNEL_STACK_SIZE
-/* FIXME End */
 
 #define EXCEPTION_READ_FAULT    0
 #define EXCEPTION_WRITE_FAULT   1
@@ -335,7 +333,7 @@ KeGetPcr(VOID)
 }
 
 #if (NTDDI_VERSION < NTDDI_WIN7) || !defined(NT_PROCESSOR_GROUPS)
-FORCEINLINE
+static __inline
 ULONG
 KeGetCurrentProcessorNumber(VOID)
 {

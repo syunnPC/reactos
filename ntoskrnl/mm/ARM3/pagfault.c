@@ -22,6 +22,13 @@ MmRebalanceMemoryConsumersAndWait(VOID);
 /* GLOBALS ********************************************************************/
 
 #define HYDRA_PROCESS (PEPROCESS)1
+
+#ifdef _M_ARM64
+/* AP[2] and the execute permissions are part of the protection template. */
+#define MI_FAULT_WRITE_MASK PTE_WRITE_ALLOWED
+#else
+#define MI_FAULT_WRITE_MASK PTE_READWRITE
+#endif
 #if MI_TRACE_PFNS
 BOOLEAN UserPdeFault = FALSE;
 #endif
@@ -78,6 +85,34 @@ MiCheckForUserStackOverflow(IN PVOID Address,
                 Address, StackBase, DeallocationStack);
         return STATUS_GUARD_PAGE_VIOLATION;
     }
+
+#ifdef _M_IA64
+    /* Both stacks share a reservation, separated by an uncommitted page. */
+    if (Teb->DeallocationBStore == DeallocationStack)
+    {
+        PVOID Separator =
+            PAGE_ALIGN((ULONG_PTR)DeallocationStack + ((ULONG_PTR)StackBase - (ULONG_PTR)DeallocationStack) / 2);
+
+        if (Address < Separator)
+        {
+            if (PAGE_ALIGN(Address) != Teb->BStoreLimit)
+                return STATUS_GUARD_PAGE_VIOLATION;
+
+            NextStackAddress = (PUCHAR)Teb->BStoreLimit + PAGE_SIZE;
+            if (NextStackAddress >= Separator)
+                return STATUS_STACK_OVERFLOW;
+
+            Status = ZwAllocateVirtualMemory(
+                NtCurrentProcess(), &NextStackAddress, 0, &GuaranteedSize, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD);
+            if (!NT_SUCCESS(Status))
+                return STATUS_STACK_OVERFLOW;
+            Teb->BStoreLimit = NextStackAddress;
+            return STATUS_PAGE_FAULT_GUARD_PAGE;
+        }
+
+        DeallocationStack = (PUCHAR)Separator + PAGE_SIZE;
+    }
+#endif
 
     /* This is where the stack will start now */
     NextStackAddress = (PVOID)((ULONG_PTR)PAGE_ALIGN(Address) - GuaranteedSize);
@@ -542,7 +577,7 @@ MiZeroPfn(IN PFN_NUMBER PageFrameNumber)
     MiReleaseSystemPtes(ZeroPte, 1, SystemPteSpace);
 }
 
-VOID
+BOOLEAN
 NTAPI
 MiCopyPfn(
     _In_ PFN_NUMBER DestPage,
@@ -562,7 +597,8 @@ MiCopyPfn(
 
     /* Grab 2 system PTEs */
     SysPtes = MiReserveSystemPtes(2, SystemPteSpace);
-    ASSERT(SysPtes);
+    if (!SysPtes)
+        return FALSE;
 
     /* Initialize the destination PTE */
     TempPte = ValidKernelPte;
@@ -603,6 +639,7 @@ MiCopyPfn(
 
     /* Now get rid of it */
     MiReleaseSystemPtes(SysPtes, 2, SystemPteSpace);
+    return TRUE;
 }
 
 static
@@ -628,9 +665,6 @@ MiResolveDemandZeroFault(IN PVOID Address,
     {
         /* Sanity check */
         ASSERT(MI_IS_PAGE_TABLE_ADDRESS(PointerPte));
-
-        /* No forking yet */
-        ASSERT(Process->ForkInProgress == NULL);
 
         /* Get process color */
         Color = MI_GET_NEXT_PROCESS_COLOR(Process);
@@ -1107,6 +1141,9 @@ MiResolveTransitionFault(IN BOOLEAN StoreInstruction,
                      (MmProtectToPteMask[PointerPte->u.Trans.Protection]) |
                      MiDetermineUserGlobalPteMask(PointerPte);
 
+    if (PointerPte <= MiHighestUserPte && !Pfn1->u3.e1.PrototypePte)
+        Pfn1->OriginalPte.u.Soft.Protection = PointerPte->u.Trans.Protection;
+
     /* Is the PTE writeable? */
     if ((Pfn1->u3.e1.Modified) &&
         MI_IS_PAGE_WRITEABLE(&TempPte) &&
@@ -1261,7 +1298,12 @@ MiResolveProtoPteFault(IN BOOLEAN StoreInstruction,
         }
 
         /* Perform the copy */
-        MiCopyPfn(PageFrameIndex, ProtoPageFrameIndex);
+        if (!MiCopyPfn(PageFrameIndex, ProtoPageFrameIndex))
+        {
+            MiInsertPageInFreeList(PageFrameIndex);
+            MiReleasePfnLock(OldIrql);
+            return STATUS_NO_MEMORY;
+        }
 
         /* This will drop everything MiResolveProtoPteFault referenced */
         MiDeletePte(PointerPte, Address, Process, PointerProtoPte);
@@ -1273,6 +1315,7 @@ MiResolveProtoPteFault(IN BOOLEAN StoreInstruction,
         /* Fix the protection */
         Protection &= ~MM_WRITECOPY;
         Protection |= MM_READWRITE;
+        MI_MAKE_SOFTWARE_PTE(&Pfn1->OriginalPte, Protection);
         if (Address < MmSystemRangeStart)
         {
             /* Build the user PTE */
@@ -1291,9 +1334,6 @@ MiResolveProtoPteFault(IN BOOLEAN StoreInstruction,
         MiReleasePfnLock(OldIrql);
         return Status;
     }
-
-    /* Check for clone PTEs */
-    if (PointerPte <= MiHighestUserPte) ASSERT(Process->CloneRoot == NULL);
 
     /* We don't support mapped files yet */
     ASSERT(TempPte.u.Soft.Prototype == 0);
@@ -1703,6 +1743,69 @@ MiDispatchFault(IN ULONG FaultCode,
     return Status;
 }
 
+/* The working set lock keeps this PTE stable. Other processes may release
+ * their mappings, so the last-owner test belongs under the PFN lock. */
+NTSTATUS
+NTAPI
+MiUnsharePage(
+    _In_ PEPROCESS Process,
+    _In_ PMMPTE PointerPte)
+{
+    MMPTE Pte = *PointerPte;
+    PFN_NUMBER OldPage = PFN_FROM_PTE(&Pte), Page;
+    PMMPFN Pfn = MiGetPfnEntry(OldPage);
+    BOOLEAN CopyOnWrite = MI_IS_PAGE_COPY_ON_WRITE(&Pte);
+    ULONG Protection;
+    KIRQL OldIrql;
+
+    if (CopyOnWrite)
+    {
+        MI_MAKE_WRITE_PAGE(&Pte);
+        MI_MAKE_DIRTY_PAGE(&Pte);
+        Pte.u.Hard.CopyOnWrite = 0;
+    }
+
+    OldIrql = MiAcquirePfnLock();
+    if (!Pfn->u3.e1.PrototypePte && Pfn->u2.ShareCount == 1)
+    {
+        Pfn->u4.PteFrame = PFN_FROM_PTE(MiAddressToPte(PointerPte));
+        if (CopyOnWrite)
+        {
+            MI_UPDATE_VALID_PTE(PointerPte, Pte);
+            KeInvalidateTlbEntry(MiPteToAddress(PointerPte));
+        }
+    }
+    else
+    {
+        MI_SET_USAGE(MI_USAGE_COW);
+        MI_SET_PROCESS(Process);
+        Page = MiRemoveAnyPage(MI_GET_NEXT_PROCESS_COLOR(Process));
+        if (!Page)
+        {
+            MiReleasePfnLock(OldIrql);
+            return STATUS_NO_MEMORY;
+        }
+        if (!MiCopyPfn(Page, OldPage))
+        {
+            MiInsertPageInFreeList(Page);
+            MiReleasePfnLock(OldIrql);
+            return STATUS_NO_MEMORY;
+        }
+        Protection = Pfn->OriginalPte.u.Soft.Protection;
+        if (Pfn->u3.e1.PrototypePte)
+        {
+            Protection = MI_IS_PAGE_EXECUTABLE(&Pte) ? MM_EXECUTE_READWRITE : MM_READWRITE;
+        }
+        MiDeletePte(PointerPte, MiPteToAddress(PointerPte), Process, Pfn->PteAddress);
+        MiInitializePfn(Page, PointerPte, TRUE);
+        MI_MAKE_SOFTWARE_PTE(&MiGetPfnEntry(Page)->OriginalPte, Protection);
+        Pte.u.Hard.PageFrameNumber = Page;
+        MI_WRITE_VALID_PTE(PointerPte, Pte);
+    }
+    MiReleasePfnLock(OldIrql);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 NTAPI
 MmArmAccessFault(IN ULONG FaultCode,
@@ -1732,6 +1835,17 @@ MmArmAccessFault(IN ULONG FaultCode,
     BOOLEAN IsSessionAddress;
     PMMPFN Pfn1;
     DPRINT("ARM3 FAULT AT: %p\n", Address);
+
+#ifdef MiResolveAccessFault
+    if ((Address >= MmSystemRangeStart || OldIrql > APC_LEVEL) && !MI_IS_NOT_PRESENT_FAULT(FaultCode))
+    {
+        if (Mode == UserMode)
+            return STATUS_ACCESS_VIOLATION;
+        if (MiResolveAccessFault(Address, FaultCode))
+            return STATUS_SUCCESS;
+        return STATUS_ACCESS_VIOLATION;
+    }
+#endif
 
     /* Check for page fault on high IRQL */
     if (OldIrql > APC_LEVEL)
@@ -1767,6 +1881,10 @@ MmArmAccessFault(IN ULONG FaultCode,
                 DbgPrint("MM:***RIP %p, EFL %p\n", TrapFrame->Rip, TrapFrame->EFlags);
                 DbgPrint("MM:***RAX %p, RCX %p RDX %p\n", TrapFrame->Rax, TrapFrame->Rcx, TrapFrame->Rdx);
                 DbgPrint("MM:***RBX %p, RSI %p RDI %p\n", TrapFrame->Rbx, TrapFrame->Rsi, TrapFrame->Rdi);
+#elif defined(_M_IA64)
+                DbgPrint("MM: IIP %p, ISR %I64x, IFA %p\n", TrapFrame->StIIP, TrapFrame->StISR, TrapFrame->StIFA);
+#elif defined(_M_ARM64)
+                DbgPrint("MM: PC %p, ESR %lx, FAR %p\n", TrapFrame->Pc, TrapFrame->Esr, TrapFrame->FaultAddress);
 #elif defined(_M_ARM)
                 DbgPrint("MM:***PC %p\n", TrapFrame->Pc);
                 DbgPrint("MM:***R0 %p, R1 %p R2 %p, R3 %p\n", TrapFrame->R0, TrapFrame->R1, TrapFrame->R2, TrapFrame->R3);
@@ -1787,7 +1905,7 @@ MmArmAccessFault(IN ULONG FaultCode,
         {
             /* Was it to a read-only page? */
             Pfn1 = MI_PFN_ELEMENT(PointerPte->u.Hard.PageFrameNumber);
-            if (!(PointerPte->u.Long & PTE_READWRITE) &&
+            if (!(PointerPte->u.Long & MI_FAULT_WRITE_MASK) &&
                 !(Pfn1->OriginalPte.u.Soft.Protection & MM_READWRITE))
             {
                 /* Crash with distinguished bugcheck code */
@@ -1856,7 +1974,7 @@ MmArmAccessFault(IN ULONG FaultCode,
                     {
                         /* Was it to a read-only page? */
                         Pfn1 = MI_PFN_ELEMENT(PointerPte->u.Hard.PageFrameNumber);
-                        if (!(PointerPte->u.Long & PTE_READWRITE) &&
+                        if (!(PointerPte->u.Long & MI_FAULT_WRITE_MASK) &&
                             !(Pfn1->OriginalPte.u.Soft.Protection & MM_READWRITE))
                         {
                             /* Crash with distinguished bugcheck code */
@@ -1901,10 +2019,8 @@ MmArmAccessFault(IN ULONG FaultCode,
                              6);
             }
         }
-#else
-
+#elif !defined(MI_PRIVATE_SESSION_PXE)
 _WARN("Session space stuff is not implemented yet!")
-
 #endif
 
         /* Check for a fault on the page table or hyperspace */
@@ -1968,7 +2084,7 @@ RetryKernel:
             {
                 /* Was it to a read-only page that is not copy on write? */
                 Pfn1 = MI_PFN_ELEMENT(PointerPte->u.Hard.PageFrameNumber);
-                if (!(TempPte.u.Long & PTE_READWRITE) &&
+                if (!(TempPte.u.Long & MI_FAULT_WRITE_MASK) &&
                     !(Pfn1->OriginalPte.u.Soft.Protection & MM_READWRITE) &&
                     !MI_IS_PAGE_COPY_ON_WRITE(&TempPte))
                 {
@@ -2140,6 +2256,15 @@ UserFault:
     /* Lock the working set */
     MiLockProcessWorkingSet(CurrentProcess, CurrentThread);
 
+    /* The parent owns its address lock until both mappings are protected. */
+    if (CurrentProcess->ForkInProgress && CurrentProcess->ForkInProgress != CurrentThread)
+    {
+        MiUnlockProcessWorkingSet(CurrentProcess, CurrentThread);
+        MmLockAddressSpace(&CurrentProcess->Vm);
+        MmUnlockAddressSpace(&CurrentProcess->Vm);
+        goto UserFault;
+    }
+
     ProtectionCode = MM_INVALID_PROTECTION;
 
 #if (_MI_PAGING_LEVELS == 4)
@@ -2290,48 +2415,10 @@ UserFault:
             /* Is this a copy on write PTE? */
             if (MI_IS_PAGE_COPY_ON_WRITE(&TempPte))
             {
-                PFN_NUMBER PageFrameIndex, OldPageFrameIndex;
-                PMMPFN Pfn1;
-
-                LockIrql = MiAcquirePfnLock();
-
-                ASSERT(MmAvailablePages > 0);
-
-                MI_SET_USAGE(MI_USAGE_COW);
-                MI_SET_PROCESS(CurrentProcess);
-
-                /* Allocate a new page and copy it */
-                PageFrameIndex = MiRemoveAnyPage(MI_GET_NEXT_PROCESS_COLOR(CurrentProcess));
-                if (PageFrameIndex == 0)
-                {
-                    MiReleasePfnLock(LockIrql);
-                    Status = STATUS_NO_MEMORY;
-                    goto ExitUser;
-                }
-                OldPageFrameIndex = PFN_FROM_PTE(&TempPte);
-
-                MiCopyPfn(PageFrameIndex, OldPageFrameIndex);
-
-                /* Dereference whatever this PTE is referencing */
-                Pfn1 = MI_PFN_ELEMENT(OldPageFrameIndex);
-                ASSERT(Pfn1->u3.e1.PrototypePte == 1);
-                ASSERT(!MI_IS_PFN_DELETED(Pfn1));
-                ProtoPte = Pfn1->PteAddress;
-                MiDeletePte(PointerPte, Address, CurrentProcess, ProtoPte);
-
-                /* And make a new shiny one with our page */
-                MiInitializePfn(PageFrameIndex, PointerPte, TRUE);
-                TempPte.u.Hard.PageFrameNumber = PageFrameIndex;
-                TempPte.u.Hard.Write = 1;
-                TempPte.u.Hard.CopyOnWrite = 0;
-
-                MI_WRITE_VALID_PTE(PointerPte, TempPte);
-
-                MiReleasePfnLock(LockIrql);
-
-                /* Return the status */
-                MiUnlockProcessWorkingSet(CurrentProcess, CurrentThread);
-                return STATUS_PAGE_FAULT_COPY_ON_WRITE;
+                Status = MiUnsharePage(CurrentProcess, PointerPte);
+                if (NT_SUCCESS(Status))
+                    Status = STATUS_PAGE_FAULT_COPY_ON_WRITE;
+                goto ExitUser;
             }
 
             /* Is this a read-only PTE? */
@@ -2352,7 +2439,11 @@ UserFault:
             if (CurrentProcess->Pcb.Flags.ExecuteEnable)
             {
                 /* Fix up the PTE to be executable */
+#if defined(_M_ARM64) || defined(_M_IA64)
+                MI_MAKE_EXECUTABLE_PAGE(&TempPte);
+#else
                 TempPte.u.Hard.NoExecute = 0;
+#endif
                 MI_UPDATE_VALID_PTE(PointerPte, TempPte);
                 MiUnlockProcessWorkingSet(CurrentProcess, CurrentThread);
                 return STATUS_SUCCESS;

@@ -19,54 +19,6 @@
 
 NTSTATUS
 NTAPI
-RtlpMapFile(PUNICODE_STRING ImageFileName,
-            ULONG Attributes,
-            PHANDLE Section)
-{
-    OBJECT_ATTRIBUTES ObjectAttributes;
-    NTSTATUS Status;
-    HANDLE hFile = NULL;
-    IO_STATUS_BLOCK IoStatusBlock;
-
-    /* Open the Image File */
-    InitializeObjectAttributes(&ObjectAttributes,
-                               ImageFileName,
-                               Attributes & (OBJ_CASE_INSENSITIVE | OBJ_INHERIT),
-                               NULL,
-                               NULL);
-    Status = ZwOpenFile(&hFile,
-                        SYNCHRONIZE | FILE_EXECUTE | FILE_READ_DATA,
-                        &ObjectAttributes,
-                        &IoStatusBlock,
-                        FILE_SHARE_DELETE | FILE_SHARE_READ,
-                        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("Failed to read image file from disk, Status = 0x%08X\n", Status);
-        return Status;
-    }
-
-    /* Now create a section for this image */
-    Status = ZwCreateSection(Section,
-                             SECTION_ALL_ACCESS,
-                             NULL,
-                             NULL,
-                             PAGE_EXECUTE,
-                             SEC_IMAGE,
-                             hFile);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("Failed to create section for image file, Status = 0x%08X\n", Status);
-    }
-
-    ZwClose(hFile);
-    return Status;
-}
-
-/* FUNCTIONS ****************************************************************/
-
-NTSTATUS
-NTAPI
 RtlpInitEnvironment(HANDLE ProcessHandle,
                     PPEB Peb,
                     PRTL_USER_PROCESS_PARAMETERS ProcessParameters)
@@ -76,6 +28,7 @@ RtlpInitEnvironment(HANDLE ProcessHandle,
     SIZE_T EnviroSize;
     SIZE_T Size;
     PWCHAR Environment = NULL;
+    BOOLEAN Normalized;
     DPRINT("RtlpInitEnvironment(ProcessHandle: %p, Peb: %p Params: %p)\n",
             ProcessHandle, Peb, ProcessParameters);
 
@@ -98,7 +51,7 @@ RtlpInitEnvironment(HANDLE ProcessHandle,
         }
     }
 
-    /* Find the end of the Enviroment Block */
+    /* Find the end of the environment block. */
     if ((Environment = (PWCHAR)ProcessParameters->Environment))
     {
         while (*Environment++) while (*Environment++);
@@ -122,14 +75,12 @@ RtlpInitEnvironment(HANDLE ProcessHandle,
         }
 
         /* Write the Environment Block */
-        ZwWriteVirtualMemory(ProcessHandle,
-                             BaseAddress,
-                             ProcessParameters->Environment,
-                             EnviroSize,
-                             NULL);
+        Status = ZwWriteVirtualMemory(ProcessHandle, BaseAddress, ProcessParameters->Environment, EnviroSize, NULL);
+        if (!NT_SUCCESS(Status))
+            return Status;
 
-        /* Save pointer */
         ProcessParameters->Environment = BaseAddress;
+        ProcessParameters->EnvironmentSize = EnviroSize;
     }
 
     /* Now allocate space for the Parameter Block */
@@ -147,12 +98,17 @@ RtlpInitEnvironment(HANDLE ProcessHandle,
         return Status;
     }
 
-    /* Write the Parameter Block */
+    /* String pointers must be relative to the child's parameter block. */
+    Normalized = (ProcessParameters->Flags & RTL_USER_PROCESS_PARAMETERS_NORMALIZED) != 0;
+    if (Normalized)
+        RtlDeNormalizeProcessParams(ProcessParameters);
     Status = ZwWriteVirtualMemory(ProcessHandle,
                                   BaseAddress,
                                   ProcessParameters,
                                   ProcessParameters->Length,
                                   NULL);
+    if (Normalized)
+        RtlNormalizeProcessParams(ProcessParameters);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("Failed to write the Parameter Block\n");
@@ -175,49 +131,23 @@ RtlpInitEnvironment(HANDLE ProcessHandle,
     return STATUS_SUCCESS;
 }
 
-/*
- * @implemented
- *
- * Creates a process and its initial thread.
- *
- * NOTES:
- *  - The first thread is created suspended, so it needs a manual resume!!!
- *  - If ParentProcess is NULL, current process is used
- *  - ProcessParameters must be normalized
- *  - Attributes are object attribute flags used when opening the ImageFileName.
- *    Valid flags are OBJ_INHERIT and OBJ_CASE_INSENSITIVE.
- *
- * -Gunnar
- */
-NTSTATUS
-NTAPI
-RtlCreateUserProcess(IN PUNICODE_STRING ImageFileName,
-                     IN ULONG Attributes,
-                     IN OUT PRTL_USER_PROCESS_PARAMETERS ProcessParameters,
-                     IN PSECURITY_DESCRIPTOR ProcessSecurityDescriptor OPTIONAL,
-                     IN PSECURITY_DESCRIPTOR ThreadSecurityDescriptor OPTIONAL,
-                     IN HANDLE ParentProcess OPTIONAL,
-                     IN BOOLEAN InheritHandles,
-                     IN HANDLE DebugPort OPTIONAL,
-                     IN HANDLE ExceptionPort OPTIONAL,
-                     OUT PRTL_USER_PROCESS_INFORMATION ProcessInfo)
+static NTSTATUS
+RtlpCreateUserProcess(
+    IN PUNICODE_STRING ImageFileName,
+    IN HANDLE hSection,
+    IN OUT PRTL_USER_PROCESS_PARAMETERS ProcessParameters,
+    IN PSECURITY_DESCRIPTOR ProcessSecurityDescriptor OPTIONAL,
+    IN PSECURITY_DESCRIPTOR ThreadSecurityDescriptor OPTIONAL,
+    IN HANDLE ParentProcess OPTIONAL,
+    IN BOOLEAN InheritHandles,
+    IN HANDLE DebugPort OPTIONAL,
+    IN HANDLE ExceptionPort OPTIONAL,
+    OUT PRTL_USER_PROCESS_INFORMATION ProcessInfo)
 {
     NTSTATUS Status;
-    HANDLE hSection;
     PROCESS_BASIC_INFORMATION ProcessBasicInfo;
     OBJECT_ATTRIBUTES ObjectAttributes;
     UNICODE_STRING DebugString = RTL_CONSTANT_STRING(L"\\WindowsSS");
-    DPRINT("RtlCreateUserProcess: %wZ\n", ImageFileName);
-
-    /* Map and Load the File */
-    Status = RtlpMapFile(ImageFileName,
-                         Attributes,
-                         &hSection);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("Could not map process image\n");
-        return Status;
-    }
 
     /* Clean out the current directory handle if we won't use it */
     if (!InheritHandles) ProcessParameters->CurrentDirectory.Handle = NULL;
@@ -258,15 +188,13 @@ RtlCreateUserProcess(IN PUNICODE_STRING ImageFileName,
         return Status;
     }
 
-    /* Get some information on the image */
-    Status = ZwQuerySection(hSection,
-                            SectionImageInformation,
-                            &ProcessInfo->ImageInformation,
-                            sizeof(SECTION_IMAGE_INFORMATION),
-                            NULL);
+    /* Query the mapped entry point, including any load bias. */
+    Status = ZwQueryInformationProcess(
+        ProcessInfo->ProcessHandle, ProcessImageInformation, &ProcessInfo->ImageInformation,
+        sizeof(ProcessInfo->ImageInformation), NULL);
     if (!NT_SUCCESS(Status))
     {
-        DPRINT1("Could not query Section Info\n");
+        DPRINT1("Could not query process image information: 0x%lx\n", Status);
         ZwClose(ProcessInfo->ProcessHandle);
         ZwClose(hSection);
         return Status;
@@ -385,6 +313,51 @@ RtlCreateUserProcess(IN PUNICODE_STRING ImageFileName,
     /* Close the Section Handle and return */
     ZwClose(hSection);
     return STATUS_SUCCESS;
+}
+
+/*
+ * @implemented
+ *
+ * Creates a process and its initial thread.
+ *
+ * NOTES:
+ *  - The first thread is created suspended, so it needs a manual resume!!!
+ *  - If ParentProcess is NULL, current process is used
+ *  - Attributes are object attribute flags used when opening the ImageFileName.
+ *    Valid flags are OBJ_INHERIT and OBJ_CASE_INSENSITIVE.
+ *
+ * -Gunnar
+ */
+NTSTATUS
+NTAPI
+RtlCreateUserProcess(
+    IN PUNICODE_STRING ImageFileName,
+    IN ULONG Attributes,
+    IN OUT PRTL_USER_PROCESS_PARAMETERS ProcessParameters,
+    IN PSECURITY_DESCRIPTOR ProcessSecurityDescriptor OPTIONAL,
+    IN PSECURITY_DESCRIPTOR ThreadSecurityDescriptor OPTIONAL,
+    IN HANDLE ParentProcess OPTIONAL,
+    IN BOOLEAN InheritHandles,
+    IN HANDLE DebugPort OPTIONAL,
+    IN HANDLE ExceptionPort OPTIONAL,
+    OUT PRTL_USER_PROCESS_INFORMATION ProcessInfo)
+{
+    NTSTATUS Status;
+    HANDLE hSection;
+    PRTL_USER_PROCESS_PARAMETERS Params = ProcessParameters;
+
+    Status = RtlpMapFile(ImageFileName, Attributes, &hSection, &Params);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (Params != ProcessParameters)
+        ImageFileName = &Params->ImagePathName;
+    Status = RtlpCreateUserProcess(
+        ImageFileName, hSection, Params, ProcessSecurityDescriptor, ThreadSecurityDescriptor, ParentProcess,
+        InheritHandles, DebugPort, ExceptionPort, ProcessInfo);
+    if (Params != ProcessParameters)
+        RtlDestroyProcessParameters(Params);
+    return Status;
 }
 
 /*

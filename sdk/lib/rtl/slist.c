@@ -14,7 +14,9 @@
 #define NDEBUG
 #include <debug.h>
 
-#ifdef _WIN64
+#ifdef _M_IA64
+#include "ia64/slist.h"
+#elif defined(_WIN64)
 BOOLEAN RtlpUse16ByteSLists = -1;
 #endif
 
@@ -36,7 +38,8 @@ RtlInitializeSListHead(
     /* Initialize the Region member */
 #if defined(_IA64_)
     /* On Itanium we store the region in the list head */
-    SListHead->Region = (ULONG_PTR)SListHead & VRN_MASK;
+    SListHead->Region = 0;
+    SListHead->Header8.Region = (ULONG_PTR)SListHead >> 61;
 #else
     /* On amd64 we don't need to store anything */
     SListHead->Region = 0;
@@ -51,7 +54,17 @@ NTAPI
 RtlFirstEntrySList(
     _In_ const SLIST_HEADER *SListHead)
 {
-#if defined(_WIN64)
+#if defined(_M_IA64)
+    /* A null link has no region, including on a kernel list. */
+    ULONG64 Next;
+
+    if (SListHead->Header16.HeaderType)
+        return (PSLIST_ENTRY)(SListHead->Region & ~0xFULL);
+    Next = SListHead->Alignment >> RtlpSListLinkShift(SListHead->Region);
+    return Next ? (PSLIST_ENTRY)(SListHead->Region | (Next << 4)) : NULL;
+#elif defined(_M_ARM64)
+    return (PSLIST_ENTRY)(SListHead->Region & ~0xFULL);
+#elif defined(_WIN64)
     /* Check if the header is initialized as 16 byte header */
     if (SListHead->Header16.HeaderType)
     {
@@ -68,13 +81,7 @@ RtlFirstEntrySList(
             } Bits;
         } Pointer;
 
-#if defined(_IA64_)
-        /* On Itanium we stored the region in the list head */
-        Pointer.Region = SListHead->Region;
-#else
-        /* On amd64 we just use the list head itself */
         Pointer.Region = (ULONG64)SListHead;
-#endif
         Pointer.Bits.NextEntry = SListHead->Header8.NextEntry;
         return (PVOID)Pointer.Region;
     }
@@ -103,7 +110,21 @@ RtlInterlockedPushListSList(
     _Inout_ PSLIST_ENTRY ListEnd,
     _In_ ULONG Count)
 {
-#ifdef _WIN64
+#ifdef _M_IA64
+    SLIST_HEADER OldHeader;
+    PSLIST_ENTRY FirstEntry;
+    BOOLEAN AtomicPair = RtlpSListHasAtomicPair();
+
+    ASSERT(((ULONG_PTR)SListHead & 0xF) == 0);
+    ASSERT(((ULONG_PTR)List & 0xF) == 0);
+    do
+    {
+        RtlpReadSListHeader(SListHead, &OldHeader, AtomicPair);
+        FirstEntry = RtlFirstEntrySList(&OldHeader);
+        ListEnd->Next = FirstEntry;
+    } while (!RtlpUpdateSListHeader(SListHead, &OldHeader, List, OldHeader.Header16.Depth + Count, TRUE, AtomicPair));
+    return FirstEntry;
+#elif defined(_WIN64)
     SLIST_HEADER OldSListHead, NewSListHead;
     PSLIST_ENTRY FirstEntry;
 
@@ -120,7 +141,7 @@ RtlInterlockedPushListSList(
             OldSListHead = *SListHead;
 
             /* Link the last list entry */
-            FirstEntry = (PSLIST_ENTRY)(SListHead->Region & ~0xFLL);
+            FirstEntry = (PSLIST_ENTRY)(OldSListHead.Region & ~0xFLL);
             ListEnd->Next = FirstEntry;
 
             /* Set up new SListHead */
@@ -221,7 +242,98 @@ RtlInterlockedPushListSListEx(
 }
 #endif
 
-#if !defined(_M_IX86) && !defined(_M_AMD64)
+#if defined(_M_ARM64) || defined(_M_IA64)
+
+PSLIST_ENTRY
+NTAPI
+RtlInterlockedPushEntrySList(
+    _Inout_ PSLIST_HEADER SListHead,
+    _Inout_ __drv_aliasesMem PSLIST_ENTRY SListEntry)
+{
+    return RtlInterlockedPushListSList(SListHead, SListEntry, SListEntry, 1);
+}
+
+static
+PSLIST_ENTRY
+RtlpRemoveSListEntries(
+    _Inout_ PSLIST_HEADER SListHead,
+    _In_ BOOLEAN Flush)
+{
+    SLIST_HEADER OldHeader;
+    PSLIST_ENTRY FirstEntry, NextEntry;
+#ifdef _M_IA64
+    BOOLEAN AtomicPair = RtlpSListHasAtomicPair();
+#else
+    SLIST_HEADER NewHeader;
+#endif
+
+    for (;;)
+    {
+#ifdef _M_IA64
+        RtlpReadSListHeader(SListHead, &OldHeader, AtomicPair);
+#else
+        OldHeader = *(volatile SLIST_HEADER *)SListHead;
+        __dmb(_ARM64_BARRIER_ISH);
+#endif
+        FirstEntry = RtlFirstEntrySList(&OldHeader);
+        if (!FirstEntry)
+            return NULL;
+
+        if (Flush)
+        {
+            NextEntry = NULL;
+        }
+        else
+        {
+            /* A concurrent pop can free the entry before we read Next. */
+            _SEH2_TRY
+            {
+                NextEntry = FirstEntry->Next;
+            }
+            _SEH2_EXCEPT(
+                (SListHead->Region != OldHeader.Region || SListHead->Alignment != OldHeader.Alignment)
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH)
+            {
+                continue;
+            }
+            _SEH2_END;
+        }
+
+#ifdef _M_IA64
+        if (RtlpUpdateSListHeader(
+                SListHead, &OldHeader, NextEntry, Flush ? 0 : OldHeader.Header16.Depth - 1, FALSE, AtomicPair))
+#else
+        NewHeader = OldHeader;
+        NewHeader.Header16.NextEntry = (ULONG_PTR)NextEntry >> 4;
+        NewHeader.Header16.Depth = Flush ? 0 : OldHeader.Header16.Depth - 1;
+
+        if (_InterlockedCompareExchange128(
+                (PLONG64)SListHead, NewHeader.Region, NewHeader.Alignment, (PLONG64)&OldHeader))
+#endif
+        {
+            return FirstEntry;
+        }
+    }
+}
+
+PSLIST_ENTRY
+NTAPI
+RtlInterlockedPopEntrySList(
+    _Inout_ PSLIST_HEADER SListHead)
+{
+    return RtlpRemoveSListEntries(SListHead, FALSE);
+}
+
+PSLIST_ENTRY
+NTAPI
+RtlInterlockedFlushSList(
+    _Inout_ PSLIST_HEADER SListHead)
+{
+    return RtlpRemoveSListEntries(SListHead, TRUE);
+}
+
+#elif !defined(_M_IX86) && !defined(_M_AMD64)
 
 _WARN("C based S-List functions can bugcheck, if not handled properly in kernel")
 
@@ -365,10 +477,19 @@ RtlInterlockedFlushSList(
 
 }
 
+#endif
+
+#if !defined(_M_IX86) && !defined(_M_AMD64)
 #ifdef _MSC_VER
 #pragma comment(linker, "/alternatename:ExpInterlockedPopEntrySList=RtlInterlockedPopEntrySList")
 #pragma comment(linker, "/alternatename:ExpInterlockedPushEntrySList=RtlInterlockedPushEntrySList")
 #pragma comment(linker, "/alternatename:ExpInterlockedFlushSList=RtlInterlockedFlushSList")
+#elif defined(_M_ARM64) || defined(_M_IA64)
+extern __typeof__(RtlInterlockedPopEntrySList) ExpInterlockedPopEntrySList
+    __attribute__((alias("RtlInterlockedPopEntrySList")));
+extern __typeof__(RtlInterlockedPushEntrySList) ExpInterlockedPushEntrySList
+    __attribute__((alias("RtlInterlockedPushEntrySList")));
+extern __typeof__(RtlInterlockedFlushSList) ExpInterlockedFlushSList __attribute__((alias("RtlInterlockedFlushSList")));
 #else
 #pragma redefine_extname RtlInterlockedPopEntrySList ExpInterlockedPopEntrySList
 #pragma redefine_extname RtlInterlockedPushEntrySList ExpInterlockedPushEntrySList

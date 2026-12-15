@@ -2490,14 +2490,14 @@ UhciInterruptNextSOF(IN PVOID uhciExtension)
             SOF_HcdTDs->Frame = NextFrame;
             SOF_HcdTDs->Flags |= UHCI_HCD_TD_FLAG_GOOD_FRAME;
 
-            /* Insert SOF_HcdTD (InterruptOnComplete = TRUE) in Frame List */
             UhciResources = UhciExtension->HcResourcesVA;
             Idx = SOF_HcdTDs->Frame & UHCI_FRAME_LIST_INDEX_MASK;
 
-            InterlockedExchange((PLONG)&SOF_HcdTDs->HwTD.NextElement,
-                                UhciResources->FrameList[Idx]);
-
-            UhciResources->FrameList[Idx] = SOF_HcdTDs->PhysicalAddress;
+            /* USBPORT serializes SOF insertion. Make the TD link visible to
+             * the controller before publishing the TD in the frame list. */
+            WriteULongNoFence(&SOF_HcdTDs->HwTD.NextElement, ReadULongNoFence(&UhciResources->FrameList[Idx]));
+            KeMemoryBarrier();
+            WriteULongNoFence(&UhciResources->FrameList[Idx], SOF_HcdTDs->PhysicalAddress);
             break;
         }
 

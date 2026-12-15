@@ -1122,6 +1122,11 @@ MiInitializeAndChargePfn(OUT PPFN_NUMBER PageFrameIndex,
 
     /* Grab a zero page and set the PFN, then make it valid */
     *PageFrameIndex = MiRemoveZeroPage(MI_GET_NEXT_COLOR());
+    if (!*PageFrameIndex)
+    {
+        MiReleasePfnLock(OldIrql);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     TempPde.u.Hard.PageFrameNumber = *PageFrameIndex;
     MI_WRITE_VALID_PDE(PointerPde, TempPde);
 

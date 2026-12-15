@@ -2114,7 +2114,9 @@ ObClearProcessHandleTable(IN PEPROCESS Process)
 NTSTATUS
 NTAPI
 ObInitProcess(IN PEPROCESS Parent OPTIONAL,
-              IN PEPROCESS Process)
+              IN PEPROCESS Process,
+              _In_reads_opt_(HandleCount) PHANDLE HandleList,
+              _In_ SIZE_T HandleCount)
 {
     PHANDLE_TABLE ParentTable, ObjectTable;
 
@@ -2129,7 +2131,9 @@ ObInitProcess(IN PEPROCESS Parent OPTIONAL,
         ObjectTable = ExDupHandleTable(Process,
                                        ParentTable,
                                        ObpDuplicateHandleCallback,
-                                       OBJ_INHERIT);
+                                       OBJ_INHERIT,
+                                       HandleList,
+                                       HandleCount);
     }
     else
     {
@@ -2153,6 +2157,10 @@ ObInitProcess(IN PEPROCESS Parent OPTIONAL,
 
         /* Get rid of the old table now */
         if (ParentTable) ObDereferenceProcessHandleTable(Parent);
+
+        /* Every explicitly requested handle must have been inheritable. */
+        if (HandleList && (SIZE_T)ObjectTable->HandleCount != HandleCount)
+            return STATUS_INVALID_HANDLE;
 
         /* We are done */
         return STATUS_SUCCESS;

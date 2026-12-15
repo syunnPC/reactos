@@ -531,8 +531,10 @@ NtSetSystemEnvironmentValue(IN PUNICODE_STRING VariableName,
                         ARC_STATUS Result = HalSetEnvironmentVariable(AName.Buffer,
                                                                       AValue.Buffer);
 
-                        Status = (Result ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL);
+                        Status = (Result == ESUCCESS) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+                        RtlFreeAnsiString(&AValue);
                     }
+                    RtlFreeAnsiString(&AName);
                 }
             }
             else

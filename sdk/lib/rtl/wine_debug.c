@@ -71,7 +71,7 @@ static char *alloc_buffer(size_t size)
 static void free_buffers(void)
 {
     int slot = find_thread_slot();
-    if (slot != -1)
+    if (slot == -1)
     {
         return;
     }
@@ -92,15 +92,21 @@ const char *wine_dbg_vsprintf(const char *format, va_list valist)
 {
     char* buffer;
     int len;
+    va_list copy;
 
-    len = vsnprintf(NULL, 0, format, valist);
-    buffer = alloc_buffer(len + 1);
+    va_copy(copy, valist);
+    len = vsnprintf(NULL, 0, format, copy);
+    va_end(copy);
+    if (len < 0)
+        return "<formatting failed>";
+
+    buffer = alloc_buffer((size_t)len + 1);
     if (buffer == NULL)
     {
         return "<allocation failed>";
     }
-    len = vsnprintf(buffer, len, format, valist);
-    buffer[len] = 0;
+    if (vsnprintf(buffer, (size_t)len + 1, format, valist) < 0)
+        return "<formatting failed>";
     return buffer;
 }
 
@@ -161,8 +167,10 @@ static int winefmt_default_dbg_vlog( enum __wine_debug_class cls, struct __wine_
 {
     int ret = 0;
 
-    ret += wine_dbg_printf("%04x:", HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess) );
-    ret += wine_dbg_printf("%04x:", HandleToULong(NtCurrentTeb()->ClientId.UniqueThread) );
+    /* The message arguments may still reference temporary buffers. */
+    ret += DbgPrintEx(
+        -1, 0, "%04x:%04x:", HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess),
+        HandleToULong(NtCurrentTeb()->ClientId.UniqueThread));
 
     if (format)
         ret += default_dbg_vprintf(format, args);
@@ -178,10 +186,13 @@ int ros_dbg_log( enum __wine_debug_class cls, struct __wine_debug_channel *chann
     int ret;
     va_list valist;
 
-    if (!(__wine_dbg_get_channel_flags(channel) & (1 << cls))) return -1;
-
-    va_start(valist, format);
-    ret = winefmt_default_dbg_vlog(cls, channel, file, func, line, format, valist);
-    va_end(valist);
+    ret = -1;
+    if (__wine_dbg_get_channel_flags(channel) & (1 << cls))
+    {
+        va_start(valist, format);
+        ret = winefmt_default_dbg_vlog(cls, channel, file, func, line, format, valist);
+        va_end(valist);
+    }
+    free_buffers();
     return ret;
 }

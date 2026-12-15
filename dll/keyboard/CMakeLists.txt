@@ -148,8 +148,7 @@ foreach(_keyboard_layout ${_keyboard_layouts})
     endif()
 
     set_entrypoint(${_keyboard_layout} 0)
-    if(ARCH STREQUAL "arm64")
-        # ARM64 images must be based above 4GB
+    if(ARCH STREQUAL "arm64" OR ARCH STREQUAL "ia64")
         set_image_base(${_keyboard_layout} 0x180000000)
     else()
         set_image_base(${_keyboard_layout} 0x5FFF0000)
@@ -159,6 +158,17 @@ foreach(_keyboard_layout ${_keyboard_layouts})
     if(MSVC)
         # Merge the .text and .rdata section into the .data section
         target_link_options(${_keyboard_layout} PRIVATE "/ignore:4254;/SECTION:.data,ER;/MERGE:.text=.data;/MERGE:.rdata=.data;/MERGE:.bss=.data;/MERGE:.edata=.data")
+    elseif(USE_LLD)
+        # LLD already merges .edata into .rdata.
+        target_link_options(${_keyboard_layout} PRIVATE
+            -Wl,--Xlink=/MERGE:.text=.data
+            -Wl,--Xlink=/MERGE:.rdata=.data
+            -Wl,--Xlink=/MERGE:.bss=.data
+            -Xlinker --Xlink=/SECTION:.data,ER)
+    elseif(ARCH STREQUAL "ia64")
+        # GCC emits ELF sections before conversion to PE.
+        target_compile_definitions(${_keyboard_layout} PRIVATE allocate=section)
+        set_module_type_toolchain(${_keyboard_layout} nativedll)
     else()
         # Use a custom linker script
         add_linker_script(${_keyboard_layout} kbdlayout.lds)

@@ -522,6 +522,9 @@ BOOLEAN
 PeLdrInitializeModuleList(VOID)
 {
     PLDR_DATA_TABLE_ENTRY FreeldrDTE;
+#ifdef UEFIBOOT
+    extern PVOID OsLoaderBase;
+#endif
 
     InitializeListHead(&FrLdrModuleList);
 
@@ -529,7 +532,11 @@ PeLdrInitializeModuleList(VOID)
     if (!PeLdrAllocateDataTableEntry(&FrLdrModuleList,
                                      "freeldr.sys",
                                      "freeldr.sys",
+#ifdef UEFIBOOT
+                                     OsLoaderBase,
+#else
                                      &__ImageBase,
+#endif
                                      &FreeldrDTE))
     {
         /* Cleanup and bail out */
@@ -898,13 +905,27 @@ PeLdrLoadImageEx(
         return FALSE;
     }
 
+#if defined(_M_ARM64) || defined(_M_IA64)
+    if (NtHeaders->FileHeader.Machine != IMAGE_FILE_MACHINE_NATIVE ||
+        NtHeaders->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    {
+#ifdef _M_IA64
+        ERR("Not an IA64 PE32+ image: %s\n", FilePath);
+#else
+        ERR("Not an ARM64 PE32+ image: %s\n", FilePath);
+#endif
+        ArcClose(FileId);
+        return FALSE;
+    }
+#endif
+
     /* Store number of sections to read and a pointer to the first section */
     NumberOfSections = NtHeaders->FileHeader.NumberOfSections;
     SectionHeader = IMAGE_FIRST_SECTION(NtHeaders);
 
     /* Try to allocate this memory; if it fails, allocate somewhere else */
     PhysicalBase = MmAllocateMemoryAtAddress(NtHeaders->OptionalHeader.SizeOfImage,
-                       (PVOID)((ULONG)NtHeaders->OptionalHeader.ImageBase & (KSEG0_BASE - 1)),
+                       VaToPa((PVOID)(ULONG_PTR)NtHeaders->OptionalHeader.ImageBase),
                        MemoryType);
     if (PhysicalBase == NULL)
     {

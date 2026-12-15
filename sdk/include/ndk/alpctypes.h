@@ -1,0 +1,218 @@
+/*
+ * PROJECT:     ReactOS Native Development Kit
+ * LICENSE:     GPL-2.0-or-later
+ * PURPOSE:     ALPC port and message types
+ */
+
+#ifndef _ALPCTYPES_H
+#define _ALPCTYPES_H
+
+#include <lpctypes.h>
+
+#define ALPC_PORFLG_ALLOW_IMPERSONATION 0x00010000
+#define ALPC_PORFLG_ALLOW_LPC_REQUESTS  0x00020000
+#define ALPC_PORFLG_WAITABLE_PORT       0x00040000
+#define ALPC_PORFLG_ALLOW_DUP_OBJECT    0x00080000
+
+#define ALPC_PORFLG_OBJECT_TYPE_FILE      0x0001
+#define ALPC_PORFLG_OBJECT_TYPE_THREAD    0x0004
+#define ALPC_PORFLG_OBJECT_TYPE_SEMAPHORE 0x0008
+#define ALPC_PORFLG_OBJECT_TYPE_EVENT     0x0010
+#define ALPC_PORFLG_OBJECT_TYPE_PROCESS   0x0020
+#define ALPC_PORFLG_OBJECT_TYPE_MUTEX     0x0040
+#define ALPC_PORFLG_OBJECT_TYPE_SECTION   0x0080
+#define ALPC_PORFLG_OBJECT_TYPE_REGKEY    0x0100
+#define ALPC_PORFLG_OBJECT_TYPE_TOKEN     0x0200
+#define ALPC_PORFLG_OBJECT_TYPE_COMPOSITION 0x0400
+#define ALPC_PORFLG_OBJECT_TYPE_JOB       0x0800
+#define ALPC_PORFLG_OBJECT_TYPE_ALL       0x0FFD
+
+#define ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS     0x00010000
+#define ALPC_HANDLEFLG_DUPLICATE_SAME_ATTRIBUTES 0x00020000
+#define ALPC_HANDLEFLG_INDIRECT                  0x00040000
+#define ALPC_HANDLEFLG_DUPLICATE_INHERIT         0x00080000
+
+#define ALPC_CREATEPORTSECTIONFLG_SECURE 0x00040000
+
+#define ALPC_VIEWFLG_UNMAP_EXISTING     0x00010000
+#define ALPC_VIEWFLG_AUTO_RELEASE       0x00020000
+#define ALPC_VIEWFLG_NOT_SECURE         0x00040000
+
+#define ALPC_MSGFLG_REPLY_MESSAGE       0x00000001
+#define ALPC_MSGFLG_LPC_MODE            0x00000002
+#define ALPC_MSGFLG_RELEASE_MESSAGE     0x00010000
+#define ALPC_MSGFLG_SYNC_REQUEST        0x00020000
+#define ALPC_MSGFLG_TRACK_PORT_REFERENCES 0x00040000
+#define ALPC_MSGFLG_WAIT_USER_MODE      0x00100000
+#define ALPC_MSGFLG_WAIT_ALERTABLE      0x00200000
+#define ALPC_MSGFLG_SIGNAL_ALERTABLE    0x00400000
+
+#define ALPC_CANCELFLG_TRY_CANCEL       0x00000001
+#define ALPC_CANCELFLG_NO_CONTEXT_CHECK 0x00000008
+#define ALPC_CANCELFLG_FLUSH            0x00010000
+
+#define ALPC_MESSAGE_SECURITY_ATTRIBUTE 0x80000000
+#define ALPC_MESSAGE_VIEW_ATTRIBUTE     0x40000000
+#define ALPC_MESSAGE_CONTEXT_ATTRIBUTE  0x20000000
+#define ALPC_MESSAGE_HANDLE_ATTRIBUTE   0x10000000
+#define ALPC_MESSAGE_ATTRIBUTES_ALL     0xF0000000
+
+#define ALPC_MAXIMUM_MESSAGE_LENGTH     0xFFFF
+
+typedef HANDLE ALPC_HANDLE, *PALPC_HANDLE;
+
+typedef struct _ALPC_PORT_ATTRIBUTES
+{
+    ULONG Flags;
+    SECURITY_QUALITY_OF_SERVICE SecurityQos;
+    SIZE_T MaxMessageLength;
+    SIZE_T MemoryBandwidth;
+    SIZE_T MaxPoolUsage;
+    SIZE_T MaxSectionSize;
+    SIZE_T MaxViewSize;
+    SIZE_T MaxTotalSectionSize;
+    ULONG DupObjectTypes;
+#ifdef _WIN64
+    ULONG Reserved;
+#endif
+} ALPC_PORT_ATTRIBUTES, *PALPC_PORT_ATTRIBUTES;
+
+typedef struct _ALPC_MESSAGE_ATTRIBUTES
+{
+    ULONG AllocatedAttributes;
+    ULONG ValidAttributes;
+} ALPC_MESSAGE_ATTRIBUTES, *PALPC_MESSAGE_ATTRIBUTES;
+
+typedef struct _ALPC_SECURITY_ATTR
+{
+    ULONG Flags;
+    PSECURITY_QUALITY_OF_SERVICE QoS;
+    ALPC_HANDLE ContextHandle;
+} ALPC_SECURITY_ATTR, *PALPC_SECURITY_ATTR;
+
+typedef struct _ALPC_DATA_VIEW_ATTR
+{
+    ULONG Flags;
+    ALPC_HANDLE SectionHandle;
+    PVOID ViewBase;
+    SIZE_T ViewSize;
+} ALPC_DATA_VIEW_ATTR, *PALPC_DATA_VIEW_ATTR;
+
+typedef struct _ALPC_CONTEXT_ATTR
+{
+    PVOID PortContext;
+    PVOID MessageContext;
+    ULONG Sequence;
+    ULONG MessageId;
+    ULONG CallbackId;
+} ALPC_CONTEXT_ATTR, *PALPC_CONTEXT_ATTR;
+
+typedef struct _ALPC_HANDLE_ATTR
+{
+    ULONG Flags;
+    HANDLE Handle;
+    ULONG ObjectType;
+    ACCESS_MASK DesiredAccess;
+} ALPC_HANDLE_ATTR, *PALPC_HANDLE_ATTR;
+
+typedef struct _ALPC_MESSAGE_HANDLE_INFORMATION
+{
+    ULONG Index;
+    ULONG Flags;
+    ULONG Handle;
+    ULONG ObjectType;
+    ACCESS_MASK GrantedAccess;
+} ALPC_MESSAGE_HANDLE_INFORMATION, *PALPC_MESSAGE_HANDLE_INFORMATION;
+
+typedef enum _ALPC_PORT_INFORMATION_CLASS
+{
+    AlpcBasicInformation,
+    AlpcPortInformation,
+    AlpcAssociateCompletionPortInformation,
+    AlpcConnectedSIDInformation,
+    AlpcServerInformation,
+    AlpcMessageZoneInformation,
+    AlpcRegisterCompletionListInformation,
+    AlpcUnregisterCompletionListInformation,
+    AlpcAdjustCompletionListConcurrencyCountInformation,
+    AlpcRegisterCallbackInformation,
+    AlpcCompletionListRundownInformation,
+    AlpcWaitForPortReferences,
+    AlpcServerSessionInformation
+} ALPC_PORT_INFORMATION_CLASS, *PALPC_PORT_INFORMATION_CLASS;
+
+typedef struct _ALPC_PORT_ASSOCIATE_COMPLETION_PORT
+{
+    PVOID CompletionKey;
+    HANDLE CompletionPort;
+} ALPC_PORT_ASSOCIATE_COMPLETION_PORT, *PALPC_PORT_ASSOCIATE_COMPLETION_PORT;
+
+typedef struct _ALPC_PORT_COMPLETION_LIST_INFORMATION
+{
+    PVOID Buffer;
+    ULONG Size;
+    ULONG ConcurrencyCount;
+    ULONG AttributeFlags;
+} ALPC_PORT_COMPLETION_LIST_INFORMATION, *PALPC_PORT_COMPLETION_LIST_INFORMATION;
+
+#define ALPC_COMPLETION_LIST_BUFFER_GRANULARITY_MASK 0x3F
+
+typedef struct _ALPC_COMPLETION_LIST_STATE
+{
+    union
+    {
+        struct
+        {
+            ULONG64 Head : 24;
+            ULONG64 Tail : 24;
+            ULONG64 ActiveThreadCount : 16;
+        } s1;
+        ULONG64 Value;
+    } u1;
+} ALPC_COMPLETION_LIST_STATE, *PALPC_COMPLETION_LIST_STATE;
+
+typedef struct DECLSPEC_ALIGN(128) _ALPC_COMPLETION_LIST_HEADER
+{
+    ULONG64 StartMagic;
+    ULONG TotalSize;
+    ULONG ListOffset;
+    ULONG ListSize;
+    ULONG BitmapOffset;
+    ULONG BitmapSize;
+    ULONG DataOffset;
+    ULONG DataSize;
+    ULONG AttributeFlags;
+    ULONG AttributeSize;
+    DECLSPEC_ALIGN(128) ALPC_COMPLETION_LIST_STATE State;
+    ULONG LastMessageId;
+    ULONG LastCallbackId;
+    DECLSPEC_ALIGN(128) ULONG PostCount;
+    DECLSPEC_ALIGN(128) ULONG ReturnCount;
+    DECLSPEC_ALIGN(128) ULONG LogSequenceNumber;
+    DECLSPEC_ALIGN(128) RTL_SRWLOCK UserLock;
+    ULONG64 EndMagic;
+} ALPC_COMPLETION_LIST_HEADER, *PALPC_COMPLETION_LIST_HEADER;
+
+typedef struct _ALPC_BASIC_INFORMATION
+{
+    ULONG Flags;
+    ULONG SequenceNo;
+    PVOID PortContext;
+} ALPC_BASIC_INFORMATION, *PALPC_BASIC_INFORMATION;
+
+typedef struct _ALPC_SERVER_SESSION_INFORMATION
+{
+    ULONG SessionId;
+    ULONG ProcessId;
+} ALPC_SERVER_SESSION_INFORMATION, *PALPC_SERVER_SESSION_INFORMATION;
+
+typedef enum _ALPC_MESSAGE_INFORMATION_CLASS
+{
+    AlpcMessageSidInformation,
+    AlpcMessageTokenModifiedIdInformation,
+    AlpcMessageDirectStatusInformation,
+    AlpcMessageHandleInformation,
+    MaxAlpcMessageInfoClass
+} ALPC_MESSAGE_INFORMATION_CLASS, *PALPC_MESSAGE_INFORMATION_CLASS;
+
+#endif

@@ -1,5 +1,51 @@
 
-#ifdef _M_ARM
+#if defined(_M_IA64)
+
+#define TEXTAREA .text
+#define END
+
+SyscallId = 0
+
+/* Keep the caller's output registers and memory arguments in place.
+ * The break handler distinguishes kernel Zw calls by the saved CPL. */
+.macro STUB_K Name, ArgCount
+    .global Zw\Name
+    .proc Zw\Name
+Zw\Name:
+    mov r15 = SyscallId;;
+    break.i 0x100000;;
+    br.ret.sptk.many b0
+    .endp Zw\Name
+    SyscallId = SyscallId + 1
+.endm
+
+.macro STUB_U Name, ArgCount
+    .global Nt\Name
+    .type Nt\Name, @function
+Nt\Name:
+    STUB_K \Name, \ArgCount
+.endm
+
+#elif defined(_M_ARM64) && !defined(_MSC_VER)
+
+#include <kxarm64.h>
+
+SyscallId = 0
+
+.macro STUB_K Name, ArgCount
+    LEAF_ENTRY Zw\Name
+    svc #SyscallId
+    ret
+    LEAF_END Zw\Name
+    SyscallId = SyscallId + 1
+.endm
+
+.macro STUB_U Name, ArgCount
+    ALTERNATE_ENTRY Nt\Name
+    STUB_K \Name, \ArgCount
+.endm
+
+#elif defined(_M_ARM)
 
 #include <ksarm.h>
 

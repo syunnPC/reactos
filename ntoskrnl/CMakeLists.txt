@@ -47,7 +47,7 @@ set_module_type(ntoskrnl kernel)
 
 source_group(TREE ${REACTOS_SOURCE_DIR}/ntoskrnl PREFIX "Source Files" FILES ${NTOSKRNL_SOURCE})
 
-target_link_libraries(ntoskrnl ntoskrnl_vista cportlib csq ${PSEH_LIB} arbiter cmlib ntlsalib rtl rtl_vista ${ROSSYM_LIB} libcntpr setjmp wdmguid poguid ioevent sdbread_km)
+target_link_libraries(ntoskrnl ntoskrnl_vista cportlib csq ${PSEH_LIB} arbiter cmlib ntlsalib rtl rtl_vista ${ROSSYM_LIB} libcntpr ${KERNEL_SETJMP_LIB} wdmguid poguid ioevent sdbread_km)
 
 if(STACK_PROTECTOR)
     target_link_libraries(ntoskrnl gcc_ssp_nt)
@@ -55,18 +55,15 @@ endif()
 
 add_importlibs(ntoskrnl hal kdcom bootvid)
 add_pch(ntoskrnl ${REACTOS_SOURCE_DIR}/ntoskrnl/include/ntoskrnl.h "${PCH_SKIP_SOURCE}")
-add_dependencies(ntoskrnl psdk asm)
+add_dependencies(ntoskrnl psdk ${KERNEL_ASM_DEPENDENCY})
 add_cd_file(TARGET ntoskrnl DESTINATION reactos/system32 NO_CAB FOR all)
 
-add_subdirectory(ntkrnlmp)
+if(ARCH STREQUAL "ia64")
+    add_subdirectory(ntkrnlmp EXCLUDE_FROM_ALL)
+else()
+    add_subdirectory(ntkrnlmp)
+endif()
 
-add_asm_files(ntdllsys_asm ntdll.S)
-add_library(ntdllsys ${ntdllsys_asm})
-set_target_properties(ntdllsys PROPERTIES LINKER_LANGUAGE "C")
-add_dependencies(ntdllsys asm)
-
-# NT6 syscalls for ntdll_vista
-add_asm_files(ntdllsys_nt6_asm ntdll_nt6.S)
-add_library(ntdllsys_nt6 ${ntdllsys_nt6_asm})
-set_target_properties(ntdllsys_nt6 PROPERTIES LINKER_LANGUAGE "C")
-add_dependencies(ntdllsys_nt6 asm)
+if(NOT TARGET ntdllsys)
+    include(ntdllsys.cmake)
+endif()

@@ -36,6 +36,7 @@ MiCreatePebOrTeb(IN PEPROCESS Process,
     ULONG AlignedSize;
     LARGE_INTEGER CurrentTime;
 #if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
+    SECTION_IMAGE_INFORMATION Image;
     BOOLEAN IsWow64;
 #endif
     BOOLEAN IsPeb;
@@ -76,17 +77,8 @@ MiCreatePebOrTeb(IN PEPROCESS Process,
     HighestAddress = (ULONG_PTR)MM_HIGHEST_VAD_ADDRESS;
 
 #if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-    IsWow64 = FALSE;
-
-    if (Process->SectionBaseAddress != NULL)
-    {
-        PIMAGE_NT_HEADERS NtHeader = RtlImageNtHeader(Process->SectionBaseAddress);
-
-        if (NtHeader != NULL && NtHeader->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64)
-        {
-            IsWow64 = TRUE;
-        }
-    }
+    IsWow64 =
+        NT_SUCCESS(MmGetImageInformation(Process->SectionObject, &Image)) && Image.Machine != IMAGE_FILE_MACHINE_NATIVE;
 
     if (IsWow64)
     {
@@ -224,7 +216,8 @@ MmDeleteTeb(IN PEPROCESS Process,
         /* Release the working set */
         MiUnlockProcessWorkingSetUnsafe(Process, Thread);
 
-        /* Remove the VAD */
+        /* Balance the virtual size charged by MiInsertVadEx. */
+        Process->VirtualSize -= TebEnd - (ULONG_PTR)Teb + 1;
         ExFreePool(Vad);
 
         /* Return the quota the VAD used */
@@ -237,6 +230,12 @@ MmDeleteTeb(IN PEPROCESS Process,
     /* Detach */
     KeDetachProcess();
 }
+
+#ifdef _M_IA64
+#define MI_BSTORE_PAGES(Large) BYTES_TO_PAGES((Large) ? KERNEL_LARGE_BSTORE_SIZE : KERNEL_BSTORE_SIZE)
+#else
+#define MI_BSTORE_PAGES(Large) 0
+#endif
 
 VOID
 NTAPI
@@ -274,7 +273,7 @@ MmDeleteKernelStack(IN PVOID StackBase,
     // Calculate pages used
     //
     StackPages = BYTES_TO_PAGES(GuiStack ?
-                                MmLargeStackSize : KERNEL_STACK_SIZE);
+                                MmLargeStackSize : KERNEL_STACK_SIZE) + MI_BSTORE_PAGES(GuiStack);
 
     /* Acquire the PFN lock */
     OldIrql = MiAcquirePfnLock();
@@ -333,6 +332,7 @@ MmCreateKernelStack(IN BOOLEAN GuiStack,
                     IN UCHAR Node)
 {
     PFN_COUNT StackPtes, StackPages;
+    PFN_COUNT BStorePages = MI_BSTORE_PAGES(GuiStack);
     PMMPTE PointerPte, StackPte;
     PVOID BaseAddress;
     MMPTE TempPte, InvalidPte;
@@ -375,9 +375,10 @@ MmCreateKernelStack(IN BOOLEAN GuiStack,
         StackPages = StackPtes;
     }
 
-    //
-    // Reserve stack pages, plus a guard page
-    //
+    /* The register stack grows up from the bottom of the reservation.
+     * Commit its backing store before the RSE can spill to it. */
+    StackPtes += BStorePages;
+    StackPages += BStorePages;
     StackPte = MiReserveSystemPtes(StackPtes + 1, SystemPteSpace);
     if (!StackPte) return NULL;
 
@@ -390,9 +391,6 @@ MmCreateKernelStack(IN BOOLEAN GuiStack,
     // Select the right PTE address where we actually start committing pages
     //
     PointerPte = StackPte;
-    if (GuiStack) PointerPte += BYTES_TO_PAGES(MmLargeStackSize -
-                                               KERNEL_LARGE_STACK_COMMIT);
-
 
     /* Setup the temporary invalid PTE */
     MI_MAKE_SOFTWARE_PTE(&InvalidPte, MM_NOACCESS);
@@ -410,9 +408,9 @@ MmCreateKernelStack(IN BOOLEAN GuiStack,
     //
     for (i = 0; i < StackPages; i++)
     {
-        //
-        // Next PTE
-        //
+        /* Leave the uncommitted portion below the downward-growing stack. */
+        if (i == BStorePages)
+            PointerPte += StackPtes - StackPages;
         PointerPte++;
 
         /* Get a page and write the current invalid PTE */
@@ -571,6 +569,36 @@ MmSetMemoryPriorityProcess(IN PEPROCESS Process,
 
 NTSTATUS
 NTAPI
+MmGetProcessImageInformation(
+    _In_ PEPROCESS Process,
+    _Out_ PSECTION_IMAGE_INFORMATION ImageInformation)
+{
+    PSECTION Section = Process->SectionObject;
+    PMM_IMAGE_SECTION_OBJECT Image;
+    NTSTATUS Status;
+
+    Status = MmGetImageInformation(Section, ImageInformation);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Image = MiIsRosSectionObject(Section) ? (PMM_IMAGE_SECTION_OBJECT)Section->Segment : NULL;
+
+    /* A PE subsystem value alone cannot identify an ELF image. */
+    if (ImageInformation->SubSystemType == IMAGE_SUBSYSTEM_ELF && (!Image || !Image->Elf))
+        return STATUS_INVALID_IMAGE_FORMAT;
+
+    /* Section queries describe the preferred base, process queries the view. */
+    if (Image && ImageInformation->TransferAddress)
+    {
+        ULONG_PTR Offset = (ULONG_PTR)ImageInformation->TransferAddress - (ULONG_PTR)Image->BasedAddress;
+        ImageInformation->TransferAddress = (PUCHAR)Process->SectionBaseAddress + Offset;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+NTAPI
 MmCreatePeb(IN PEPROCESS Process,
             IN PINITIAL_PEB InitialPeb,
             OUT PPEB *BasePeb)
@@ -579,12 +607,16 @@ MmCreatePeb(IN PEPROCESS Process,
     LARGE_INTEGER SectionOffset;
     SIZE_T ViewSize = 0;
     PVOID TableBase = NULL;
+    SECTION_IMAGE_INFORMATION Image;
     PIMAGE_NT_HEADERS NtHeaders;
     PIMAGE_LOAD_CONFIG_DIRECTORY ImageConfigData;
     NTSTATUS Status;
-    USHORT Characteristics;
     SectionOffset.QuadPart = (ULONGLONG)0;
     *BasePeb = NULL;
+
+    Status = MmGetProcessImageInformation(Process, &Image);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     //
     // Attach to Process
@@ -638,6 +670,9 @@ MmCreatePeb(IN PEPROCESS Process,
         // Set up data
         //
         Peb->ImageBaseAddress = Process->SectionBaseAddress;
+        Peb->ImageSubsystem = Image.SubSystemType;
+        Peb->ImageSubsystemMajorVersion = Image.SubSystemMajorVersion;
+        Peb->ImageSubsystemMinorVersion = Image.SubSystemMinorVersion;
         Peb->InheritedAddressSpace = InitialPeb->InheritedAddressSpace;
         Peb->Mutant = InitialPeb->Mutant;
         Peb->ImageUsesLargePages = InitialPeb->ImageUsesLargePages;
@@ -662,7 +697,6 @@ MmCreatePeb(IN PEPROCESS Process,
         // Heap and Debug Data
         //
         Peb->NumberOfProcessors = KeNumberProcessors;
-        Peb->ImageProcessAffinityMask = KeActiveProcessors;
         Peb->BeingDebugged = (BOOLEAN)(Process->DebugPort != NULL);
         Peb->NtGlobalFlag = NtGlobalFlag;
         Peb->HeapSegmentReserve = MmHeapSegmentReserve;
@@ -689,41 +723,22 @@ MmCreatePeb(IN PEPROCESS Process,
     }
     _SEH2_END;
 
-    //
-    // Use SEH in case we can't load the image
-    //
-    _SEH2_TRY
+    /* Only PE images have a load configuration and version overrides. */
+    if (Image.SubSystemType != IMAGE_SUBSYSTEM_ELF)
     {
-        //
-        // Get NT Headers
-        //
-        NtHeaders = RtlImageNtHeader(Peb->ImageBaseAddress);
-        Characteristics = NtHeaders->FileHeader.Characteristics;
-    }
-    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-    {
-        //
-        // Fail
-        //
-        KeDetachProcess();
-        _SEH2_YIELD(return STATUS_INVALID_IMAGE_PROTECT);
-    }
-    _SEH2_END;
-
-    //
-    // Parse the headers
-    //
-    if (NtHeaders)
-    {
-        //
-        // Use SEH in case we can't load the headers
-        //
         _SEH2_TRY
         {
+            NtHeaders = RtlImageNtHeader(Process->SectionBaseAddress);
+            if (!NtHeaders)
+            {
+                KeDetachProcess();
+                _SEH2_YIELD(return STATUS_INVALID_IMAGE_PROTECT);
+            }
+
             //
             // Get the Image Config Data too
             //
-            ImageConfigData = RtlImageDirectoryEntryToData(Peb->ImageBaseAddress,
+            ImageConfigData = RtlImageDirectoryEntryToData(Process->SectionBaseAddress,
                                                            TRUE,
                                                            IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
                                                            (PULONG)&ViewSize);
@@ -736,13 +751,6 @@ MmCreatePeb(IN PEPROCESS Process,
                              sizeof(IMAGE_LOAD_CONFIG_DIRECTORY),
                              sizeof(ULONG));
             }
-
-            //
-            // Write subsystem data
-            //
-            Peb->ImageSubsystem = NtHeaders->OptionalHeader.Subsystem;
-            Peb->ImageSubsystemMajorVersion = NtHeaders->OptionalHeader.MajorSubsystemVersion;
-            Peb->ImageSubsystemMinorVersion = NtHeaders->OptionalHeader.MinorSubsystemVersion;
 
             //
             // Check for version data
@@ -774,7 +782,7 @@ MmCreatePeb(IN PEPROCESS Process,
 
             //
             // Check if this is a UP image
-            if (Characteristics & IMAGE_FILE_UP_SYSTEM_ONLY)
+            if (Image.ImageCharacteristics & IMAGE_FILE_UP_SYSTEM_ONLY)
             {
                 //
                 // Set single processor rotating affinity.
@@ -809,9 +817,11 @@ NTAPI
 MmCreateTeb(IN PEPROCESS Process,
             IN PCLIENT_ID ClientId,
             IN PINITIAL_TEB InitialTeb,
+            IN PULONG CreateFlags OPTIONAL,
             OUT PTEB *BaseTeb)
 {
-    PTEB Teb;
+    PTEB Teb = PsGetCurrentThread()->Tcb.Teb;
+    PMMVAD Vad;
     NTSTATUS Status = STATUS_SUCCESS;
     *BaseTeb = NULL;
 
@@ -819,6 +829,43 @@ MmCreateTeb(IN PEPROCESS Process,
     // Attach to Target
     //
     KeAttachProcess(&Process->Pcb);
+
+    /* Reuse the calling thread's inherited TEB when resuming its stack.
+     * This preserves TLS, exception registrations and self-relative data. */
+    if (Teb && !CreateFlags && InitialTeb->StackBase)
+    {
+        MmLockAddressSpace(&Process->Vm);
+        Vad = MiLocateAddress(Teb);
+        if (Vad && Vad->u.VadFlags.PrivateMemory && Vad->u2.VadFlags2.Inherit)
+        {
+            ASSERT(Vad->u2.VadFlags2.OneSecured);
+            ASSERT(Vad->StartingVpn == ((ULONG_PTR)Teb >> PAGE_SHIFT));
+            ASSERT(Vad->EndingVpn == Vad->StartingVpn + BYTES_TO_PAGES(sizeof(TEB)) - 1);
+            _SEH2_TRY
+            {
+                if (Teb->NtTib.StackBase == InitialTeb->StackBase)
+                {
+                    Teb->ClientId = *ClientId;
+                    Teb->RealClientId = *ClientId;
+                    Teb->NtTib.Self = (PNT_TIB)Teb;
+                    Teb->ProcessEnvironmentBlock = Process->Peb;
+                    Vad->u2.VadFlags2.Inherit = FALSE;
+                    *BaseTeb = Teb;
+                }
+            }
+            _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+            {
+                Status = _SEH2_GetExceptionCode();
+            }
+            _SEH2_END;
+        }
+        MmUnlockAddressSpace(&Process->Vm);
+        if (*BaseTeb || !NT_SUCCESS(Status))
+        {
+            KeDetachProcess();
+            return Status;
+        }
+    }
 
     //
     // Allocate the TEB
@@ -844,7 +891,7 @@ MmCreateTeb(IN PEPROCESS Process,
         //
         // Set TIB Data
         //
-#ifdef _M_AMD64
+#if _MI_PAGING_LEVELS == 4
         Teb->NtTib.ExceptionList = NULL;
 #else
         Teb->NtTib.ExceptionList = EXCEPTION_CHAIN_END;
@@ -861,6 +908,15 @@ MmCreateTeb(IN PEPROCESS Process,
         //
         Teb->ClientId = *ClientId;
         Teb->RealClientId = *ClientId;
+        if (CreateFlags)
+        {
+#if (NTDDI_VERSION < NTDDI_LONGHORN)
+            Teb->FreeStackOnTermination = TRUE;
+            Teb->SkipThreadAttach = !!(*CreateFlags & THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH);
+#else
+            Teb->DbgSkipThreadAttach = !!(*CreateFlags & THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH);
+#endif
+        }
         Teb->ProcessEnvironmentBlock = Process->Peb;
         Teb->CurrentLocale = PsDefaultThreadLocaleId;
 
@@ -876,6 +932,11 @@ MmCreateTeb(IN PEPROCESS Process,
             Teb->NtTib.StackBase = InitialTeb->StackBase;
             Teb->NtTib.StackLimit = InitialTeb->StackLimit;
             Teb->DeallocationStack = InitialTeb->AllocatedStackBase;
+#ifdef _M_IA64
+            Teb->DeallocationBStore = InitialTeb->AllocatedStackBase;
+            Teb->BStoreLimit = (PUCHAR)InitialTeb->AllocatedStackBase +
+                               ((PUCHAR)InitialTeb->StackBase - (PUCHAR)InitialTeb->StackLimit);
+#endif
         }
         else
         {
@@ -905,11 +966,14 @@ MmCreateTeb(IN PEPROCESS Process,
     // Return
     //
     KeDetachProcess();
-    *BaseTeb = Teb;
+    if (NT_SUCCESS(Status))
+        *BaseTeb = Teb;
+    else
+        MmDeleteTeb(Process, Teb);
     return Status;
 }
 
-#ifdef _M_AMD64
+#if _MI_PAGING_LEVELS == 4
 static
 NTSTATUS
 MiInsertSharedUserPageVad(
@@ -983,33 +1047,87 @@ FailPath:
 }
 #endif
 
-NTSTATUS
-NTAPI
-MmInitializeProcessAddressSpace(IN PEPROCESS Process,
-                                IN PEPROCESS ProcessClone OPTIONAL,
-                                IN PVOID Section OPTIONAL,
-                                IN OUT PULONG Flags,
-                                IN POBJECT_NAME_INFORMATION *AuditName OPTIONAL)
+static
+VOID
+MiInitializeProcessPageTables(
+    _In_ PEPROCESS Process)
 {
-    NTSTATUS Status = STATUS_SUCCESS;
-    SIZE_T ViewSize = 0;
-    PVOID ImageBase = 0;
     PMMPTE PointerPte;
     KIRQL OldIrql;
     PMMPDE PointerPde;
-    PMMPFN Pfn;
     PFN_NUMBER PageFrameNumber;
-    UNICODE_STRING FileName;
-    PWCHAR Source;
-    PCHAR Destination;
-    USHORT Length = 0;
-
 #if (_MI_PAGING_LEVELS >= 3)
     PMMPPE PointerPpe;
 #endif
 #if (_MI_PAGING_LEVELS == 4)
     PMMPXE PointerPxe;
 #endif
+
+    /* Lock PFN database */
+    OldIrql = MiAcquirePfnLock();
+
+    /* Setup the PFN for the PDE base of this process */
+#if (_MI_PAGING_LEVELS == 4)
+    PointerPte = MiAddressToPte(PXE_BASE);
+#elif (_MI_PAGING_LEVELS == 3)
+    PointerPte = MiAddressToPte(PPE_BASE);
+#else
+    PointerPte = MiAddressToPte(PDE_BASE);
+#endif
+    PageFrameNumber = PFN_FROM_PTE(PointerPte);
+    ASSERT(Process->Pcb.DirectoryTableBase[0] == PageFrameNumber * PAGE_SIZE);
+    MiInitializePfn(PageFrameNumber, PointerPte, TRUE);
+
+    /* Initialize from the root down so each lower level adds its share
+     * after the containing table's PFN has been initialized. */
+#if (_MI_PAGING_LEVELS == 4)
+    PointerPxe = MiAddressToPxe((PVOID)HYPER_SPACE);
+    PageFrameNumber = PFN_FROM_PTE(PointerPxe);
+    MiInitializePfn(PageFrameNumber, PointerPxe, TRUE);
+    ASSERT(Process->Pcb.DirectoryTableBase[1] == PageFrameNumber * PAGE_SIZE);
+#endif
+
+#if (_MI_PAGING_LEVELS >= 3)
+    PointerPpe = MiAddressToPpe((PVOID)HYPER_SPACE);
+    PageFrameNumber = PFN_FROM_PTE(PointerPpe);
+    MiInitializePfn(PageFrameNumber, PointerPpe, TRUE);
+#if (_MI_PAGING_LEVELS == 3)
+    ASSERT(Process->Pcb.DirectoryTableBase[1] == PageFrameNumber * PAGE_SIZE);
+#endif
+#endif
+    PointerPde = MiAddressToPde(HYPER_SPACE);
+    PageFrameNumber = PFN_FROM_PTE(PointerPde);
+    MiInitializePfn(PageFrameNumber, (PMMPTE)PointerPde, TRUE);
+#if (_MI_PAGING_LEVELS == 2)
+    ASSERT(Process->Pcb.DirectoryTableBase[1] == PageFrameNumber * PAGE_SIZE);
+#endif
+
+    /* Do the same for the Working set list */
+    PointerPte = MiAddressToPte(MmWorkingSetList);
+    PageFrameNumber = PFN_FROM_PTE(PointerPte);
+    MiInitializePfn(PageFrameNumber, PointerPte, TRUE);
+
+    /* All our pages are now active & valid. Release the lock. */
+    MiReleasePfnLock(OldIrql);
+}
+
+NTSTATUS
+NTAPI
+MmInitializeProcessAddressSpace(
+    IN PEPROCESS Process,
+    IN PEPROCESS ProcessClone OPTIONAL,
+    IN PVOID Section OPTIONAL,
+    IN OUT PULONG Flags,
+    IN POBJECT_NAME_INFORMATION *AuditName OPTIONAL)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+    SIZE_T ViewSize = 0;
+    PVOID ImageBase = 0;
+    PMMPFN Pfn;
+    UNICODE_STRING FileName;
+    PWCHAR Source;
+    PCHAR Destination;
+    USHORT Length = 0;
 
     /* We should have a PDE */
     ASSERT(Process->Pcb.DirectoryTableBase[0] != 0);
@@ -1033,51 +1151,7 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
     /* Lock our working set */
     MiLockProcessWorkingSet(Process, PsGetCurrentThread());
 
-    /* Lock PFN database */
-    OldIrql = MiAcquirePfnLock();
-
-    /* Setup the PFN for the PDE base of this process */
-#if (_MI_PAGING_LEVELS == 4)
-    PointerPte = MiAddressToPte(PXE_BASE);
-#elif (_MI_PAGING_LEVELS == 3)
-    PointerPte = MiAddressToPte(PPE_BASE);
-#else
-    PointerPte = MiAddressToPte(PDE_BASE);
-#endif
-    PageFrameNumber = PFN_FROM_PTE(PointerPte);
-    ASSERT(Process->Pcb.DirectoryTableBase[0] == PageFrameNumber * PAGE_SIZE);
-    MiInitializePfn(PageFrameNumber, PointerPte, TRUE);
-
-    /* Do the same for hyperspace */
-    PointerPde = MiAddressToPde(HYPER_SPACE);
-    PageFrameNumber = PFN_FROM_PTE(PointerPde);
-    MiInitializePfn(PageFrameNumber, (PMMPTE)PointerPde, TRUE);
-#if (_MI_PAGING_LEVELS == 2)
-    ASSERT(Process->Pcb.DirectoryTableBase[1] == PageFrameNumber * PAGE_SIZE);
-#endif
-
-#if (_MI_PAGING_LEVELS >= 3)
-    PointerPpe = MiAddressToPpe((PVOID)HYPER_SPACE);
-    PageFrameNumber = PFN_FROM_PTE(PointerPpe);
-    MiInitializePfn(PageFrameNumber, PointerPpe, TRUE);
-#if (_MI_PAGING_LEVELS == 3)
-    ASSERT(Process->Pcb.DirectoryTableBase[1] == PageFrameNumber * PAGE_SIZE);
-#endif
-#endif
-#if (_MI_PAGING_LEVELS == 4)
-    PointerPxe = MiAddressToPxe((PVOID)HYPER_SPACE);
-    PageFrameNumber = PFN_FROM_PTE(PointerPxe);
-    MiInitializePfn(PageFrameNumber, PointerPxe, TRUE);
-    ASSERT(Process->Pcb.DirectoryTableBase[1] == PageFrameNumber * PAGE_SIZE);
-#endif
-
-    /* Do the same for the Working set list */
-    PointerPte = MiAddressToPte(MmWorkingSetList);
-    PageFrameNumber = PFN_FROM_PTE(PointerPte);
-    MiInitializePfn(PageFrameNumber, PointerPte, TRUE);
-
-    /* All our pages are now active & valid. Release the lock. */
-    MiReleasePfnLock(OldIrql);
+    MiInitializeProcessPageTables(Process);
 
     /* This should be in hyper space, but not in the mapping range */
     Process->Vm.VmWorkingSetList = MmWorkingSetList;
@@ -1098,12 +1172,13 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
     /* Release the process working set */
     MiUnlockProcessWorkingSet(Process, PsGetCurrentThread());
 
-#ifdef _M_AMD64
+#if _MI_PAGING_LEVELS == 4
     /* On x64 we need a VAD for the shared user page */
     Status = MiInsertSharedUserPageVad(Process);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("MiCreateSharedUserPageVad() failed: 0x%lx\n", Status);
+        KeDetachProcess();
         return Status;
     }
 #endif
@@ -1154,6 +1229,13 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
             }
         }
 
+        if (ProcessClone)
+        {
+            Status = MiCloneProcessAddressSpace(Process, ProcessClone);
+            KeDetachProcess();
+            return Status;
+        }
+
         /* Map the section */
         Status = MmMapViewOfSection(Section,
                                     Process,
@@ -1162,7 +1244,7 @@ MmInitializeProcessAddressSpace(IN PEPROCESS Process,
                                     0,
                                     NULL,
                                     &ViewSize,
-                                    ViewUnmap,
+                                    ViewShare,
                                     MEM_COMMIT,
                                     PAGE_READWRITE);
 
@@ -1249,6 +1331,11 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
     {
         /* No zero pages, grab a free one */
         TableBaseIndex = MiRemoveAnyPage(Color);
+        if (!TableBaseIndex)
+        {
+            MiReleasePfnLock(OldIrql);
+            return FALSE;
+        }
 
         /* Zero it outside the PFN lock */
         MiReleasePfnLock(OldIrql);
@@ -1262,6 +1349,12 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
     {
         /* No zero pages, grab a free one */
         HyperIndex = MiRemoveAnyPage(Color);
+        if (!HyperIndex)
+        {
+            MiInsertPageInFreeList(TableBaseIndex);
+            MiReleasePfnLock(OldIrql);
+            return FALSE;
+        }
 
         /* Zero it outside the PFN lock */
         MiReleasePfnLock(OldIrql);
@@ -1275,6 +1368,13 @@ MmCreateProcessAddressSpace(IN ULONG MinWs,
     {
         /* No zero pages, grab a free one */
         WsListIndex = MiRemoveAnyPage(Color);
+        if (!WsListIndex)
+        {
+            MiInsertPageInFreeList(HyperIndex);
+            MiInsertPageInFreeList(TableBaseIndex);
+            MiReleasePfnLock(OldIrql);
+            return FALSE;
+        }
 
         /* Zero it outside the PFN lock */
         MiReleasePfnLock(OldIrql);
@@ -1325,11 +1425,11 @@ MmCleanProcessAddressSpace(IN PEPROCESS Process)
     /* Remove from the session */
     MiSessionRemoveProcess();
 
-    /* Abort early, when the address space wasn't fully initialized */
-    if (Process->AddressSpaceInitialized < 2)
+    /* Creation may fail before the first attachment. Establish the PFN
+     * links while the tables are still mapped for final deletion. */
+    if (Process->AddressSpaceInitialized == 1)
     {
-        DPRINT1("Incomplete address space for Process %p. Might leak resources.\n",
-                Process);
+        MiInitializeProcessPageTables(Process);
         return;
     }
 
@@ -1395,7 +1495,6 @@ MmCleanProcessAddressSpace(IN PEPROCESS Process)
 
     /* Lock the working set */
     MiLockProcessWorkingSetUnsafe(Process, Thread);
-    ASSERT(Process->CloneRoot == NULL);
     ASSERT(Process->PhysicalVadRoot == NULL);
 
     /* Delete the shared user data section */
@@ -1412,11 +1511,12 @@ VOID
 NTAPI
 MmDeleteProcessAddressSpace(IN PEPROCESS Process)
 {
-    PMMPFN Pfn1, Pfn2;
+    PMMPFN Pfn;
     KIRQL OldIrql;
-    PFN_NUMBER PageFrameIndex;
+    PFN_NUMBER Page, Table;
+    ULONG Level;
 
-#ifndef _M_AMD64
+#if _MI_PAGING_LEVELS < 4
     OldIrql = MiAcquireExpansionLock();
     RemoveEntryList(&Process->MmProcessLinks);
     MiReleaseExpansionLock(OldIrql);
@@ -1433,45 +1533,26 @@ MmDeleteProcessAddressSpace(IN PEPROCESS Process)
     /* Acquire the PFN lock */
     OldIrql = MiAcquirePfnLock();
 
-    /* Check for fully initialized process */
-    if (Process->AddressSpaceInitialized == 2)
+    /* Release the working set page and every level of the hyperspace
+     * mapping. Only the self-mapped directory remains at the end. */
+    Page = Process->WorkingSetPage;
+    for (Level = 0; Level < _MI_PAGING_LEVELS; Level++)
     {
-        /* Map the working set page and its page table */
-        Pfn1 = MiGetPfnEntry(Process->WorkingSetPage);
-        Pfn2 = MiGetPfnEntry(Pfn1->u4.PteFrame);
-
-        /* Nuke it */
-        MI_SET_PFN_DELETED(Pfn1);
-        MiDecrementShareCount(Pfn2, Pfn1->u4.PteFrame);
-        MiDecrementShareCount(Pfn1, Process->WorkingSetPage);
-        ASSERT((Pfn1->u3.e2.ReferenceCount == 0) || (Pfn1->u3.e1.WriteInProgress));
-
-        /* Now map hyperspace and its page table */
-        PageFrameIndex = Process->Pcb.DirectoryTableBase[1] >> PAGE_SHIFT;
-        Pfn1 = MiGetPfnEntry(PageFrameIndex);
-        Pfn2 = MiGetPfnEntry(Pfn1->u4.PteFrame);
-
-        /* Nuke it */
-        MI_SET_PFN_DELETED(Pfn1);
-        MiDecrementShareCount(Pfn2, Pfn1->u4.PteFrame);
-        MiDecrementShareCount(Pfn1, PageFrameIndex);
-        ASSERT((Pfn1->u3.e2.ReferenceCount == 0) || (Pfn1->u3.e1.WriteInProgress));
-
-        /* Finally, nuke the PDE itself */
-        PageFrameIndex = Process->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT;
-        Pfn1 = MiGetPfnEntry(PageFrameIndex);
-        MI_SET_PFN_DELETED(Pfn1);
-        MiDecrementShareCount(Pfn1, PageFrameIndex);
-        MiDecrementShareCount(Pfn1, PageFrameIndex);
-
-        /* Page table is now dead. Bye bye... */
-        ASSERT((Pfn1->u3.e2.ReferenceCount == 0) || (Pfn1->u3.e1.WriteInProgress));
+        Pfn = MiGetPfnEntry(Page);
+        Table = Pfn->u4.PteFrame;
+        MI_SET_PFN_DELETED(Pfn);
+        MiDecrementShareCount(MiGetPfnEntry(Table), Table);
+        MiDecrementShareCount(Pfn, Page);
+        ASSERT((Pfn->u3.e2.ReferenceCount == 0) || Pfn->u3.e1.WriteInProgress);
+        Page = Table;
     }
-    else
-    {
-        DPRINT1("Deleting partially initialized address space of Process %p. Might leak resources.\n",
-                Process);
-    }
+
+    ASSERT(Page == (Process->Pcb.DirectoryTableBase[0] >> PAGE_SHIFT));
+    Pfn = MiGetPfnEntry(Page);
+    MI_SET_PFN_DELETED(Pfn);
+    MiDecrementShareCount(Pfn, Page);
+    MiDecrementShareCount(Pfn, Page);
+    ASSERT((Pfn->u3.e2.ReferenceCount == 0) || Pfn->u3.e1.WriteInProgress);
 
     /* Release the PFN lock */
     MiReleasePfnLock(OldIrql);

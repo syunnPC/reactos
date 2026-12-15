@@ -12,10 +12,6 @@
 #define NDEBUG
 #include <debug.h>
 
-#define UNWIND_HISTORY_TABLE_NONE 0
-#define UNWIND_HISTORY_TABLE_GLOBAL 1
-#define UNWIND_HISTORY_TABLE_LOCAL 2
-
 #define UWOP_PUSH_NONVOL 0
 #define UWOP_ALLOC_LARGE 1
 #define UWOP_ALLOC_SMALL 2
@@ -65,111 +61,6 @@ typedef struct _UNWIND_INFO
 } UNWIND_INFO, *PUNWIND_INFO;
 
 /* FUNCTIONS *****************************************************************/
-
-/*! RtlLookupFunctionTable
- * \brief Locates the table of RUNTIME_FUNCTION entries for a code address.
- * \param ControlPc
- *            Address of the code, for which the table should be searched.
- * \param ImageBase
- *            Pointer to a DWORD64 that receives the base address of the
- *            corresponding executable image.
- * \param Length
- *            Pointer to an ULONG that receives the number of table entries
- *            present in the table.
- */
-PRUNTIME_FUNCTION
-NTAPI
-RtlLookupFunctionTable(
-    IN DWORD64 ControlPc,
-    OUT PDWORD64 ImageBase,
-    OUT PULONG Length)
-{
-    PVOID Table;
-    ULONG Size;
-
-    /* Find corresponding file header from code address */
-    if (!RtlPcToFileHeader((PVOID)ControlPc, (PVOID*)ImageBase))
-    {
-        /* Nothing found */
-        return NULL;
-    }
-
-    /* Locate the exception directory */
-    Table = RtlImageDirectoryEntryToData((PVOID)*ImageBase,
-                                         TRUE,
-                                         IMAGE_DIRECTORY_ENTRY_EXCEPTION,
-                                         &Size);
-
-    /* Return the number of entries */
-    *Length = Size / sizeof(RUNTIME_FUNCTION);
-
-    /* Return the address of the table */
-    return Table;
-}
-
-PRUNTIME_FUNCTION
-NTAPI
-RtlpLookupDynamicFunctionEntry(
-    _In_ DWORD64 ControlPc,
-    _Out_ PDWORD64 ImageBase,
-    _In_ PUNWIND_HISTORY_TABLE HistoryTable);
-
-/*! RtlLookupFunctionEntry
- * \brief Locates the RUNTIME_FUNCTION entry corresponding to a code address.
- * \ref https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtllookupfunctionentry
- * \todo Implement HistoryTable
- */
-PRUNTIME_FUNCTION
-NTAPI
-RtlLookupFunctionEntry(
-    IN DWORD64 ControlPc,
-    OUT PDWORD64 ImageBase,
-    OUT PUNWIND_HISTORY_TABLE HistoryTable)
-{
-    PRUNTIME_FUNCTION FunctionTable, FunctionEntry;
-    ULONG TableLength;
-    ULONG IndexLo, IndexHi, IndexMid;
-
-    /* Find the corresponding table */
-    FunctionTable = RtlLookupFunctionTable(ControlPc, ImageBase, &TableLength);
-
-    /* If no table is found, try dynamic function tables */
-    if (!FunctionTable)
-    {
-        return RtlpLookupDynamicFunctionEntry(ControlPc, ImageBase, HistoryTable);
-    }
-
-    /* Use relative virtual address */
-    ControlPc -= *ImageBase;
-
-    /* Do a binary search */
-    IndexLo = 0;
-    IndexHi = TableLength;
-    while (IndexHi > IndexLo)
-    {
-        IndexMid = (IndexLo + IndexHi) / 2;
-        FunctionEntry = &FunctionTable[IndexMid];
-
-        if (ControlPc < FunctionEntry->BeginAddress)
-        {
-            /* Continue search in lower half */
-            IndexHi = IndexMid;
-        }
-        else if (ControlPc >= FunctionEntry->EndAddress)
-        {
-            /* Continue search in upper half */
-            IndexLo = IndexMid + 1;
-        }
-        else
-        {
-            /* ControlPc is within limits, return entry */
-            return FunctionEntry;
-        }
-    }
-
-    /* Nothing found, return NULL */
-    return NULL;
-}
 
 static
 __inline

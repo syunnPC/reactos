@@ -245,6 +245,9 @@ KiSwapContextResume(
     InterlockedAdd64((PLONG64)&((PEPROCESS)OldProcess)->CycleTime, ElapsedCycles);
     Pcr->Prcb.StartCycles = CurrentCycleTime;
 
+    if (((PETHREAD)OldThread)->ElfFsBase || ((PETHREAD)NewThread)->ElfFsBase)
+        __writemsr(MSR_FS_BASE, ((PETHREAD)NewThread)->ElfFsBase);
+
     /* Set TEB pointer and GS base */
     Pcr->NtTib.Self = (PVOID)NewThread->Teb;
     if (NewThread->Teb)

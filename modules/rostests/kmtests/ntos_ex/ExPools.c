@@ -237,6 +237,7 @@ static
 VOID
 TestBigPoolExpansion(VOID)
 {
+    static const ULONG Tags[] = {'aPmK', 'bPmK'};
     POOL_TYPE PoolType;
     PVOID *BigAllocations;
     const ULONG MaxAllocations = 1024 * 128;
@@ -247,28 +248,27 @@ TestBigPoolExpansion(VOID)
         BigAllocations = ExAllocatePoolWithTag(PoolType,
                                                MaxAllocations * sizeof(*BigAllocations),
                                                'ABmK');
+        if (skip(BigAllocations != NULL, "Cannot allocate the page pointer array\n"))
+            continue;
 
-        /* Allocate a lot of pages (== big pool allocations) */
+        /* Alternate tags so that freeing the pages checks the rehashed entries. */
         for (NumAllocations = 0; NumAllocations < MaxAllocations; NumAllocations++)
         {
-            BigAllocations[NumAllocations] = ExAllocatePoolWithTag(PoolType,
-                                                                   PAGE_SIZE,
-                                                                   'aPmK');
+            BigAllocations[NumAllocations] =
+                ExAllocatePoolWithTag(PoolType, PAGE_SIZE, Tags[NumAllocations % RTL_NUMBER_OF(Tags)]);
             if (BigAllocations[NumAllocations] == NULL)
-            {
-                NumAllocations--;
                 break;
-            }
         }
 
         trace("Got %lu allocations for PoolType %d\n", NumAllocations, PoolType);
 
-        /* Free them */
-        for (; NumAllocations < MaxAllocations; NumAllocations--)
+        /* Exercise shrinking even if all allocations succeeded. */
+        while (NumAllocations != 0)
         {
+            NumAllocations--;
             ASSERT(BigAllocations[NumAllocations] != NULL);
             ExFreePoolWithTag(BigAllocations[NumAllocations],
-                              'aPmK');
+                              Tags[NumAllocations % RTL_NUMBER_OF(Tags)]);
         }
         ExFreePoolWithTag(BigAllocations, 'ABmK');
     }

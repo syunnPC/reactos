@@ -17,6 +17,7 @@ typedef struct _DEVICE_EXTENSION
     LIST_ENTRY DeviceListHead;
     LIST_ENTRY OfflineDeviceListHead;
     PVOID NotificationEntry;
+    ULONG_PTR NextNotificationId;
     KSEMAPHORE DeviceLock;
     KSEMAPHORE RemoteDatabaseLock;
     BOOLEAN AutomaticDriveLetter;
@@ -59,6 +60,7 @@ typedef struct _DEVICE_INFORMATION
     ULONG Migrated;
     LONG MountState;
     PVOID TargetDeviceNotificationEntry;
+    ULONG_PTR TargetNotificationId;
     PDEVICE_EXTENSION DeviceExtension;
 } DEVICE_INFORMATION, *PDEVICE_INFORMATION;
 
@@ -205,9 +207,8 @@ MountMgrMountedDeviceArrival(
 );
 
 VOID
-MountMgrMountedDeviceRemoval(
-    IN PDEVICE_EXTENSION Extension,
-    IN PUNICODE_STRING DeviceName
+MountMgrRemoveMountedDevice(
+    IN PDEVICE_INFORMATION DeviceInformation
 );
 
 NTSTATUS

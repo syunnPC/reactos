@@ -123,34 +123,7 @@ SmExecuteProgram(
         return Status;
     }
 
-    // /* Now duplicate the handle to this process */
-    // Status = NtDuplicateObject(NtCurrentProcess(),
-                               // ProcessInfo.ProcessHandle,
-                               // NtCurrentProcess(),
-                               // InitialCommandProcess,
-                               // PROCESS_ALL_ACCESS,
-                               // 0,
-                               // 0);
-    // if (!NT_SUCCESS(Status))
-    // {
-        // /* Kill it utterly if duplication failed */
-        // DPRINT1("SMLIB: DupObject Failed. Status == %lx\n", Status);
-        // NtTerminateProcess(ProcessInfo.ProcessHandle, Status);
-        // NtResumeThread(ProcessInfo.ThreadHandle, NULL);
-        // NtClose(ProcessInfo.ThreadHandle);
-        // NtClose(ProcessInfo.ProcessHandle);
-        // return Status;
-    // }
-
-    /* Call SM and wait for a reply */
     Status = SmExecPgm(SmApiPort, &ProcessInfo, TRUE);
-
-    NtClose(ProcessInfo.ThreadHandle);
-    NtClose(ProcessInfo.ProcessHandle);
-
-    // if (ProcessInformation)
-        // *ProcessInformation = ProcessInfo;
-
     DPRINT("SMLIB: %s returned (Status=0x%08lx)\n", __FUNCTION__, Status);
     return Status;
 }

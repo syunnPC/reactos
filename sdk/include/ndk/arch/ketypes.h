@@ -26,6 +26,8 @@ Author:
 #include <i386/ketypes.h>
 #elif defined(_M_AMD64)
 #include <amd64/ketypes.h>
+#elif defined(_M_IA64)
+#include <ia64/ketypes.h>
 #elif defined(_M_PPC)
 #include <powerpc/ketypes.h>
 #elif defined(_M_ARM)

@@ -153,7 +153,7 @@ GuiConsoleInputThread(PVOID Param)
 
                 DPRINT("PM_CREATE_CONSOLE -- creating window\n");
 
-                NewWindow = CreateWindowExW(WS_EX_CLIENTEDGE,
+                NewWindow = CreateWindowExW(WS_EX_CLIENTEDGE | WS_EX_ACCEPTFILES,
                                             GUI_CONWND_CLASS,
                                             Console->Title.Buffer,
                                             WS_OVERLAPPEDWINDOW,

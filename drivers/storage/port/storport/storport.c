@@ -947,7 +947,7 @@ StorPortExtendedFunction(
                 break;
             }
 
-            *SystemAddress = Address;
+            *SystemAddress = (PUCHAR)Address + RequestReference->DataOffset;
             Status = STOR_STATUS_SUCCESS;
             break;
         }
@@ -1031,8 +1031,20 @@ StorPortFreeDeviceBase(
     _In_ PVOID HwDeviceExtension,
     _In_ PVOID MappedAddress)
 {
-    DPRINT1("StorPortFreeDeviceBase(%p %p)\n",
-            HwDeviceExtension, MappedAddress);
+    PMAPPED_ADDRESS *Link = &StorpGetMiniportFdo(HwDeviceExtension)->MappedAddressList;
+    PMAPPED_ADDRESS Mapping;
+
+    while ((Mapping = *Link) != NULL)
+    {
+        if (Mapping->MappedAddress == MappedAddress)
+        {
+            *Link = Mapping->NextMappedAddress;
+            MmUnmapIoSpace(MappedAddress, Mapping->NumberOfBytes);
+            ExFreePoolWithTag(Mapping, TAG_ADDRESS_MAPPING);
+            return;
+        }
+        Link = &Mapping->NextMappedAddress;
+    }
 }
 
 
@@ -1080,6 +1092,9 @@ StorPortGetBusData(
             DeviceExtension, MiniportExtension);
 
     Interface = &MiniportExtension->Miniport->DeviceExtension->BusInterface;
+
+    if (!Interface->GetBusData)
+        return 0;
 
     ReturnLength = Interface->GetBusData(Interface->Context,
                                          BusDataType,
@@ -1148,6 +1163,9 @@ StorPortGetDeviceBase(
                                  FALSE);
     DPRINT1("Mapped Address: %p\n", MappedAddress);
 
+    if (MappedAddress == NULL)
+        return NULL;
+
     Status = AllocateAddressMapping(&MiniportExtension->Miniport->DeviceExtension->MappedAddressList,
                                     IoAddress,
                                     MappedAddress,
@@ -1156,6 +1174,7 @@ StorPortGetDeviceBase(
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("Checkpoint!\n");
+        MmUnmapIoSpace(MappedAddress, NumberOfBytes);
         MappedAddress = NULL;
     }
 
@@ -1331,8 +1350,10 @@ StorPortGetUncachedExtension(
     if (DeviceExtension->UncachedExtensionVirtualBase != NULL)
         return DeviceExtension->UncachedExtensionVirtualBase;
 
-    // FIXME: Set DMA stuff here?
-    DeviceDescription.Version = DEVICE_DESCRIPTION_VERSION;
+    RtlZeroMemory(&DeviceDescription, sizeof(DeviceDescription));
+    DeviceDescription.Version = DEVICE_DESCRIPTION_VERSION2;
+    DeviceDescription.Dma64BitAddresses =
+        !!(ConfigInfo->Dma64BitAddresses & (SCSI_DMA64_MINIPORT_SUPPORTED | SCSI_DMA64_MINIPORT_FULL64BIT_SUPPORTED));
     DeviceDescription.Master = ConfigInfo->Master;
     DeviceDescription.ScatterGather = ConfigInfo->ScatterGather;
     DeviceDescription.DemandMode = ConfigInfo->DemandMode;
@@ -1348,7 +1369,8 @@ StorPortGetUncachedExtension(
     DeviceExtension->DmaAdapter =
         IoGetDmaAdapter(DeviceExtension->PhysicalDevice, &DeviceDescription, &NumberOfMapRegisters);
 
-    NT_ASSERT(DeviceExtension->DmaAdapter);
+    if (!DeviceExtension->DmaAdapter)
+        return NULL;
 
     /* FIXME: AdapterInterfaceType is exposed here and I think it's convenient to initialize
        HwInitData in FDO extension right here. Needs review. */
@@ -1392,6 +1414,30 @@ StorPortGetVirtualAddress(
 }
 
 
+static
+NTSTATUS
+NTAPI
+PortReadBusType(
+    _In_ PWSTR ValueName,
+    _In_ ULONG ValueType,
+    _In_ PVOID ValueData,
+    _In_ ULONG ValueLength,
+    _In_ PVOID Context,
+    _In_ PVOID EntryContext)
+{
+    PDRIVER_OBJECT_EXTENSION Extension = Context;
+
+    UNREFERENCED_PARAMETER(ValueName);
+    UNREFERENCED_PARAMETER(EntryContext);
+
+    if (ValueType == REG_DWORD && ValueLength == sizeof(ULONG) && *(PULONG)ValueData < BusTypeMaxReserved)
+    {
+        Extension->BusType = (STORAGE_BUS_TYPE) * (PULONG)ValueData;
+    }
+    return STATUS_SUCCESS;
+}
+
+
 /*
  * @implemented
  */
@@ -1406,6 +1452,7 @@ StorPortInitialize(
 {
     PDRIVER_OBJECT DriverObject = (PDRIVER_OBJECT)Argument1;
     PUNICODE_STRING RegistryPath = (PUNICODE_STRING)Argument2;
+    RTL_QUERY_REGISTRY_TABLE Table[3] = {0};
     PDRIVER_OBJECT_EXTENSION DriverObjectExtension;
     NTSTATUS Status = STATUS_SUCCESS;
 
@@ -1470,9 +1517,16 @@ StorPortInitialize(
 
         DriverObjectExtension->ExtensionType = DriverExtension;
         DriverObjectExtension->DriverObject = DriverObject;
+        DriverObjectExtension->BusType = BusTypeSata;
 
-        InitializeListHead(&DriverObjectExtension->AdapterListHead);
+        Table[0].Flags = RTL_QUERY_REGISTRY_SUBKEY;
+        Table[0].Name = L"Parameters";
+        Table[1].QueryRoutine = PortReadBusType;
+        Table[1].Name = L"BusType";
+        RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, RegistryPath->Buffer, Table, DriverObjectExtension, NULL);
+
         KeInitializeSpinLock(&DriverObjectExtension->AdapterListLock);
+        InitializeListHead(&DriverObjectExtension->AdapterListHead);
 
         InitializeListHead(&DriverObjectExtension->InitDataListHead);
 
@@ -1909,6 +1963,9 @@ StorPortSetBusDataByOffset(
             DeviceExtension, MiniportExtension);
 
     Interface = &MiniportExtension->Miniport->DeviceExtension->BusInterface;
+
+    if (!Interface->SetBusData)
+        return 0;
 
     ReturnLength = Interface->SetBusData(Interface->Context,
                                          BusDataType,

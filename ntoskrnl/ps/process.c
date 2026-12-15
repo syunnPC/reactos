@@ -362,7 +362,8 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
                  IN HANDLE SectionHandle OPTIONAL,
                  IN HANDLE DebugPort OPTIONAL,
                  IN HANDLE ExceptionPort OPTIONAL,
-                 IN BOOLEAN InJob)
+                 IN BOOLEAN InJob,
+                 _Inout_opt_ PPSP_USER_PROCESS_CONTEXT UserContext)
 {
     HANDLE hProcess;
     PEPROCESS Process, Parent;
@@ -384,7 +385,6 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
     BOOLEAN Result, SdAllocated;
     PSECURITY_DESCRIPTOR SecurityDescriptor;
     SECURITY_SUBJECT_CONTEXT SubjectContext;
-    BOOLEAN NeedsPeb = FALSE;
     INITIAL_PEB InitialPeb;
 
     PAGED_CODE();
@@ -480,7 +480,7 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
         Status = ObReferenceObjectByHandle(SectionHandle,
                                            SECTION_MAP_EXECUTE,
                                            MmSectionObjectType,
-                                           PreviousMode,
+                                           UserContext ? KernelMode : PreviousMode,
                                            (PVOID*)&SectionObject,
                                            NULL);
         if (!NT_SUCCESS(Status)) goto CleanupWithRef;
@@ -517,6 +517,23 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
 
     /* Save the pointer to the section object */
     Process->SectionObject = SectionObject;
+    if (SectionHandle)
+    {
+        SECTION_IMAGE_INFORMATION Image;
+
+        Status = MmGetImageInformation(SectionObject, &Image);
+        if (!NT_SUCCESS(Status))
+            goto CleanupWithRef;
+
+        if (Image.SubSystemType == IMAGE_SUBSYSTEM_ELF &&
+            (Image.Machine != IMAGE_FILE_MACHINE_NATIVE || !Image.TransferAddress ||
+             !(Image.ImageCharacteristics & IMAGE_FILE_EXECUTABLE_IMAGE) ||
+             (Image.ImageCharacteristics & IMAGE_FILE_DLL)))
+        {
+            Status = STATUS_INVALID_IMAGE_FORMAT;
+            goto CleanupWithRef;
+        }
+    }
 
     /* Check for the debug port */
     if (DebugPort)
@@ -561,9 +578,6 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
         /* Save the exception port */
         Process->ExceptionPort = ExceptionPortObject;
     }
-
-    /* Save the pointer to the section object */
-    Process->SectionObject = SectionObject;
 
     /* Set default exit code */
     Process->ExitStatus = STATUS_PENDING;
@@ -621,10 +635,15 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
             Process->PriorityClass = Parent->PriorityClass;
         }
 
+        if (UserContext && UserContext->PriorityClass)
+            Process->PriorityClass = UserContext->PriorityClass;
+
         /* Initialize object manager for the process */
         Status = ObInitProcess(Flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES ?
                                Parent : NULL,
-                               Process);
+                               Process,
+                               UserContext ? UserContext->HandleList : NULL,
+                               UserContext ? UserContext->HandleCount : 0);
         if (!NT_SUCCESS(Status)) goto CleanupWithRef;
     }
     else
@@ -637,64 +656,37 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
     /* Set success for now */
     Status = STATUS_SUCCESS;
 
-    /* Check if this is a real user-mode process */
-    if (SectionHandle)
+    if (SectionObject)
     {
-        /* Initialize the address space */
+        if (!SectionHandle)
+            Process->Cookie = Parent->Cookie;
         Status = MmInitializeProcessAddressSpace(Process,
-                                                 NULL,
+                                                 SectionHandle ? NULL : Parent,
                                                  SectionObject,
                                                  &Flags,
-                                                 &Process->
-                                                 SeAuditProcessCreationInfo.
-                                                 ImageFileName);
+                                                 &Process->SeAuditProcessCreationInfo.ImageFileName);
         if (!NT_SUCCESS(Status)) goto CleanupWithRef;
-
-        //
-        // We need a PEB
-        //
-        NeedsPeb = TRUE;
     }
     else if (Parent)
     {
-        /* Check if this is a child of the system process */
-        if (Parent != PsInitialSystemProcess)
+        /* This is the initial system process */
+        Flags &= ~PROCESS_CREATE_FLAGS_LARGE_PAGES;
+        Status = MmInitializeProcessAddressSpace(Process, NULL, NULL, &Flags, NULL);
+        if (!NT_SUCCESS(Status))
+            goto CleanupWithRef;
+
+        /* Create a dummy image file name */
+        Process->SeAuditProcessCreationInfo.ImageFileName =
+            ExAllocatePoolWithTag(PagedPool, sizeof(OBJECT_NAME_INFORMATION), TAG_SEPA);
+        if (!Process->SeAuditProcessCreationInfo.ImageFileName)
         {
-            //
-            // We need a PEB
-            //
-            NeedsPeb = TRUE;
-
-            /* This is a clone! */
-            ASSERTMSG("No support for cloning yet\n", FALSE);
+            /* Fail */
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto CleanupWithRef;
         }
-        else
-        {
-            /* This is the initial system process */
-            Flags &= ~PROCESS_CREATE_FLAGS_LARGE_PAGES;
-            Status = MmInitializeProcessAddressSpace(Process,
-                                                     NULL,
-                                                     NULL,
-                                                     &Flags,
-                                                     NULL);
-            if (!NT_SUCCESS(Status)) goto CleanupWithRef;
 
-            /* Create a dummy image file name */
-            Process->SeAuditProcessCreationInfo.ImageFileName =
-                ExAllocatePoolWithTag(PagedPool,
-                                      sizeof(OBJECT_NAME_INFORMATION),
-                                      TAG_SEPA);
-            if (!Process->SeAuditProcessCreationInfo.ImageFileName)
-            {
-                /* Fail */
-                Status = STATUS_INSUFFICIENT_RESOURCES;
-                goto CleanupWithRef;
-            }
-
-            /* Zero it out */
-            RtlZeroMemory(Process->SeAuditProcessCreationInfo.ImageFileName,
-                          sizeof(OBJECT_NAME_INFORMATION));
-        }
+        /* Zero it out */
+        RtlZeroMemory(Process->SeAuditProcessCreationInfo.ImageFileName, sizeof(OBJECT_NAME_INFORMATION));
     }
 
 #if MI_TRACE_PFNS
@@ -704,8 +696,13 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
     if (Process->WorkingSetPage) memcpy(MiGetPfnEntry(Process->WorkingSetPage)->ProcessName, Process->ImageFileName, 16);
 #endif
 
-    /* Check if we have a section object and map the system DLL */
-    if (SectionObject) PspMapSystemDll(Process, NULL, FALSE);
+    /* Clones already have the system DLL at the parent address. */
+    if (SectionHandle)
+    {
+        Status = PspMapSystemDll(Process, NULL, FALSE);
+        if (!NT_SUCCESS(Status))
+            goto CleanupWithRef;
+    }
 
     /* Create a handle for the Process */
     CidEntry.Object = Process;
@@ -756,35 +753,13 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
         }
     }
 
-    /* Create PEB only for User-Mode Processes */
-    if ((Parent) && (NeedsPeb))
+    if (SectionHandle)
     {
-        //
-        // Set up the initial PEB
-        //
         RtlZeroMemory(&InitialPeb, sizeof(INITIAL_PEB));
         InitialPeb.Mutant = (HANDLE)-1;
-        InitialPeb.ImageUsesLargePages = 0; // FIXME: Not yet supported
-
-        //
-        // Create it only if we have an image section
-        //
-        if (SectionHandle)
-        {
-            //
-            // Create it
-            //
-            Status = MmCreatePeb(Process, &InitialPeb, &Process->Peb);
-            if (!NT_SUCCESS(Status)) goto CleanupWithRef;
-        }
-        else
-        {
-            //
-            // We have to clone it
-            //
-            ASSERTMSG("No support for cloning yet\n", FALSE);
-        }
-
+        Status = MmCreatePeb(Process, &InitialPeb, &Process->Peb);
+        if (!NT_SUCCESS(Status))
+            goto CleanupWithRef;
     }
 
     /* The process can now be activated */
@@ -884,6 +859,16 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
         Process->GrantedAccess = PROCESS_ALL_ACCESS;
     }
 
+    if (UserContext && UserContext->Token)
+    {
+        Status = PspSetPrimaryToken(Process, UserContext->Token, NULL);
+        if (!NT_SUCCESS(Status))
+        {
+            ObCloseHandle(hProcess, PreviousMode);
+            goto CleanupWithRef;
+        }
+    }
+
     /* Set the Creation Time */
     KeQuerySystemTime(&Process->CreateTime);
 
@@ -891,7 +876,7 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
     _SEH2_TRY
     {
         /* Hacky way of returning the PEB to the user-mode creator */
-        if ((Process->Peb) && (CurrentThread->Tcb.Teb))
+        if (!UserContext && SectionHandle && Process->Peb && CurrentThread->Tcb.Teb)
         {
             CurrentThread->Tcb.Teb->NtTib.ArbitraryUserPointer = Process->Peb;
         }
@@ -905,6 +890,19 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
        Status = _SEH2_GetExceptionCode();
     }
     _SEH2_END;
+
+    if (!NT_SUCCESS(Status))
+    {
+        ObCloseHandle(hProcess, PreviousMode);
+        goto CleanupWithRef;
+    }
+
+    /* Keep a reference independent of the access and lifetime of the handle. */
+    if (UserContext)
+    {
+        ObReferenceObject(Process);
+        UserContext->Process = Process;
+    }
 
     /* Run the Notification Routines */
     PspRunCreateProcessNotifyRoutines(Process, TRUE);
@@ -948,7 +946,8 @@ PsCreateSystemProcess(OUT PHANDLE ProcessHandle,
                             NULL,
                             NULL,
                             NULL,
-                            FALSE);
+                            FALSE,
+                            NULL);
 }
 
 /*
@@ -1430,7 +1429,8 @@ NtCreateProcessEx(OUT PHANDLE ProcessHandle,
                                   SectionHandle,
                                   DebugPort,
                                   ExceptionPort,
-                                  InJob);
+                                  InJob,
+                                  NULL);
     }
 
     /* Return Status */

@@ -988,74 +988,17 @@ DriverUnload(IN PDRIVER_OBJECT DriverObject)
     } \
 }
 
-
-
-/*
- * This definition doesn't work
- */
+static
 CODE_SEG("INIT")
 NTSTATUS
-APIENTRY
-DriverEntry(
-    IN PDRIVER_OBJECT  DriverObject,
-    IN PUNICODE_STRING RegistryPath)
+InitWin32k(VOID)
 {
     NTSTATUS Status;
-    BOOLEAN Result;
-    WIN32_CALLOUTS_FPNS CalloutData = {0};
     PVOID GlobalUserHeapBase = NULL;
 
-    /*
-     * Register user mode call interface
-     * (system service table index = 1)
-     */
-    Result = KeAddSystemServiceTable(Win32kSSDT,
-                                     NULL,
-                                     Win32kNumberOfSysCalls,
-                                     Win32kSSPT,
-                                     1);
-    if (Result == FALSE)
-    {
-        DPRINT1("Adding system services failed!\n");
-        return STATUS_UNSUCCESSFUL;
-    }
-
-    hModuleWin = MmPageEntireDriver(DriverEntry);
-    DPRINT("Win32k hInstance 0x%p!\n", hModuleWin);
-
-    DriverObject->DriverUnload = DriverUnload;
-
-    /* Register Object Manager Callbacks */
-    CalloutData.ProcessCallout = Win32kProcessCallback;
-    CalloutData.ThreadCallout = Win32kThreadCallback;
-    // CalloutData.GlobalAtomTableCallout = NULL;
-    CalloutData.PowerEventCallout = IntHandlePowerEvent;
-    CalloutData.PowerStateCallout = IntHandlePowerState;
-    CalloutData.JobCallout = Win32kJobCallout;
-    CalloutData.BatchFlushRoutine = NtGdiFlushUserBatch;
-    CalloutData.DesktopOpenProcedure = IntDesktopObjectOpen;
-    CalloutData.DesktopOkToCloseProcedure = IntDesktopOkToClose;
-    CalloutData.DesktopCloseProcedure = IntDesktopObjectClose;
-    CalloutData.DesktopDeleteProcedure = IntDesktopObjectDelete;
-    CalloutData.WindowStationOkToCloseProcedure = IntWinStaOkToClose;
-    // CalloutData.WindowStationCloseProcedure = NULL;
-    CalloutData.WindowStationDeleteProcedure = IntWinStaObjectDelete;
-    CalloutData.WindowStationParseProcedure = IntWinStaObjectParse;
-    // CalloutData.WindowStationOpenProcedure = NULL;
-
-    /* Register our per-process and per-thread structures. */
-    PsEstablishWin32Callouts(&CalloutData);
-
-    /* Register service hook callbacks */
-#if DBG && defined(KDBG)
-    KdSystemDebugControl('CsoR', DbgPreServiceHook, ID_Win32PreServiceHook, 0, 0, 0, 0);
-    KdSystemDebugControl('CsoR', DbgPostServiceHook, ID_Win32PostServiceHook, 0, 0, 0, 0);
-#endif
-
     /* Create the global USER heap */
-    GlobalUserHeap = UserCreateHeap(&GlobalUserHeapSection,
-                                    &GlobalUserHeapBase,
-                                    1 * 1024 * 1024); /* FIXME: 1 MB for now... */
+    GlobalUserHeap =
+        UserCreateHeap(&GlobalUserHeapSection, &GlobalUserHeapBase, 1 * 1024 * 1024); /* FIXME: 1 MB for now... */
     if (GlobalUserHeap == NULL)
     {
         DPRINT1("Failed to initialize the global heap!\n");
@@ -1102,6 +1045,74 @@ DriverEntry(
     NT_ROF(MsqInitializeImpl());
     NT_ROF(InitTimerImpl());
     NT_ROF(InitDCEImpl());
+
+    return STATUS_SUCCESS;
+}
+
+CODE_SEG("INIT")
+NTSTATUS
+APIENTRY
+DriverEntry(
+    IN PDRIVER_OBJECT  DriverObject,
+    IN PUNICODE_STRING RegistryPath)
+{
+    NTSTATUS Status;
+    BOOLEAN Result;
+    WIN32_CALLOUTS_FPNS CalloutData = {0};
+
+    /*
+     * Register user mode call interface
+     * (system service table index = 1)
+     */
+    Result = KeAddSystemServiceTable(Win32kSSDT,
+                                     NULL,
+                                     Win32kNumberOfSysCalls,
+                                     Win32kSSPT,
+                                     WIN32K_SERVICE_INDEX);
+    if (Result == FALSE)
+    {
+        DPRINT1("Adding system services failed!\n");
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    hModuleWin = MmPageEntireDriver(DriverEntry);
+    DPRINT("Win32k hInstance 0x%p!\n", hModuleWin);
+
+    DriverObject->DriverUnload = DriverUnload;
+
+    Status = InitWin32k();
+    if (!NT_SUCCESS(Status))
+    {
+        KeRemoveSystemServiceTable(WIN32K_SERVICE_INDEX);
+        return Status;
+    }
+
+    /* Register Object Manager Callbacks */
+    CalloutData.ProcessCallout = Win32kProcessCallback;
+    CalloutData.ThreadCallout = Win32kThreadCallback;
+    // CalloutData.GlobalAtomTableCallout = NULL;
+    CalloutData.PowerEventCallout = IntHandlePowerEvent;
+    CalloutData.PowerStateCallout = IntHandlePowerState;
+    CalloutData.JobCallout = Win32kJobCallout;
+    CalloutData.BatchFlushRoutine = NtGdiFlushUserBatch;
+    CalloutData.DesktopOpenProcedure = IntDesktopObjectOpen;
+    CalloutData.DesktopOkToCloseProcedure = IntDesktopOkToClose;
+    CalloutData.DesktopCloseProcedure = IntDesktopObjectClose;
+    CalloutData.DesktopDeleteProcedure = IntDesktopObjectDelete;
+    CalloutData.WindowStationOkToCloseProcedure = IntWinStaOkToClose;
+    // CalloutData.WindowStationCloseProcedure = NULL;
+    CalloutData.WindowStationDeleteProcedure = IntWinStaObjectDelete;
+    CalloutData.WindowStationParseProcedure = IntWinStaObjectParse;
+    // CalloutData.WindowStationOpenProcedure = NULL;
+
+    /* Register our per-process and per-thread structures. */
+    PsEstablishWin32Callouts(&CalloutData);
+
+    /* Register service hook callbacks */
+#if DBG && defined(KDBG)
+    KdSystemDebugControl('CsoR', DbgPreServiceHook, ID_Win32PreServiceHook, 0, 0, 0, 0);
+    KdSystemDebugControl('CsoR', DbgPostServiceHook, ID_Win32PostServiceHook, 0, 0, 0, 0);
+#endif
 
     return STATUS_SUCCESS;
 }

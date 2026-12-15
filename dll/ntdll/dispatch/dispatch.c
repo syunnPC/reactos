@@ -18,13 +18,32 @@ typedef NTSTATUS (NTAPI *USER_CALL)(PVOID Argument, ULONG ArgumentLength);
 
 /* FUNCTIONS ****************************************************************/
 
+#ifdef _M_IA64
+VOID
+NTAPI
+KiUserApcDispatch(
+    PVOID NormalContext,
+    PVOID SystemArgument1,
+    PVOID SystemArgument2,
+    VOID(NTAPI *NormalRoutine)(PVOID, PVOID, PVOID, PCONTEXT),
+    PCONTEXT Context)
+{
+    NormalRoutine(NormalContext, SystemArgument1, SystemArgument2, Context);
+    RtlRaiseStatus(NtContinue(Context, TRUE));
+}
+#endif
+
 /*
  * @implemented
  */
 VOID
 NTAPI
+#if defined(_M_IA64) || (defined(_M_ARM64) && !defined(_MSC_VER))
+KiUserExceptionDispatch(PEXCEPTION_RECORD ExceptionRecord, PCONTEXT Context)
+#else
 KiUserExceptionDispatcher(PEXCEPTION_RECORD ExceptionRecord,
                           PCONTEXT Context)
+#endif
 {
     EXCEPTION_RECORD NestedExceptionRecord;
     NTSTATUS Status;
@@ -45,7 +64,8 @@ KiUserExceptionDispatcher(PEXCEPTION_RECORD ExceptionRecord,
     NestedExceptionRecord.ExceptionCode = Status;
     NestedExceptionRecord.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
     NestedExceptionRecord.ExceptionRecord = ExceptionRecord;
-    NestedExceptionRecord.NumberParameters = Status;
+    NestedExceptionRecord.ExceptionAddress = _ReturnAddress();
+    NestedExceptionRecord.NumberParameters = 0;
 
     /* Raise the exception */
     RtlRaiseException(&NestedExceptionRecord);
@@ -75,13 +95,17 @@ KiRaiseUserExceptionDispatcher(VOID)
  */
 VOID
 NTAPI
+#ifdef _M_IA64
+KiUserCallbackDispatch(ULONG Index, PVOID Argument, ULONG ArgumentLength)
+#else
 KiUserCallbackDispatcher(ULONG Index,
                          PVOID Argument,
                          ULONG ArgumentLength)
+#endif
 {
     /* Return with the result of the callback function */
     USER_CALL *KernelCallbackTable = NtCurrentPeb()->KernelCallbackTable;
-    ZwCallbackReturn(NULL,
-                     0,
-                     KernelCallbackTable[Index](Argument, ArgumentLength));
+    NTSTATUS Status = KernelCallbackTable[Index](Argument, ArgumentLength);
+    Status = ZwCallbackReturn(NULL, 0, Status);
+    RtlRaiseStatus(Status);
 }

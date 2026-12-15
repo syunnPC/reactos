@@ -10,6 +10,7 @@
 /* INCLUDES ****************************************************************/
 
 #include <ntoskrnl.h>
+#include <userstack.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -190,6 +191,212 @@ PspSystemThreadStartup(IN PKSTART_ROUTINE StartRoutine,
     PspTerminateThreadByPointer(Thread, STATUS_SUCCESS, TRUE);
 }
 
+typedef struct _PSP_USER_THREAD_INFO
+{
+    PVOID StartRoutine;
+    PVOID Argument;
+    ULONG Flags;
+    SIZE_T ZeroBits;
+    SIZE_T StackCommit;
+    SIZE_T StackReserve;
+    PVOID *TebAddress;
+    PSIZE_T ClientIdLength;
+    PSIZE_T TebAddressLength;
+    KAFFINITY Affinity;
+    UCHAR IdealProcessor;
+} PSP_USER_THREAD_INFO, *PPSP_USER_THREAD_INFO;
+
+/* Callers guard the entire capture, including attribute values, with SEH. */
+NTSTATUS
+NTAPI
+PspCaptureAttributes(
+    _In_opt_ PPS_ATTRIBUTE_LIST AttributeList,
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _Out_writes_(PsAttributeMax) PPS_ATTRIBUTE Attributes)
+{
+    SIZE_T Length, Index;
+    ULONG Number;
+    PS_ATTRIBUTE Attribute;
+
+    RtlZeroMemory(Attributes, sizeof(PS_ATTRIBUTE) * PsAttributeMax);
+    if (!AttributeList)
+        return STATUS_SUCCESS;
+
+    if (PreviousMode != KernelMode)
+        ProbeForRead(AttributeList, sizeof(SIZE_T), TYPE_ALIGNMENT(SIZE_T));
+
+    Length = AttributeList->TotalLength;
+    if (Length < sizeof(PS_ATTRIBUTE_LIST) || Length > FIELD_OFFSET(PS_ATTRIBUTE_LIST, Attributes[PsAttributeMax]) ||
+        (Length - sizeof(SIZE_T)) % sizeof(PS_ATTRIBUTE))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (PreviousMode != KernelMode)
+        ProbeForRead(AttributeList, Length, TYPE_ALIGNMENT(PS_ATTRIBUTE_LIST));
+
+    Length = (Length - sizeof(SIZE_T)) / sizeof(PS_ATTRIBUTE);
+    for (Index = 0; Index < Length; Index++)
+    {
+        Attribute = AttributeList->Attributes[Index];
+        Number = Attribute.Attribute & PS_ATTRIBUTE_NUMBER_MASK;
+        if (Number >= PsAttributeMax || Attributes[Number].Size || !Attribute.Size)
+            return STATUS_INVALID_PARAMETER;
+
+        Attributes[Number] = Attribute;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+PspInitializeUserContext(
+    _In_ PEPROCESS Process,
+    _In_ PPSP_USER_THREAD_INFO Info,
+    _Out_ PINITIAL_TEB InitialTeb,
+    _Out_ PCONTEXT Context)
+{
+    _SEH2_VOLATILE NTSTATUS ExceptionCode;
+    SECTION_IMAGE_INFORMATION Image;
+    SIZE_T StackCommit = Info->StackCommit;
+    SIZE_T StackReserve = Info->StackReserve;
+    SIZE_T ZeroBits = Info->ZeroBits;
+    SIZE_T MinimumCommit;
+    NTSTATUS Status;
+#ifdef _M_IX86
+    PVOID *Frame;
+#elif defined(_M_IA64)
+    PVOID Arguments[2];
+#endif
+
+    if (!Process->Peb || !Process->SectionObject)
+        return STATUS_INVALID_PARAMETER;
+
+    if (!StackCommit || !StackReserve)
+    {
+        Status = MmGetImageInformation(Process->SectionObject, &Image);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        if (!StackCommit)
+            StackCommit = Image.CommittedStackSize;
+        if (!StackReserve)
+            StackReserve = Image.MaximumStackSize;
+    }
+
+    _SEH2_TRY
+    {
+        MinimumCommit = Process->Peb->MinimumStackCommit;
+    }
+    _SEH2_EXCEPT((ExceptionCode = _SEH2_GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER))
+    {
+        _SEH2_YIELD(return ExceptionCode);
+    }
+    _SEH2_END;
+
+    /* The memory manager expects a native-width count of leading zeroes. */
+    if (ZeroBits)
+    {
+#ifdef _WIN64
+        if (ZeroBits < 32)
+            ZeroBits += 32;
+        else
+            ZeroBits = 63 - RtlFindMostSignificantBit(ZeroBits);
+#endif
+        if (ZeroBits > MI_MAX_ZERO_BITS)
+            return STATUS_INVALID_PARAMETER;
+        if ((MAXULONG_PTR >> ZeroBits) >= (ULONG_PTR)MM_HIGHEST_VAD_ADDRESS)
+            ZeroBits = 0;
+    }
+
+    Status =
+        RtlpAllocateUserStack(NtCurrentProcess(), StackReserve, max(MinimumCommit, StackCommit), ZeroBits, InitialTeb);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+#ifdef _M_IA64
+    Arguments[0] = Info->StartRoutine;
+    Arguments[1] = Info->Argument;
+    return RtlpInitializeUserContext(
+        NtCurrentProcess(), Context, InitialTeb, PspUserThreadStart, Arguments, RTL_NUMBER_OF(Arguments));
+#else
+    RtlZeroMemory(Context, sizeof(*Context));
+    Context->ContextFlags = CONTEXT_FULL;
+#if defined(_M_IX86)
+    Context->SegCs = KGDT_R3_CODE | RPL_MASK;
+    Context->SegSs = Context->SegDs = Context->SegEs = KGDT_R3_DATA | RPL_MASK;
+    Context->SegFs = KGDT_R3_TEB | RPL_MASK;
+    Context->EFlags = EFLAGS_INTERRUPT_MASK;
+    Context->Eip = (ULONG_PTR)PspUserThreadStart;
+    Context->Eax = (ULONG_PTR)Info->StartRoutine;
+    Context->Ebx = (ULONG_PTR)Info->Argument;
+    Frame = (PVOID *)InitialTeb->StackBase - 3;
+    Context->Esp = (ULONG_PTR)Frame;
+    _SEH2_TRY
+    {
+        Frame[0] = NULL;
+        Frame[1] = Info->StartRoutine;
+        Frame[2] = Info->Argument;
+    }
+    _SEH2_EXCEPT((ExceptionCode = _SEH2_GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER))
+    {
+        Status = ExceptionCode;
+    }
+    _SEH2_END;
+#elif defined(_M_AMD64)
+    Context->Rip = (ULONG_PTR)PspUserThreadStart;
+    /* KiInitializeContextThread reserves the return address and four home slots. */
+    Context->Rsp = (ULONG_PTR)InitialTeb->StackBase;
+    Context->Rcx = (ULONG_PTR)Info->StartRoutine;
+    Context->Rdx = (ULONG_PTR)Info->Argument;
+    Context->EFlags = EFLAGS_INTERRUPT_MASK;
+    Context->MxCsr = Context->FltSave.MxCsr = INITIAL_MXCSR;
+    Context->FltSave.ControlWord = INITIAL_FPCSR;
+#elif defined(_M_ARM)
+    Context->Pc = (ULONG_PTR)PspUserThreadStart & ~1UL;
+    Context->Sp = (ULONG_PTR)InitialTeb->StackBase;
+    Context->R0 = (ULONG_PTR)Info->StartRoutine;
+    Context->R1 = (ULONG_PTR)Info->Argument;
+    Context->Cpsr = CPSRM_USER;
+    if ((ULONG_PTR)PspUserThreadStart & 1)
+        Context->Cpsr |= CPSRC_THUMB;
+#elif defined(_M_ARM64)
+    Context->Pc = (ULONG_PTR)PspUserThreadStart;
+    Context->Sp = (ULONG_PTR)InitialTeb->StackBase;
+    Context->X0 = (ULONG_PTR)Info->StartRoutine;
+    Context->X1 = (ULONG_PTR)Info->Argument;
+#else
+#error Unsupported user thread context
+#endif
+    return Status;
+#endif
+}
+
+static
+VOID
+DECLSPEC_NOINLINE
+PspReturnThreadInformation(
+    _In_ PETHREAD Thread,
+    _In_ HANDLE Handle,
+    _Out_ PHANDLE ThreadHandle,
+    _Out_opt_ PCLIENT_ID ClientId,
+    _In_opt_ PPSP_USER_THREAD_INFO UserThread)
+{
+    if (ClientId)
+        *ClientId = Thread->Cid;
+    if (UserThread)
+    {
+        if (UserThread->TebAddress)
+            *UserThread->TebAddress = Thread->Tcb.Teb;
+        if (UserThread->ClientIdLength)
+            *UserThread->ClientIdLength = sizeof(CLIENT_ID);
+        if (UserThread->TebAddressLength)
+            *UserThread->TebAddressLength = sizeof(PVOID);
+    }
+    *ThreadHandle = Handle;
+}
+
+static
 NTSTATUS
 NTAPI
 PspCreateThread(OUT PHANDLE ThreadHandle,
@@ -202,8 +409,10 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
                 IN PINITIAL_TEB InitialTeb,
                 IN BOOLEAN CreateSuspended,
                 IN PKSTART_ROUTINE StartRoutine OPTIONAL,
-                IN PVOID StartContext OPTIONAL)
+                IN PVOID StartContext OPTIONAL,
+                IN PPSP_USER_THREAD_INFO UserThread OPTIONAL)
 {
+    _SEH2_VOLATILE NTSTATUS ExceptionCode;
     HANDLE hThread;
     PEPROCESS Process;
     PETHREAD Thread;
@@ -237,24 +446,17 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
                                            NULL);
         PSREFTRACE(Process);
     }
+    else if (TargetProcess)
+    {
+        ObReferenceObject(TargetProcess);
+        Process = TargetProcess;
+        Status = STATUS_SUCCESS;
+    }
     else
     {
-        /* System thread inside System Process, or Normal Thread with a bug */
-        if (StartRoutine)
-        {
-            /* Reference the Process by Pointer */
-            ObReferenceObject(TargetProcess);
-            Process = TargetProcess;
-            Status = STATUS_SUCCESS;
-        }
-        else
-        {
-            /* Fake ObReference returning this */
-            Status = STATUS_INVALID_HANDLE;
-        }
+        return STATUS_INVALID_HANDLE;
     }
 
-    /* Check for success */
     if (!NT_SUCCESS(Status)) return Status;
 
     /* Also make sure that User-Mode isn't trying to create a system thread */
@@ -330,8 +532,25 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
     /* Now let the kernel initialize the context */
     if (ThreadContext)
     {
-        /* User-mode Thread, create Teb */
-        Status = MmCreateTeb(Process, &Thread->Cid, InitialTeb, &TebBase);
+        if (UserThread)
+        {
+            KAPC_STATE ApcState;
+
+            KeStackAttachProcess(&Process->Pcb, &ApcState);
+            Status = PspInitializeUserContext(Process, UserThread, InitialTeb, ThreadContext);
+            KeUnstackDetachProcess(&ApcState);
+            if (!NT_SUCCESS(Status))
+            {
+                ExReleaseRundownProtection(&Process->RundownProtect);
+                ObDereferenceObject(Thread);
+                return Status;
+            }
+
+            if (UserThread->Flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
+                PspSetCrossThreadFlag(Thread, CT_HIDE_FROM_DEBUGGER_BIT);
+        }
+
+        Status = MmCreateTeb(Process, &Thread->Cid, InitialTeb, UserThread ? &UserThread->Flags : NULL, &TebBase);
         if (!NT_SUCCESS(Status))
         {
             /* Failed to create the TEB. Release rundown and dereference */
@@ -344,15 +563,16 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
         _SEH2_TRY
         {
             Thread->StartAddress = (PVOID)KeGetContextPc(ThreadContext);
-            Thread->Win32StartAddress = (PVOID)KeGetContextReturnRegister(ThreadContext);
+            Thread->Win32StartAddress =
+                UserThread ? UserThread->StartRoutine : (PVOID)KeGetContextReturnRegister(ThreadContext);
         }
-        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        _SEH2_EXCEPT((ExceptionCode = _SEH2_GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER))
         {
-            Status = _SEH2_GetExceptionCode();
+            Status = ExceptionCode;
         }
         _SEH2_END;
 
-        /* Let the kernel intialize the Thread */
+        /* Let the kernel initialize the thread */
         if (NT_SUCCESS(Status))
         {
             Status = KeInitThread(&Thread->Tcb,
@@ -371,7 +591,7 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
         Thread->StartAddress = StartRoutine;
         PspSetCrossThreadFlag(Thread, CT_SYSTEM_THREAD_BIT);
 
-        /* Let the kernel intialize the Thread */
+        /* Let the kernel initialize the thread */
         Status = KeInitThread(&Thread->Tcb,
                               NULL,
                               PspSystemThreadStartup,
@@ -398,6 +618,8 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Process->ProcessLock);
 
+    Status = STATUS_PROCESS_IS_TERMINATING;
+
     /* Make sure the process didn't just die on us */
     if (Process->ProcessDelete) goto Quickie;
 
@@ -410,6 +632,18 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
         goto Quickie;
     }
 
+    if (UserThread)
+    {
+        KAFFINITY Affinity = UserThread->Affinity ? UserThread->Affinity : Process->Pcb.Affinity;
+
+        if ((Affinity & Process->Pcb.Affinity) != Affinity || (UserThread->IdealProcessor != MAXIMUM_PROCESSORS &&
+                                                               !(Affinity & AFFINITY_MASK(UserThread->IdealProcessor))))
+        {
+            Status = STATUS_INVALID_PARAMETER;
+            goto Quickie;
+        }
+    }
+
     /*
      * Insert the Thread into the Process's Thread List
      * Note, this is the ETHREAD Thread List. It is removed in
@@ -420,6 +654,13 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
 
     /* Start the thread */
     KeStartThread(&Thread->Tcb);
+    if (UserThread)
+    {
+        if (UserThread->Affinity)
+            KeSetAffinityThread(&Thread->Tcb, UserThread->Affinity);
+        if (UserThread->IdealProcessor != MAXIMUM_PROCESSORS)
+            KeSetIdealProcessorThread(&Thread->Tcb, UserThread->IdealProcessor);
+    }
 
     /* Release the process lock */
     ExReleasePushLockExclusive(&Process->ProcessLock);
@@ -485,11 +726,9 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
         /* Wrap in SEH to protect against bad user-mode pointers */
         _SEH2_TRY
         {
-            /* Return Cid and Handle */
-            if (ClientId) *ClientId = Thread->Cid;
-            *ThreadHandle = hThread;
+            PspReturnThreadInformation(Thread, hThread, ThreadHandle, ClientId, UserThread);
         }
-        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        _SEH2_EXCEPT((ExceptionCode = _SEH2_GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER))
         {
             /* Thread insertion failed, thread is dead */
             PspSetCrossThreadFlag(Thread, CT_DEAD_THREAD_BIT);
@@ -507,7 +746,7 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
             ObCloseHandle(hThread, PreviousMode);
 
             /* Return the exception code */
-            _SEH2_YIELD(return _SEH2_GetExceptionCode());
+            _SEH2_YIELD(return ExceptionCode);
         }
         _SEH2_END;
     }
@@ -613,7 +852,217 @@ Quickie:
 
     /* Dereference the thread and return failure */
     ObDereferenceObject(Thread);
-    return STATUS_PROCESS_IS_TERMINATING;
+    return Status;
+}
+
+static
+NTSTATUS
+PspCreateUserThreadInternal(
+    _Out_ PHANDLE ThreadHandle,
+    _In_ ACCESS_MASK DesiredAccess,
+    _In_opt_ POBJECT_ATTRIBUTES ThreadAttributes,
+    _In_ PEPROCESS Process,
+    _Out_opt_ PCLIENT_ID ClientId,
+    _In_ PPSP_USER_THREAD_INFO Info)
+{
+    INITIAL_TEB InitialTeb = {0};
+    CONTEXT Context;
+    KAPC_STATE ApcState;
+    NTSTATUS Status;
+
+    Status = PspCreateThread(
+        ThreadHandle, DesiredAccess, ThreadAttributes, NULL, Process, ClientId, &Context, &InitialTeb,
+        !!(Info->Flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED), NULL, NULL, Info);
+    if (!NT_SUCCESS(Status) && InitialTeb.AllocatedStackBase && ExAcquireRundownProtection(&Process->RundownProtect))
+    {
+        KeStackAttachProcess(&Process->Pcb, &ApcState);
+        RtlpFreeUserStack(NtCurrentProcess(), &InitialTeb);
+        KeUnstackDetachProcess(&ApcState);
+        ExReleaseRundownProtection(&Process->RundownProtect);
+    }
+
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+PspCreateUserThread(
+    _Out_ PHANDLE ThreadHandle,
+    _In_ ACCESS_MASK DesiredAccess,
+    _In_opt_ POBJECT_ATTRIBUTES ThreadAttributes,
+    _In_ PEPROCESS Process,
+    _In_ PVOID StartRoutine,
+    _In_opt_ PVOID Argument,
+    _In_ ULONG Flags,
+    _In_ SIZE_T ZeroBits,
+    _In_ SIZE_T StackCommit,
+    _In_ SIZE_T StackReserve,
+    _Out_opt_ PCLIENT_ID ClientId,
+    _Out_opt_ PVOID *TebAddress,
+    _In_ KAFFINITY Affinity,
+    _In_ UCHAR IdealProcessor)
+{
+    PSP_USER_THREAD_INFO Info = {0};
+
+    Info.StartRoutine = StartRoutine;
+    Info.Argument = Argument;
+    Info.Flags = Flags;
+    Info.ZeroBits = ZeroBits;
+    Info.StackCommit = StackCommit;
+    Info.StackReserve = StackReserve;
+    Info.TebAddress = TebAddress;
+    Info.Affinity = Affinity;
+    Info.IdealProcessor = IdealProcessor;
+    return PspCreateUserThreadInternal(ThreadHandle, DesiredAccess, ThreadAttributes, Process, ClientId, &Info);
+}
+
+static
+NTSTATUS
+DECLSPEC_NOINLINE
+PspCaptureThreadParameters(
+    _Out_ PHANDLE ThreadHandle,
+    _In_opt_ PPS_ATTRIBUTE_LIST AttributeList,
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _Inout_ PPSP_USER_THREAD_INFO Info,
+    _Out_ PCLIENT_ID *ClientId)
+{
+    PS_ATTRIBUTE Attributes[PsAttributeMax];
+    PPS_ATTRIBUTE Attribute;
+    PROCESSOR_NUMBER Processor;
+    GROUP_AFFINITY Affinity;
+    ULONG Index;
+    NTSTATUS Status;
+
+    if (PreviousMode != KernelMode)
+        ProbeForWrite(ThreadHandle, sizeof(*ThreadHandle), 1);
+
+    *ClientId = NULL;
+    if (!AttributeList)
+        return STATUS_SUCCESS;
+
+    Status = PspCaptureAttributes(AttributeList, PreviousMode, Attributes);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    for (Index = 0; Index < PsAttributeMax; Index++)
+    {
+        Attribute = &Attributes[Index];
+        if (!Attribute->Size)
+            continue;
+
+        switch (Attribute->Attribute)
+        {
+            case PS_ATTRIBUTE_CLIENT_ID:
+                if (Attribute->Size != sizeof(CLIENT_ID))
+                    return STATUS_INVALID_PARAMETER;
+                *ClientId = Attribute->ValuePtr;
+                Info->ClientIdLength = Attribute->ReturnLength;
+                break;
+
+            case PS_ATTRIBUTE_TEB_ADDRESS:
+                if (Attribute->Size != sizeof(PVOID))
+                    return STATUS_INVALID_PARAMETER;
+                Info->TebAddress = Attribute->ValuePtr;
+                Info->TebAddressLength = Attribute->ReturnLength;
+                break;
+
+            case PS_ATTRIBUTE_GROUP_AFFINITY:
+                if (Attribute->Size != sizeof(Affinity))
+                    return STATUS_INVALID_PARAMETER;
+                if (PreviousMode != KernelMode)
+                    ProbeForRead(Attribute->ValuePtr, sizeof(Affinity), TYPE_ALIGNMENT(GROUP_AFFINITY));
+                Affinity = *(PGROUP_AFFINITY)Attribute->ValuePtr;
+                if (Affinity.Group || !Affinity.Mask)
+                    return STATUS_INVALID_PARAMETER;
+                Info->Affinity = Affinity.Mask;
+                continue;
+
+            case PS_ATTRIBUTE_IDEAL_PROCESSOR:
+                if (Attribute->Size != sizeof(Processor))
+                    return STATUS_INVALID_PARAMETER;
+                if (PreviousMode != KernelMode)
+                    ProbeForRead(Attribute->ValuePtr, sizeof(Processor), TYPE_ALIGNMENT(PROCESSOR_NUMBER));
+                Processor = *(PPROCESSOR_NUMBER)Attribute->ValuePtr;
+                if (Processor.Group || Processor.Number >= KeNumberProcessors)
+                    return STATUS_INVALID_PARAMETER;
+                Info->IdealProcessor = Processor.Number;
+                continue;
+
+            default:
+                return STATUS_INVALID_PARAMETER;
+        }
+
+        if (PreviousMode != KernelMode)
+        {
+            ProbeForWrite(Attribute->ValuePtr, Attribute->Size, TYPE_ALIGNMENT(PVOID));
+            if (Attribute->ReturnLength)
+                ProbeForWrite(Attribute->ReturnLength, sizeof(SIZE_T), 1);
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/*
+ * @implemented
+ */
+NTSTATUS
+NTAPI
+NtCreateThreadEx(
+    _Out_ PHANDLE ThreadHandle,
+    _In_ ACCESS_MASK DesiredAccess,
+    _In_opt_ POBJECT_ATTRIBUTES ObjectAttributes,
+    _In_ HANDLE ProcessHandle,
+    _In_ PUSER_THREAD_START_ROUTINE StartRoutine,
+    _In_opt_ PVOID Argument,
+    _In_ ULONG CreateFlags,
+    _In_ SIZE_T ZeroBits,
+    _In_ SIZE_T StackSize,
+    _In_ SIZE_T MaximumStackSize,
+    _In_opt_ PPS_ATTRIBUTE_LIST AttributeList)
+{
+    _SEH2_VOLATILE NTSTATUS ExceptionCode;
+    KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
+    PSP_USER_THREAD_INFO Info = {0};
+    PCLIENT_ID ClientId;
+    PEPROCESS Process;
+    NTSTATUS Status;
+    PAGED_CODE();
+
+    if (CreateFlags & ~(THREAD_CREATE_FLAGS_CREATE_SUSPENDED | THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH |
+                        THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    Info.StartRoutine = StartRoutine;
+    Info.Argument = Argument;
+    Info.Flags = CreateFlags;
+    Info.ZeroBits = ZeroBits;
+    Info.StackCommit = StackSize;
+    Info.StackReserve = MaximumStackSize;
+    Info.IdealProcessor = MAXIMUM_PROCESSORS;
+
+    _SEH2_TRY
+    {
+        Status = PspCaptureThreadParameters(ThreadHandle, AttributeList, PreviousMode, &Info, &ClientId);
+    }
+    _SEH2_EXCEPT((ExceptionCode = _SEH2_GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER))
+    {
+        _SEH2_YIELD(return ExceptionCode);
+    }
+    _SEH2_END;
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = ObReferenceObjectByHandle(
+        ProcessHandle, PROCESS_CREATE_THREAD, PsProcessType, PreviousMode, (PVOID *)&Process, NULL);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = PspCreateUserThreadInternal(ThreadHandle, DesiredAccess, ObjectAttributes, Process, ClientId, &Info);
+    ObDereferenceObject(Process);
+    return Status;
 }
 
 /* PUBLIC FUNCTIONS **********************************************************/
@@ -656,7 +1105,8 @@ PsCreateSystemThread(OUT PHANDLE ThreadHandle,
                            NULL,
                            FALSE,
                            StartRoutine,
-                           StartContext);
+                           StartContext,
+                           NULL);
 }
 
 /*
@@ -1025,6 +1475,7 @@ NtCreateThread(OUT PHANDLE ThreadHandle,
                            ThreadContext,
                            &SafeInitialTeb,
                            CreateSuspended,
+                           NULL,
                            NULL,
                            NULL);
 }

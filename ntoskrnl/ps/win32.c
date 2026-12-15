@@ -15,17 +15,7 @@
 
 /* GLOBALS ******************************************************************/
 
-PKWIN32_PROCESS_CALLOUT PspW32ProcessCallout = NULL;
-PKWIN32_THREAD_CALLOUT PspW32ThreadCallout = NULL;
-PKWIN32_JOB_CALLOUT PspW32JobCallout = NULL;
-PGDI_BATCHFLUSH_ROUTINE KeGdiFlushUserBatch = NULL;
-extern PKWIN32_SESSION_CALLOUT ExpWindowStationObjectParse;
-extern PKWIN32_SESSION_CALLOUT ExpWindowStationObjectDelete;
-extern PKWIN32_SESSION_CALLOUT ExpWindowStationObjectOkToClose;
-extern PKWIN32_SESSION_CALLOUT ExpDesktopObjectOkToClose;
-extern PKWIN32_SESSION_CALLOUT ExpDesktopObjectDelete;
-extern PKWIN32_SESSION_CALLOUT ExpDesktopObjectOpen;
-extern PKWIN32_SESSION_CALLOUT ExpDesktopObjectClose;
+extern EX_PUSH_LOCK KiServiceTableLock;
 extern PKWIN32_POWEREVENT_CALLOUT PopEventCallout;
 
 /* PRIVATE FUNCTIONS *********************************************************/
@@ -34,6 +24,7 @@ NTSTATUS
 NTAPI
 PsConvertToGuiThread(VOID)
 {
+    PWIN32_SESSION Session;
     ULONG_PTR NewStack;
     PVOID OldStack;
     PETHREAD Thread = PsGetCurrentThread();
@@ -44,11 +35,9 @@ PsConvertToGuiThread(VOID)
     /* Validate the previous mode */
     if (KeGetPreviousMode() == KernelMode) return STATUS_INVALID_PARAMETER;
 
-    /* If no win32k, crashes later */
-    ASSERT(PspW32ProcessCallout != NULL);
-
-    /* Make sure win32k is here */
-    if (!PspW32ProcessCallout) return STATUS_ACCESS_DENIED;
+    Session = PsGetWin32Session();
+    if (!Session)
+        return STATUS_ACCESS_DENIED;
 
     /* Make sure it's not already win32 */
     if (Thread->Tcb.ServiceTable != KeServiceDescriptorTable)
@@ -84,15 +73,15 @@ PsConvertToGuiThread(VOID)
     }
 
     /* Always do the process callout! */
-    Status = PspW32ProcessCallout(Process, TRUE);
+    Status = Session->Callouts.ProcessCallout(Process, TRUE);
     if (!NT_SUCCESS(Status)) return Status;
 
     /* Set the new service table */
-    Thread->Tcb.ServiceTable = KeServiceDescriptorTableShadow;
+    Thread->Tcb.ServiceTable = Session->ServiceTable;
     ASSERT(Thread->Tcb.Win32Thread == 0);
 
     /* Tell Win32k about our thread */
-    Status = PspW32ThreadCallout(Thread, PsW32ThreadCalloutInitialize);
+    Status = Session->Callouts.ThreadCallout(Thread, PsW32ThreadCalloutInitialize);
     if (!NT_SUCCESS(Status))
     {
         /* Revert our table */
@@ -101,6 +90,15 @@ PsConvertToGuiThread(VOID)
 
     /* Return status */
     return Status;
+}
+
+VOID
+NTAPI
+KeGdiFlushUserBatch(VOID)
+{
+    PWIN32_SESSION Session = PsGetWin32Session();
+    if (Session && Session->Callouts.BatchFlushRoutine)
+        Session->Callouts.BatchFlushRoutine();
 }
 
 /* PUBLIC FUNCTIONS **********************************************************/
@@ -112,19 +110,25 @@ VOID
 NTAPI
 PsEstablishWin32Callouts(IN PWIN32_CALLOUTS_FPNS CalloutData)
 {
-    /* Setup the callback pointers */
-    PspW32ProcessCallout = CalloutData->ProcessCallout;
-    PspW32ThreadCallout = CalloutData->ThreadCallout;
-    PspW32JobCallout = CalloutData->JobCallout;
-    ExpWindowStationObjectParse = CalloutData->WindowStationParseProcedure;
-    ExpWindowStationObjectDelete = CalloutData->WindowStationDeleteProcedure;
-    ExpWindowStationObjectOkToClose = CalloutData->WindowStationOkToCloseProcedure;
-    ExpDesktopObjectOkToClose = CalloutData->DesktopOkToCloseProcedure;
-    ExpDesktopObjectDelete = CalloutData->DesktopDeleteProcedure;
-    ExpDesktopObjectOpen = CalloutData->DesktopOpenProcedure;
-    ExpDesktopObjectClose = CalloutData->DesktopCloseProcedure;
-    PopEventCallout = CalloutData->PowerEventCallout;
-    KeGdiFlushUserBatch = CalloutData->BatchFlushRoutine;
+    PWIN32_SESSION Session = MmGetWin32Session();
+
+    if (!Session || !CalloutData->ProcessCallout || !CalloutData->ThreadCallout)
+        return;
+
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&KiServiceTableLock);
+
+    if (Session->ServiceTable[WIN32K_SERVICE_INDEX].Base && !Session->Initialized)
+    {
+        Session->Callouts = *CalloutData;
+        PopEventCallout = CalloutData->PowerEventCallout;
+
+        /* Publish the service table and the callouts together. */
+        WriteBooleanRelease(&Session->Initialized, TRUE);
+    }
+
+    ExReleasePushLockExclusive(&KiServiceTableLock);
+    KeLeaveCriticalRegion();
 }
 
 /* EOF */

@@ -66,7 +66,9 @@ MiMapPageInHyperSpace(IN PEPROCESS Process,
         // Reset the PTEs
         //
         Offset = MI_HYPERSPACE_PTES;
+#ifndef MiUnmapPages
         KeFlushProcessTb();
+#endif
     }
 
     //
@@ -97,7 +99,11 @@ MiUnmapPageInHyperSpace(IN PEPROCESS Process,
     //
     // Blow away the mapping
     //
+#ifdef MiUnmapPages
+    MI_ERASE_PTE(MiAddressToPte(Address));
+#else
     MiAddressToPte(Address)->u.Long = 0;
+#endif
 
     //
     // Release the hyperlock
@@ -138,7 +144,9 @@ MiMapPagesInZeroSpace(IN PMMPFN Pfn1,
         //
         Offset = MI_ZERO_PTES;
         PointerPte->u.Hard.PageFrameNumber = Offset;
+#ifndef MiUnmapPages
         KeFlushProcessTb();
+#endif
     }
 
     //
@@ -150,8 +158,10 @@ MiMapPagesInZeroSpace(IN PMMPFN Pfn1,
     PointerPte += (Offset + 1);
     TempPte = ValidKernelPte;
 
-    /* Disable caching */
+#if !defined(_M_ARM64) && !defined(_M_IA64)
+    /* Zeroing aliases must use the same normal memory type as RAM. */
     MI_MAKE_PTE_NON_CACHED(&TempPte);
+#endif
 
     /* Make sure the list isn't empty and loop it */
     ASSERT(Pfn1 != (PVOID)LIST_HEAD);
@@ -203,6 +213,10 @@ MiUnmapPagesInZeroSpace(IN PVOID VirtualAddress,
     //
     // Blow away the mapped zero PTEs
     //
+#ifdef MiUnmapPages
+    MiUnmapPages(PointerPte, NumberOfPages);
+#else
     RtlZeroMemory(PointerPte, NumberOfPages * sizeof(MMPTE));
+#endif
 }
 

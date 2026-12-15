@@ -534,7 +534,7 @@ DbgkpPostFakeModuleMessages(IN PEPROCESS Process,
                       &FullDllName, LdrEntry->DllBase);
 
             /* Get the name of the DLL */
-            Status = MmGetFileNameForAddress(NtHeader, &ModuleName);
+            Status = MmGetFileNameForAddress(LoadDll->BaseOfDll, &ModuleName);
             if (NT_SUCCESS(Status))
             {
                 /* Setup the object attributes */
@@ -605,7 +605,6 @@ DbgkpPostFakeThreadMessages(IN PEPROCESS Process,
     PDBGKM_CREATE_THREAD CreateThread = &ApiMessage.CreateThread;
     PDBGKM_CREATE_PROCESS CreateProcess = &ApiMessage.CreateProcess;
     BOOLEAN First;
-    PIMAGE_NT_HEADERS NtHeader;
     PAGED_CODE();
     DBGKTRACE(DBGK_THREAD_DEBUG, "Process: %p StartThread: %p Object: %p\n",
               Process, StartThread, DebugObject);
@@ -696,19 +695,7 @@ DbgkpPostFakeThreadMessages(IN PEPROCESS Process,
                 CreateProcess->FileHandle = NULL;
             }
 
-            /* Set the base address */
-            CreateProcess->BaseOfImage = Process->SectionBaseAddress;
-
-            /* Get the NT Header */
-            NtHeader = RtlImageNtHeader(Process->SectionBaseAddress);
-            if (NtHeader)
-            {
-                /* Fill out data from the header */
-                CreateProcess->DebugInfoFileOffset = NtHeader->FileHeader.
-                                                     PointerToSymbolTable;
-                CreateProcess->DebugInfoSize = NtHeader->FileHeader.
-                                               NumberOfSymbols;
-            }
+            DbgkpSetProcessImageInfo(Process, CreateProcess);
         }
         else
         {

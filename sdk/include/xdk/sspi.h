@@ -18,7 +18,7 @@
 #if defined(_NO_KSECDD_IMPORT_)
 #define KSECDDDECLSPEC
 #else
-#define KSECDDDECLSPEC __declspec(dllimport)
+#define KSECDDDECLSPEC DECLSPEC_IMPORT
 #endif
 
 #define SECQOP_WRAP_NO_ENCRYPT 0x80000001

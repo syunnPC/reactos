@@ -9,18 +9,20 @@
 /* FIXME: call IoAcquireRemoveLock/IoReleaseRemoveLock around each I/O operation */
 
 #include "serial.h"
+#include "port.h"
 
 #include <stdio.h>
 #include <ndk/haltypes.h>
+#ifdef _M_IA64
+#include <ndk/halfuncs.h>
+#include <cportlib/uartinfo.h>
+#endif
 #include <debug.h>
 
 NTSTATUS NTAPI
-SerialAddDeviceInternal(
+SerialAddDevice(
 	IN PDRIVER_OBJECT DriverObject,
-	IN PDEVICE_OBJECT Pdo,
-	IN UART_TYPE UartType,
-	IN PULONG pComPortNumber OPTIONAL,
-	OUT PDEVICE_OBJECT* pFdo OPTIONAL)
+    IN PDEVICE_OBJECT Pdo)
 {
 	PDEVICE_OBJECT Fdo = NULL;
 	PSERIAL_DEVICE_EXTENSION DeviceExtension = NULL;
@@ -28,10 +30,13 @@ SerialAddDeviceInternal(
 	WCHAR DeviceNameBuffer[32];
 	UNICODE_STRING DeviceName;
 
-	TRACE_(SERIAL, "SerialAddDeviceInternal()\n");
+    TRACE_(SERIAL, "SerialAddDevice()\n");
 
 	ASSERT(DriverObject);
-	ASSERT(Pdo);
+
+    /* The legacy driver initialization call has no PDO. */
+    if (!Pdo)
+        return STATUS_SUCCESS;
 
 	/* Create new device object */
 	_swprintf(DeviceNameBuffer, L"\\Device\\Serial%lu", IoGetConfigurationInformation()->SerialCount);
@@ -61,14 +66,10 @@ SerialAddDeviceInternal(
 	}
 
 	DeviceExtension->SerialPortNumber = IoGetConfigurationInformation()->SerialCount++;
-	if (pComPortNumber == NULL)
-		DeviceExtension->ComPort = DeviceExtension->SerialPortNumber + 1;
-	else
-		DeviceExtension->ComPort = *pComPortNumber;
 	DeviceExtension->Pdo = Pdo;
 	DeviceExtension->PnpState = dsStopped;
-	DeviceExtension->UartType = UartType;
-	Status = InitializeCircularBuffer(&DeviceExtension->InputBuffer, 16);
+    /* Buffer bursts while the reader is waiting for its next time slice. */
+    Status = InitializeCircularBuffer(&DeviceExtension->InputBuffer, PAGE_SIZE);
 	if (!NT_SUCCESS(Status)) goto ByeBye;
 	Status = InitializeCircularBuffer(&DeviceExtension->OutputBuffer, 16);
 	if (!NT_SUCCESS(Status)) goto ByeBye;
@@ -97,10 +98,6 @@ SerialAddDeviceInternal(
 		Fdo->Flags |= DO_BUFFERED_IO;
 
 	Fdo->Flags &= ~DO_DEVICE_INITIALIZING;
-	if (pFdo)
-	{
-		*pFdo = Fdo;
-	}
 
 	return STATUS_SUCCESS;
 
@@ -114,22 +111,31 @@ ByeBye:
 	return Status;
 }
 
-NTSTATUS NTAPI
-SerialAddDevice(
-	IN PDRIVER_OBJECT DriverObject,
-	IN PDEVICE_OBJECT Pdo)
+static ULONG
+SerialGetConfiguredPort(IN PDEVICE_OBJECT Pdo)
 {
-	/* Serial.sys is a legacy driver. AddDevice is called once
-	 * with a NULL Pdo just after the driver initialization.
-	 * Detect this case and return success.
-	 */
-	if (Pdo == NULL)
-		return STATUS_SUCCESS;
+    UNICODE_STRING ValueName = RTL_CONSTANT_STRING(L"PortName");
+    union
+    {
+        KEY_VALUE_PARTIAL_INFORMATION Value;
+        UCHAR Buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(L"COM4294967295")];
+    } Info;
+    HANDLE Key;
+    ULONG Length;
+    NTSTATUS Status;
 
-	/* We have here a PDO not null. It represents a real serial
-	 * port. So call the internal AddDevice function.
-	 */
-	return SerialAddDeviceInternal(DriverObject, Pdo, UartUnknown, NULL, NULL);
+    Status = IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &Key);
+    if (!NT_SUCCESS(Status))
+        return 0;
+
+    Status = ZwQueryValueKey(Key, &ValueName, KeyValuePartialInformation, &Info, sizeof(Info), &Length);
+    ZwClose(Key);
+    if (!NT_SUCCESS(Status) || Info.Value.Type != REG_SZ || Info.Value.DataLength % sizeof(WCHAR))
+    {
+        return 0;
+    }
+
+    return SerialParsePortName((PCWSTR)Info.Value.Data, Info.Value.DataLength / sizeof(WCHAR));
 }
 
 NTSTATUS NTAPI
@@ -145,6 +151,12 @@ SerialPnpStartDevice(
 	UNICODE_STRING LinkName;
 	WCHAR ComPortBuffer[32];
 	UNICODE_STRING ComPort;
+    ULONGLONG PortAddress = 0;
+    ULONG ConfiguredPort;
+#ifdef _M_IA64
+    PUCHAR FirmwarePort;
+    ULONG FirmwareClock, FirmwareBaud;
+#endif
 	ULONG Vector = 0;
 	ULONG i;
 	UCHAR IER;
@@ -162,12 +174,13 @@ SerialPnpStartDevice(
 
 	ASSERT(DeviceExtension);
 
-	if (!ResourceList)
+    if (!ResourceList || !ResourceListTranslated)
 	{
 		WARN_(SERIAL, "No allocated resources sent to driver\n");
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
-	if (ResourceList->Count != 1)
+    if (ResourceList->Count != 1 || ResourceListTranslated->Count != 1 ||
+        ResourceList->List[0].PartialResourceList.Count != ResourceListTranslated->List[0].PartialResourceList.Count)
 	{
 		WARN_(SERIAL, "Wrong number of allocated resources sent to driver\n");
 		return STATUS_INSUFFICIENT_RESOURCES;
@@ -186,7 +199,12 @@ SerialPnpStartDevice(
 	}
 
 	DeviceExtension->BaudRate = 19200;
-	DeviceExtension->BaseAddress = 0;
+    DeviceExtension->BaudClock = BAUD_CLOCK;
+    DeviceExtension->BaseAddress = NULL;
+#ifdef _M_IA64
+    if (!HalGetSerialPort(&FirmwarePort, &FirmwareClock, &FirmwareBaud))
+        FirmwarePort = NULL;
+#endif
 	Dirql = 0;
 	for (i = 0; i < ResourceList->List[0].PartialResourceList.Count; i++)
 	{
@@ -195,12 +213,33 @@ SerialPnpStartDevice(
 		switch (PartialDescriptor->Type)
 		{
 			case CmResourceTypePort:
-				if (PartialDescriptor->u.Port.Length < 7)
+                if (PartialDescriptor->u.Port.Length < 8)
 					return STATUS_INSUFFICIENT_RESOURCES;
-				if (DeviceExtension->BaseAddress != 0)
+                if (DeviceExtension->BaseAddress)
 					return STATUS_UNSUCCESSFUL;
-				DeviceExtension->BaseAddress = PartialDescriptor->u.Port.Start.u.LowPart;
+                if (PartialDescriptorTranslated->Type != CmResourceTypePort ||
+                    !(PartialDescriptorTranslated->Flags & CM_RESOURCE_PORT_IO) ||
+                    PartialDescriptorTranslated->u.Port.Start.HighPart != 0)
+                    return STATUS_NOT_SUPPORTED;
+
+                PortAddress = PartialDescriptor->u.Port.Start.QuadPart;
+                DeviceExtension->BaseAddress = ULongToPtr(PartialDescriptorTranslated->u.Port.Start.LowPart);
+                break;
+#ifdef _M_IA64
+            case CmResourceTypeMemory:
+                /* The HAL maps the console UART and handles its register stride. */
+                if (DeviceExtension->BaseAddress || PartialDescriptorTranslated->Type != CmResourceTypeMemory ||
+                    PartialDescriptorTranslated->u.Memory.Length < 8 ||
+                    (ULONG_PTR)FirmwarePort < (ULONG_PTR)MM_SYSTEM_RANGE_START ||
+                    MmGetPhysicalAddress(FirmwarePort).QuadPart != PartialDescriptorTranslated->u.Memory.Start.QuadPart)
+                {
+                    return STATUS_NOT_SUPPORTED;
+                }
+
+                PortAddress = PartialDescriptor->u.Memory.Start.QuadPart;
+                DeviceExtension->BaseAddress = FirmwarePort;
 				break;
+#endif
 			case CmResourceTypeInterrupt:
 				Dirql = (KIRQL)PartialDescriptorTranslated->u.Interrupt.Level;
 				Vector = PartialDescriptorTranslated->u.Interrupt.Vector;
@@ -213,13 +252,13 @@ SerialPnpStartDevice(
 				break;
 		}
 	}
-	INFO_(SERIAL, "New COM port. Base = 0x%lx, Irql = %u\n",
+    INFO_(SERIAL, "New COM port. Base = %p, Irql = %u\n",
 		DeviceExtension->BaseAddress, Dirql);
 	if (!DeviceExtension->BaseAddress)
 		return STATUS_INSUFFICIENT_RESOURCES;
 	if (!Dirql)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	ComPortBase = ULongToPtr(DeviceExtension->BaseAddress);
+    ComPortBase = DeviceExtension->BaseAddress;
 
 	/* Test if we are trying to start the serial port used for debugging */
     INFO_(SERIAL, "Comparing addresses: KdComPortInUse: %p, ComPortBase: %p\n", KdComPortInUse, ComPortBase);
@@ -229,8 +268,21 @@ SerialPnpStartDevice(
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 
+    ConfiguredPort = SerialGetConfiguredPort(DeviceExtension->Pdo);
+#ifdef _M_IA64
+    if (ComPortBase == FirmwarePort)
+    {
+        DeviceExtension->BaudClock = FirmwareClock;
+        DeviceExtension->BaudRate = FirmwareBaud;
+        if (!ConfiguredPort)
+            ConfiguredPort = DEFAULT_DEBUG_PORT;
+    }
+#endif
+    DeviceExtension->ComPort = SerialGetPortNumber(ConfiguredPort, PortAddress);
+
+    DeviceExtension->UartType = SerialDetectUartType(ComPortBase);
 	if (DeviceExtension->UartType == UartUnknown)
-		DeviceExtension->UartType = SerialDetectUartType(ComPortBase);
+        return STATUS_NO_SUCH_DEVICE;
 
 	/* Get current settings */
 	DeviceExtension->MCR = READ_PORT_UCHAR(SER_MCR(ComPortBase));
@@ -264,17 +316,22 @@ SerialPnpStartDevice(
 			SR_FCR_CLEAR_RCVR | SR_FCR_CLEAR_XMIT);
 	}
 
-	/* Create link \DosDevices\COMX -> \Device\SerialX */
+    /* Claim the DOS name atomically. Only inferred names can be reassigned. */
 	_swprintf(DeviceNameBuffer, L"\\Device\\Serial%lu", DeviceExtension->SerialPortNumber);
-	_swprintf(LinkNameBuffer, L"\\DosDevices\\COM%lu", DeviceExtension->ComPort);
-	_swprintf(ComPortBuffer, L"COM%lu", DeviceExtension->ComPort);
 	RtlInitUnicodeString(&DeviceName, DeviceNameBuffer);
-	RtlInitUnicodeString(&LinkName, LinkNameBuffer);
-	RtlInitUnicodeString(&ComPort, ComPortBuffer);
-	Status = IoCreateSymbolicLink(&LinkName, &DeviceName);
+    do
+    {
+        _swprintf(LinkNameBuffer, L"\\DosDevices\\COM%lu", DeviceExtension->ComPort);
+        RtlInitUnicodeString(&LinkName, LinkNameBuffer);
+        Status = IoCreateSymbolicLink(&LinkName, &DeviceName);
+        if (Status != STATUS_OBJECT_NAME_COLLISION || ConfiguredPort)
+            break;
+
+        DeviceExtension->ComPort = SerialNextPortNumber(DeviceExtension->ComPort);
+    } while (DeviceExtension->ComPort);
 	if (!NT_SUCCESS(Status))
 	{
-		WARN_(SERIAL, "IoCreateSymbolicLink() failed with status 0x%08x\n", Status);
+        WARN_(SERIAL, "IoCreateSymbolicLink(%wZ) failed with status 0x%08x\n", &LinkName, Status);
 		return Status;
 	}
 
@@ -300,7 +357,8 @@ SerialPnpStartDevice(
 	Status = ZwCreateKey(&hKey, KEY_SET_VALUE, &objectAttributes, 0, NULL, REG_OPTION_VOLATILE, NULL);
 	if (NT_SUCCESS(Status))
 	{
-		/* Key = \Device\Serialx, Value = COMx */
+        _swprintf(ComPortBuffer, L"COM%lu", DeviceExtension->ComPort);
+        RtlInitUnicodeString(&ComPort, ComPortBuffer);
 		ZwSetValueKey(hKey, &DeviceName, 0, REG_SZ, ComPortBuffer, ComPort.Length + sizeof(WCHAR));
 		ZwClose(hKey);
 	}
@@ -476,6 +534,9 @@ SerialPnp(
 			TRACE_(SERIAL, "IRP_MJ_PNP / IRP_MN_SURPRISE_REMOVAL\n");
 
 			DeviceExtension = DeviceObject->DeviceExtension;
+            /* A failed start never owns a DOS link. */
+            if (DeviceExtension->PnpState != dsStarted)
+                return ForwardIrpAndForget(DeviceObject, Irp);
 			DeviceExtension->PnpState = dsSurpriseRemoved;
 
 			IoSetDeviceInterfaceState(&DeviceExtension->SerialInterfaceName, FALSE);

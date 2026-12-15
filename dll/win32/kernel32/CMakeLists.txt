@@ -125,6 +125,9 @@ if(ARCH STREQUAL "i386")
 elseif(ARCH STREQUAL "amd64")
     list(APPEND ASM_SOURCE
         client/amd64/fiber.S)
+elseif(ARCH STREQUAL "arm64")
+    list(APPEND ASM_SOURCE
+        client/arm64/fiber.S)
 elseif(ARCH STREQUAL "arm")
     list(APPEND ASM_SOURCE
         client/arm/fiber.S
@@ -139,6 +142,11 @@ add_library(kernel32 MODULE
     ${CMAKE_CURRENT_BINARY_DIR}/kernel32_stubs.c
     ${CMAKE_CURRENT_BINARY_DIR}/kernel32.def)
 
+if(ARCH STREQUAL "ia64")
+    target_sources(kernel32 PRIVATE ${REACTOS_SOURCE_DIR}/sdk/lib/rtl/userstack.c)
+    target_include_directories(kernel32 PRIVATE ${REACTOS_SOURCE_DIR}/sdk/lib/rtl)
+endif()
+
 set_module_type(kernel32 win32dll ENTRYPOINT DllMain 12)
 #############################################
 ## HACK FOR MSVC COMPILATION WITH win32dll ##
@@ -148,5 +156,8 @@ set_subsystem(kernel32 console)
 target_link_libraries(kernel32 psapi_static kernel32_vista_static kernel32_shared wine chkstk ${PSEH_LIB})
 add_importlibs(kernel32 ntdll)
 add_pch(kernel32 k32.h SOURCE)
-add_dependencies(kernel32 psdk errcodes asm)
+add_dependencies(kernel32 psdk errcodes)
+if(TARGET asm)
+    add_dependencies(kernel32 asm)
+endif()
 add_cd_file(TARGET kernel32 DESTINATION reactos/system32 FOR all)

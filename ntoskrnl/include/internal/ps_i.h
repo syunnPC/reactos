@@ -504,18 +504,11 @@ static const INFORMATION_CLASS_INFO PsThreadInfoClass[] =
 
     /* ThreadHideFromDebugger */
     {
-#if (NTDDI_VERSION >= NTDDI_VISTA)
-        sizeof(BOOLEAN), /* Query support only on Vista and above */
-#else
-        0,
-#endif
-        sizeof(ULONG), // UCHAR
+        sizeof(BOOLEAN),
+        sizeof(BOOLEAN),
         0, /* No size for Set */
         sizeof(ULONG),
-#if (NTDDI_VERSION >= NTDDI_VISTA)
-        ICIF_QUERY |
-#endif
-        ICIF_SET
+        ICIF_QUERY | ICIF_SET
     },
 
     /* ThreadBreakOnTermination */

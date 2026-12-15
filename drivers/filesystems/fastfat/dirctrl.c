@@ -1375,8 +1375,8 @@ Return Value:
         //  times that are the same as the LastWriteTime.
         //
 
-        if (*((UNALIGNED LONG *)&Dirent->CreationTime) ==
-            *((UNALIGNED LONG *)&Dirent->LastWriteTime)) {
+        if (FatAreTimesEqual(&Dirent->CreationTime, &Dirent->LastWriteTime))
+        {
 
             DirInfo->CreationTime.QuadPart =
 

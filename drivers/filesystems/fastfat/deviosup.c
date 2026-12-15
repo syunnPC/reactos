@@ -1624,7 +1624,7 @@ FatMultipleAsync (
     IN PVCB Vcb,
     IN PIRP MasterIrp,
     IN ULONG MultipleIrpCount,
-    IN PIO_RUN IoRuns
+    IN PIO_RUN _SEH2_VOLATILE IoRuns
     )
 
 /*++
@@ -1688,9 +1688,9 @@ Return Value:
     ULONG Length = 0;
 #endif
 
-    ULONG UnwindRunCount = 0;
+    ULONG _SEH2_VOLATILE UnwindRunCount = 0;
 
-    BOOLEAN ExceptionExpected = TRUE;
+    BOOLEAN _SEH2_VOLATILE ExceptionExpected = TRUE;
 
     PAGED_CODE();
 

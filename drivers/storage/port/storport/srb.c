@@ -324,6 +324,15 @@ PortPdoIssueRequest(
 
     NT_ASSERT(HwInitData);
 
+    if (FdoExtension->PnpState != dsStarted)
+    {
+        RequestReference->Srb->SrbStatus = SRB_STATUS_NO_DEVICE;
+        RequestReference->Srb->DataTransferLength = 0;
+        InterlockedPushEntrySList(&FdoExtension->CompletionList, &RequestReference->CompletionEntry);
+        KeInsertQueueDpc(&FdoExtension->Device->Dpc, NULL, NULL);
+        return STATUS_PENDING;
+    }
+
     /* Fill in SCSI address data */
     /* FIXME: Not sure if this is the best place for it. */
     RequestReference->Srb->PathId = PdoExtension->Bus;
@@ -341,8 +350,22 @@ PortPdoIssueRequest(
 
     /* Start an DMA if IO subsystem allocated an MDL for us */
     /* FIXME: Does this strategy work? */
-    if (RequestReference->Irp->MdlAddress)
+    if (Irp->MdlAddress && RequestReference->Srb->DataTransferLength)
     {
+        PMDL Mdl = Irp->MdlAddress;
+        PSCSI_REQUEST_BLOCK Srb = RequestReference->Srb;
+        ULONG_PTR Offset = (ULONG_PTR)Srb->DataBuffer - (ULONG_PTR)MmGetMdlVirtualAddress(Mdl);
+
+        /* A split request can still refer to the original, larger MDL. */
+        if (Offset > MmGetMdlByteCount(Mdl) || Srb->DataTransferLength > MmGetMdlByteCount(Mdl) - Offset)
+        {
+            Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+            Srb->DataTransferLength = 0;
+            StorPortNotification(RequestComplete, &FdoExtension->Miniport.MiniportExtension->HwDeviceExtension, Srb);
+            return STATUS_PENDING;
+        }
+        RequestReference->DataOffset = (ULONG)Offset;
+
         /*
          * Lock the buffer so that it stays in physical memory.
          * In the two cases avoided here the memory has already been locked
@@ -377,11 +400,11 @@ PortPdoIssueRequest(
         NT_ASSERT((RequestReference->Srb->SrbFlags & SRB_FLAGS_UNSPECIFIED_DIRECTION) !=
                   SRB_FLAGS_UNSPECIFIED_DIRECTION);
 
-        FdoExtension->DmaAdapter->DmaOperations->
+        Status = FdoExtension->DmaAdapter->DmaOperations->
             GetScatterGatherList(FdoExtension->DmaAdapter,
                                  FdoExtension->Device,
                                  RequestReference->Irp->MdlAddress,
-                                 MmGetMdlVirtualAddress(RequestReference->Irp->MdlAddress),
+                                 Srb->DataBuffer,
                                  RequestReference->Srb->DataTransferLength,
                                  PortPdoAfterBuildingScatterGatherList,
                                  (PVOID)RequestReference,
@@ -389,6 +412,12 @@ PortPdoIssueRequest(
 
         /* Restore IRQL */
         KeLowerIrql(OldIrql);
+        if (!NT_SUCCESS(Status))
+        {
+            Srb->SrbStatus = SRB_STATUS_INSUFFICIENT_RESOURCES;
+            Srb->DataTransferLength = 0;
+            StorPortNotification(RequestComplete, &FdoExtension->Miniport.MiniportExtension->HwDeviceExtension, Srb);
+        }
     } else {
         /* Otherwise just start the IO with a NULL scatter gather list */
         PortPdoAfterBuildingScatterGatherList(FdoExtension->Device,
@@ -510,6 +539,7 @@ PortPdoScheduleRequestFlowControlled(
             FlowControl->OutstandingRequestCount == FdoExtension->OutstandingRequestMax)
         {
             /* Put into FDO queue */
+            IssueRequest = FALSE;
             InsertHeadList(&FdoExtension->FlowControl.FdoBlockedRequestsListHead,
                            &RequestReference->FdoEntry);
 
@@ -578,6 +608,11 @@ PortPdoScsi(
     FdoExtension = PdoExtension->FdoExtension;
     NT_ASSERT(FdoExtension);
     Miniport = &FdoExtension->Miniport;
+    if (FdoExtension->PnpState != dsStarted || !ExAcquireRundownProtection(&FdoExtension->RequestRundown))
+    {
+        StorpCompleteRequest(Irp, SRB_STATUS_NO_DEVICE, STATUS_NO_SUCH_DEVICE);
+        return STATUS_NO_SUCH_DEVICE;
+    }
 
     switch (Srb->Function) {
         /* Both of these should be sent to device and let themselves process this */
@@ -594,7 +629,8 @@ PortPdoScsi(
             Status = PortPdoSrbAllocatePrivateContexts(Srb, PdoExtension, FdoExtension);
             if (Status != STATUS_SUCCESS)
             {
-                break;
+                ExReleaseRundownProtection(&FdoExtension->RequestRundown);
+                return Status;
             }
             RequestReference = (PQUEUED_REQUEST_REFERENCE)Srb->OriginalRequest;
 
@@ -623,7 +659,7 @@ PortPdoScsi(
                 Status = STATUS_PENDING;
             }
 
-            break;
+            return Status;
         }
 
         /*
@@ -642,7 +678,8 @@ PortPdoScsi(
             Status = PortPdoSrbAllocatePrivateContexts(Srb, PdoExtension, FdoExtension);
             if (Status != STATUS_SUCCESS)
             {
-                break;
+                ExReleaseRundownProtection(&FdoExtension->RequestRundown);
+                return Status;
             }
             RequestReference = (PQUEUED_REQUEST_REFERENCE)Srb->OriginalRequest;
 
@@ -653,9 +690,7 @@ PortPdoScsi(
             PortPdoScheduleRequestNoFlowControl(FdoExtension, RequestReference);
 
             /* Fire up the request immediately */
-            Status = PortPdoIssueRequest(PdoExtension, RequestReference);
-
-            break;
+            return PortPdoIssueRequest(PdoExtension, RequestReference);
         }
 
         case SRB_FUNCTION_CLAIM_DEVICE:
@@ -691,6 +726,7 @@ PortPdoScsi(
             break;
     }
 
+    ExReleaseRundownProtection(&FdoExtension->RequestRundown);
     return Status;
 }
 
@@ -708,59 +744,38 @@ PortScheduleComingRequestsOnCompletion(
     NT_ASSERT(FdoExtension->FlowControl.OutstandingRequestCount <
               FdoExtension->OutstandingRequestMax);
 
-    /* If FDO has waiting requests, issue one. */
-    if (!IsListEmpty(&FdoExtension->FlowControl.FdoBlockedRequestsListHead))
-    {
-        /* Sanity check */
-        NT_ASSERT(FdoExtension->FlowControl.OutstandingRequestCount <
-                  FdoExtension->OutstandingRequestMax);
-
-        /* Take it out of FDO list */
-        Entry = RemoveTailList(&FdoExtension->FlowControl.FdoBlockedRequestsListHead);
-        RequestReference = CONTAINING_RECORD(Entry, QUEUED_REQUEST_REFERENCE, FdoEntry);
-
-        /* Increment FDO request counter */
-        ++FdoExtension->FlowControl.OutstandingRequestCount;
-        NT_ASSERT(FdoExtension->FlowControl.OutstandingRequestCount <=
-                  FdoExtension->OutstandingRequestMax);
-
-        /* Call the start routine */
-        PortPdoIssueRequest(PdoExtension, RequestReference);
-
-        /* Our task is done */
-        return;
-    }
-
-    /* FDO's got no request, check the PDO of the just-finished request for awaiting requests */
+    /* Promote this unit's oldest eligible request before dispatching from
+     * the adapter queue. A different unit might get the available slot. */
     if (!IsListEmpty(&PdoExtension->FlowControl.AwaitingRequestsListHead))
     {
-        /* Sanity check */
-        NT_ASSERT(PdoExtension->FlowControl.OutstandingRequestCount <
-                  PdoExtension->OutstandingRequestMax);
+        BOOLEAN Ordered;
 
-        /* Take one request */
-        Entry = RemoveTailList(&PdoExtension->FlowControl.AwaitingRequestsListHead);
+        Entry = PdoExtension->FlowControl.AwaitingRequestsListHead.Blink;
         RequestReference = CONTAINING_RECORD(Entry, QUEUED_REQUEST_REFERENCE, PdoEntry);
+        Ordered = !TEST_FLAG(RequestReference->Srb->SrbFlags, SRB_FLAGS_QUEUE_ACTION_ENABLE) ||
+                  RequestReference->Srb->QueueAction == SRB_ORDERED_QUEUE_TAG_REQUEST;
 
-        /* This one goes to active list */
-        InsertHeadList(&PdoExtension->FlowControl.ActiveRequestsListHead, Entry);
-
-        /* Increment PDO request counter */
-        ++PdoExtension->FlowControl.OutstandingRequestCount;
-        NT_ASSERT(PdoExtension->FlowControl.OutstandingRequestCount <=
-                  PdoExtension->OutstandingRequestMax);
-
-        /* FIXME: should be false. Allocate resource if it is determined required */
-        if (RequestReference->Srb->SrbExtension == NULL)
+        if (!Ordered || !PdoExtension->FlowControl.OutstandingRequestCount)
         {
-            __debugbreak();
+            if (Ordered)
+            {
+                RequestReference->StrongOrdered = TRUE;
+                PdoExtension->FlowControl.StrongOrderedCount = 1;
+            }
+
+            RemoveEntryList(Entry);
+            InsertHeadList(&PdoExtension->FlowControl.ActiveRequestsListHead, Entry);
+            ++PdoExtension->FlowControl.OutstandingRequestCount;
+            InsertHeadList(&FdoExtension->FlowControl.FdoBlockedRequestsListHead, &RequestReference->FdoEntry);
         }
+    }
 
-        /* Call the start routine */
-        PortPdoIssueRequest(PdoExtension, RequestReference);
-
-        /* Our task is done */
-        return;
+    if (!IsListEmpty(&FdoExtension->FlowControl.FdoBlockedRequestsListHead))
+    {
+        Entry = RemoveTailList(&FdoExtension->FlowControl.FdoBlockedRequestsListHead);
+        RequestReference = CONTAINING_RECORD(Entry, QUEUED_REQUEST_REFERENCE, FdoEntry);
+        ++FdoExtension->FlowControl.OutstandingRequestCount;
+        PortPdoIssueRequest(RequestReference->PdoExtension, RequestReference);
     }
 }
 
@@ -863,7 +878,10 @@ PortCompleteRequest(
         /* We're done, release flow control lock */
         StorpCheckFlowControl(FdoExtension);
         KeReleaseInStackQueuedSpinLock(&LockHandle);
-
+    }
+    else
+    {
+        StorpSrbFreeRequestReference(Srb);
     }
 
     /*
@@ -909,6 +927,7 @@ PortCompleteRequest(
 
     /* We just gave memory back, so let one request that ran out of it through */
     PortRetryStarvedRequest(FdoExtension);
+    ExReleaseRundownProtection(&FdoExtension->RequestRundown);
 
     DPRINT("Calling IoCompleteRequest\n");
     IoCompleteRequest(Irp, IO_DISK_INCREMENT);

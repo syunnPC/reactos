@@ -12,7 +12,6 @@
 #include <debug.h>
 DBG_DEFAULT_CHANNEL(DISK);
 
-#define TAG_HW_RESOURCE_LIST    'lRwH'
 #define TAG_HW_DISK_CONTEXT     'cDwH'
 #define FIRST_BIOS_DISK 0x80
 #define FIRST_PARTITION 1
@@ -701,6 +700,51 @@ GetHarddiskInformation(
     TRACE("Identifier: %s\n", Identifier);
 }
 
+/* An El Torito image can expose 512-byte blocks even on a 2048-byte CD.
+ * Match its parent by device path, independently of handle enumeration order. */
+static
+ULONG
+UefiGetCdRomParent(
+    _In_ ULONG BootIndex)
+{
+    EFI_GUID DevicePathGuid = EFI_DEVICE_PATH_PROTOCOL_GUID;
+    EFI_DEVICE_PATH_PROTOCOL *BootPath, *Node, *Parent;
+    EFI_STATUS Status;
+    ULONG i;
+
+    Status = GlobalSystemTable->BootServices->HandleProtocol(handles[BootIndex], &DevicePathGuid, (VOID **)&BootPath);
+    if (EFI_ERROR(Status))
+        return BootIndex;
+
+    for (i = 0; i < HandleCount; ++i)
+    {
+        if (i == BootIndex)
+            continue;
+
+        Status = GlobalSystemTable->BootServices->HandleProtocol(handles[i], &DevicePathGuid, (VOID **)&Parent);
+        if (EFI_ERROR(Status))
+            continue;
+
+        Node = BootPath;
+        while (!IsDevicePathEndType(Parent))
+        {
+            UINTN Length = DevicePathNodeLength(Parent);
+            if (Length < sizeof(*Parent) || Length != DevicePathNodeLength(Node) || memcmp(Parent, Node, Length) != 0)
+                break;
+            Parent = NextDevicePathNode(Parent);
+            Node = NextDevicePathNode(Node);
+        }
+
+        if (IsDevicePathEnd(Parent) && DevicePathType(Node) == MEDIA_DEVICE_PATH &&
+            DevicePathSubType(Node) == MEDIA_CDROM_DP)
+        {
+            return i;
+        }
+    }
+
+    return BootIndex;
+}
+
 static
 VOID
 UefiSetupBlockDevices(VOID)
@@ -794,6 +838,8 @@ UefiSetupBlockDevices(VOID)
                     BlockIo->Media->LogicalPartition ? "TRUE" : "FALSE",
                     BlockIo->Media->RemovableMedia ? "TRUE" : "FALSE",
                     BlockIo->Media->BlockSize);
+                if (BlockIo->Media->LogicalPartition)
+                    UefiBootRootIndex = UefiGetCdRomParent(i);
             }
             break;
         }

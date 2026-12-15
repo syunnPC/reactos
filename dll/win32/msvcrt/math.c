@@ -982,6 +982,72 @@ static void _setfp( unsigned int *cw, unsigned int cw_mask,
 #endif
 #elif defined(__x86_64__)
     _setfp_sse(cw, cw_mask, sw, sw_mask);
+#elif defined(__ia64__)
+    static const unsigned int exceptions[] = {_EM_INVALID,  _EM_DENORMAL,  _EM_ZERODIVIDE,
+                                              _EM_OVERFLOW, _EM_UNDERFLOW, _EM_INEXACT};
+    ULONG64 fpsr, old_fpsr;
+    unsigned int i, flags;
+
+    /* Trap disables are global. Rounding, precision and status belong to sf0. */
+    __asm__ volatile ("mov %0 = ar.fpsr" : "=r"(fpsr));
+    old_fpsr = fpsr;
+    if (sw)
+    {
+        flags = 0;
+        for (i = 0; i < ARRAY_SIZE(exceptions); ++i)
+        {
+            ULONG64 bit = 1ULL << (13 + i);
+            if (fpsr & bit)
+                flags |= exceptions[i];
+            if (sw_mask & exceptions[i])
+                fpsr = (fpsr & ~bit) | ((*sw & exceptions[i]) ? bit : 0);
+        }
+        *sw = flags;
+    }
+    if (cw)
+    {
+        flags = (fpsr >> 2) & _MCW_RC;
+        if (fpsr & 0x40)
+            flags |= _DN_FLUSH;
+        switch ((fpsr >> 8) & 3)
+        {
+            case 0:
+                flags |= _PC_24;
+                break;
+            case 2:
+                flags |= _PC_53;
+                break;
+            default:
+                flags |= _PC_64;
+                break;
+        }
+        for (i = 0; i < ARRAY_SIZE(exceptions); ++i)
+            if (fpsr & (1ULL << i))
+                flags |= exceptions[i];
+
+        cw_mask &= _MCW_EM | _MCW_RC | _MCW_DN | _MCW_PC;
+        *cw = (flags & ~cw_mask) | (*cw & cw_mask);
+        fpsr &= ~0xf7fULL;
+        for (i = 0; i < ARRAY_SIZE(exceptions); ++i)
+            if (*cw & exceptions[i])
+                fpsr |= 1ULL << i;
+        fpsr |= (*cw & _MCW_RC) << 2;
+        if (*cw & _DN_FLUSH)
+            fpsr |= 0x40;
+        switch (*cw & _MCW_PC)
+        {
+            case _PC_24:
+                break;
+            case _PC_53:
+                fpsr |= 0x200;
+                break;
+            default:
+                fpsr |= 0x300;
+                break;
+        }
+    }
+    if (fpsr != old_fpsr)
+        __asm__ volatile ("mov ar.fpsr = %0;;" :: "r"(fpsr));
 #elif defined(__aarch64__)
     ULONG_PTR old_fpsr = 0, fpsr = 0, old_fpcr = 0, fpcr = 0;
     unsigned int flags;

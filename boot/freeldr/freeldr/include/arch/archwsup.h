@@ -20,6 +20,8 @@
 
 #pragma once
 
+#define TAG_HW_RESOURCE_LIST    'lRwH'
+
 /* PROTOTYPES ***************************************************************/
 
 VOID
@@ -56,5 +58,19 @@ FldrCreateComponentKey(
     _In_ PCM_PARTIAL_RESOURCE_LIST ResourceList,
     _In_ ULONG Size,
     _Out_ PCONFIGURATION_COMPONENT_DATA* ComponentKey);
+
+/* hwpci.c */
+typedef
+BOOLEAN
+(*DETECT_PCI_BUS)(
+    _In_ PCONFIGURATION_COMPONENT_DATA SystemKey,
+    _Inout_ PULONG BusNumber,
+    _Out_ PPCI_REGISTRY_INFO BusData);
+
+VOID
+DetectPciBus(
+    _In_ PCONFIGURATION_COMPONENT_DATA SystemKey,
+    _Inout_ PULONG BusNumber,
+    _In_ DETECT_PCI_BUS MachDetectPciBus);
 
 /* EOF */

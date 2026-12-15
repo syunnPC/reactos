@@ -47,6 +47,20 @@ _RtlpSetExceptionList@4:
     ret 4
 
 
+PUBLIC _RtlpCaptureCloneContext@4
+_RtlpCaptureCloneContext@4:
+
+    /* RtlCaptureContext unwinds one EBP frame and leaves the argument on the stack. */
+    push ebp
+    mov ebp, esp
+    push dword ptr [ebp+8]
+    call _RtlCaptureContext@4
+    mov eax, [ebp+8]
+    add dword ptr [eax+CONTEXT_ESP], 4
+    pop ebp
+    ret 4
+
+
 PUBLIC _RtlCaptureContext@4
 _RtlCaptureContext@4:
 

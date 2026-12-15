@@ -195,6 +195,18 @@ KdDebuggerInitialize0(IN PLOADER_PARAMETER_BLOCK LoaderBlock OPTIONAL)
         }
     }
 
+#ifdef _M_ARM64
+    {
+        ULONG Clock, FirmwareBaud;
+
+        if (ComPortNumber != DEFAULT_DEBUG_PORT || !HalArm64GetSerialPort(&ComPortAddress, &Clock, &FirmwareBaud))
+            return STATUS_NO_SUCH_DEVICE;
+
+        CpSetSerialPort(ComPortAddress, Clock, FirmwareBaud);
+        if (!LoaderBlock || !BaudString)
+            ComPortBaudRate = FirmwareBaud;
+    }
+#else
     if (!ComPortAddress)
         ComPortAddress = UlongToPtr(BaseArray[ComPortNumber]);
 
@@ -221,6 +233,7 @@ KdDebuggerInitialize0(IN PLOADER_PARAMETER_BLOCK LoaderBlock OPTIONAL)
     if (ComPort != 0 && Address != NULL)
         CpInitialize(&KdDebugComPort, Address, DEFAULT_BAUD_RATE);
     }
+#endif
 #endif
 
     /* Initialize the port */

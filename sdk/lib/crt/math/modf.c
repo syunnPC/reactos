@@ -19,6 +19,12 @@
 
 long double modfl(long double __x, long double *__i)
 {
+#if defined(__ia64__) && __LDBL_MANT_DIG__ == __DBL_MANT_DIG__
+    double integral;
+    double fraction = modf(__x, &integral);
+    *__i = integral;
+    return fraction;
+#else
 	union
 	{
 		long double*   __x;
@@ -84,4 +90,5 @@ long double modfl(long double __x, long double *__i)
 
 		return __x - *__i;
 	}
+#endif
 }

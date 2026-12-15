@@ -83,7 +83,9 @@ add_pch(user32 include/user32.h SOURCE)
 
 set_module_type(user32 win32dll UNICODE ENTRYPOINT DllMain 12)
 target_link_libraries(user32 user32_vista_static user32_optional_vista user32_wsprintf wine win32ksys ${PSEH_LIB})
-add_dependencies(user32 asm)
+if(TARGET asm)
+    add_dependencies(user32 asm)
+endif()
 
 add_delay_importlibs(user32 usp10 libpng)
 add_importlibs(user32 gdi32 advapi32 msvcrt kernel32 ntdll)

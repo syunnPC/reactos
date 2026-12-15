@@ -845,6 +845,13 @@ LoadWindowsCore(IN USHORT OperatingSystemVersion,
         RtlStringCbCopyNA(HalFileName, sizeof(HalFileName), Option, OptionLength);
         _strlwr(HalFileName);
     }
+#ifdef _M_IX86
+    else if (NtLdrGetOption(BootOptions, "DETECTHAL") && IsAcpiPresent())
+    {
+        /* ACPI alone does not imply that an APIC is available. */
+        RtlStringCbCopyA(HalFileName, sizeof(HalFileName), "halacpi.dll");
+    }
+#endif
 
     Option = NtLdrGetOptionEx(BootOptions, "KERNEL=", &OptionLength);
     if (Option && (OptionLength > 7))
@@ -1380,7 +1387,9 @@ LoadAndBootWindowsCommon(
     _In_ PCSTR SystemPartition,
     _In_ PCSTR BootPath)
 {
+#if !defined(_M_ARM64) && !defined(_M_IA64)
     PLOADER_PARAMETER_BLOCK LoaderBlockVA;
+#endif
     BOOLEAN Success;
     PLDR_DATA_TABLE_ENTRY KernelDTE;
     KERNEL_ENTRY_POINT KiSystemStartup;
@@ -1445,7 +1454,12 @@ LoadAndBootWindowsCommon(
 
     /* Save entry-point pointer and Loader block VAs */
     KiSystemStartup = (KERNEL_ENTRY_POINT)KernelDTE->EntryPoint;
+#if defined(_M_ARM64) || defined(_M_IA64)
+    /* Capture firmware tables and PCI resources while boot services are active. */
+    WinLdrSetupMachineDependent(LoaderBlock);
+#else
     LoaderBlockVA = PaToVa(LoaderBlock);
+#endif
 
     /* "Stop all motors", change videomode */
     MachPrepareForReactOS();
@@ -1480,11 +1494,18 @@ LoadAndBootWindowsCommon(
     /* Debugging... */
     //DumpMemoryAllocMap();
 
+#if !defined(_M_ARM64) && !defined(_M_IA64)
     /* Do the machine specific initialization */
     WinLdrSetupMachineDependent(LoaderBlock);
+#endif
 
     /* Map pages and create memory descriptors */
-    WinLdrSetupMemoryLayout(LoaderBlock);
+    if (!WinLdrSetupMemoryLayout(LoaderBlock))
+        FrLdrBugCheckWithMessage(MEMORY_INIT_FAILURE, __FILE__, __LINE__, "Cannot build the NT memory layout.");
+
+#if defined(_M_ARM64) || defined(_M_IA64)
+    WinLdrEnterKernel(LoaderBlock, KiSystemStartup);
+#else
 
     /* Set processor context */
     WinLdrSetProcessorContext(OperatingSystemVersion);
@@ -1506,6 +1527,7 @@ LoadAndBootWindowsCommon(
 
     /* Pass control */
     (*KiSystemStartup)(LoaderBlockVA);
+#endif
 
     UNREACHABLE; // return ESUCCESS;
 }

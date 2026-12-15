@@ -1,0 +1,6 @@
+add_library(pl011 MODULE pl011.c pl011.rc)
+set_module_type(pl011 kernelmodedriver)
+target_link_libraries(pl011 cportlib)
+add_importlibs(pl011 ntoskrnl hal)
+add_cd_file(TARGET pl011 DESTINATION reactos/system32/drivers FOR all)
+add_registry_inf(pl011_reg.inf)

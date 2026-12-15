@@ -11,42 +11,7 @@
 
 #include "blue.h"
 
-//
-// FIXME: For the moment we support only a fixed 256-char 8-bit font.
-//
-
-VOID OpenBitPlane(VOID);
-VOID CloseBitPlane(VOID);
-VOID LoadFont(_In_ PUCHAR Bitplane, _In_ PUCHAR FontBitfield);
-
-/* FUNCTIONS ****************************************************************/
-
-VOID
-ScrSetFont(
-    _In_ PUCHAR FontBitfield)
-{
-    PHYSICAL_ADDRESS BaseAddress;
-    PUCHAR Bitplane;
-
-    /* open bit plane for font table access */
-    OpenBitPlane();
-
-    /* get pointer to video memory */
-    BaseAddress.QuadPart = BITPLANE_BASE;
-    Bitplane = (PUCHAR)MmMapIoSpace(BaseAddress, 0xFFFF, MmNonCached);
-
-    LoadFont(Bitplane, FontBitfield);
-
-    MmUnmapIoSpace(Bitplane, 0xFFFF);
-
-    /* close bit plane */
-    CloseBitPlane();
-}
-
-/* PRIVATE FUNCTIONS *********************************************************/
-
-/* Font-load specific funcs */
-VOID
+static VOID
 OpenBitPlane(VOID)
 {
     /* disable interrupts */
@@ -67,7 +32,7 @@ OpenBitPlane(VOID)
     _enable();
 }
 
-VOID
+static VOID
 CloseBitPlane(VOID)
 {
     /* disable interrupts */
@@ -89,25 +54,20 @@ CloseBitPlane(VOID)
 }
 
 VOID
-LoadFont(
+ScrSetFont(
     _In_ PUCHAR Bitplane,
-    _In_ PUCHAR FontBitfield)
+    _In_ const UCHAR *FontBitfield)
 {
     UINT32 i, j;
 
+    OpenBitPlane();
     for (i = 0; i < 256; i++)
     {
         for (j = 0; j < 8; j++)
-        {
-            *Bitplane = FontBitfield[i * 8 + j];
-            Bitplane++;
-        }
+            *Bitplane++ = FontBitfield[i * 8 + j];
 
-        // padding
-        for (j = 8; j < 32; j++)
-        {
-            *Bitplane = 0;
-            Bitplane++;
-        }
+        for (; j < 32; j++)
+            *Bitplane++ = 0;
     }
+    CloseBitPlane();
 }

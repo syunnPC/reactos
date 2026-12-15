@@ -162,6 +162,12 @@ KeAddSystemServiceTable(
     _In_ ULONG Index
 );
 
+BOOLEAN
+NTAPI
+KeRemoveSystemServiceTable(
+    _In_ ULONG Index
+);
+
 //
 // Spinlock Functions
 //

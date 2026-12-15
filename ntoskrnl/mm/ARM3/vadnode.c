@@ -573,7 +573,7 @@ MiFindEmptyAddressRangeInTree(IN SIZE_T Length,
     /* Check for kernel mode table (memory areas) */
     if (Table->Unused == 1)
     {
-        HighestVpn = ALIGN_UP_BY((ULONG_PTR)(LONG_PTR)-1 >> PAGE_SHIFT, AlignmentVpn);
+        HighestVpn = ALIGN_UP_BY((ULONG_PTR)MI_HIGHEST_SYSTEM_ADDRESS >> PAGE_SHIFT, AlignmentVpn);
     }
 
     if (HighestVpn >= LowVpn + PageCount)
@@ -605,7 +605,7 @@ MiFindEmptyAddressRangeDownTree(IN SIZE_T Length,
 
     /* Sanity checks */
     ASSERT(BoundaryAddress);
-    ASSERT(BoundaryAddress <= ((ULONG_PTR)MM_HIGHEST_VAD_ADDRESS));
+    ASSERT(BoundaryAddress <= (ULONG_PTR)(Table->Unused == 1 ? MI_HIGHEST_SYSTEM_ADDRESS : MM_HIGHEST_VAD_ADDRESS));
     ASSERT((Alignment & (PAGE_SIZE - 1)) == 0);
 
     /* Calculate page numbers for the length and alignment */

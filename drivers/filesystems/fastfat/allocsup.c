@@ -3747,6 +3747,21 @@ Arguments:
 
 _Requires_lock_held_(_Global_critical_region_)
 VOID
+FatAcquireForFatUpdate (
+    IN PIRP_CONTEXT IrpContext,
+    IN PVCB Vcb
+    )
+{
+    if (!ExAcquireResourceSharedLite(&Vcb->FatResource, BooleanFlagOn(IrpContext->Flags, IRP_CONTEXT_FLAG_WAIT)))
+    {
+
+        FatRaiseStatus(IrpContext, STATUS_CANT_WAIT);
+    }
+}
+
+
+_Requires_lock_held_(_Global_critical_region_)
+VOID
 FatSetFatEntry (
     IN PIRP_CONTEXT IrpContext,
     IN PVCB Vcb,
@@ -3803,6 +3818,7 @@ Arguments:
     BOOLEAN RegularOperation = TRUE;
     BOOLEAN CleaningOperation = FALSE;
     BOOLEAN ReleaseMutex = FALSE;
+    BOOLEAN _SEH2_VOLATILE FatAcquired = FALSE;
 
     PAGED_CODE();
 
@@ -3909,8 +3925,7 @@ Arguments:
             FatEntry &= 0xfff;
 
             //
-            //  We read in the entire fat.  Note that using prepare write marks
-            //  the bcb pre-dirty, so we don't have to do it explicitly.
+            //  We read in the entire fat.
             //
 
             OffsetIntoVolumeFile = FatReservedBytes( &Vcb->Bpb ) + FatIndex * 3 / 2;
@@ -3921,8 +3936,11 @@ Arguments:
                                        FatBytesPerFat( &Vcb->Bpb ),
                                        &Bcb,
                                        &PinnedFat,
-                                       RegularOperation,
-                                       FALSE );
+                                       RegularOperation );
+
+            FatAcquireForFatUpdate(IrpContext, Vcb);
+            FatAcquired = TRUE;
+            CcSetDirtyPinnedData(Bcb, NULL);
 
             //
             //  Mark the sector(s) dirty in the DirtyFatMcb.  This call is
@@ -3988,8 +4006,12 @@ Arguments:
                                        sizeof(FAT_ENTRY),
                                        &Bcb,
                                        (PVOID *)&PinnedFatEntry32,
-                                       RegularOperation,
-                                       FALSE );
+                                       RegularOperation );
+
+            FatAcquireForFatUpdate(IrpContext, Vcb);
+            FatAcquired = TRUE;
+            CcSetDirtyPinnedData(Bcb, NULL);
+
             //
             //  Mark the sector dirty in the DirtyFatMcb
             //
@@ -4044,8 +4066,12 @@ Arguments:
                                        sizeof(USHORT),
                                        &Bcb,
                                        (PVOID *)&PinnedFatEntry,
-                                       RegularOperation,
-                                       FALSE );
+                                       RegularOperation );
+
+            FatAcquireForFatUpdate(IrpContext, Vcb);
+            FatAcquired = TRUE;
+            CcSetDirtyPinnedData(Bcb, NULL);
+
             //
             //  Mark the sector dirty in the DirtyFatMcb
             //
@@ -4102,6 +4128,12 @@ Arguments:
             NT_ASSERT( _SEH2_AbnormalTermination() );
 
             FatUnlockFreeClusterBitMap( Vcb );
+        }
+
+        if (FatAcquired)
+        {
+
+            ExReleaseResourceLite(&Vcb->FatResource);
         }
 
         //
@@ -4187,6 +4219,7 @@ Return Value:
     PVOID PinnedFat;
 
     BOOLEAN ReleaseMutex = FALSE;
+    BOOLEAN _SEH2_VOLATILE FatAcquired = FALSE;
 
     ULONG SavedStartingFatIndex = StartingFatIndex;
 
@@ -4241,8 +4274,7 @@ Return Value:
         if (Vcb->AllocationSupport.FatIndexBitSize == 12) {
 
             //
-            //  We read in the entire fat.  Note that using prepare write marks
-            //  the bcb pre-dirty, so we don't have to do it explicitly.
+            //  We read in the entire fat.
             //
 
             RtlZeroMemory( &SavedBcbs[0][0], 2 * sizeof(PBCB) * 2);
@@ -4253,8 +4285,11 @@ Return Value:
                                        FatBytesPerFat( &Vcb->Bpb ),
                                        &SavedBcbs[0][0],
                                        &PinnedFat,
-                                       TRUE,
-                                       FALSE );
+                                       TRUE );
+
+            FatAcquireForFatUpdate(IrpContext, Vcb);
+            FatAcquired = TRUE;
+            CcSetDirtyPinnedData(SavedBcbs[0][0], NULL);
 
             //
             //  Mark the affected sectors dirty.  Note that FinalSectorLbo is
@@ -4353,14 +4388,22 @@ Return Value:
                                                    PAGE_SIZE,
                                                    &SavedBcbs[Page][0],
                                                    (PVOID *)&SavedBcbs[Page][1],
-                                                   TRUE,
-                                                   FALSE );
+                                                   TRUE );
 
                         if (Page == 0) {
 
                             FatEntry = (PULONG)((PUCHAR)SavedBcbs[0][1] +
                                                 (StartOffsetInVolume % PAGE_SIZE));
                         }
+                    }
+
+                    FatAcquireForFatUpdate(IrpContext, Vcb);
+                    FatAcquired = TRUE;
+
+                    for (Page = 0; Page < NumberOfPages; Page++)
+                    {
+
+                        CcSetDirtyPinnedData(SavedBcbs[Page][0], NULL);
                     }
                 }
 
@@ -4424,6 +4467,9 @@ Return Value:
                 FatUnlockFreeClusterBitMap( Vcb );
                 ReleaseMutex = FALSE;
 #endif // ALPHA
+
+                ExReleaseResourceLite(&Vcb->FatResource);
+                FatAcquired = FALSE;
 
                 {
                     ULONG i;
@@ -4499,14 +4545,22 @@ Return Value:
                                                PAGE_SIZE,
                                                &SavedBcbs[Page][0],
                                                (PVOID *)&SavedBcbs[Page][1],
-                                               TRUE,
-                                               FALSE );
+                                               TRUE );
 
                     if (Page == 0) {
 
                         FatEntry = (PUSHORT)((PUCHAR)SavedBcbs[0][1] +
                                             (StartOffsetInVolume % PAGE_SIZE));
                     }
+                }
+
+                FatAcquireForFatUpdate(IrpContext, Vcb);
+                FatAcquired = TRUE;
+
+                for (Page = 0; Page < NumberOfPages; Page++)
+                {
+
+                    CcSetDirtyPinnedData(SavedBcbs[Page][0], NULL);
                 }
             }
 
@@ -4589,6 +4643,12 @@ Return Value:
             NT_ASSERT( _SEH2_AbnormalTermination() );
 
             FatUnlockFreeClusterBitMap( Vcb );
+        }
+
+        if (FatAcquired)
+        {
+
+            ExReleaseResourceLite(&Vcb->FatResource);
         }
 
         //

@@ -48,6 +48,30 @@
     IMPORT _setjmp, WEAK _setjmpex
     IMPORT setjmp, WEAK _setjmpex
 
+    LEAF_ENTRY __longjmp_noframe
+
+    ldr     w2, [x0, #JbFpcr]
+    msr     fpcr, x2
+    ldr     w2, [x0, #JbFpsr]
+    msr     fpsr, x2
+    ldp     d8, d9, [x0, #JbD8]
+    ldp     d10, d11, [x0, #JbD10]
+    ldp     d12, d13, [x0, #JbD12]
+    ldp     d14, d15, [x0, #JbD14]
+
+    ldp     x19, x20, [x0, #JbX19]
+    ldp     x21, x22, [x0, #JbX21]
+    ldp     x23, x24, [x0, #JbX23]
+    ldp     x25, x26, [x0, #JbX25]
+    ldp     x27, x28, [x0, #JbX27]
+    ldp     fp, lr, [x0, #JbFp]
+    ldr     x2, [x0, #JbSp]
+    mov     sp, x2
+    mov     w0, w1
+    ret
+
+    LEAF_END __longjmp_noframe
+
     END
 
 /* EOF */

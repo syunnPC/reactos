@@ -63,13 +63,15 @@ MmMapIoSpace(IN PHYSICAL_ADDRESS PhysicalAddress,
     //
     ASSERT(NumberOfBytes != 0);
 
-    //
-    // Make sure the upper bits are 0 if this system
-    // can't describe more than 4 GB of physical memory.
-    // FIXME: This doesn't respect PAE, but we currently don't
-    // define a PAE build flag since there is no such build.
-    //
-#if !defined(_M_AMD64)
+#if _MI_PAGING_LEVELS == 4
+    /* Reject reserved address bits and ranges too large for the system PTEs. */
+    if (((ULONG64)PhysicalAddress.QuadPart > MiMaxPhysicalAddress) ||
+        (NumberOfBytes - 1 > MiMaxPhysicalAddress - PhysicalAddress.QuadPart) ||
+        (NumberOfBytes > ((SIZE_T)MmNumberOfSystemPtes << PAGE_SHIFT)))
+    {
+        return NULL;
+    }
+#else
     ASSERT(PhysicalAddress.HighPart == 0);
 #endif
 
@@ -130,7 +132,7 @@ MmMapIoSpace(IN PHYSICAL_ADDRESS PhysicalAddress,
             //
             // Disable the cache
             //
-            MI_MAKE_PTE_NON_CACHED(&TempPte);
+            MiSetNonCachedPte(&TempPte, IsIoMapping);
             break;
 
         case MiCached:
@@ -174,7 +176,7 @@ MmMapIoSpace(IN PHYSICAL_ADDRESS PhysicalAddress,
         //
         // Write the PFN
         //
-        TempPte.u.Hard.PageFrameNumber = Pfn++;
+        MiSetPfnForValidPte(&TempPte, Pfn++);
         MI_WRITE_VALID_PTE(PointerPte++, TempPte);
     } while (--PageCount);
 
@@ -210,7 +212,7 @@ MmUnmapIoSpace(IN PVOID BaseAddress,
     // Get the PTE and PFN
     //
     PointerPte = MiAddressToPte(BaseAddress);
-    Pfn = PFN_FROM_PTE(PointerPte);
+    Pfn = MiGetPfnFromValidPte(*PointerPte);
 
     //
     // Is this an I/O mapping?

@@ -123,11 +123,13 @@ DebugInit(
             PortString += CONST_STR_LEN("SCREEN");
             DebugPort |= SCREEN;
         }
+#if defined(_M_IX86) || defined(_M_AMD64)
         else if (_strnicmp(PortString, "BOCHS", CONST_STR_LEN("BOCHS")) == 0)
         {
             PortString += CONST_STR_LEN("BOCHS");
             DebugPort |= BOCHS;
         }
+#endif
         else if (_strnicmp(PortString, "COM", CONST_STR_LEN("COM")) == 0)
         {
             PortString += CONST_STR_LEN("COM");
@@ -138,8 +140,13 @@ DebugInit(
             {
                 /* Read the port and set its address */
                 Value = (ULONG)atol(PortString);
+#if defined(_M_ARM64) || defined(_M_IA64)
+                if (Value > MAX_COM_PORTS)
+                    DebugPort &= ~RS232;
+#else
                 if (Value > 0 && Value <= MAX_COM_PORTS)
                     ComPortAddress = UlongToPtr(BaseArray[Value]);
+#endif
             }
             else
             {
@@ -192,10 +199,12 @@ VOID DebugPrintChar(UCHAR Character)
 
         Rs232PortPutByte(Character);
     }
+#if defined(_M_IX86) || defined(_M_AMD64)
     if (DebugPort & BOCHS)
     {
         WRITE_PORT_UCHAR((PUCHAR)BOCHS_OUTPUT_PORT, Character);
     }
+#endif
     if (DebugPort & SCREEN)
     {
         MachConsPutChar(Character);

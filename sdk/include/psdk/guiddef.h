@@ -37,7 +37,11 @@ typedef struct _GUID
 #endif
 
 #ifndef DECLSPEC_SELECTANY
+#if defined(_M_IA64) && defined(__ELF__)
+#define DECLSPEC_SELECTANY __attribute__((weak))
+#else
 #define DECLSPEC_SELECTANY __declspec(selectany)
+#endif
 #endif
 
 #ifndef EXTERN_C
@@ -61,13 +65,14 @@ typedef struct _GUID
 	{ l, w1, w2, { b1, b2,  b3,  b4,  b5,  b6,  b7,  b8 } }
 #endif
 #else
-#if __GNUC__ >= 8
+/* Weak ELF references do not pull GUID definitions from static libraries. */
+#if __GNUC__ >= 8 && !(defined(_M_IA64) && defined(__ELF__))
 #define DEFINE_GUID(name, l, w1, w2, b1, b2, b3, b4, b5, b6, b7, b8) \
     EXTERN_C const GUID DECLSPEC_SELECTANY name
 #else
 #define DEFINE_GUID(name, l, w1, w2, b1, b2, b3, b4, b5, b6, b7, b8) \
     EXTERN_C const GUID name
-#endif // __GNUC__ >= 7
+#endif
 #endif
 
 #define DEFINE_OLEGUID(name, l, w1, w2) \

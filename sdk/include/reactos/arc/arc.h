@@ -697,9 +697,30 @@ typedef struct _LOADER_PARAMETER_EXTENSION
 //
 // Architecture specific Loader Parameter Blocks
 //
+#if defined(_IA64_) || defined(_ARM64_)
+typedef struct _EFI_PCI_ROOT_BRIDGE
+{
+    ULONG Segment;
+    ULONG ResourcesSize;
+    PVOID Resources; /* ACPI QWord address space descriptors and End Tag */
+} EFI_PCI_ROOT_BRIDGE, *PEFI_PCI_ROOT_BRIDGE;
+#endif
+
 typedef struct _IA64_LOADER_BLOCK
 {
+#ifdef _IA64_
+    ULONG_PTR BStore;
+    PVOID SystemTable;
+    PVOID MemoryMap;
+    SIZE_T MemoryMapSize;
+    SIZE_T DescriptorSize;
+    ULONG DescriptorVersion;
+    PEFI_PCI_ROOT_BRIDGE PciRootBridges;
+    ULONG PciRootBridgeCount;
+    ULONG_PTR SetVirtualAddressMapStatus;
+#else
     ULONG PlaceHolder;
+#endif
 } IA64_LOADER_BLOCK, *PIA64_LOADER_BLOCK;
 
 typedef struct _ALPHA_LOADER_BLOCK
@@ -741,6 +762,19 @@ typedef struct _ARM_LOADER_BLOCK
     ULONG PlaceHolder;
 #endif
 } ARM_LOADER_BLOCK, *PARM_LOADER_BLOCK;
+
+#ifdef _ARM64_
+typedef EFI_PCI_ROOT_BRIDGE ARM64_PCI_ROOT_BRIDGE, *PARM64_PCI_ROOT_BRIDGE;
+
+typedef struct _ARM64_LOADER_BLOCK
+{
+    PVOID DeviceTree;
+    ULONG DeviceTreeSize;
+    struct _VIRTUAL_EFI_RUNTIME_SERVICES *RuntimeServices;
+    PEFI_PCI_ROOT_BRIDGE PciRootBridges;
+    ULONG PciRootBridgeCount;
+} ARM64_LOADER_BLOCK, *PARM_ARM64_LOADER_BLOCK;
+#endif
 
 //
 // Firmware information block (NT6+)
@@ -863,6 +897,9 @@ typedef struct _LOADER_PARAMETER_BLOCK
         IA64_LOADER_BLOCK IA64;
         PPC_LOADER_BLOCK PowerPC;
         ARM_LOADER_BLOCK Arm;
+#ifdef _ARM64_
+        ARM64_LOADER_BLOCK Arm64;
+#endif
     } u;
 #if (NTDDI_VERSION >= NTDDI_LONGHORN)
     FIRMWARE_INFORMATION_LOADER_BLOCK FirmwareInformation;

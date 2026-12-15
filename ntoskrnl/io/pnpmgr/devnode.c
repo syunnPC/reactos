@@ -412,6 +412,10 @@ IopFindNextDeviceNodeForTraversal(
 
     while (Context->DeviceNode != Context->FirstDeviceNode)
     {
+        /* A removal may have detached this node during the callback. */
+        if (!Context->DeviceNode->Parent)
+            return STATUS_UNSUCCESSFUL;
+
         /* All children processed -- go sideways */
         if (Context->DeviceNode->Sibling != NULL)
         {
@@ -437,6 +441,7 @@ IopTraverseDeviceTree(
 {
     NTSTATUS Status;
     PDEVICE_NODE DeviceNode;
+    KIRQL OldIrql;
 
     DPRINT("Context 0x%p\n", Context);
 
@@ -445,25 +450,25 @@ IopTraverseDeviceTree(
 
     /* Start from the specified device node */
     Context->DeviceNode = Context->FirstDeviceNode;
+    ObReferenceObject(Context->DeviceNode->PhysicalDeviceObject);
 
     /* Traverse the device tree */
     do
     {
         DeviceNode = Context->DeviceNode;
 
-        /* HACK: Keep a reference to the PDO so we can keep traversing the tree
-         * if the device is deleted. In a perfect world, children would have to be
-         * deleted before their parents, and we'd restart the traversal after
-         * deleting a device node. */
-        ObReferenceObject(DeviceNode->PhysicalDeviceObject);
-
         /* Call the action routine */
         Status = (Context->Action)(DeviceNode, Context->Context);
         if (NT_SUCCESS(Status))
         {
-            /* Find next device node */
+            /* Pin the next node while it is still linked to the tree. */
             ASSERT(Context->DeviceNode == DeviceNode);
-            Status = IopFindNextDeviceNodeForTraversal(Context);
+            KeAcquireSpinLock(&IopDeviceTreeLock, &OldIrql);
+            do
+            {
+                Status = IopFindNextDeviceNodeForTraversal(Context);
+            } while (NT_SUCCESS(Status) && !ObReferenceObjectSafe(Context->DeviceNode->PhysicalDeviceObject));
+            KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
         }
 
         /* We need to either abort or make progress */

@@ -104,18 +104,43 @@ __security_init_cookie (void)
 
 __declspec(noreturn) void __cdecl __report_gsfailure (ULONG_PTR);
 
+#ifdef _M_IA64
+void __cdecl
+__security_check_cookie(UINT_PTR StackCookie)
+{
+    if (StackCookie != __security_cookie)
+        __report_gsfailure(StackCookie);
+}
+#endif
+
 #ifndef _MSC_VER
 __declspec(noreturn) void __cdecl
 __report_gsfailure (ULONG_PTR StackCookie)
 {
   volatile UINT_PTR cookie[2] __MINGW_ATTRIB_UNUSED;
+#ifdef _M_IA64
+  ULONG64 controlPC, imgBase;
+  PRUNTIME_FUNCTION fctEntry;
+  FRAME_POINTERS frame;
+  BOOLEAN inFunction;
+
+  RtlCaptureContext(&GS_ContextRecord);
+  controlPC = GS_ContextRecord.StIIP - 16 + 2;
+  fctEntry = RtlLookupFunctionEntry(controlPC, &imgBase, NULL);
+  if (!RtlVirtualUnwind(imgBase, controlPC, fctEntry, &GS_ContextRecord, &inFunction, &frame, NULL))
+      GS_ContextRecord.StIIP = (ULONG64)_ReturnAddress();
+#else
 #ifdef _WIN64
   ULONG64 controlPC, imgBase, establisherFrame;
   PRUNTIME_FUNCTION fctEntry;
   PVOID hndData;
 
   RtlCaptureContext (&GS_ContextRecord);
+#ifdef _M_ARM64
+  controlPC = GS_ContextRecord.Pc;
+#else
   controlPC = GS_ContextRecord.Rip;
+#endif
   fctEntry = RtlLookupFunctionEntry(controlPC, &imgBase, NULL);
   if (fctEntry != NULL)
     {
@@ -125,7 +150,11 @@ __report_gsfailure (ULONG_PTR StackCookie)
   else
 #endif /* _WIN64 */
     {
-#ifdef _WIN64
+#ifdef _M_ARM64
+        /* A leaf frame returns through LR without popping the stack. */
+        GS_ContextRecord.Lr = (ULONG64)_ReturnAddress();
+        GS_ContextRecord.Pc = GS_ContextRecord.Lr;
+#elif defined(_WIN64)
       GS_ContextRecord.Rip = (ULONGLONG) _ReturnAddress();
       GS_ContextRecord.Rsp = (ULONGLONG) _AddressOfReturnAddress() + 8;
 #else
@@ -134,7 +163,15 @@ __report_gsfailure (ULONG_PTR StackCookie)
 #endif /* _WIN64 */
     }
 
-#ifdef _WIN64
+#endif
+
+#ifdef _M_IA64
+  GS_ExceptionRecord.ExceptionAddress = (PVOID)GS_ContextRecord.StIIP;
+  GS_ContextRecord.IntV0 = StackCookie;
+#elif defined(_M_ARM64)
+    GS_ExceptionRecord.ExceptionAddress = (PVOID)GS_ContextRecord.Pc;
+    GS_ContextRecord.X0 = StackCookie;
+#elif defined(_WIN64)
   GS_ExceptionRecord.ExceptionAddress = (PVOID) GS_ContextRecord.Rip;
   GS_ContextRecord.Rcx = StackCookie;
 #else

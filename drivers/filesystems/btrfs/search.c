@@ -541,13 +541,18 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
             IoUnregisterPlugPlayNotification(vc->notification_entry);
     }
 
-    if (vde->mounted_device && (!Vcb || !Vcb->options.allow_degraded)) {
+    bool degraded = Vcb && Vcb->options.allow_degraded && pdode->children_loaded > 1;
+
+    if (Vcb && !degraded)
+    {
         Status = pnp_surprise_removal(vde->mounted_device, NULL);
         if (!NT_SUCCESS(Status))
             ERR("pnp_surprise_removal returned %08lx\n", Status);
     }
 
-    if (!Vcb || !Vcb->options.allow_degraded) {
+    if (!degraded && pdode->members_ready)
+    {
+        pdode->members_ready = false;
         Status = IoSetDeviceInterfaceState(&vde->bus_name, false);
         if (!NT_SUCCESS(Status))
             WARN("IoSetDeviceInterfaceState returned %08lx\n", Status);
@@ -559,7 +564,8 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
         PDEVICE_OBJECT mountmgr;
         LIST_ENTRY* le;
 
-        if (!Vcb || !Vcb->options.allow_degraded) {
+        if (!degraded)
+        {
             RtlInitUnicodeString(&mmdevpath, MOUNTMGR_DEVICE_NAME);
             Status = IoGetDeviceObjectPointer(&mmdevpath, FILE_READ_ATTRIBUTES, &FileObject, &mountmgr);
             if (!NT_SUCCESS(Status))
@@ -570,7 +576,8 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
                 while (le != &pdode->children) {
                     volume_child* vc2 = CONTAINING_RECORD(le, volume_child, list_entry);
 
-                    if (vc2->had_drive_letter) { // re-add entry to mountmgr
+                    if (vc2 != vc && vc2->had_drive_letter)
+                    { // re-add entry to mountmgr
                         MOUNTDEV_NAME mdn;
 
                         Status = dev_ioctl(vc2->devobj, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, NULL, 0, &mdn, sizeof(MOUNTDEV_NAME), true, NULL);
@@ -650,41 +657,23 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
 
     pdode->children_loaded--;
 
-    if (pdode->children_loaded == 0) { // remove volume device
-        bool remove = false;
-
+    if (pdode->children_loaded == 0)
+    {
         RemoveEntryList(&pdode->list_entry);
-
         vde->removing = true;
-
-        Status = IoSetDeviceInterfaceState(&vde->bus_name, false);
-        if (!NT_SUCCESS(Status))
-            WARN("IoSetDeviceInterfaceState returned %08lx\n", Status);
-
-        if (vde->pdo->AttachedDevice)
-            IoDetachDevice(vde->pdo);
-
-        if (vde->open_count == 0)
-            remove = true;
-
         ExReleaseResourceLite(&pdode->child_lock);
 
-        if (!no_pnp) {
+        if (no_pnp)
+        {
+            if (vde->open_count == 0)
+                free_vol(vde);
+        }
+        else
+        {
             bus_device_extension* bde = busobj->DeviceExtension;
 
+            // Keep the device stack intact until PnP sends IRP_MN_REMOVE_DEVICE.
             IoInvalidateDeviceRelations(bde->buspdo, BusRelations);
-        }
-
-        if (remove) {
-            if (vde->name.Buffer)
-                ExFreePool(vde->name.Buffer);
-
-            if (Vcb)
-                Vcb->vde = NULL;
-
-            ExDeleteResourceLite(&pdode->child_lock);
-
-            IoDeleteDevice(vde->device);
         }
     } else
         ExReleaseResourceLite(&pdode->child_lock);

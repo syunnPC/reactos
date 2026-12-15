@@ -769,10 +769,8 @@ FUNC KiInterruptDispatch
     call KeReleaseSpinLockFromDpcLevel
 #endif
 
-    /* Disable interrupts and go back to old irql */
+    /* Walk the interrupt chain with interrupts disabled */
     cli
-    movzx rax, byte ptr [rbp + KTRAP_FRAME_PreviousIrql]
-    mov cr8, rax
 
     /* Check for chained interrupts */
     mov rax, [rbx + KINTERRUPT_InterruptListEntry]
@@ -784,12 +782,17 @@ FUNC KiInterruptDispatch
     jmp .DoDispatchInterrupt
 
 .Done:
+    /* Acknowledge the vector before restoring the interrupted IRQL */
+    mov dword ptr [APIC_EOI], 0
+    movzx rax, byte ptr [rbp + KTRAP_FRAME_PreviousIrql]
+    mov cr8, rax
+
     /* Restore rbx and rsi */
     mov rbx, [rbp + KTRAP_FRAME_Rbx]
     mov rsi, [rbp + KTRAP_FRAME_Rsi]
 
     /* Return */
-    ExitTrap (TF_SAVE_ALL or TF_SEND_EOI)
+    ExitTrap TF_SAVE_ALL
 ENDFUNC
 
 EXTERN KiSystemCallHandler:PROC
@@ -851,6 +854,17 @@ PUBLIC KiSystemCallEntry64
     mov rax, gs:[PcCurrentThread]
     mov rcx, [rax + ThTrapFrame]
 
+    /* The System V syscall ABI preserves the vector registers. */
+    cmp qword ptr [rax + EtElfDispatcher], 0
+    je SaveTrapFrame
+    movaps [rsp + MAX_SYSCALL_PARAM_SIZE + KTRAP_FRAME_Xmm0], xmm0
+    movaps [rsp + MAX_SYSCALL_PARAM_SIZE + KTRAP_FRAME_Xmm1], xmm1
+    movaps [rsp + MAX_SYSCALL_PARAM_SIZE + KTRAP_FRAME_Xmm2], xmm2
+    movaps [rsp + MAX_SYSCALL_PARAM_SIZE + KTRAP_FRAME_Xmm3], xmm3
+    movaps [rsp + MAX_SYSCALL_PARAM_SIZE + KTRAP_FRAME_Xmm4], xmm4
+    movaps [rsp + MAX_SYSCALL_PARAM_SIZE + KTRAP_FRAME_Xmm5], xmm5
+
+SaveTrapFrame:
     /* Save the old trap frame */
     lea rdx, [rsp + MAX_SYSCALL_PARAM_SIZE]
     mov [rsp + MAX_SYSCALL_PARAM_SIZE + KTRAP_FRAME_TrapFrame], rcx
@@ -868,6 +882,8 @@ GLOBAL_LABEL KiSystemCall64Again
 
     /* Call the C-handler (will enable interrupts) */
     call KiSystemCallHandler
+    test rax, rax
+    jz ElfServiceExit
 
     /* The return value from KiSystemCallHandler is the address of the Nt-function */
     mov rcx, [rsp + MAX_SYSCALL_PARAM_SIZE + KTRAP_FRAME_Rcx]
@@ -949,6 +965,17 @@ NoUserApcPending:
 
     /* return to user mode */
     sysretq
+
+ElfServiceExit:
+    mov rcx, gs:[PcCurrentThread]
+    HANDLE_USER_APCS rcx, rsp + MAX_SYSCALL_PARAM_SIZE
+    cli
+    mov rcx, gs:[PcCurrentThread]
+    mov rdx, [rsp + MAX_SYSCALL_PARAM_SIZE + KTRAP_FRAME_TrapFrame]
+    mov [rcx + KTHREAD_TrapFrame], rdx
+    add rsp, MAX_SYSCALL_PARAM_SIZE
+    mov rbp, rsp
+    ExitTrap 0
 
 .ENDP
 

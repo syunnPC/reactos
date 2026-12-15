@@ -16,7 +16,11 @@
 
 #else
 
-.code
+#if defined(_M_ARM64) || defined(_M_IA64)
+    TEXTAREA
+#else
+    .code
+#endif
 
 #define SVC_(name, argcount) STUB_U name, argcount
 

@@ -992,6 +992,10 @@ KiTrap0DHandler(IN PKTRAP_FRAME TrapFrame)
 
         /* Enable interrupts and check error code */
         _enable();
+        /* A DPL 0 interrupt gate reports its IDT selector on INT 80h. */
+        if (TrapFrame->ErrCode == ((0x80 << 3) | 2) && PspDispatchElfCall(TrapFrame))
+            KiEoiHelper(TrapFrame);
+
         if (!TrapFrame->ErrCode)
         {
             /* FIXME: Use SEH */

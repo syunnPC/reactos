@@ -40,6 +40,8 @@ PISECURITY_DESCRIPTOR SmpKnownDllsSecurityDescriptor, SmpApiPortSecurityDescript
 
 ULONG SmpAllowProtectedRenames, SmpProtectionMode = 1;
 BOOLEAN MiniNTBoot = FALSE;
+BOOLEAN SmpMinWin;
+BOOLEAN SmpWindowsRequired;
 
 #define SMSS_CHECKPOINT(x, y)           \
 {                                       \
@@ -112,6 +114,7 @@ SmpSaveRegistryValue(IN PLIST_ENTRY ListAddress,
         /* Initialize the list and set all values to NULL */
         InitializeListHead(&RegEntry->Entry);
         RegEntry->AnsiValue = NULL;
+        RegEntry->ImageType = IMAGE_SUBSYSTEM_UNKNOWN;
         RegEntry->Value.Buffer = NULL;
 
         /* Copy and initialize the value name */
@@ -621,9 +624,59 @@ SmpConfigureSubSystems(IN PWSTR ValueName,
     return STATUS_SUCCESS;
 }
 
+static
+NTSTATUS
+NTAPI
+SmpConfigureImageType(
+    IN PWSTR ValueName,
+    IN ULONG ValueType,
+    IN PVOID ValueData,
+    IN ULONG ValueLength,
+    IN PVOID Context,
+    IN PVOID EntryContext)
+{
+    PSMP_REGISTRY_VALUE RegEntry;
+    ULONG ImageType;
+
+    /* Only commands listed in Optional may be activated by image type. */
+    if (ValueType != REG_DWORD || ValueLength != sizeof(ImageType))
+        return STATUS_SUCCESS;
+
+    ImageType = *(PULONG)ValueData;
+    RegEntry = SmpFindRegistryValue(&SmpSubSystemsToDefer, ValueName);
+    if (RegEntry && ImageType > IMAGE_SUBSYSTEM_NATIVE && ImageType <= MAXUSHORT)
+        RegEntry->ImageType = ImageType;
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+NTAPI
+SmpConfigureMinWin(
+    IN PWSTR ValueName,
+    IN ULONG ValueType,
+    IN PVOID ValueData,
+    IN ULONG ValueLength,
+    IN PVOID Context,
+    IN PVOID EntryContext)
+{
+    SmpMinWin = (ValueType == REG_DWORD && ValueLength == sizeof(ULONG) && *(PULONG)ValueData == 1);
+    return STATUS_SUCCESS;
+}
+
 RTL_QUERY_REGISTRY_TABLE
 SmpRegistryConfigurationTable[] =
 {
+    {
+        SmpConfigureMinWin,
+        RTL_QUERY_REGISTRY_NOEXPAND,
+        L"MinWin",
+        NULL,
+        REG_NONE,
+        NULL,
+        0
+    },
+
     {
         SmpConfigureProtectionMode,
         0,
@@ -1791,6 +1844,10 @@ SmpCreateDynamicEnvironmentVariables(VOID)
             ValueData = L"AMD64";
             break;
 
+        case PROCESSOR_ARCHITECTURE_ARM64:
+            ValueData = L"ARM64";
+            break;
+
         case PROCESSOR_ARCHITECTURE_IA64:
             ValueData = L"IA64";
             break;
@@ -2362,6 +2419,29 @@ SmpLoadDataFromRegistry(OUT PUNICODE_STRING InitialCommand)
         return Status;
     }
 
+    if (SmpMinWin)
+    {
+        RTL_QUERY_REGISTRY_TABLE ImageTypes[] = {{SmpConfigureImageType, RTL_QUERY_REGISTRY_NOEXPAND}, {NULL}};
+
+        Status = RtlQueryRegistryValues(
+            RTL_REGISTRY_CONTROL, L"Session Manager\\SubSystems\\ImageTypes", ImageTypes, NULL, NULL);
+        if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_NOT_FOUND)
+            DPRINT1("SMSS: Cannot read subsystem image types, status %lx\n", Status);
+
+        /* CSRSS registers the default hard error port during initialization. */
+        SmpWindowsRequired = SmpFindRegistryValue(&SmpSubSystemsToLoad, L"Windows") != NULL;
+        if (!SmpWindowsRequired)
+        {
+            Status = NtSetDefaultHardErrorPort(SmpDebugPort);
+            if (!NT_SUCCESS(Status))
+            {
+                SMSS_CHECKPOINT(NtSetDefaultHardErrorPort, Status);
+                return Status;
+            }
+        }
+        MuSessionId = NtCurrentPeb()->SessionId;
+    }
+
     /* Now we can start acting on the registry settings. First to DOS devices */
     Status = SmpInitializeDosDevices();
     if (!NT_SUCCESS(Status))
@@ -2463,7 +2543,7 @@ SmpLoadDataFromRegistry(OUT PUNICODE_STRING InitialCommand)
     Status = SmpLoadSubSystemsForMuSession(&MuSessionId,
                                            &SmpWindowsSubSysProcessId,
                                            InitialCommand);
-    ASSERT(MuSessionId == 0);
+    ASSERT(SmpMinWin || MuSessionId == 0);
     if (!NT_SUCCESS(Status)) SMSS_CHECKPOINT(SmpLoadSubSystemsForMuSession, Status);
     return Status;
 }
@@ -2496,7 +2576,6 @@ SmpInit(IN PUNICODE_STRING InitialCommand,
     /* Initialize the subsystem list and the session list, plus their locks */
     RtlInitializeCriticalSection(&SmpKnownSubSysLock);
     InitializeListHead(&SmpKnownSubSysHead);
-    RtlInitializeCriticalSection(&SmpSessionListLock);
     InitializeListHead(&SmpSessionListHead);
 
     /* Initialize the process list */
@@ -2504,8 +2583,6 @@ SmpInit(IN PUNICODE_STRING InitialCommand,
 
     /* Initialize session parameters */
     SmpNextSessionId = 1;
-    SmpNextSessionIdScanMode = FALSE;
-    SmpDbgSsLoaded = FALSE;
 
     /* Create the initial security descriptors */
     Status = SmpCreateSecurityDescriptors(TRUE);

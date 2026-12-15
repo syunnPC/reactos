@@ -189,15 +189,26 @@ typedef struct __JUMP_BUFFER {
 #define _JMP_BUF_DEFINED
 #endif
 
-#ifdef USE_MINGW_SETJMP_TWO_ARGS
-#ifndef _INC_SETJMPEX
+#if defined(__ia64__) && defined(__GNUC__)
+  int __attribute__((returns_twice)) __cdecl
+  _setjmp(jmp_buf _Buf);
+  int __attribute__((returns_twice)) __cdecl
+  _setjmpex(jmp_buf _Buf, void *_Frame);
+# undef setjmp
+# define setjmp(BUF) _setjmpex((BUF), __builtin_frame_address(0))
+# define setjmpex(BUF) setjmp(BUF)
+#elif defined(USE_MINGW_SETJMP_TWO_ARGS)
 #if defined(__x86_64)
 # define mingw_getsp() \
   ({ void* value; __asm__ __volatile__("movq %%rsp, %[value]" : [value] "=r" (value)); value; })
 #elif defined(_X86_)
 # define mingw_getsp() \
   ({ void* value; __asm__ __volatile__("movl %%esp, %[value]" : [value] "=r" (value)); value; })
+#elif defined(_M_ARM64)
+# define mingw_getsp() \
+  ({ void* value; __asm__ __volatile__("mov %0, sp" : "=r" (value)); value; })
 #endif
+#ifndef _INC_SETJMPEX
 #define setjmp(BUF) _setjmp((BUF),mingw_getsp())
   int __MINGW_NOTHROW __cdecl _setjmp(jmp_buf _Buf,void *_Ctx);
 #else /* _INC_SETJMPEX */

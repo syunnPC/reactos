@@ -1627,10 +1627,6 @@ PsSetJobUIRestrictionsClass(
  * @returns
  *     The status returned by win32k, or STATUS_SUCCESS when no callout has
  *     been registered (i.e. the win32 subsystem is not loaded yet).
- *
- * @remarks
- *     FIXME: TODO: We do not attach to the session of the job, as win32k is only ever
- *     loaded in one session.
  */
 NTSTATUS
 NTAPI
@@ -1641,18 +1637,32 @@ PspInvokeW32JobCallout(
 )
 {
     WIN32_JOBCALLOUT_PARAMETERS Parameters;
+    PWIN32_SESSION Session;
+    PVOID SessionEntry;
+    KAPC_STATE ApcState;
+    NTSTATUS Status;
 
-    /* Nothing to do if win32k has not registered a callout */
-    if (PspW32JobCallout == NULL)
-    {
+    Status = MmAttachSessionById(Job->SessionId, &SessionEntry, &ApcState);
+    if (Status == STATUS_NOT_FOUND)
         return STATUS_SUCCESS;
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Session = PsGetWin32Session();
+    if (Session && Session->Callouts.JobCallout)
+    {
+        Parameters.Job = Job;
+        Parameters.CalloutType = CalloutType;
+        Parameters.Data = Data;
+        Status = Session->Callouts.JobCallout(&Parameters);
     }
 
-    Parameters.Job = Job;
-    Parameters.CalloutType = CalloutType;
-    Parameters.Data = Data;
-
-    return PspW32JobCallout(&Parameters);
+    if (SessionEntry)
+    {
+        MmDetachSession(SessionEntry, &ApcState);
+        MmQuitNextSession(SessionEntry);
+    }
+    return Status;
 }
 
 /*!

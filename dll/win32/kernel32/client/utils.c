@@ -14,6 +14,8 @@
 #include "i386/ketypes.h"
 #elif defined _M_AMD64
 #include "amd64/ketypes.h"
+#elif defined(_M_IA64)
+#include <userstack.h>
 #endif
 
 #define NDEBUG
@@ -384,6 +386,18 @@ BaseCreateStack(
     _In_opt_ SIZE_T StackReserve,
     _Out_ PINITIAL_TEB InitialTeb)
 {
+#ifdef _M_IA64
+    PIMAGE_NT_HEADERS Headers = RtlImageNtHeader(NtCurrentPeb()->ImageBaseAddress);
+
+    if (!Headers)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    if (!StackReserve)
+        StackReserve = Headers->OptionalHeader.SizeOfStackReserve;
+    if (!StackCommit)
+        StackCommit = Headers->OptionalHeader.SizeOfStackCommit;
+    StackCommit = max(StackCommit, NtCurrentPeb()->MinimumStackCommit);
+    return RtlpAllocateUserStack(hProcess, StackReserve, StackCommit, 0, InitialTeb);
+#else
     NTSTATUS Status;
     PIMAGE_NT_HEADERS Headers;
     ULONG_PTR Stack;
@@ -512,6 +526,7 @@ BaseCreateStack(
 
     /* We are done! */
     return STATUS_SUCCESS;
+#endif
 }
 
 /*
@@ -532,17 +547,46 @@ BaseFreeThreadStack(
                         MEM_RELEASE);
 }
 
+#if defined(_M_ARM64) || defined(_M_IA64)
+static DWORD
+WINAPI
+BasepStartFiber(_In_ PVOID StartAddress)
+{
+    LPFIBER_START_ROUTINE StartRoutine = StartAddress;
+
+    StartRoutine(GetFiberData());
+    return 0;
+}
+#endif
+
 /*
  * Creates the Initial Context for a Thread or Fiber
  */
-VOID
+NTSTATUS
 WINAPI
-BaseInitializeContext(IN PCONTEXT Context,
-                      IN PVOID Parameter,
-                      IN PVOID StartAddress,
-                      IN PVOID StackAddress,
-                      IN ULONG ContextType)
+BaseInitializeContext(
+    _In_ HANDLE ProcessHandle,
+    _Inout_ PCONTEXT Context,
+    _In_opt_ PVOID Parameter,
+    _In_ PVOID StartAddress,
+    _In_ PINITIAL_TEB InitialTeb,
+    _In_ ULONG ContextType)
 {
+#ifdef _M_IA64
+    const PLABEL_DESCRIPTOR *Startup;
+    PVOID Arguments[2];
+
+    /* The new process has not mapped kernel32 yet. Use the local startup
+     * descriptor and pass the application's descriptor as its argument. */
+    Startup = ContextType == 0 ? (PVOID)BaseProcessStartup : (PVOID)BaseThreadStartup;
+    Arguments[0] = ContextType == 2 ? BasepStartFiber : StartAddress;
+    Arguments[1] = ContextType == 2 ? StartAddress : Parameter;
+    return RtlpSetUserContext(ProcessHandle, Context, InitialTeb, Startup, Arguments, RTL_NUMBER_OF(Arguments));
+#else
+    PVOID StackAddress = InitialTeb->StackBase;
+
+    UNREFERENCED_PARAMETER(ProcessHandle);
+
 #ifdef _M_IX86
     ULONG ContextFlags;
     DPRINT("BaseInitializeContext: %p\n", Context);
@@ -645,6 +689,19 @@ BaseInitializeContext(IN PCONTEXT Context,
 
     /* Set the Context Flags */
     Context->ContextFlags = CONTEXT_FULL;
+#elif defined(_M_ARM64)
+    PTHREAD_START_ROUTINE Startup;
+
+    Startup = ContextType == 0 ? (PTHREAD_START_ROUTINE)BaseProcessStartup : (PTHREAD_START_ROUTINE)BaseThreadStartup;
+    if (ContextType == 2)
+    {
+        /* Run the fiber routine under the thread's exception handler. */
+        Parameter = StartAddress;
+        StartAddress = BasepStartFiber;
+    }
+
+    RtlInitializeContext(NtCurrentProcess(), Context, StartAddress, Startup, StackAddress);
+    Context->X1 = (ULONG_PTR)Parameter;
 #elif defined(_M_ARM)
     DPRINT("BaseInitializeContext: %p\n", Context);
 
@@ -676,6 +733,8 @@ BaseInitializeContext(IN PCONTEXT Context,
 #warning Unknown architecture
     UNIMPLEMENTED;
     DbgBreakPoint();
+#endif
+    return STATUS_SUCCESS;
 #endif
 }
 

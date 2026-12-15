@@ -453,6 +453,9 @@ OFFSET(EpWow64Process, EPROCESS, Wow64Process),
 SIZE(ExecutiveProcessObjectLength, EPROCESS),
 
 HEADER("ETHREAD offsets"),
+#ifdef _M_AMD64
+OFFSET(EtElfDispatcher, ETHREAD, ElfDispatcher),
+#endif
 OFFSET(EtCid, ETHREAD, Cid), // 0x364
 //OFFSET(EtPicoContext, ETHREAD, PicoContext),
 SIZE(ExecutiveThreadObjectLength, ETHREAD), // 0x418

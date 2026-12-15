@@ -22,6 +22,15 @@ PVOID MmHighestUserAddress = (PVOID)MI_HIGHEST_USER_ADDRESS;
 
 /* FUNCTIONS ***************************************************************/
 
+#ifdef _M_ARM64
+VOID
+__cdecl
+_local_unwind(_In_ PVOID TargetFrame, _In_ PVOID TargetPc)
+{
+    RtlUnwind(TargetFrame, TargetPc, NULL, NULL);
+}
+#endif
+
 BOOLEAN
 NTAPI
 RtlpCheckForActiveDebugger(VOID)
@@ -231,7 +240,7 @@ RtlpCaptureStackLimits(IN ULONG_PTR Ebp,
     return TRUE;
 }
 
-#ifndef _M_AMD64
+#if !defined(_M_AMD64) && !defined(_M_ARM64) && !defined(_M_IA64)
 /*
  * @implemented
  */
@@ -352,6 +361,20 @@ RtlpGetStackLimits(
     *LowLimit = (ULONG_PTR)NtCurrentTeb()->NtTib.StackLimit;
     *HighLimit = (ULONG_PTR)NtCurrentTeb()->NtTib.StackBase;
 }
+
+#ifdef _M_ARM64
+BOOLEAN
+NTAPI
+RtlpGetUserStackLimits(
+    _Inout_ PCONTEXT Context,
+    _Out_ PULONG_PTR LowLimit,
+    _Out_ PULONG_PTR HighLimit)
+{
+    UNREFERENCED_PARAMETER(Context);
+    RtlpGetStackLimits(LowLimit, HighLimit);
+    return TRUE;
+}
+#endif
 
 BOOLEAN
 NTAPI

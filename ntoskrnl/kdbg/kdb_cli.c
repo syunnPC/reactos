@@ -56,7 +56,13 @@
 
 static BOOLEAN KdbpCmdEvalExpression(ULONG Argc, PCHAR Argv[]);
 static BOOLEAN KdbpCmdDisassembleX(ULONG Argc, PCHAR Argv[]);
+#ifdef _M_ARM64
+#define KdbpCmdRegs KdbpArm64Regs
+#else
 static BOOLEAN KdbpCmdRegs(ULONG Argc, PCHAR Argv[]);
+static BOOLEAN
+KdbpCmdGdtLdtIdt(ULONG Argc, PCHAR Argv[]);
+#endif
 static BOOLEAN KdbpCmdBackTrace(ULONG Argc, PCHAR Argv[]);
 
 static BOOLEAN KdbpCmdContinue(ULONG Argc, PCHAR Argv[]);
@@ -69,7 +75,6 @@ static BOOLEAN KdbpCmdThread(ULONG Argc, PCHAR Argv[]);
 static BOOLEAN KdbpCmdProc(ULONG Argc, PCHAR Argv[]);
 
 static BOOLEAN KdbpCmdMod(ULONG Argc, PCHAR Argv[]);
-static BOOLEAN KdbpCmdGdtLdtIdt(ULONG Argc, PCHAR Argv[]);
 static BOOLEAN KdbpCmdPcr(ULONG Argc, PCHAR Argv[]);
 #ifdef _M_IX86
 static BOOLEAN KdbpCmdTss(ULONG Argc, PCHAR Argv[]);
@@ -348,12 +353,12 @@ static const struct
     /* Data */
     { NULL, NULL, "Data", NULL },
     { "?", "? expression", "Evaluate expression.", KdbpCmdEvalExpression },
-#ifdef _M_IX86 // FIXME: this is broken on x64
+#if defined(_M_IX86) || defined(_M_ARM64)
     { "disasm", "disasm [address] [L count]", "Disassemble count instructions at address.", KdbpCmdDisassembleX },
-#endif // _M_IX86
+#endif
     { "x", "x [address] [L count]", "Display count dwords, starting at address.", KdbpCmdDisassembleX },
     { "regs", "regs", "Display general purpose registers.", KdbpCmdRegs },
-    { "cregs", "cregs", "Display control, descriptor table and task segment registers.", KdbpCmdRegs },
+    { "cregs", "cregs", "Display control registers.", KdbpCmdRegs },
     { "sregs", "sregs", "Display status registers.", KdbpCmdRegs },
     { "dregs", "dregs", "Display debug registers.", KdbpCmdRegs },
     { "bt", "bt [*frameaddr|thread id]", "Prints current backtrace or from given frame address.", KdbpCmdBackTrace },
@@ -380,9 +385,13 @@ static const struct
     /* System information */
     { NULL, NULL, "System info", NULL },
     { "mod", "mod [address]", "List all modules or the one containing address.", KdbpCmdMod },
+#ifdef _M_ARM64
+    { "vectors", "vectors", "Display the exception vector table.", KdbpArm64Vectors },
+#else
     { "gdt", "gdt", "Display the global descriptor table.", KdbpCmdGdtLdtIdt },
     { "ldt", "ldt", "Display the local descriptor table.", KdbpCmdGdtLdtIdt },
     { "idt", "idt", "Display the interrupt descriptor table.", KdbpCmdGdtLdtIdt },
+#endif
     { "pcr", "pcr", "Display the processor control region.", KdbpCmdPcr },
 #ifdef _M_IX86
     { "tss", "tss [selector|*descaddr]", "Display the current task state segment, or the one specified by its selector number or descriptor address.", KdbpCmdTss },
@@ -459,7 +468,7 @@ KdbpGetHexNumber(
         pszNum += 2;
 
     /* Make a number from the string (hex) */
-    *pulValue = strtoul(pszNum, &endptr, 16);
+    *pulValue = strtoulptr(pszNum, &endptr, 16);
 
     return (*endptr == '\0');
 }
@@ -897,7 +906,7 @@ KdbpCmdDisassembleX(
         while (Count-- > 0)
         {
             if (!KdbSymPrintAddress((PVOID)Address, NULL))
-                KdbpPrint("<%08x>: ", Address);
+                KdbpPrint("<%p>: ", Address);
             else
                 KdbpPrint(": ");
 
@@ -916,6 +925,7 @@ KdbpCmdDisassembleX(
     return TRUE;
 }
 
+#ifndef _M_ARM64
 /*!\brief Displays CPU registers.
  */
 static BOOLEAN
@@ -1095,6 +1105,8 @@ KdbpCmdRegs(
     return TRUE;
 }
 
+#endif
+
 #ifdef _M_IX86
 static PKTSS
 KdbpRetrieveTss(
@@ -1220,7 +1232,7 @@ KdbpContextFromPrevTss(
 }
 #endif // _M_IX86
 
-#ifdef _M_AMD64
+#if defined(_M_AMD64) || defined(_M_ARM64)
 
 static
 BOOLEAN
@@ -1228,13 +1240,19 @@ GetNextFrame(
     _Inout_ PCONTEXT Context)
 {
     PRUNTIME_FUNCTION FunctionEntry;
-    ULONG64 ImageBase, EstablisherFrame;
+    ULONG64 ImageBase = 0, EstablisherFrame;
+    ULONG_PTR Pc = KeGetContextPc(Context);
     PVOID HandlerData;
 
     _SEH2_TRY
     {
-        /* Lookup the FunctionEntry for the current RIP */
-        FunctionEntry = RtlLookupFunctionEntry(Context->Rip, &ImageBase, NULL);
+#ifdef _M_ARM64
+        ULONG_PTR Sp = Context->Sp, OriginalPc = Pc;
+        if (Context->ContextFlags & CONTEXT_ARM64_UNWOUND_TO_CALL)
+            Pc -= sizeof(ULONG);
+#endif
+        FunctionEntry = RtlLookupFunctionEntry(Pc, &ImageBase, NULL);
+#ifdef _M_AMD64
         if (FunctionEntry == NULL)
         {
             /* No function entry, so this must be a leaf function. Pop the return address from the stack.
@@ -1244,15 +1262,20 @@ GetNextFrame(
             return TRUE;
         }
         else
+#endif
         {
             RtlVirtualUnwind(UNW_FLAG_NHANDLER,
                              ImageBase,
-                             Context->Rip,
+                             Pc,
                              FunctionEntry,
                              Context,
                              &HandlerData,
                              &EstablisherFrame,
                              NULL);
+#ifdef _M_ARM64
+            if (Context->Sp < Sp || (Context->Sp == Sp && Context->Pc == OriginalPc))
+                Context->Pc = 0;
+#endif
         }
     }
     _SEH2_EXCEPT(1)
@@ -1277,11 +1300,11 @@ KdbpCmdBackTrace(
     {
         BOOLEAN GotNextFrame;
 
-        KdbpPrint("[%p] ", (PVOID)Context.Rsp);
+        KdbpPrint("[%p] ", (PVOID)KeGetContextStackRegister(&Context));
 
         /* Print the location after the call instruction */
-        if (!KdbSymPrintAddress((PVOID)Context.Rip, &Context))
-            KdbpPrint("<%p>", (PVOID)Context.Rip);
+        if (!KdbSymPrintAddress((PVOID)KeGetContextPc(&Context), &Context))
+            KdbpPrint("<%p>", (PVOID)KeGetContextPc(&Context));
         KdbpPrint("\n");
 
         if (KdbOutputAborted)
@@ -1293,7 +1316,7 @@ KdbpCmdBackTrace(
             KdbpPrint("Couldn't get next frame\n");
             break;
         }
-    } while ((Context.Rip != 0) && (Context.Rsp != 0));
+    } while (KeGetContextPc(&Context) && KeGetContextStackRegister(&Context));
 
     return TRUE;
 }
@@ -1573,7 +1596,7 @@ KdbpCmdBreakPointList(
 
         if (Type == KdbBreakPointSoftware || Type == KdbBreakPointTemporary)
         {
-            KdbpPrint(" %s%03d  BPX  0x%08x%s%s%s%s%s\n",
+            KdbpPrint(" %s%03d  BPX  0x%p%s%s%s%s%s\n",
                       str1, l, Address,
                       Enabled ? "" : "  disabled",
                       GlobalOrLocal,
@@ -1585,7 +1608,7 @@ KdbpCmdBreakPointList(
         {
             if (!Enabled)
             {
-                KdbpPrint(" %s%03d  BPM  0x%08x  %-5s %-5s  disabled%s%s%s%s\n", str1, l, Address,
+                KdbpPrint(" %s%03d  BPM  0x%p  %-5s %-5s  disabled%s%s%s%s\n", str1, l, Address,
                           KDB_ACCESS_TYPE_TO_STRING(AccessType),
                           Size == 1 ? "byte" : (Size == 2 ? "word" : "dword"),
                           GlobalOrLocal,
@@ -1595,9 +1618,14 @@ KdbpCmdBreakPointList(
             }
             else
             {
-                KdbpPrint(" %s%03d  BPM  0x%08x  %-5s %-5s  DR%d%s%s%s%s\n", str1, l, Address,
+                KdbpPrint(" %s%03d  BPM  0x%p  %-5s %-5s  %s%d%s%s%s%s\n", str1, l, Address,
                           KDB_ACCESS_TYPE_TO_STRING(AccessType),
                           Size == 1 ? "byte" : (Size == 2 ? "word" : "dword"),
+#ifdef _M_ARM64
+                          AccessType == KdbAccessExec ? "BVR" : "WVR",
+#else
+                          "DR",
+#endif
                           DebugReg,
                           GlobalOrLocal,
                           ConditionExpr ? "  IF " : "",
@@ -1716,7 +1744,7 @@ KdbpCmdBreakPoint(ULONG Argc, PCHAR Argv[])
             Size = 4;
         else if (AccessType == KdbAccessExec)
         {
-            Size = 1;
+            Size = KD_BREAKPOINT_SIZE;
             AddressArgIndex--;
         }
         else
@@ -1787,7 +1815,6 @@ KdbpCmdThread(
     PETHREAD Thread = NULL;
     PEPROCESS Process = NULL;
     BOOLEAN ReferencedThread = FALSE, ReferencedProcess = FALSE;
-    PULONG_PTR Stack;
     PULONG_PTR Frame;
     ULONG_PTR Pc;
     ULONG_PTR ul = 0;
@@ -1838,7 +1865,7 @@ KdbpCmdThread(
             return TRUE;
         }
 
-        KdbpPrint("  TID         State        Prior.  Affinity    EBP         EIP\n");
+        KdbpPrint("  TID         State        Prior.  Affinity    Frame       PC\n");
         do
         {
             Thread = CONTAINING_RECORD(Entry, ETHREAD, ThreadListEntry);
@@ -1857,23 +1884,38 @@ KdbpCmdThread(
             if (!Thread->Tcb.InitialStack)
             {
                 /* Thread has no kernel stack (probably terminated) */
-                Stack = Frame = NULL;
+                Frame = NULL;
                 Pc = 0;
             }
             else if (Thread->Tcb.TrapFrame)
             {
-                Stack = (PULONG_PTR)KeGetTrapFrameStackRegister(Thread->Tcb.TrapFrame);
                 Frame = (PULONG_PTR)KeGetTrapFrameFrameRegister(Thread->Tcb.TrapFrame);
                 Pc = KeGetTrapFramePc(Thread->Tcb.TrapFrame);
             }
             else
             {
-                Stack = (PULONG_PTR)Thread->Tcb.KernelStack;
+#ifdef _M_ARM64
+                KSWITCH_FRAME Switch;
+                Frame = NULL;
+                Pc = 0;
+                if (Thread == KdbCurrentThread)
+                {
+                    Frame = (PULONG_PTR)KdbCurrentTrapFrame->Fp;
+                    Pc = KdbCurrentTrapFrame->Pc;
+                }
+                else if (NT_SUCCESS(KdbpSafeReadMemory(&Switch, Thread->Tcb.KernelStack, sizeof(Switch))))
+                {
+                    Frame = (PULONG_PTR)Switch.Fp;
+                    Pc = Switch.Return;
+                }
+#else
+                PULONG_PTR Stack = Thread->Tcb.KernelStack;
                 Frame = (PULONG_PTR)Stack[4];
                 Pc = 0;
 
                 if (Frame) /* FIXME: Should we attach to the process to read Ebp[1]? */
                     KdbpSafeReadMemory(&Pc, Frame + 1, sizeof(Pc));
+#endif
             }
 
             if (Thread->Tcb.State < (DeferredReady + 1))
@@ -1881,7 +1923,7 @@ KdbpCmdThread(
             else
                 State = "Unknown";
 
-            KdbpPrint(" %s0x%08x  %-11s  %3d     0x%08x  0x%08x  0x%08x%s\n",
+            KdbpPrint(" %s0x%08x  %-11s  %3d     0x%Ix  0x%p  0x%p%s\n",
                       str1,
                       Thread->Cid.UniqueThread,
                       State,
@@ -1954,12 +1996,12 @@ KdbpCmdThread(
                   "  State:          %s (0x%x)\n"
                   "  Priority:       %d\n"
                   "  Affinity:       0x%08x\n"
-                  "  Initial Stack:  0x%08x\n"
-                  "  Stack Limit:    0x%08x\n"
-                  "  Stack Base:     0x%08x\n"
-                  "  Kernel Stack:   0x%08x\n"
-                  "  Trap Frame:     0x%08x\n"
-#ifndef _M_AMD64
+                  "  Initial Stack:  0x%p\n"
+                  "  Stack Limit:    0x%p\n"
+                  "  Stack Base:     0x%p\n"
+                  "  Kernel Stack:   0x%p\n"
+                  "  Trap Frame:     0x%p\n"
+#ifdef _M_IX86
                   "  NPX State:      %s (0x%x)\n"
 #endif
                   , (Argc < 2) ? "Current Thread:\n" : ""
@@ -1972,7 +2014,7 @@ KdbpCmdThread(
                   , Thread->Tcb.StackBase
                   , Thread->Tcb.KernelStack
                   , Thread->Tcb.TrapFrame
-#ifndef _M_AMD64
+#ifdef _M_IX86
                   , NPX_STATE_TO_STRING(Thread->Tcb.NpxState), Thread->Tcb.NpxState
 #endif
             );
@@ -2169,6 +2211,7 @@ KdbpCmdMod(
     return TRUE;
 }
 
+#ifndef _M_ARM64
 /*!\brief Displays GDT, LDT or IDT.
  */
 static BOOLEAN
@@ -2388,6 +2431,8 @@ KdbpCmdGdtLdtIdt(
     return TRUE;
 }
 
+#endif
+
 /*!\brief Displays the KPCR
  */
 static BOOLEAN
@@ -2441,6 +2486,13 @@ KdbpCmdPcr(
               , Pcr->VdmAlert
               , Pcr->SecondLevelCacheSize
               , Pcr->InterruptMode);
+#elif defined(_M_ARM64)
+    KdbpPrint(
+        "  Self:          0x%p\n  PRCB:          0x%p\n  CurrentThread: 0x%p\n"
+        "  Number:        %u\n  IRQL:          %u\n  Pending:       0x%04x\n"
+        "  DpcStack:      0x%p\n  VBAR_EL1:      0x%p\n",
+        Pcr->Self, &Pcr->Prcb, Pcr->Prcb.CurrentThread, Pcr->Prcb.Number, Pcr->CurrentIrql,
+        Pcr->SoftwareInterruptPending, Pcr->Prcb.DpcStack, KeArm64ReadRegister(ARM64_VBAR_EL1));
 #else
     KdbpPrint("  GdtBase:                       0x%p\n", Pcr->GdtBase);
     KdbpPrint("  TssBase:                       0x%p\n", Pcr->TssBase);
@@ -2645,21 +2697,31 @@ KdbpCmdSet(
     KDB_ENTER_CONDITION ConditionFirst = KdbDoNotEnter;
     KDB_ENTER_CONDITION ConditionLast = KdbDoNotEnter;
 
-    static const PCHAR ExceptionNames[21] =
+    static const PCHAR ExceptionNames[] =
     {
+#ifdef _M_ARM64
+        "ZERODIVIDE", "DEBUGTRAP", NULL,        "BRK",   "OVERFLOW", "BOUND",
+        "INVALIDOP",  "FPINVALID", NULL,        NULL,    NULL,       NULL,
+        "STACKFAULT", NULL,        "PAGEFAULT", NULL,    NULL,       "ALIGNMENTCHECK",
+        "FPTRAPS",    NULL,        "ASSERTION", "OTHERS"
+#else
         "ZERODEVIDE", "DEBUGTRAP", "NMI", "INT3", "OVERFLOW", "BOUND", "INVALIDOP",
         "NOMATHCOP", "DOUBLEFAULT", "RESERVED(9)", "INVALIDTSS", "SEGMENTNOTPRESENT",
         "STACKFAULT", "GPF", "PAGEFAULT", "RESERVED(15)", "MATHFAULT", "ALIGNMENTCHECK",
         "MACHINECHECK", "SIMDFAULT", "OTHERS"
+#endif
     };
 
     if (Argc == 1)
     {
         KdbpPrint("Available settings:\n");
+#ifndef _M_ARM64
         KdbpPrint("  syntax [intel|at&t]\n");
+#endif
         KdbpPrint("  condition [exception|*] [first|last] [never|always|kmode|umode]\n");
         KdbpPrint("  break_on_module_load [true|false]\n");
     }
+#ifndef _M_ARM64
     else if (strcmp(Argv[1], "syntax") == 0)
     {
         if (Argc == 2)
@@ -2676,6 +2738,7 @@ KdbpCmdSet(
                 KdbpPrint("Unknown syntax '%s'.\n", Argv[2]);
         }
     }
+#endif
     else if (strcmp(Argv[1], "condition") == 0)
     {
         if (Argc == 2)
@@ -2698,6 +2761,8 @@ KdbpCmdSet(
             }
 
             ASSERT(l == (RTL_NUMBER_OF(ExceptionNames) - 1));
+            KdbpGetEnterCondition(l, TRUE, &ConditionFirst);
+            KdbpGetEnterCondition(l, FALSE, &ConditionLast);
             KdbpPrint("       %-20s %-8s %-8s\n", ExceptionNames[l],
                       KDB_ENTER_CONDITION_TO_STRING(ConditionFirst),
                       KDB_ENTER_CONDITION_TO_STRING(ConditionLast));
@@ -2724,7 +2789,7 @@ KdbpCmdSet(
                     }
                 }
 
-                if (l >= RTL_NUMBER_OF(ExceptionNames))
+                if (l >= RTL_NUMBER_OF(ExceptionNames) || !ExceptionNames[l])
                 {
                     KdbpPrint("Unknown exception '%s'.\n", Argv[2]);
                     return TRUE;
@@ -3639,6 +3704,11 @@ KdbInitialize(
 
     if (BootPhase == 0)
     {
+#ifdef _M_ARM64
+        /* The firmware UART is the polled input device on ARM64. */
+        if (KdpDebugMode.Serial)
+            KdbDebugState |= KD_DEBUG_KDSERIAL;
+#endif
         /* Write out the functions that we support for now */
         DispatchTable->KdpPrintRoutine = KdbDebugPrint;
 

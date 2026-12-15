@@ -157,32 +157,31 @@ FsRecReadBlock(IN PDEVICE_OBJECT DeviceObject,
                OUT PBOOLEAN DeviceError OPTIONAL)
 {
     IO_STATUS_BLOCK IoStatusBlock;
+    LARGE_INTEGER ReadOffset;
+    ULONGLONG ReadLength;
+    ULONG SectorOffset;
     KEVENT Event;
     PIRP Irp;
     NTSTATUS Status;
     PAGED_CODE();
 
-    /* Assume failure */
     if (DeviceError) *DeviceError = FALSE;
 
-    /* Check if the caller requested too little */
-    if (Length < SectorSize)
-    {
-        /* Read at least the sector size */
-        Length = SectorSize;
-    }
-    else
-    {
-        /* Otherwise, just round up the request to sector size */
-        Length = ROUND_UP(Length, SectorSize);
-    }
+    /* Read all sectors containing the requested byte range. */
+    if (Offset->QuadPart < 0)
+        return FALSE;
+    SectorOffset = (ULONG)(Offset->QuadPart % SectorSize);
+    ReadOffset.QuadPart = Offset->QuadPart - SectorOffset;
+    ReadLength = (ULONGLONG)SectorOffset + Length + SectorSize - 1;
+    ReadLength -= ReadLength % SectorSize;
+    if (ReadLength > MAXULONG)
+        return FALSE;
 
-    /* Check if the caller gave us a buffer */
+    /* A reused buffer must hold the full sector-aligned read. */
     if (!*Buffer)
     {
-        /* He didn't, allocate one */
         *Buffer = ExAllocatePoolWithTag(NonPagedPool,
-                                        ROUND_TO_PAGES(Length),
+                                        max(PAGE_SIZE, (ULONG)ReadLength),
                                         FSREC_TAG);
         if (!*Buffer) return FALSE;
     }
@@ -192,8 +191,8 @@ FsRecReadBlock(IN PDEVICE_OBJECT DeviceObject,
     Irp = IoBuildSynchronousFsdRequest(IRP_MJ_READ,
                                        DeviceObject,
                                        *Buffer,
-                                       Length,
-                                       Offset,
+                                       (ULONG)ReadLength,
+                                       &ReadOffset,
                                        &Event,
                                        &IoStatusBlock);
     if (!Irp) return FALSE;
@@ -214,14 +213,16 @@ FsRecReadBlock(IN PDEVICE_OBJECT DeviceObject,
         Status = IoStatusBlock.Status;
     }
 
-    /* Check if we couldn't get the data */
-    if (!NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status) || IoStatusBlock.Information < SectorOffset + Length)
     {
         /* Check if caller wanted to know about the device and fail */
         if (DeviceError) *DeviceError = TRUE;
         return FALSE;
     }
 
-    /* All went well */
+    /* Keep the allocation base so the caller can reuse or free it. */
+    if (SectorOffset)
+        RtlMoveMemory(*Buffer, (PUCHAR)*Buffer + SectorOffset, Length);
+
     return TRUE;
 }

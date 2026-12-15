@@ -464,9 +464,8 @@ HidClassPDO_PnP(
                           &PDODeviceExtension->Capabilities,
                           sizeof(DEVICE_CAPABILITIES));
 
-            //
-            // override some capabilities
-            //
+            /* The collection index is unique only within its parent HID device. */
+            IoStack->Parameters.DeviceCapabilities.Capabilities->UniqueID = FALSE;
             IoStack->Parameters.DeviceCapabilities.Capabilities->Removable = FALSE;
             IoStack->Parameters.DeviceCapabilities.Capabilities->SilentInstall = TRUE;
             IoStack->Parameters.DeviceCapabilities.Capabilities->SurpriseRemovalOK = TRUE;

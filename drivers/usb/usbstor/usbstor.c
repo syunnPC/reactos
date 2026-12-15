@@ -11,6 +11,7 @@
 
 #define NDEBUG
 #include <debug.h>
+#include <drivers/usbpower.h>
 
 
 NTSTATUS
@@ -170,9 +171,7 @@ USBSTOR_DispatchPower(
 
     if (DeviceExtension->Common.IsFDO)
     {
-        PoStartNextPowerIrp(Irp);
-        IoSkipCurrentIrpStackLocation(Irp);
-        return PoCallDriver(DeviceExtension->LowerDeviceObject, Irp);
+        return UsbDispatchPower(DeviceExtension->PhysicalDeviceObject, DeviceExtension->LowerDeviceObject, Irp);
     }
     else
     {

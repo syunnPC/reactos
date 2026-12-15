@@ -30,12 +30,19 @@ target_link_libraries(etwtrace ${PSEH_LIB})
 add_dependencies(etwtrace psdk)
 
 list(APPEND SOURCE
+    rtl/alpc.c
+    rtl/alpclist.c
     dbg/dbgui.c
     ldr/ldrapi.c
+    ldr/ldrelf.c
     ldr/ldrinit.c
     ldr/ldrpe.c
     ldr/ldrutils.c
     ldr/verifier.c)
+
+if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64" OR ARCH STREQUAL "arm64" OR ARCH STREQUAL "ia64")
+    list(APPEND SOURCE ldr/ldrlinux.c)
+endif()
 
 if(ARCH STREQUAL "i386")
     list(APPEND ASM_SOURCE dispatch/i386/dispatch.S)
@@ -47,6 +54,11 @@ elseif(ARCH STREQUAL "arm")
     list(APPEND ASM_SOURCE dispatch/arm/stubs_asm.s)
 else()
     list(APPEND SOURCE dispatch/dispatch.c)
+    if(ARCH STREQUAL "ia64")
+        list(APPEND ASM_SOURCE dispatch/ia64/dispatch.S)
+    elseif(ARCH STREQUAL "arm64" AND NOT MSVC)
+        list(APPEND ASM_SOURCE dispatch/arm64/dispatch.S)
+    endif()
 endif()
 
 add_asm_files(ntdll_asm ${ASM_SOURCE})
@@ -67,7 +79,7 @@ set_module_type(ntdll win32dll ENTRYPOINT 0)
 set_subsystem(ntdll console)
 ################# END  HACK #################
 
-target_link_libraries(ntdll ntdll_vista_static etwtrace csrlib rtl rtl_um rtl_vista ntdllsys ntdllsys_nt6 libcntpr setjmp uuid ${PSEH_LIB})
+target_link_libraries(ntdll ntdll_vista_static etwtrace csrlib rtl rtl_um rtl_vista ntdllsys ntdllsys_nt6 libcntpr uuid ${PSEH_LIB})
 if(DLL_EXPORT_VERSION GREATER_EQUAL 0x600)
     target_link_libraries(ntdll cryptlib ntdllsys_nt6)
 endif()
@@ -77,7 +89,11 @@ if (STACK_PROTECTOR)
 endif()
 
 add_pch(ntdll include/ntdll.h "${PCH_SKIP_SOURCE}")
-add_dependencies(ntdll ntstatus asm)
+add_dependencies(ntdll ntstatus)
+if(NOT ARCH STREQUAL "ia64")
+    target_link_libraries(ntdll setjmp)
+    add_dependencies(ntdll asm)
+endif()
 add_cd_file(TARGET ntdll DESTINATION reactos/system32 NO_CAB FOR all)
 
 # Newer VS versions link to _ftol2 / _ftoul2_legacy

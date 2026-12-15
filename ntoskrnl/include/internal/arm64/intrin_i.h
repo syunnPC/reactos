@@ -7,6 +7,18 @@
 
 #pragma once
 
+#if defined(__clang__) && !defined(_MSC_VER)
+#ifndef ARM64_SYSREG
+#define ARM64_SYSREG(op0, op1, crn, crm, op2) \
+    ((((op0) & 1) << 14) | ((op1) << 11) | ((crn) << 7) | ((crm) << 3) | (op2))
+__int64
+_ReadStatusReg(int Register);
+void
+_WriteStatusReg(int Register, __int64 Value);
+#endif
+#endif
+
+#define ARM64_CNTVCT            ARM64_SYSREG(3, 3, 14, 0, 2)
 #define ARM64_MIDR_EL1          ARM64_SYSREG(3, 0, 0, 0, 0)
 #define ARM64_MPIDR_EL1         ARM64_SYSREG(3, 0, 0, 0, 5)
 #define ARM64_ID_AA64PFR0_EL1   ARM64_SYSREG(3, 0, 0, 4, 0)
@@ -39,6 +51,7 @@
 #define ARM64_PSR_I             0x80
 #define ARM64_PSR_A             0x100
 #define ARM64_PSR_D             0x200
+#define ARM64_PSR_SS            (1UL << 21)
 #define ARM64_PSR_MODE_MASK     0xF
 #define ARM64_PSR_MODE_EL0T     0x0
 #define ARM64_PSR_MODE_EL1H     0x5
@@ -54,7 +67,11 @@ KeSetCurrentIrql(
     KeGetPcr()->CurrentIrql = Irql;
 }
 
-/* Implemented in ke/arm64/cpu.s */
+VOID
+NTAPI
+KiArm64SwitchAddressSpace(
+    _In_ ULONG_PTR DirectoryTableBase);
+
 VOID
 NTAPI
 KeArm64FlushTbEntry(

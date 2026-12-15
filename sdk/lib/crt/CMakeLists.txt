@@ -52,4 +52,7 @@ target_link_libraries(dbgrpt chkstk ${PSEH_LIB})
 target_compile_definitions(dbgrpt PRIVATE
     _MT
     _DEBUG)
-add_dependencies(dbgrpt psdk asm)
+add_dependencies(dbgrpt psdk)
+if(TARGET asm)
+    add_dependencies(dbgrpt asm)
+endif()

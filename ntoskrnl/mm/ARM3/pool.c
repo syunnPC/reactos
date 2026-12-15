@@ -87,6 +87,11 @@ MiUnProtectFreeNonPagedPool(IN PVOID VirtualAddress,
         /* Unprotect the PTE */
         TempPte.u.Hard.Valid = 1;
         TempPte.u.Soft.Prototype = 0;
+#ifdef _M_IA64
+        MI_MAKE_WRITE_PAGE(&TempPte);
+#elif defined(_M_ARM64)
+        MI_MAKE_ACCESSED_PAGE(&TempPte);
+#endif
         MI_WRITE_VALID_PTE(PointerPte, TempPte);
 
         /* One more page */
@@ -1282,7 +1287,10 @@ MiInitializeSessionPool(VOID)
     PMM_SESSION_SPACE SessionGlobal;
     PMM_PAGED_POOL_INFO PagedPoolInfo;
     NTSTATUS Status;
-    ULONG Index, PoolSize, BitmapSize;
+    ULONG PoolSize, BitmapSize;
+#if _MI_PAGING_LEVELS < 4
+    ULONG Index;
+#endif
     PAGED_CODE();
 
     /* Lock session pool */
@@ -1332,10 +1340,10 @@ MiInitializeSessionPool(VOID)
                                       TRUE);
     ASSERT(NT_SUCCESS(Status) == TRUE);
 
+#if _MI_PAGING_LEVELS < 4
     /* Initialize the first page table */
     Index = (ULONG_PTR)MmSessionSpace->PagedPoolStart - (ULONG_PTR)MmSessionBase;
     Index >>= 22;
-#ifndef _M_AMD64 // FIXME
     ASSERT(MmSessionSpace->PageTables[Index].u.Long == 0);
     MmSessionSpace->PageTables[Index] = *PointerPde;
 #endif

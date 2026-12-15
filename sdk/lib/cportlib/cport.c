@@ -61,19 +61,6 @@ CpInitialize(
     _In_ PUCHAR Address,
     _In_ ULONG BaudRate)
 {
-    /* Validity checks */
-    if (Port == NULL || Address == NULL || BaudRate == 0)
-        return STATUS_INVALID_PARAMETER;
-
-#if 0
-    if (!CpDoesPortExist(Address))
-        return STATUS_NOT_FOUND;
-
-    /* Initialize port data */
-    Port->Address  = Address;
-    Port->BaudRate = 0;
-    Port->Flags    = 0;
-#endif
     return Uart16550Initialize(Port, Address, BaudRate);
 }
 

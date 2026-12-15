@@ -41,11 +41,9 @@ PVOID MmAllocateMemoryWithType(SIZE_T MemorySize, TYPE_OF_MEMORY MemoryType)
         return NULL;
     }
 
-    MemorySize = ROUND_UP(MemorySize, 4);
-
     // Find out how many blocks it will take to
     // satisfy this allocation
-    PagesNeeded = ROUND_UP(MemorySize, MM_PAGE_SIZE) / MM_PAGE_SIZE;
+    PagesNeeded = BYTES_TO_PAGES(MemorySize);
 
     // If we don't have enough available mem
     // then return NULL
@@ -97,7 +95,7 @@ PVOID MmAllocateMemoryAtAddress(SIZE_T MemorySize, PVOID DesiredAddress, TYPE_OF
 
     // Find out how many blocks it will take to
     // satisfy this allocation
-    PagesNeeded = ROUND_UP(MemorySize, MM_PAGE_SIZE) / MM_PAGE_SIZE;
+    PagesNeeded = BYTES_TO_PAGES(MemorySize);
 
     // Get the starting page number
     StartPageNumber = MmGetPageNumberFromAddress(DesiredAddress);
@@ -148,7 +146,7 @@ VOID MmSetMemoryType(PVOID MemoryAddress, SIZE_T MemorySize, TYPE_OF_MEMORY NewT
 
     // Find out how many blocks it will take to
     // satisfy this allocation
-    PagesNeeded = ROUND_UP(MemorySize, MM_PAGE_SIZE) / MM_PAGE_SIZE;
+    PagesNeeded = BYTES_TO_PAGES(MemorySize);
 
     // Get the starting page number
     StartPageNumber = MmGetPageNumberFromAddress(MemoryAddress);
@@ -173,7 +171,7 @@ PVOID MmAllocateHighestMemoryBelowAddress(SIZE_T MemorySize, PVOID DesiredAddres
 
     // Find out how many blocks it will take to
     // satisfy this allocation
-    PagesNeeded = ROUND_UP(MemorySize, MM_PAGE_SIZE) / MM_PAGE_SIZE;
+    PagesNeeded = BYTES_TO_PAGES(MemorySize);
 
     // Get the page number for their desired address
     DesiredAddressPageNumber = (ULONG_PTR)DesiredAddress / MM_PAGE_SIZE;

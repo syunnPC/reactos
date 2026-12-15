@@ -37,7 +37,12 @@ void __cdecl __prefetch2(const void *_Address, unsigned char _PrfOp);
 #pragma intrinsic(__dsb)
 #pragma intrinsic(__isb)
 #pragma intrinsic(__prefetch)
+#ifdef __clang__
+#define __prefetch2(Address, PrfOp) \
+    __asm__ __volatile__("prfm %1, [%0]" : : "r" (Address), "i" (PrfOp))
+#else
 #pragma intrinsic(__prefetch2)
+#endif
 
 #if defined(_MSC_VER)
 

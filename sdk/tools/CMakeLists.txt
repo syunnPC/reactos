@@ -57,7 +57,7 @@ if (TARGET_BUILD_TYPE)
     # Silence warning about unused variable
 endif()
 
-if(NOT MSVC)
+if(NOT MSVC AND NOT ARCH STREQUAL "ia64")
     add_host_tool(pefixup pefixup.c)
     if (ARCH STREQUAL "amd64" OR ARCH STREQUAL "arm64")
         target_compile_definitions(pefixup PRIVATE _TARGET_PE64)

@@ -180,6 +180,8 @@ NtRaiseException(
     PKTRAP_FRAME TrapFrame;
 #ifdef _M_IX86
     PKEXCEPTION_FRAME ExceptionFrame = NULL;
+#elif defined(_M_ARM64) || defined(_M_IA64)
+    PKEXCEPTION_FRAME ExceptionFrame = (PKEXCEPTION_FRAME)KeGetCurrentThread()->TrapFrame - 1;
 #else
     KEXCEPTION_FRAME LocalExceptionFrame;
     PKEXCEPTION_FRAME ExceptionFrame = &LocalExceptionFrame;
@@ -222,6 +224,8 @@ NtContinue(
     PKTRAP_FRAME TrapFrame;
 #ifdef _M_IX86
     PKEXCEPTION_FRAME ExceptionFrame = NULL;
+#elif defined(_M_ARM64) || defined(_M_IA64)
+    PKEXCEPTION_FRAME ExceptionFrame = (PKEXCEPTION_FRAME)KeGetCurrentThread()->TrapFrame - 1;
 #else
     KEXCEPTION_FRAME LocalExceptionFrame;
     PKEXCEPTION_FRAME ExceptionFrame = &LocalExceptionFrame;

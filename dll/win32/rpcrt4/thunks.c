@@ -101,6 +101,18 @@
     T(992) T(993) T(994) T(995) T(996) T(997) T(998) T(999) T(1000) T(1001) T(1002) T(1003) T(1004) T(1005) T(1006) T(1007) \
     T(1008) T(1009) T(1010) T(1011) T(1012) T(1013) T(1014) T(1015) T(1016) T(1017) T(1018) T(1019) T(1020) T(1021) T(1022) T(1023)
 
+#ifdef __ia64__
+/* Function descriptors need not be adjacent to one another. */
+#define T(num) extern void ObjectStublessClient##num(void);
+ALL_THUNK_ENTRIES
+#undef T
+
+const void *const stubless_clients[NB_THUNK_ENTRIES - 3] = {
+#define T(num) ObjectStublessClient##num,
+    ALL_THUNK_ENTRIES
+#undef T
+};
+#else
 #ifdef __i386__
 
 __ASM_GLOBAL_FUNC( call_stubless_func,
@@ -291,6 +303,7 @@ __ASM_GLOBAL_FUNC( stubless_thunks, ALL_THUNK_ENTRIES )
 __ASM_GLOBAL_FUNC( vtbl_thunks, ALL_THUNK_ENTRIES )
 
 #undef T
+#endif /* __ia64__ */
 
 static HRESULT WINAPI delegating_QueryInterface(IUnknown *pUnk, REFIID iid, void **ppv)
 {

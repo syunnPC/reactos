@@ -144,14 +144,12 @@ KiSystemCallHandler(
     ULONG ServiceNumber, TableIndex, Count;
     ULONG64 UserRsp;
 
-    /* Get a pointer to the trap frame */
-    TrapFrame = (PKTRAP_FRAME)((PULONG64)_AddressOfReturnAddress() + 1 + MAX_SYSCALL_PARAMS);
-
     /* Increase system call count */
     __addgsdword(FIELD_OFFSET(KIPCR, Prcb.KeSystemCalls), 1);
 
-    /* Get the current thread */
+    /* KiSystemCallEntry64 installed this frame before calling us. */
     Thread = KeGetCurrentThread();
+    TrapFrame = Thread->TrapFrame;
 
     /* Set previous mode */
     Thread->PreviousMode = TrapFrame->PreviousMode = UserMode;
@@ -165,6 +163,9 @@ KiSystemCallHandler(
     /* Enable interrupts */
     _enable();
 
+    if (((PETHREAD)Thread)->ElfDispatcher && PspDispatchElfCall(TrapFrame))
+        return NULL;
+
     /* If the usermode rsp was not a usermode address, prepare an exception */
     if (UserRsp > MmUserProbeAddress) UserRsp = MmUserProbeAddress;
 
@@ -176,6 +177,39 @@ KiSystemCallHandler(
     ServiceNumber = (ULONG)TrapFrame->Rax;
     TableIndex = (ServiceNumber >> TABLE_OFFSET_BITS) & ((1 << TABLE_NUMBER_BITS) - 1);
     ServiceNumber &= SERVICE_NUMBER_MASK;
+
+    /* Get descriptor table */
+    DescriptorTable = &((PKSERVICE_TABLE_DESCRIPTOR)Thread->ServiceTable)[TableIndex];
+
+    /* Validate the system call number */
+    if (ServiceNumber >= DescriptorTable->Limit)
+    {
+        /* Check if this is a GUI call and this is not a GUI thread yet */
+        if ((TableIndex == WIN32K_SERVICE_INDEX) &&
+            (Thread->ServiceTable == KeServiceDescriptorTable))
+        {
+            /* Reject the call before allocating a large kernel stack. */
+            if (!PsGetWin32Session())
+            {
+                TrapFrame->Rax = STATUS_ACCESS_DENIED;
+                return (PVOID)NtSyscallFailure;
+            }
+
+            /* Convert this thread to a GUI thread.
+               It is invalid to change the stack in the middle of a C function,
+               therefore we return KiConvertToGuiThread to the system call entry
+               point, which then calls the asm function KiConvertToGuiThread,
+               which allocates a new stack, switches to it, calls
+               PsConvertToGuiThread and resumes in the middle of
+               KiSystemCallEntry64 to restart the system call handling.
+               If converting fails, the system call returns a failure code. */
+            return (PVOID)KiConvertToGuiThread;
+        }
+
+        /* Fail the call */
+        TrapFrame->Rax = STATUS_INVALID_SYSTEM_SERVICE;
+        return (PVOID)NtSyscallFailure;
+    }
 
     /* Check for win32k system calls */
     if (TableIndex == WIN32K_SERVICE_INDEX)
@@ -194,36 +228,10 @@ KiSystemCallHandler(
         _SEH2_END;
 
         /* Flush batch, if there are entries */
-        if (GdiBatchCount != 0)
+        if (GdiBatchCount)
         {
             KeGdiFlushUserBatch();
         }
-    }
-
-    /* Get descriptor table */
-    DescriptorTable = &((PKSERVICE_TABLE_DESCRIPTOR)Thread->ServiceTable)[TableIndex];
-
-    /* Validate the system call number */
-    if (ServiceNumber >= DescriptorTable->Limit)
-    {
-        /* Check if this is a GUI call and this is not a GUI thread yet */
-        if ((TableIndex == WIN32K_SERVICE_INDEX) &&
-            (Thread->ServiceTable == KeServiceDescriptorTable))
-        {
-            /* Convert this thread to a GUI thread.
-               It is invalid to change the stack in the middle of a C function,
-               therefore we return KiConvertToGuiThread to the system call entry
-               point, which then calls the asm function KiConvertToGuiThread,
-               which allocates a new stack, switches to it, calls
-               PsConvertToGuiThread and resumes in the middle of
-               KiSystemCallEntry64 to restart the system call handling.
-               If converting fails, the system call returns a failure code. */
-            return (PVOID)KiConvertToGuiThread;
-        }
-
-        /* Fail the call */
-        TrapFrame->Rax = STATUS_INVALID_SYSTEM_SERVICE;
-        return (PVOID)NtSyscallFailure;
     }
 
     /* Get stack bytes and calculate argument count */

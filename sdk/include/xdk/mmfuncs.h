@@ -120,7 +120,12 @@ $if (_WDMDDK_)
   ((PVOID) ((PCHAR) ((_Mdl)->StartVa) + (_Mdl)->ByteOffset))
 
 #define MmGetProcedureAddress(Address) (Address)
+#ifdef _M_IA64
+#define MmLockPagableCodeSection(Address) \
+  MmLockPagableDataSection((PVOID)((PPLABEL_DESCRIPTOR)(Address))->EntryPoint)
+#else
 #define MmLockPagableCodeSection(Address) MmLockPagableDataSection(Address)
+#endif
 
 /* PVOID MmGetSystemAddressForMdl(
  *     _In_ PMDL Mdl);

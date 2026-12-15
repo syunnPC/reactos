@@ -81,7 +81,7 @@ SmpExecuteImage(IN PUNICODE_STRING FileName,
     }
 
     /* Subsystems get the first 1MB of memory reserved for DOS/IVT purposes */
-    if (Flags & SMP_SUBSYSTEM_FLAG)
+    if ((Flags & SMP_WINDOWS_FLAG) || (!SmpMinWin && (Flags & SMP_SUBSYSTEM_FLAG)))
     {
         ProcessParameters->Flags |= RTL_USER_PROCESS_PARAMETERS_RESERVE_1MB;
     }
@@ -111,35 +111,31 @@ SmpExecuteImage(IN PUNICODE_STRING FileName,
 
     /* Associate a session with this process */
     Status = SmpSetProcessMuSessionId(ProcessInfo->ProcessHandle, MuSessionId);
-
-    /* If the application is deferred (suspended), there's nothing to do */
-    if (Flags & SMP_DEFERRED_FLAG) return Status;
-
-    /* Otherwise, get ready to start it, but make sure it's a native app */
-    if (ProcessInfo->ImageInformation.SubSystemType == IMAGE_SUBSYSTEM_NATIVE)
+    if (Flags & SMP_DEFERRED_FLAG)
     {
-        /* Resume it */
-        NtResumeThread(ProcessInfo->ThreadHandle, NULL);
-        if (!(Flags & SMP_ASYNC_FLAG))
+        if (!NT_SUCCESS(Status))
         {
-            /* Block on it unless Async was requested */
-            NtWaitForSingleObject(ProcessInfo->ThreadHandle, FALSE, NULL);
+            NtTerminateProcess(ProcessInfo->ProcessHandle, Status);
+            NtClose(ProcessInfo->ThreadHandle);
+            NtClose(ProcessInfo->ProcessHandle);
         }
+        return Status;
+    }
 
-        /* It's up and running now, close our handles */
-        NtClose(ProcessInfo->ThreadHandle);
-        NtClose(ProcessInfo->ProcessHandle);
-    }
-    else
+    if (NT_SUCCESS(Status))
     {
-        /* This image is invalid, so kill it, close our handles, and fail */
-        Status = STATUS_INVALID_IMAGE_FORMAT;
-        NtTerminateProcess(ProcessInfo->ProcessHandle, Status);
-        NtWaitForSingleObject(ProcessInfo->ThreadHandle, FALSE, NULL);
-        NtClose(ProcessInfo->ThreadHandle);
-        NtClose(ProcessInfo->ProcessHandle);
-        DPRINT1("SMSS: Not an NT image - %wZ\n", FileName);
+        if (SmpMinWin || ProcessInfo->ImageInformation.SubSystemType == IMAGE_SUBSYSTEM_NATIVE)
+            Status = SmpSbCreateSession(MuSessionId, ProcessInfo, NULL);
+        else
+            Status = STATUS_INVALID_IMAGE_FORMAT;
     }
+    if (!NT_SUCCESS(Status))
+        NtTerminateProcess(ProcessInfo->ProcessHandle, Status);
+    else if (!(Flags & SMP_ASYNC_FLAG))
+        NtWaitForSingleObject(ProcessInfo->ThreadHandle, FALSE, NULL);
+
+    NtClose(ProcessInfo->ThreadHandle);
+    NtClose(ProcessInfo->ProcessHandle);
 
     /* Return the outcome of the process create */
     return Status;
@@ -280,7 +276,7 @@ NTSTATUS
 NTAPI
 SmpExecuteInitialCommand(IN ULONG MuSessionId,
                          IN PUNICODE_STRING InitialCommand,
-                         IN HANDLE InitialCommandProcess,
+                         OUT PHANDLE InitialCommandProcess,
                          OUT PHANDLE ReturnPid)
 {
     NTSTATUS Status;
@@ -289,7 +285,7 @@ SmpExecuteInitialCommand(IN ULONG MuSessionId,
     ULONG Flags = 0;
 
     /* Check if we haven't yet connected to ourselves */
-    if (!SmApiPort)
+    if (!SmpMinWin && !SmApiPort)
     {
         /* Connect to ourselves, as a client */
         Status = SmConnectToSm(NULL, NULL, 0, &SmApiPort);
@@ -338,6 +334,22 @@ SmpExecuteInitialCommand(IN ULONG MuSessionId,
     /* Bail out if we couldn't execute the initial command */
     if (!NT_SUCCESS(Status)) return Status;
 
+    if (SmpMinWin)
+    {
+        Status = SmpSbCreateSession(MuSessionId, &ProcessInfo, NULL);
+        NtClose(ProcessInfo.ThreadHandle);
+        if (!NT_SUCCESS(Status))
+        {
+            NtTerminateProcess(ProcessInfo.ProcessHandle, Status);
+            NtClose(ProcessInfo.ProcessHandle);
+            return Status;
+        }
+        *InitialCommandProcess = ProcessInfo.ProcessHandle;
+        if (ReturnPid)
+            *ReturnPid = ProcessInfo.ClientId.UniqueProcess;
+        return STATUS_SUCCESS;
+    }
+
     /* Now duplicate the handle to this process */
     Status = NtDuplicateObject(NtCurrentProcess(),
                                ProcessInfo.ProcessHandle,
@@ -365,6 +377,38 @@ SmpExecuteInitialCommand(IN ULONG MuSessionId,
     Status = SmExecPgm(SmApiPort, &ProcessInfo, FALSE);
     if (!NT_SUCCESS(Status)) DPRINT1("SMSS: SmExecPgm Failed. Status == %lx\n", Status);
     return Status;
+}
+
+static
+VOID
+SmpRunNativeSession(
+    _In_ ULONG SessionId,
+    _In_ PUNICODE_STRING Command)
+{
+    HANDLE Process;
+    PROCESS_BASIC_INFORMATION Info;
+    LARGE_INTEGER Delay;
+    NTSTATUS Status;
+
+    Delay.QuadPart = -10000000LL;
+    for (;;)
+    {
+        Status = SmpExecuteInitialCommand(SessionId, Command, &Process, NULL);
+        if (NT_SUCCESS(Status))
+        {
+            Status = NtWaitForSingleObject(Process, FALSE, NULL);
+            if (Status == STATUS_WAIT_0)
+            {
+                Status = NtQueryInformationProcess(Process, ProcessBasicInformation, &Info, sizeof(Info), NULL);
+                if (NT_SUCCESS(Status))
+                    Status = Info.ExitStatus;
+            }
+            NtClose(Process);
+        }
+
+        DPRINT1("SMSS: Restarting '%wZ' in session %lu (status 0x%08lx)\n", Command, SessionId, Status);
+        NtDelayExecution(FALSE, &Delay);
+    }
 }
 
 NTSTATUS
@@ -512,6 +556,9 @@ _main(IN INT argc,
             /* SMSS should launch ntsd with a few parameters at this point */
             DPRINT1("Global Flags Set to SMSS Debugging: Not yet supported\n");
         }
+
+        if (SmpMinWin)
+            SmpRunNativeSession(NtCurrentPeb()->SessionId, &InitialCommand);
 
         /* Execute the initial command (Winlogon.exe) */
         Status = SmpExecuteInitialCommand(0, &InitialCommand, &Handles[1], NULL);

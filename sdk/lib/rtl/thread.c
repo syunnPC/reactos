@@ -12,6 +12,7 @@
 /* INCLUDES *****************************************************************/
 
 #include <rtl.h>
+#include "userstack.h"
 
 #define NDEBUG
 #include <debug.h>
@@ -28,31 +29,22 @@ RtlpCreateUserStack(IN HANDLE ProcessHandle,
 {
     NTSTATUS Status;
     SYSTEM_BASIC_INFORMATION SystemBasicInfo;
-    PIMAGE_NT_HEADERS Headers;
-    ULONG_PTR Stack;
-    BOOLEAN UseGuard;
-    ULONG Dummy;
-    SIZE_T MinimumStackCommit, GuardPageSize;
+    SECTION_IMAGE_INFORMATION Image;
+    SIZE_T MinimumStackCommit;
 
-    /* Get some memory information */
-    Status = ZwQuerySystemInformation(SystemBasicInformation,
-                                      &SystemBasicInfo,
-                                      sizeof(SYSTEM_BASIC_INFORMATION),
-                                      NULL);
-    if (!NT_SUCCESS(Status)) return Status;
-
-    /* Use the Image Settings if we are dealing with the current Process */
     if (ProcessHandle == NtCurrentProcess())
     {
-        /* Get the Image Headers */
-        Headers = RtlImageNtHeader(NtCurrentPeb()->ImageBaseAddress);
-        if (!Headers) return STATUS_INVALID_IMAGE_FORMAT;
+        if (!StackReserve || !StackCommit)
+        {
+            Status = ZwQueryInformationProcess(ProcessHandle, ProcessImageInformation, &Image, sizeof(Image), NULL);
+            if (!NT_SUCCESS(Status))
+                return Status;
 
-        /* If we didn't get the parameters, find them ourselves */
-        if (StackReserve == 0)
-            StackReserve = Headers->OptionalHeader.SizeOfStackReserve;
-        if (StackCommit == 0)
-            StackCommit = Headers->OptionalHeader.SizeOfStackCommit;
+            if (!StackReserve)
+                StackReserve = Image.MaximumStackSize;
+            if (!StackCommit)
+                StackCommit = Image.CommittedStackSize;
+        }
 
         MinimumStackCommit = NtCurrentPeb()->MinimumStackCommit;
         if ((MinimumStackCommit != 0) && (StackCommit < MinimumStackCommit))
@@ -60,113 +52,35 @@ RtlpCreateUserStack(IN HANDLE ProcessHandle,
             StackCommit = MinimumStackCommit;
         }
     }
-    else
+    else if (!StackReserve || !StackCommit)
     {
-        /* Use the System Settings if needed */
+        Status = ZwQuerySystemInformation(SystemBasicInformation, &SystemBasicInfo, sizeof(SystemBasicInfo), NULL);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
         if (StackReserve == 0)
             StackReserve = SystemBasicInfo.AllocationGranularity;
         if (StackCommit == 0)
             StackCommit = SystemBasicInfo.PageSize;
     }
 
-    /* Check if the commit is higher than the reserve */
-    if (StackCommit >= StackReserve)
-    {
-        /* Grow the reserve beyond the commit, up to 1MB alignment */
-        StackReserve = ROUND_UP(StackCommit, 1024 * 1024);
-    }
-
-    /* Align everything to Page Size */
-    StackCommit = ROUND_UP(StackCommit, SystemBasicInfo.PageSize);
-    StackReserve = ROUND_UP(StackReserve, SystemBasicInfo.AllocationGranularity);
-
-    /* Reserve memory for the stack */
-    Stack = 0;
-    Status = ZwAllocateVirtualMemory(ProcessHandle,
-                                     (PVOID*)&Stack,
-                                     StackZeroBits,
-                                     &StackReserve,
-                                     MEM_RESERVE,
-                                     PAGE_READWRITE);
-    if (!NT_SUCCESS(Status)) return Status;
-
-    /* Now set up some basic Initial TEB Parameters */
-    InitialTeb->AllocatedStackBase = (PVOID)Stack;
-    InitialTeb->StackBase = (PVOID)(Stack + StackReserve);
-    InitialTeb->PreviousStackBase = NULL;
-    InitialTeb->PreviousStackLimit = NULL;
-
-    /* Update the stack position */
-    Stack += StackReserve - StackCommit;
-
-    /* Check if we can add a guard page */
-    if (StackReserve >= StackCommit + SystemBasicInfo.PageSize)
-    {
-        Stack -= SystemBasicInfo.PageSize;
-        StackCommit += SystemBasicInfo.PageSize;
-        UseGuard = TRUE;
-    }
-    else
-    {
-        UseGuard = FALSE;
-    }
-
-    /* Allocate memory for the stack */
-    Status = ZwAllocateVirtualMemory(ProcessHandle,
-                                     (PVOID*)&Stack,
-                                     0,
-                                     &StackCommit,
-                                     MEM_COMMIT,
-                                     PAGE_READWRITE);
-    if (!NT_SUCCESS(Status))
-    {
-        GuardPageSize = 0;
-        ZwFreeVirtualMemory(ProcessHandle, (PVOID*)&Stack, &GuardPageSize, MEM_RELEASE);
-        return Status;
-    }
-
-    /* Now set the current Stack Limit */
-    InitialTeb->StackLimit = (PVOID)Stack;
-
-    /* Create a guard page if needed */
-    if (UseGuard)
-    {
-        GuardPageSize = SystemBasicInfo.PageSize;
-        Status = ZwProtectVirtualMemory(ProcessHandle,
-                                        (PVOID*)&Stack,
-                                        &GuardPageSize,
-                                        PAGE_GUARD | PAGE_READWRITE,
-                                        &Dummy);
-        if (!NT_SUCCESS(Status)) return Status;
-
-        /* Update the Stack Limit keeping in mind the Guard Page */
-        InitialTeb->StackLimit = (PVOID)((ULONG_PTR)InitialTeb->StackLimit +
-                                         GuardPageSize);
-    }
-
-    /* We are done! */
-    return STATUS_SUCCESS;
-}
-
-VOID
-NTAPI
-RtlpFreeUserStack(IN HANDLE ProcessHandle,
-                  IN PINITIAL_TEB InitialTeb)
-{
-    SIZE_T Dummy = 0;
-
-    /* Free the Stack */
-    ZwFreeVirtualMemory(ProcessHandle,
-                        &InitialTeb->AllocatedStackBase,
-                        &Dummy,
-                        MEM_RELEASE);
-
-    /* Clear the initial TEB */
-    RtlZeroMemory(InitialTeb, sizeof(*InitialTeb));
+    return RtlpAllocateUserStack(ProcessHandle, StackReserve, StackCommit, StackZeroBits, InitialTeb);
 }
 
 /* FUNCTIONS ***************************************************************/
 
+/*
+ * @implemented
+ */
+VOID
+NTAPI
+RtlUserThreadStart(
+    _In_ PUSER_THREAD_START_ROUTINE Function,
+    _In_opt_ PVOID Parameter)
+{
+    RtlExitUserThread(Function(Parameter));
+    RtlRaiseStatus(STATUS_THREAD_IS_TERMINATING);
+}
 
 /*
  * @implemented
@@ -241,11 +155,20 @@ RtlCreateUserThread(IN HANDLE ProcessHandle,
     if (!NT_SUCCESS(Status)) return Status;
 
     /* Next, we'll set up the Initial Context */
+#ifdef _M_IA64
+    Status = RtlpInitializeUserContext(ProcessHandle, &Context, &InitialTeb, StartAddress, &Parameter, 1);
+    if (!NT_SUCCESS(Status))
+    {
+        RtlpFreeUserStack(ProcessHandle, &InitialTeb);
+        return Status;
+    }
+#else
     RtlInitializeContext(ProcessHandle,
                          &Context,
                          Parameter,
                          StartAddress,
                          InitialTeb.StackBase);
+#endif
 
     /* We are now ready to create the Kernel Thread Object */
     InitializeObjectAttributes(&ObjectAttributes,

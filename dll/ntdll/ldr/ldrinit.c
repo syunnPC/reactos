@@ -10,6 +10,8 @@
 /* INCLUDES *****************************************************************/
 
 #include <ntdll.h>
+#include <malloc.h>
+#include "ldrelf.h"
 #include <compat_undoc.h>
 #include <compatguid_undoc.h>
 
@@ -85,6 +87,8 @@ ULONG LdrpActiveUnloadCount;
 
 VOID NTAPI RtlpInitializeVectoredExceptionHandling(VOID);
 VOID NTAPI RtlpInitDeferredCriticalSection(VOID);
+BOOLEAN NTAPI
+RtlpCompleteProcessClone(PCONTEXT Context);
 VOID NTAPI RtlInitializeHeapManager(VOID);
 NTSTATUS NTAPI RtlpInitializeLocaleTable(VOID);
 
@@ -504,6 +508,16 @@ LdrpInitSecurityCookie(PLDR_DATA_TABLE_ENTRY LdrEntry)
     return Cookie;
 }
 
+static BOOLEAN
+LdrpSkipThreadAttach(VOID)
+{
+#if (NTDDI_VERSION < NTDDI_LONGHORN)
+    return NtCurrentTeb()->SkipThreadAttach;
+#else
+    return NtCurrentTeb()->DbgSkipThreadAttach;
+#endif
+}
+
 VOID
 NTAPI
 LdrpInitializeThread(IN PCONTEXT Context)
@@ -536,6 +550,9 @@ LdrpInitializeThread(IN PCONTEXT Context)
 
     /* Allocate TLS */
     LdrpAllocateTls();
+
+    if (LdrpSkipThreadAttach())
+        goto Exit;
 
     /* Start at the beginning */
     ListHead = &Peb->Ldr->InMemoryOrderModuleList;
@@ -1116,6 +1133,9 @@ LdrShutdownThread(VOID)
     /* Get the Ldr Lock */
     RtlEnterCriticalSection(&LdrpLoaderLock);
 
+    if (LdrpSkipThreadAttach())
+        goto FreeTls;
+
     /* Start at the end */
     ListHead = &Peb->Ldr->InInitializationOrderModuleList;
     NextEntry = ListHead->Blink;
@@ -1214,7 +1234,7 @@ LdrShutdownThread(VOID)
         RtlDeactivateActivationContextUnsafeFast(&ActCtx);
     }
 
-    /* Free TLS */
+FreeTls:
     LdrpFreeTls();
     RtlLeaveCriticalSection(&LdrpLoaderLock);
 
@@ -1272,9 +1292,8 @@ LdrShutdownThread(VOID)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS
-NTAPI
-LdrpInitializeTls(VOID)
+static NTSTATUS
+LdrpInitializeTls(BOOLEAN ElfImage)
 {
     PLIST_ENTRY NextEntry, ListHead;
     PLDR_DATA_TABLE_ENTRY LdrEntry;
@@ -1293,6 +1312,9 @@ LdrpInitializeTls(VOID)
         /* Get the entry */
         LdrEntry = CONTAINING_RECORD(NextEntry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
         NextEntry = NextEntry->Flink;
+
+        if (ElfImage && LdrEntry == LdrpImageEntry)
+            continue;
 
         /* Get the TLS directory */
         TlsDirectory = RtlImageDirectoryEntryToData(LdrEntry->DllBase,
@@ -1780,10 +1802,10 @@ LdrpInitializeDotLocalSupport(PRTL_USER_PROCESS_PARAMETERS ProcessParameters)
 }
 
 
-NTSTATUS
-NTAPI
+static NTSTATUS
 LdrpInitializeProcess(IN PCONTEXT Context,
-                      IN PVOID SystemArgument1)
+                      IN PVOID SystemArgument1,
+                      IN PELF_IMAGE_INFORMATION Elf OPTIONAL)
 {
     RTL_HEAP_PARAMETERS HeapParameters;
     ULONG ComSectionSize;
@@ -1840,16 +1862,16 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     ImagePathName.Buffer = ImagePath;
 
     /* Get the NT Headers */
-    NtHeader = RtlImageNtHeader(Peb->ImageBaseAddress);
+    NtHeader = Elf ? NULL : RtlImageNtHeader(Peb->ImageBaseAddress);
+    if (!Elf && !NtHeader)
+        return STATUS_INVALID_IMAGE_FORMAT;
 
     /* Get the execution options */
     Status = LdrpInitializeExecutionOptions(&ImagePathName, Peb, &OptionsKey);
 
     /* Check if this is a .NET executable */
-    if (RtlImageDirectoryEntryToData(Peb->ImageBaseAddress,
-                                     TRUE,
-                                     IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR,
-                                     &ComSectionSize))
+    if (NtHeader && RtlImageDirectoryEntryToData(
+                        Peb->ImageBaseAddress, TRUE, IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR, &ComSectionSize))
     {
         /* Remember this for later */
         IsDotNetImage = TRUE;
@@ -1859,7 +1881,7 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     NtDllBase = SystemArgument1;
 
     /* If this is a Native Image */
-    if (NtHeader->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE)
+    if (Elf || NtHeader->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE)
     {
         /* Then do DLL Validation */
         LdrpDllValidation = TRUE;
@@ -1900,10 +1922,9 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     RtlResetRtlTranslations(&NlsTable);
 
     /* Get the Image Config Directory */
-    LoadConfig = RtlImageDirectoryEntryToData(Peb->ImageBaseAddress,
-                                              TRUE,
-                                              IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
-                                              &ConfigSize);
+    LoadConfig =
+        Elf ? NULL
+            : RtlImageDirectoryEntryToData(Peb->ImageBaseAddress, TRUE, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &ConfigSize);
 
     /* Setup the Heap Parameters */
     RtlZeroMemory(&HeapParameters, sizeof(HeapParameters));
@@ -2030,7 +2051,7 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     //RtlInitializeCriticalSection(&RtlpCalloutEntryLock);
 
     /* For old executables, use 16-byte aligned heap */
-    if ((NtHeader->OptionalHeader.MajorSubsystemVersion <= 3) &&
+    if (NtHeader && (NtHeader->OptionalHeader.MajorSubsystemVersion <= 3) &&
         (NtHeader->OptionalHeader.MinorSubsystemVersion < 51))
     {
         HeapFlags |= HEAP_CREATE_ALIGN_16;
@@ -2040,8 +2061,8 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     RtlInitializeHeapManager();
     Peb->ProcessHeap = RtlCreateHeap(HeapFlags,
                                      NULL,
-                                     NtHeader->OptionalHeader.SizeOfHeapReserve,
-                                     NtHeader->OptionalHeader.SizeOfHeapCommit,
+                                     Elf ? 0 : NtHeader->OptionalHeader.SizeOfHeapReserve,
+                                     Elf ? 0 : NtHeader->OptionalHeader.SizeOfHeapCommit,
                                      NULL,
                                      &HeapParameters);
 
@@ -2160,6 +2181,10 @@ LdrpInitializeProcess(IN PCONTEXT Context,
             /* Get the path */
             LdrpDefaultPath = *(PUNICODE_STRING)&ProcessParameters->DllPath;
         }
+        else if (Elf)
+        {
+            LdrpDefaultPath = LdrpKnownDllPath;
+        }
         else
         {
             /* We need a valid path */
@@ -2213,10 +2238,22 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     PebLdr.Initialized = TRUE;
 
     /* Allocate a data entry for the Image */
-    LdrpImageEntry = LdrpAllocateDataTableEntry(Peb->ImageBaseAddress);
-
-    /* Set it up */
-    LdrpImageEntry->EntryPoint = LdrpFetchAddressOfEntryPoint(LdrpImageEntry->DllBase);
+    if (Elf)
+    {
+        LdrpImageEntry = RtlAllocateHeap(LdrpHeap, HEAP_ZERO_MEMORY, sizeof(*LdrpImageEntry));
+        if (!LdrpImageEntry)
+            return STATUS_NO_MEMORY;
+        LdrpImageEntry->DllBase = Peb->ImageBaseAddress;
+        LdrpImageEntry->SizeOfImage = (ULONG)min(Elf->ImageSize, MAXULONG);
+        LdrpImageEntry->EntryPoint = (PUCHAR)Peb->ImageBaseAddress + (ULONG_PTR)(Elf->EntryPoint - Elf->ImageBase);
+    }
+    else
+    {
+        LdrpImageEntry = LdrpAllocateDataTableEntry(Peb->ImageBaseAddress);
+        if (!LdrpImageEntry)
+            return STATUS_NO_MEMORY;
+        LdrpImageEntry->EntryPoint = LdrpFetchAddressOfEntryPoint(LdrpImageEntry->DllBase);
+    }
     LdrpImageEntry->LoadCount = -1;
     LdrpImageEntry->EntryPointActivationContext = 0;
     LdrpImageEntry->FullDllName = ImageFileName;
@@ -2267,6 +2304,8 @@ LdrpInitializeProcess(IN PCONTEXT Context,
 
     /* Now add an entry for NTDLL */
     NtLdrEntry = LdrpAllocateDataTableEntry(SystemArgument1);
+    if (!NtLdrEntry)
+        return STATUS_NO_MEMORY;
     NtLdrEntry->Flags = LDRP_IMAGE_DLL;
     NtLdrEntry->EntryPoint = LdrpFetchAddressOfEntryPoint(NtLdrEntry->DllBase);
     NtLdrEntry->LoadCount = -1;
@@ -2299,7 +2338,8 @@ LdrpInitializeProcess(IN PCONTEXT Context,
                    &LdrpNtDllDataTableEntry->InInitializationOrderLinks);
 
     /* Initialize Wine's active context implementation for the current process */
-    RtlpInitializeActCtx(&OldShimData);
+    if (NtHeader)
+        RtlpInitializeActCtx(&OldShimData);
 
     /* Set the current directory */
     Status = RtlSetCurrentDirectory_U(&CurrentDirectory);
@@ -2319,7 +2359,7 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     }
 
     /* Check if we should look for a .local file */
-    if (ProcessParameters && !(ProcessParameters->Flags & RTL_USER_PROCESS_PARAMETERS_LOCAL_DLL_PATH))
+    if (NtHeader && ProcessParameters && !(ProcessParameters->Flags & RTL_USER_PROCESS_PARAMETERS_LOCAL_DLL_PATH))
     {
         LdrpInitializeDotLocalSupport(ProcessParameters);
     }
@@ -2342,8 +2382,8 @@ LdrpInitializeProcess(IN PCONTEXT Context,
         DPRINT1("We don't support .NET applications yet\n");
     }
 
-    if (NtHeader->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI ||
-        NtHeader->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI)
+    if (NtHeader && (NtHeader->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI ||
+                     NtHeader->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI))
     {
         PVOID Kernel32BaseAddress;
         PVOID FunctionAddress;
@@ -2385,10 +2425,10 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     }
 
     /* Walk the IAT and load all the DLLs */
-    ImportStatus = LdrpWalkImportDescriptor(LdrpDefaultPath.Buffer, LdrpImageEntry);
+    ImportStatus = Elf ? STATUS_SUCCESS : LdrpWalkImportDescriptor(LdrpDefaultPath.Buffer, LdrpImageEntry);
 
     /* Check if relocation is needed */
-    if (Peb->ImageBaseAddress != (PVOID)NtHeader->OptionalHeader.ImageBase)
+    if (NtHeader && Peb->ImageBaseAddress != (PVOID)NtHeader->OptionalHeader.ImageBase)
     {
         DPRINT1("LDR: Performing EXE relocation\n");
 
@@ -2408,14 +2448,6 @@ LdrpInitializeProcess(IN PCONTEXT Context,
         {
             DPRINT1("LdrRelocateImageWithBias() failed\n");
             return Status;
-        }
-
-        /* Check if a start context was provided */
-        if (Context)
-        {
-            DPRINT1("WARNING: Relocated EXE Context");
-            UNIMPLEMENTED; // We should support this
-            return STATUS_INVALID_IMAGE_FORMAT;
         }
 
         /* Restore the protection */
@@ -2445,7 +2477,7 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     RtlpInitializeThreadPooling();
 
     /* Initialize TLS */
-    Status = LdrpInitializeTls();
+    Status = LdrpInitializeTls(Elf != NULL);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("LDR: LdrpProcessInitialization failed to initialize TLS slots; status %x\n",
@@ -2466,7 +2498,8 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     }
 
     /* Validate the Image for MP Usage */
-    if (LdrpNumberOfProcessors > 1) LdrpValidateImageForMp(LdrpImageEntry);
+    if (NtHeader && LdrpNumberOfProcessors > 1)
+        LdrpValidateImageForMp(LdrpImageEntry);
 
     /* Check NX options and set them */
     if (SharedUserData->NXSupportPolicy == NX_SUPPORT_POLICY_ALWAYSON)
@@ -2524,7 +2557,7 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     }
 
     /* Check if we had Shim Data */
-    if (OldShimData)
+    if (NtHeader && OldShimData)
     {
         /* Load the Shim Engine */
         Peb->AppCompatInfo = NULL;
@@ -2634,6 +2667,23 @@ LdrpInit(PCONTEXT Context,
         Teb->DeallocationStack = MemoryBasicInfo.AllocationBase;
     }
 
+    if (Peb->InheritedAddressSpace && Peb->Ldr)
+    {
+        /* Cached loader handles are private to the parent process. */
+        ImageExecOptionsKey = NULL;
+        Wow64ExecOptionsKey = NULL;
+        LdrpKnownDllObjectDirectory = NULL;
+        RtlpInitializeKeyedEvent();
+        Peb->InheritedAddressSpace = FALSE;
+
+        /* A cloned thread already has its TLS and activation context stack. */
+        if (RtlpCompleteProcessClone(Context))
+        {
+            NtTestAlert();
+            return;
+        }
+    }
+
     /* Now check if the process is already being initialized */
     while (_InterlockedCompareExchange(&LdrpProcessInitialized,
                                       1,
@@ -2653,6 +2703,11 @@ LdrpInit(PCONTEXT Context,
     /* Check if we have already setup LDR data */
     if (!Peb->Ldr)
     {
+        ELF_IMAGE_INFORMATION Image;
+        PELF_IMAGE_INFORMATION Elf = NULL;
+        LDRP_ELF_STARTUP Startup;
+        PVOID Stack;
+
         /* Setup the Loader Lock */
         Peb->LoaderLock = &LdrpLoaderLock;
 
@@ -2662,9 +2717,27 @@ LdrpInit(PCONTEXT Context,
         /* Protect with SEH */
         _SEH2_TRY
         {
-            /* Initialize the Process */
-            LoaderStatus = LdrpInitializeProcess(Context,
-                                                 SystemArgument1);
+            /* ELF headers need not be mapped into the process. */
+            LoaderStatus =
+                NtQueryInformationProcess(NtCurrentProcess(), ProcessElfImageInformation, &Image, sizeof(Image), NULL);
+            if (NT_SUCCESS(LoaderStatus))
+                Elf = &Image;
+            else if (LoaderStatus == STATUS_INVALID_IMAGE_FORMAT)
+                LoaderStatus = STATUS_SUCCESS;
+
+            if (NT_SUCCESS(LoaderStatus))
+                LoaderStatus = LdrpInitializeProcess(Context, SystemArgument1, Elf);
+
+            if (Elf && NT_SUCCESS(LoaderStatus))
+            {
+                LoaderStatus = LdrpPrepareElfStack(Peb->ProcessParameters, &Startup);
+                if (NT_SUCCESS(LoaderStatus))
+                {
+                    /* Keep the vectors below the APC frame until NtContinue. */
+                    Stack = _alloca(Startup.StackSize);
+                    LoaderStatus = LdrpInitializeElf(Elf, &Startup, ALIGN_UP_POINTER_BY(Stack, 16), Context);
+                }
+            }
 
             /* Check for success and if MinimumStackCommit was requested */
             if (NT_SUCCESS(LoaderStatus) && Peb->MinimumStackCommit)
@@ -2690,22 +2763,17 @@ LdrpInit(PCONTEXT Context,
             /* Set the process as Initialized */
             _InterlockedIncrement(&LdrpProcessInitialized);
         }
+        else if (Elf)
+        {
+            DPRINT1(
+                "LDR: ELF process initialization failed for %wZ (0x%08lx)\n", &Peb->ProcessParameters->ImagePathName,
+                LoaderStatus);
+            NtTerminateProcess(NtCurrentProcess(), LoaderStatus);
+        }
     }
     else
     {
-        /* Loader data is there... is this a fork() ? */
-        if(Peb->InheritedAddressSpace)
-        {
-            /* Handle the fork() */
-            //LoaderStatus = LdrpForkProcess();
-            LoaderStatus = STATUS_NOT_IMPLEMENTED;
-            UNIMPLEMENTED;
-        }
-        else
-        {
-            /* This is a new thread initializing */
-            LdrpInitializeThread(Context);
-        }
+        LdrpInitializeThread(Context);
     }
 
     /* All done, test alert the thread */

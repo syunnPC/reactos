@@ -73,6 +73,19 @@ typedef struct _FREELDR_MEMORY_DESCRIPTOR
 
 #endif
 
+#if defined(_ARM64_) || defined(_IA64_)
+#define MM_PAGE_SIZE       PAGE_SIZE
+#define MM_PAGE_MASK       (PAGE_SIZE - 1)
+#define MM_PAGE_SHIFT      PAGE_SHIFT
+#ifdef _IA64_
+#define MM_MAX_PAGE        (1ULL << (50 - PAGE_SHIFT))
+#else
+#define MM_MAX_PAGE        (1ULL << (48 - PAGE_SHIFT))
+#endif
+#define MM_MAX_PAGE_LOADER ((PTE_BASE - KSEG0_BASE) >> PAGE_SHIFT)
+#define MM_SIZE_TO_PAGES(a) BYTES_TO_PAGES(a)
+#endif
+
 // HEAP and STACK size
 #define HEAP_PAGES    0x400
 #define STACK_PAGES    0x00

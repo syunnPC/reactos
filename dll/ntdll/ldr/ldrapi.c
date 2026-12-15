@@ -428,63 +428,28 @@ LdrFindEntryForAddress(
 {
     PLIST_ENTRY ListHead, NextEntry;
     PLDR_DATA_TABLE_ENTRY LdrEntry;
-    PIMAGE_NT_HEADERS NtHeader;
     PPEB_LDR_DATA Ldr = NtCurrentPeb()->Ldr;
-    ULONG_PTR DllBase, DllEnd;
 
     DPRINT("LdrFindEntryForAddress(Address %p)\n", Address);
 
-    /* Nothing to do */
     if (!Ldr) return STATUS_NO_MORE_ENTRIES;
 
-    /* Get the current entry */
+    /* Use the mapped extent even for images without NT headers. */
     LdrEntry = Ldr->EntryInProgress;
-    if (LdrEntry)
+    if (LdrEntry && (ULONG_PTR)Address - (ULONG_PTR)LdrEntry->DllBase < LdrEntry->SizeOfImage)
     {
-        /* Get the NT Headers */
-        NtHeader = RtlImageNtHeader(LdrEntry->DllBase);
-        if (NtHeader)
-        {
-            /* Get the Image Base */
-            DllBase = (ULONG_PTR)LdrEntry->DllBase;
-            DllEnd = DllBase + NtHeader->OptionalHeader.SizeOfImage;
-
-            /* Check if they match */
-            if (((ULONG_PTR)Address >= DllBase) &&
-                ((ULONG_PTR)Address < DllEnd))
-            {
-                /* Return it */
-                *Module = LdrEntry;
-                return STATUS_SUCCESS;
-            }
-        }
+        *Module = LdrEntry;
+        return STATUS_SUCCESS;
     }
 
-    /* Loop the module list */
     ListHead = &Ldr->InMemoryOrderModuleList;
-    NextEntry = ListHead->Flink;
-    while (NextEntry != ListHead)
+    for (NextEntry = ListHead->Flink; NextEntry != ListHead; NextEntry = NextEntry->Flink)
     {
-        /* Get the entry and NT Headers */
         LdrEntry = CONTAINING_RECORD(NextEntry, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
-        NtHeader = RtlImageNtHeader(LdrEntry->DllBase);
-        if (NtHeader)
+        if ((ULONG_PTR)Address - (ULONG_PTR)LdrEntry->DllBase < LdrEntry->SizeOfImage)
         {
-            /* Get the Image Base */
-            DllBase = (ULONG_PTR)LdrEntry->DllBase;
-            DllEnd = DllBase + NtHeader->OptionalHeader.SizeOfImage;
-
-            /* Check if they match */
-            if (((ULONG_PTR)Address >= DllBase) &&
-                ((ULONG_PTR)Address < DllEnd))
-            {
-                /* Return it */
-                *Module = LdrEntry;
-                return STATUS_SUCCESS;
-            }
-
-            /* Next Entry */
-            NextEntry = NextEntry->Flink;
+            *Module = LdrEntry;
+            return STATUS_SUCCESS;
         }
     }
 

@@ -54,6 +54,38 @@ typedef struct tagCONSOLE_CURSOR_INFO
 #define ENABLE_WRAP_AT_EOL_OUTPUT               0x0002
 
 #include <blue/ntddblue.h>
+#include <blue/ntconio.h>
+#include <bootvid/framebuf.h>
+#include "screen.h"
+
+typedef struct _DEVICE_EXTENSION
+{
+    KMUTEX Lock;
+    BLUE_SCREEN Screen;
+    volatile BOOLEAN Enabled;
+    USHORT WindowTop;
+    USHORT WindowRows;
+    ULONG LastCursor;
+    PHYSICAL_ADDRESS VideoRam;
+    ULONG VideoRamSize;
+    CM_FRAMEBUF_DEVICE_DATA VideoConfig;
+    INTERFACE_TYPE Interface;
+    ULONG BusNumber;
+    BLUE_FRAMEBUFFER Frame;
+    PUCHAR VideoMemory;
+    SIZE_T VideoMemorySize;
+    BOOLEAN Planar;
+    BOOLEAN Monitoring;
+} DEVICE_EXTENSION, *PDEVICE_EXTENSION;
+
+extern const UCHAR DefaultPalette[16 * 3];
+
+VOID
+ScrFindFramebuffer(PDEVICE_EXTENSION DeviceExtension);
+NTSTATUS
+ScrMapFramebuffer(PDEVICE_EXTENSION DeviceExtension);
+VOID
+ScrFlushFramebuffer(PDEVICE_EXTENSION DeviceExtension, BOOLEAN Redraw);
 
 /*
  * Color attributes for text and screen background
@@ -67,6 +99,13 @@ typedef struct tagCONSOLE_CURSOR_INFO
 #define BACKGROUND_RED                  0x0040
 #define BACKGROUND_INTENSITY            0x0080
 
+#if defined(_M_IX86) || defined(_M_AMD64)
+#define BLUE_VGA
+NTSTATUS
+ScrMapVga(PDEVICE_EXTENSION DeviceExtension);
+VOID
+ScrFlushVga(PDEVICE_EXTENSION DeviceExtension, BOOLEAN Redraw);
+
 /*
  * VGA registers
  */
@@ -76,10 +115,6 @@ typedef struct tagCONSOLE_CURSOR_INFO
 #define CRTC_COMMAND       ((PUCHAR)0x3d4)
 #define CRTC_DATA          ((PUCHAR)0x3d5)
 
-#define CRTC_COLUMNS       0x01
-#define CRTC_OVERFLOW      0x07
-#define CRTC_ROWS          0x12
-#define CRTC_SCANLINES     0x09
 #define CRTC_CURSORSTART   0x0a
 #define CRTC_CURSOREND     0x0b
 #define CRTC_CURSORPOSHI   0x0e
@@ -101,10 +136,6 @@ typedef struct tagCONSOLE_CURSOR_INFO
 #define GCT_RW_MODES       0x05
 #define GCT_GRAPH_MODE     0x06
 
-#define ATTRC_WRITEREG     ((PUCHAR)0x3c0)
-#define ATTRC_READREG      ((PUCHAR)0x3c1)
-#define ATTRC_INPST1       ((PUCHAR)0x3da)
-
 #define MISC         (PUCHAR)0x3c2
 #define SEQ          (PUCHAR)0x3c4
 #define SEQDATA      (PUCHAR)0x3c5
@@ -118,6 +149,10 @@ typedef struct tagCONSOLE_CURSOR_INFO
 #define PELINDEX     (PUCHAR)0x3c8
 #define PELDATA      (PUCHAR)0x3c9
 
-VOID ScrSetFont(_In_ PUCHAR FontBitfield);
+VOID
+ScrSetFont(PUCHAR Bitplane, const UCHAR *FontBitfield);
+const UCHAR *ScrDefaultFont(VOID);
+
+#endif /* BLUE_VGA */
 
 #endif /* _BLUE_PCH_ */

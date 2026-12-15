@@ -62,13 +62,6 @@ typedef struct _LOADER_SYSTEM_BLOCK
 extern PLOADER_SYSTEM_BLOCK WinLdrSystemBlock;
 /**/extern PCWSTR BootFileSystem;/**/
 
-
-// conversion.c
-#if 0
-PVOID VaToPa(PVOID Va);
-PVOID PaToVa(PVOID Pa);
-VOID List_PaToVa(_In_ LIST_ENTRY *ListEntry);
-#endif
 VOID ConvertConfigToVA(PCONFIGURATION_COMPONENT_DATA Start);
 
 // winldr.c
@@ -143,11 +136,21 @@ LoadAndBootWindowsCommon(
 VOID
 WinLdrSetupMachineDependent(PLOADER_PARAMETER_BLOCK LoaderBlock);
 
+#if defined(_M_ARM64) || defined(_M_IA64)
+DECLSPEC_NORETURN
+VOID
+WinLdrEnterKernel(PLOADER_PARAMETER_BLOCK LoaderBlock, KERNEL_ENTRY_POINT EntryPoint);
+#else
 VOID
 WinLdrSetProcessorContext(
     _In_ USHORT OperatingSystemVersion);
+#endif
 
 // arch/xxx/winldr.c
+#if defined(_M_ARM64) || defined(_M_IA64)
+VOID
+MempMapLoaderMemory(PPAGE_LOOKUP_TABLE_ITEM MemoryMap, PFN_NUMBER NoEntries);
+#else
 BOOLEAN
 MempSetupPaging(IN PFN_NUMBER StartPage,
                 IN PFN_NUMBER NumberOfPages,
@@ -155,6 +158,7 @@ MempSetupPaging(IN PFN_NUMBER StartPage,
 
 VOID
 MempUnmapPage(PFN_NUMBER Page);
+#endif
 
 VOID
 MempDump(VOID);

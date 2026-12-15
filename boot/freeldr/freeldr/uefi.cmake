@@ -18,6 +18,7 @@ list(APPEND UEFILDR_ARC_SOURCE
     arch/uefi/uefihw.c
     arch/uefi/uefimem.c
     arch/uefi/uefisetup.c
+    arch/uefi/uefitext.c
     arch/uefi/uefiutil.c
     arch/uefi/uefivid.c
     arch/vidfb.c
@@ -40,8 +41,16 @@ elseif(ARCH STREQUAL "arm")
         arch/arm/macharm.c
         arch/arm/debug.c)
     #TBD
-elseif(ARCH STREQUAL "arm64")
-    #TBD
+elseif(ARCH STREQUAL "arm64" OR ARCH STREQUAL "ia64")
+    list(APPEND UEFILDR_COMMON_ASM_SOURCE
+        arch/uefi/${ARCH}/uefiasm.S)
+    list(APPEND UEFILDR_ARC_SOURCE
+        arch/i386/drivemap.c
+        arch/hwpci.c
+        arch/uefi/bugcheck.c
+        arch/uefi/pci.c
+        arch/uefi/serial.c)
+    list(REMOVE_ITEM FREELDR_BOOTLIB_SOURCE lib/comm/rs232.c)
 else()
     #TBD
 endif()
@@ -78,6 +87,9 @@ elseif(ARCH STREQUAL "amd64")
 elseif(ARCH STREQUAL "arm")
     list(APPEND FREELDR_NTLDR_SOURCE
         ntldr/arch/arm/winldr.c)
+elseif(ARCH STREQUAL "arm64" OR ARCH STREQUAL "ia64")
+    list(APPEND FREELDR_NTLDR_SOURCE
+        ntldr/arch/${ARCH}/winldr.c)
 else()
     #TBD
 endif()
@@ -102,7 +114,10 @@ set(PCH_SOURCE
     ${UEFILDR_BOOTMGR_SOURCE})
 
 add_pch(uefifreeldr_common include/arch/uefi/uefildr.h PCH_SOURCE)
-add_dependencies(uefifreeldr_common bugcodes asm xdk)
+add_dependencies(uefifreeldr_common bugcodes xdk)
+if(NOT ARCH STREQUAL "ia64")
+    add_dependencies(uefifreeldr_common asm)
+endif()
 
 ## GCC builds need this extra thing for some reason...
 if(ARCH STREQUAL "i386" AND NOT MSVC)
@@ -143,13 +158,22 @@ endif()
     target_link_options(uefildr PRIVATE /NXCOMPAT:NO /ignore:4078 /ignore:4254 /DRIVER)
     # We don't need hotpatching
     remove_target_compile_option(uefildr "/hotpatch")
-else()
-    target_link_options(uefildr PRIVATE -Wl,--exclude-all-symbols,--file-alignment,0x200,--section-alignment,0x200)
+elseif(NOT ARCH STREQUAL "ia64")
+    if(ARCH STREQUAL "arm64")
+        target_link_options(uefildr PRIVATE -Wl,--exclude-all-symbols)
+    else()
+        target_link_options(uefildr PRIVATE -Wl,--exclude-all-symbols,--file-alignment,0x200,--section-alignment,0x200)
+    endif()
     # Strip everything, including rossym data
     add_custom_command(TARGET uefildr
                     POST_BUILD
                     COMMAND ${CMAKE_STRIP} --remove-section=.rossym $<TARGET_FILE:uefildr>
                     COMMAND ${CMAKE_STRIP} --strip-all $<TARGET_FILE:uefildr>)
+endif()
+
+if(ARCH STREQUAL "ia64")
+    set_property(TARGET uefildr APPEND PROPERTY LINK_DEPENDS
+        "${IA64_PE_DIR}/ia64pe.py" "${IA64_PE_DIR}/image.lds")
 endif()
 
 if(MSVC)
@@ -160,9 +184,15 @@ endif()
 
 set_entrypoint(uefildr EfiEntry)
 
-target_link_libraries(uefildr uefifreeldr_common cportlib blcmlib blrtl libcntpr)
+target_link_libraries(uefildr uefifreeldr_common)
+if(NOT ARCH STREQUAL "ia64")
+    target_link_libraries(uefildr cportlib)
+endif()
+target_link_libraries(uefildr blcmlib blrtl libcntpr)
 if(ARCH STREQUAL "i386")
     target_link_libraries(uefildr mini_hal)
+elseif(ARCH STREQUAL "arm64")
+    target_link_libraries(uefildr chkstk)
 endif()
 
 # dynamic analysis switches

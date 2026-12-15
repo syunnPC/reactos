@@ -12,6 +12,10 @@
 extern "C" {
 #endif
 
+#if defined(_M_ARM64) || defined(_M_IA64)
+#define MI_PRIVATE_SESSION_PXE
+#endif
+
 #define MI_LOWEST_VAD_ADDRESS                   (PVOID)MM_LOWEST_USER_ADDRESS
 
 /* Make the code cleaner with some definitions for size multiples */
@@ -133,6 +137,28 @@ C_ASSERT(SYSTEM_PD_SIZE == PAGE_SIZE);
 #define PTE_DISABLE_CACHE       0x0000000000000018ULL
 #define PTE_WRITECOMBINED_CACHE 0x0000000000000008ULL
 #define PTE_PROTECT_MASK        0x800000000000061AULL
+#define PTE_FRAME_MASK          0x000FFFFFFFFFF000ULL
+#elif defined(_M_ARM64)
+/* AP[2] traps the first write. Bits 55 and 56 hold the software permissions. */
+#define PTE_VALID               0x1ULL
+#define PTE_ACCESSED            0x400ULL
+#define PTE_PROTOTYPE           0x400ULL
+#define PTE_FRAME_MASK          0x0000FFFFFFFFF000ULL
+#define PTE_WRITE_ALLOWED       (1ULL << 55)
+#define PTE_COPY_ON_WRITE       (1ULL << 56)
+#define PTE_NO_EXECUTE          (3ULL << 53)
+#define PTE_EXECUTE             0x80ULL
+#define PTE_EXECUTE_READ        PTE_EXECUTE
+#define PTE_EXECUTE_READWRITE   (PTE_EXECUTE | PTE_WRITE_ALLOWED)
+#define PTE_EXECUTE_WRITECOPY   (PTE_EXECUTE | PTE_COPY_ON_WRITE)
+#define PTE_READONLY            (PTE_EXECUTE_READ | PTE_NO_EXECUTE)
+#define PTE_READWRITE           (PTE_EXECUTE_READWRITE | PTE_NO_EXECUTE)
+#define PTE_WRITECOPY           (PTE_EXECUTE_WRITECOPY | PTE_NO_EXECUTE)
+
+/* Page descriptor, inner shareable, access flag set. */
+#define PTE_ENABLE_CACHE        (0x302ULL | PTE_ACCESSED)
+#define PTE_DISABLE_CACHE       (PTE_ENABLE_CACHE | (MI_CACHE_TYPE_NORMAL_NC << 2) | MI_ARM64_NON_CACHED | PTE_NO_EXECUTE)
+#define PTE_WRITECOMBINED_CACHE (PTE_ENABLE_CACHE | (MI_CACHE_TYPE_WRITE_COMBINED << 2))
 #elif defined(_M_ARM)
 #define PTE_READONLY            0x200
 #define PTE_EXECUTE             0 // Not worrying about NX yet
@@ -150,7 +176,7 @@ C_ASSERT(SYSTEM_PD_SIZE == PAGE_SIZE);
 #define PTE_DISABLE_CACHE       0x10
 #define PTE_WRITECOMBINED_CACHE 0x10
 #define PTE_PROTECT_MASK        0x610
-#else
+#elif !defined(_M_IA64)
 #error Define these please!
 #endif
 
@@ -333,7 +359,7 @@ typedef struct _POOL_HEADER
     {
         struct
         {
-#ifdef _WIN64
+#if defined(_WIN64) && !defined(_M_IA64)
             USHORT PreviousSize:8;
             USHORT PoolIndex:8;
             USHORT BlockSize:8;
@@ -505,7 +531,7 @@ typedef struct _MM_SESSION_SPACE
     PMMWSLE Wsle;
     PDRIVER_UNLOAD Win32KDriverUnload;
     POOL_DESCRIPTOR PagedPool;
-#if defined (_M_AMD64)
+#if _MI_PAGING_LEVELS == 4
     MMPDE PageDirectory;
 #else
     PMMPDE PageTables;
@@ -518,6 +544,7 @@ typedef struct _MM_SESSION_SPACE
     PFN_NUMBER SpecialPagesInUse;
 #endif
     LONG ImageLoadingCount;
+    WIN32_SESSION Win32Session;
 } MM_SESSION_SPACE, *PMM_SESSION_SPACE;
 
 extern PMM_SESSION_SPACE MmSessionSpace;
@@ -566,6 +593,9 @@ extern SIZE_T MmSessionSize;
 extern PMMPTE MmFirstReservedMappingPte, MmLastReservedMappingPte;
 extern PMMPTE MiFirstReservedZeroingPte;
 extern MI_PFN_CACHE_ATTRIBUTE MiPlatformCacheAttributes[2][MmMaximumCacheType];
+#if _MI_PAGING_LEVELS == 4
+extern ULONG64 MiMaxPhysicalAddress;
+#endif
 extern PPHYSICAL_MEMORY_DESCRIPTOR MmPhysicalMemoryBlock;
 extern SIZE_T MmBootImageSize;
 extern PMMPTE MmSystemPtesStart[MaximumPtePoolTypes];
@@ -669,6 +699,24 @@ MI_IS_PROCESS_WORKING_SET(PMMSUPPORT WorkingSet)
 }
 
 FORCEINLINE
+VOID
+MiSetNonCachedPte(
+    _Inout_ PMMPTE Pte,
+    _In_ BOOLEAN IsIoMapping)
+{
+    MI_MAKE_PTE_NON_CACHED(Pte);
+#ifdef _M_ARM64
+    if (IsIoMapping)
+    {
+        Pte->u.Hard.CacheType = MI_CACHE_TYPE_DEVICE;
+        MI_MAKE_NO_EXECUTE_PAGE(Pte);
+    }
+#else
+    UNREFERENCED_PARAMETER(IsIoMapping);
+#endif
+}
+
+FORCEINLINE
 BOOLEAN
 MiIsMemoryTypeFree(TYPE_OF_MEMORY MemoryType)
 {
@@ -750,6 +798,19 @@ MiDetermineUserGlobalPteMask(IN PVOID PointerPte)
     MI_MAKE_ACCESSED_PAGE(&TempPte);
 
     /* Is this for user-mode? */
+#ifdef _M_IA64
+    /* Only user leaves are accessible at PL3, never their page tables. */
+    if (MiIsUserPte(PointerPte))
+        MI_MAKE_OWNER_PAGE(&TempPte);
+#elif defined(_M_ARM64)
+    /* Table descriptors are also privileged leaves through the self map. */
+    if (MiIsUserPte(PointerPte))
+        MI_MAKE_OWNER_PAGE(&TempPte);
+    else if (MI_IS_PAGE_TABLE_ADDRESS(MiPteToAddress(PointerPte)))
+        TempPte.u.Long |= PTE_NO_EXECUTE;
+    else
+        TempPte.u.Hard.UserNoExecute = 1;
+#else
     if (
 #if (_MI_PAGING_LEVELS == 4)
         MiIsUserPxe(PointerPte) ||
@@ -765,9 +826,33 @@ MiDetermineUserGlobalPteMask(IN PVOID PointerPte)
     }
 
     /* FIXME: We should also set the global bit */
+#endif
 
     /* Return the protection */
     return TempPte.u.Long;
+}
+
+/* Device pages can use all hardware address bits, beyond the PFN database. */
+FORCEINLINE
+PFN_NUMBER
+MiGetPfnFromValidPte(IN MMPTE Pte)
+{
+#ifdef _M_AMD64
+    return (Pte.u.Long & PTE_FRAME_MASK) >> PAGE_SHIFT;
+#else
+    return Pte.u.Hard.PageFrameNumber;
+#endif
+}
+
+FORCEINLINE
+VOID
+MiSetPfnForValidPte(IN OUT PMMPTE Pte, IN PFN_NUMBER Pfn)
+{
+#ifdef _M_AMD64
+    Pte->u.Long = (Pte->u.Long & ~PTE_FRAME_MASK) | ((Pfn << PAGE_SHIFT) & PTE_FRAME_MASK);
+#else
+    Pte->u.Hard.PageFrameNumber = Pfn;
+#endif
 }
 
 //
@@ -803,6 +888,15 @@ MI_MAKE_HARDWARE_PTE_KERNEL(IN PMMPTE NewPte,
         NewPte->u.Hard.Global = 1;
 #endif
     NewPte->u.Hard.Valid = 1;
+#ifdef _M_IA64
+    if (MI_IS_PAGE_WRITEABLE(NewPte))
+        MI_MAKE_DIRTY_PAGE(NewPte);
+#endif
+#ifdef _M_ARM64
+    NewPte->u.Hard.UserNoExecute = 1;
+    if (MI_IS_PAGE_WRITEABLE(NewPte))
+        MI_MAKE_DIRTY_PAGE(NewPte);
+#endif
 }
 
 //
@@ -824,6 +918,14 @@ MI_MAKE_HARDWARE_PTE(IN PMMPTE NewPte,
     NewPte->u.Long = MiDetermineUserGlobalPteMask(MappingPte);
     NewPte->u.Long |= MmProtectToPteMask[ProtectionMask];
     NewPte->u.Hard.PageFrameNumber = PageFrameNumber;
+#ifdef _M_IA64
+    if (MI_IS_PAGE_TABLE_ADDRESS(MappingPte) && MI_IS_PAGE_TABLE_ADDRESS(MiPteToAddress(MappingPte)))
+        MI_MAKE_NO_EXECUTE_PAGE(NewPte);
+#endif
+#if defined(_M_ARM64) || defined(_M_IA64)
+    if (!NewPte->u.Hard.Owner && MI_IS_PAGE_WRITEABLE(NewPte))
+        MI_MAKE_DIRTY_PAGE(NewPte);
+#endif
 }
 
 //
@@ -848,12 +950,12 @@ MI_MAKE_HARDWARE_PTE_USER(IN PMMPTE NewPte,
     ASSERT(ProtectionMask != MM_OUTSWAPPED_KSTACK && ((ProtectionMask & ~MM_OUTSWAPPED_KSTACK) == 0));
 
     NewPte->u.Hard.Valid = TRUE;
-    NewPte->u.Hard.Owner = TRUE;
-    NewPte->u.Hard.PageFrameNumber = PageFrameNumber;
+    MI_MAKE_OWNER_PAGE(NewPte);
+    MiSetPfnForValidPte(NewPte, PageFrameNumber);
     NewPte->u.Long |= MmProtectToPteMask[ProtectionMask];
 }
 
-#ifndef _M_AMD64
+#if _MI_PAGING_LEVELS < 4
 //
 // Builds a Prototype PTE for the address of the PTE
 //
@@ -952,12 +1054,32 @@ FORCEINLINE
 BOOLEAN
 MI_IS_PHYSICAL_ADDRESS(IN PVOID Address)
 {
+#ifdef _M_IA64
+    ULONG_PTR Region = (ULONG_PTR)Address & ~MI_REGION_OFFSET_MASK;
+    return Region == MI_IA64_UNCACHED_BASE || Region == MI_IA64_CACHED_BASE;
+#elif defined(_M_ARM64)
+    ULONG Level;
+    return MiArm64TranslateAddress(Address, NULL, &Level) && Level != 0;
+#else
     PMMPDE PointerPde;
 
     /* Large pages are never paged out, always physically resident */
     PointerPde = MiAddressToPde(Address);
     return ((PointerPde->u.Hard.LargePage) && (PointerPde->u.Hard.Valid));
+#endif
 }
+
+#ifdef _M_IA64
+#define MiStorePte MiIa64WritePte
+#define MiUnmapPages MiIa64UnmapPages
+#define MiResolveAccessFault MiIa64ResolveAccessFault
+#elif defined(_M_ARM64)
+#define MiStorePte MiArm64WritePte
+#define MiUnmapPages MiArm64UnmapPages
+#define MiResolveAccessFault MiArm64ResolveAccessFault
+#else
+#define MiStorePte(PointerPte, Pte) (*(PointerPte) = (Pte))
+#endif
 
 //
 // Writes a valid PTE
@@ -974,7 +1096,7 @@ MI_WRITE_VALID_PTE(IN PMMPTE PointerPte,
     ASSERT(!MI_IS_PAGE_TABLE_ADDRESS(MiPteToAddress(PointerPte)) ||
            (TempPte.u.Hard.NoExecute == 0));
 #endif
-    *PointerPte = TempPte;
+    MiStorePte(PointerPte, TempPte);
 }
 
 //
@@ -989,7 +1111,7 @@ MI_UPDATE_VALID_PTE(IN PMMPTE PointerPte,
     ASSERT(PointerPte->u.Hard.Valid == 1);
     ASSERT(TempPte.u.Hard.Valid == 1);
     ASSERT(PointerPte->u.Hard.PageFrameNumber == TempPte.u.Hard.PageFrameNumber);
-    *PointerPte = TempPte;
+    MiStorePte(PointerPte, TempPte);
 }
 
 //
@@ -1002,7 +1124,7 @@ MI_WRITE_INVALID_PTE(IN PMMPTE PointerPte,
 {
     /* Write the invalid PTE */
     ASSERT(InvalidPte.u.Hard.Valid == 0);
-    *PointerPte = InvalidPte;
+    MiStorePte(PointerPte, InvalidPte);
 }
 
 //
@@ -1014,7 +1136,12 @@ MI_ERASE_PTE(IN PMMPTE PointerPte)
 {
     /* Zero out the PTE */
     ASSERT(PointerPte->u.Long != 0);
+#if defined(_M_ARM64) || defined(_M_IA64)
+    MMPTE ZeroPte = {{0}};
+    MiStorePte(PointerPte, ZeroPte);
+#else
     PointerPte->u.Long = 0;
+#endif
 }
 
 //
@@ -1031,7 +1158,7 @@ MI_WRITE_VALID_PDE(IN PMMPDE PointerPde,
     ASSERT(PointerPde->u.Hard.NoExecute == 0);
 #endif
     ASSERT(TempPde.u.Hard.Valid == 1);
-    *PointerPde = TempPde;
+    MiStorePte(PointerPde, TempPde);
 }
 
 //
@@ -1048,7 +1175,7 @@ MI_WRITE_INVALID_PDE(IN PMMPDE PointerPde,
 #ifdef _M_AMD64
     ASSERT(InvalidPde.u.Soft.Protection == MM_EXECUTE_READWRITE);
 #endif
-    *PointerPde = InvalidPde;
+    MiStorePte(PointerPde, InvalidPde);
 }
 
 //
@@ -2254,6 +2381,35 @@ NTAPI
 MiInsertBasedSection(
     IN PSECTION Section
 );
+
+PMM_IMAGE_SECTION_OBJECT
+ImageSectionObjectFromSegment(
+    _In_ PMM_SECTION_SEGMENT Segment);
+
+NTSTATUS
+NTAPI
+MiCloneProcessAddressSpace(
+    _In_ PEPROCESS Process,
+    _In_ PEPROCESS Parent);
+
+BOOLEAN
+NTAPI
+MiTryInsertRmap(
+    _In_ PFN_NUMBER Page,
+    _In_ PEPROCESS Process,
+    _In_ PVOID Address);
+
+BOOLEAN
+NTAPI
+MiCopyPfn(
+    _In_ PFN_NUMBER DestPage,
+    _In_ PFN_NUMBER SrcPage);
+
+NTSTATUS
+NTAPI
+MiUnsharePage(
+    _In_ PEPROCESS Process,
+    _In_ PMMPTE PointerPte);
 
 NTSTATUS
 NTAPI

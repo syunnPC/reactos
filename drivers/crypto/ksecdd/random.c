@@ -85,6 +85,8 @@ KsecReadMachineSpecificCounters(
 #else
     __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(MachineSpecificCounters->Cntvct));
 #endif
+#elif defined(_M_IA64)
+    __asm__ __volatile__("mov %0 = ar.itc" : "=r"(MachineSpecificCounters->Itc));
 #else
     #error Implement me!
 #endif

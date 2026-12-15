@@ -206,11 +206,13 @@ CreateRemoteThread(IN HANDLE hProcess,
     }
 
     /* Create the Initial Context */
-    BaseInitializeContext(&Context,
-                          lpParameter,
-                          lpStartAddress,
-                          InitialTeb.StackBase,
-                          1);
+    Status = BaseInitializeContext(hProcess, &Context, lpParameter, lpStartAddress, &InitialTeb, 1);
+    if (!NT_SUCCESS(Status))
+    {
+        BaseFreeThreadStack(hProcess, &InitialTeb);
+        BaseSetLastNTError(Status);
+        return NULL;
+    }
 
     /* Initialize the attributes for the thread object */
     ObjectAttributes = BaseFormatObjectAttributes(&LocalObjectAttributes,

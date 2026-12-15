@@ -230,7 +230,7 @@ elseif(ARCH STREQUAL "arm")
     list(APPEND CRT_MATH_ASM_SOURCE
         math/arm/_logb.s
     )
-elseif(ARCH STREQUAL "arm64")
+elseif(ARCH STREQUAL "arm64" OR ARCH STREQUAL "ia64")
     list(APPEND LIBCNTPR_MATH_SOURCE
         math/__math_divzero.c
         math/__math_invalid.c
@@ -243,6 +243,7 @@ elseif(ARCH STREQUAL "arm64")
         math/atan.c
         math/ceil.c
         math/ceilf.c
+        math/cos.c
         math/exp.c
         math/exp_data.c
         math/fabs.c
@@ -256,14 +257,17 @@ elseif(ARCH STREQUAL "arm64")
         math/log10.c
         math/pow.c
         math/pow_data.c
+        math/sin.c
         math/sqrt.c
         math/sqrt_data.c
         math/sqrtf.c
         math/tan.c
     )
-    list(APPEND LIBCNTPR_MATH_ASM_SOURCE
-        math/arm64/atan2.s
-    )
+    if(ARCH STREQUAL "ia64")
+        list(APPEND LIBCNTPR_MATH_SOURCE math/atan2.c)
+    else()
+        list(APPEND LIBCNTPR_MATH_ASM_SOURCE math/arm64/atan2.s)
+    endif()
     list(APPEND CRT_MATH_SOURCE
         math/_hypotf.c
         math/_logb.c
@@ -340,9 +344,15 @@ elseif(ARCH STREQUAL "arm")
     list(APPEND ATAN2_ASM_SOURCE math/arm/atan2.s)
 elseif(ARCH STREQUAL "arm64")
     list(APPEND ATAN2_ASM_SOURCE math/arm64/atan2.s)
+elseif(ARCH STREQUAL "ia64")
+    list(APPEND ATAN2_SOURCE math/atan2.c math/atan.c math/fabs.c math/_isnan.c)
 endif()
 
 add_asm_files(atan2_asm ${ATAN2_ASM_SOURCE})
 add_library(atan2 ${ATAN2_SOURCE} ${atan2_asm})
 set_target_properties(atan2 PROPERTIES LINKER_LANGUAGE "C")
-add_dependencies(atan2 asm)
+if(ARCH STREQUAL "ia64")
+    add_dependencies(atan2 psdk)
+else()
+    add_dependencies(atan2 asm)
+endif()

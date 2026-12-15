@@ -30,6 +30,15 @@ typedef struct _CPPORT
     USHORT Flags;
 } CPPORT, *PCPPORT;
 
+#if defined(_M_ARM64) || defined(_M_IA64)
+VOID
+NTAPI
+CpSetSerialPort(
+    _In_ PUCHAR Address,
+    _In_ ULONG Clock,
+    _In_ ULONG BaudRate);
+#endif
+
 BOOLEAN
 NTAPI
 CpDoesPortExist(

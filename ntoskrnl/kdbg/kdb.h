@@ -33,10 +33,10 @@ typedef struct _KDB_BREAKPOINT
    PVOID                  Condition;
    union {
       /* KdbBreakPointSoftware */
-      UCHAR               SavedInstruction;
+      KD_BREAKPOINT_TYPE  SavedInstruction;
       /* KdbBreakPointHardware */
       struct {
-         UCHAR            DebugReg : 2;
+         UCHAR            DebugReg : 3;
          UCHAR            Size : 3;
          KDB_ACCESS_TYPE  AccessType;
       } Hw;
@@ -73,7 +73,30 @@ extern PKDB_KTRAP_FRAME KdbCurrentTrapFrame;
 
 /* FUNCTIONS *****************************************************************/
 
-/* from i386/i386-dis.c */
+#ifdef _M_ARM64
+#define KDB_SINGLE_STEP ARM64_PSR_SS
+#define KDB_FLAGS(Context) ((Context)->Cpsr)
+
+BOOLEAN
+KdbpShouldStepOverInstruction(_In_ ULONG_PTR Address);
+BOOLEAN
+KdbpArm64EnableBreakPoint(_Inout_ PKDB_BREAKPOINT BreakPoint, _Inout_ PCONTEXT Context);
+BOOLEAN
+KdbpArm64BreakPointHit(_In_ PKDB_BREAKPOINT BreakPoint, _In_ PCONTEXT Context);
+VOID
+KdbpArm64ReadDebugRegisters(_Inout_ PCONTEXT Context);
+VOID
+KdbpArm64SetDebugState(_Inout_ PCONTEXT Context, _In_ BOOLEAN Resume);
+BOOLEAN
+KdbpArm64Regs(_In_ ULONG Argc, _In_ PCHAR Argv[]);
+BOOLEAN
+KdbpArm64Vectors(_In_ ULONG Argc, _In_ PCHAR Argv[]);
+#else
+#define KDB_SINGLE_STEP EFLAGS_TF
+#define KDB_FLAGS(Context) ((Context)->EFlags)
+#endif
+
+/* Instruction decoding */
 
 LONG
 KdbpDisassemble(
@@ -84,7 +107,7 @@ LONG
 KdbpGetInstLength(
    IN ULONG_PTR Address);
 
-/* from i386/kdb_help.S */
+/* from kdb_help.S */
 
 VOID NTAPI
 KdbpStackSwitchAndCall(

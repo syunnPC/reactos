@@ -43,6 +43,20 @@ VOID NTAPI RtlpBreakWithStatusInstruction(VOID);
 #define KPRCB_PCR_PAGE_OFFSET          0
 #define CBSTACK_FRAME_POINTER          Rbp
 
+#elif defined(_M_ARM64) || defined(_M_IA64)
+
+#define KPCR_SELF_PCR_OFFSET           FIELD_OFFSET(KIPCR, Self)
+#define KPCR_CURRENT_PRCB_OFFSET       0
+#define KPCR_CONTAINED_PRCB_OFFSET     FIELD_OFFSET(KIPCR, Prcb)
+#define KPCR_INITIAL_STACK_OFFSET      0
+#define KPCR_STACK_LIMIT_OFFSET        0
+#define KPRCB_PCR_PAGE_OFFSET          0
+#ifdef _M_IA64
+#define CBSTACK_FRAME_POINTER          Stack
+#else
+#define CBSTACK_FRAME_POINTER          Fp
+#endif
+
 #elif defined(_M_ARM)
 
 #define KPCR_SELF_PCR_OFFSET           0
@@ -498,7 +512,7 @@ DBGKD_GET_VERSION64 KdVersionBlock =
     0,
     DBGKD_64BIT_PROTOCOL_VERSION2,
     CURRENT_KD_SECONDARY_VERSION,
-#if defined(_M_AMD64) || defined(_M_ARM64)
+#if defined(_M_AMD64) || defined(_M_ARM64) || defined(_M_IA64)
     DBGKD_VERS_FLAG_DATA | DBGKD_VERS_FLAG_PTR64,
 #else
     DBGKD_VERS_FLAG_DATA,

@@ -118,10 +118,7 @@ PartitionHandleStartDevice(
     _swprintf(nameBuf, PartitionSymLinkFormat,
         fdoExtension->DiskData.DeviceNumber, PartExt->DetectedNumber);
 
-    if (!RtlCreateUnicodeString(&partitionSymlink, nameBuf))
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    RtlInitUnicodeString(&partitionSymlink, nameBuf);
 
     NTSTATUS status = IoCreateSymbolicLink(&partitionSymlink, &PartExt->DeviceName);
 
@@ -263,6 +260,7 @@ VolumeDeleteMountPoints(
         {
             OutputSize = OutputBuffer->Size;
             ExFreePoolWithTag(OutputBuffer, TAG_PARTMGR);
+            OutputBuffer = NULL;
             continue;
         }
         /* Success or failure: stop the loop */
@@ -302,14 +300,9 @@ PartitionHandleRemove(
         RtlInitUnicodeString(&partitionSymlink, nameBuf);
 
         status = IoDeleteSymbolicLink(&partitionSymlink);
-
         if (!NT_SUCCESS(status))
-        {
-            return status;
-        }
+            WARN("Failed to delete %wZ: 0x%08lx\n", &partitionSymlink, status);
         PartExt->SymlinkCreated = FALSE;
-
-        INFO("Symlink removed %wZ -> %wZ\n", &partitionSymlink, &PartExt->DeviceName);
     }
 
     // release device interfaces
@@ -317,9 +310,7 @@ PartitionHandleRemove(
     {
         status = IoSetDeviceInterfaceState(&PartExt->PartitionInterfaceName, FALSE);
         if (!NT_SUCCESS(status))
-        {
-            return status;
-        }
+            WARN("Failed to disable %wZ: 0x%08lx\n", &PartExt->PartitionInterfaceName, status);
         RtlFreeUnicodeString(&PartExt->PartitionInterfaceName);
         RtlInitUnicodeString(&PartExt->PartitionInterfaceName, NULL);
     }
@@ -341,15 +332,16 @@ PartitionHandleRemove(
         /* Notify MountMgr of volume removal */
         status = IoSetDeviceInterfaceState(&PartExt->VolumeInterfaceName, FALSE);
         if (!NT_SUCCESS(status))
-        {
-            return status;
-        }
+            WARN("Failed to disable %wZ: 0x%08lx\n", &PartExt->VolumeInterfaceName, status);
         RtlFreeUnicodeString(&PartExt->VolumeInterfaceName);
         RtlInitUnicodeString(&PartExt->VolumeInterfaceName, NULL);
     }
 
     if (FinalRemove)
     {
+        /* A dismounted file system may still hold the partition PDO after
+         * the disk stack has gone away. Stop forwarding requests to it. */
+        PartExt->IsEnumerated = FALSE;
         ASSERT(PartExt->DeviceName.Buffer);
         if (PartExt->DeviceName.Buffer)
         {
@@ -574,7 +566,7 @@ PartitionHandleDeviceControl(
 {
     PIO_STACK_LOCATION ioStack = IoGetCurrentIrpStackLocation(Irp);
     PPARTITION_EXTENSION partExt = DeviceObject->DeviceExtension;
-    PFDO_EXTENSION fdoExtension = partExt->LowerDevice->DeviceExtension;
+    PFDO_EXTENSION fdoExtension;
     NTSTATUS status;
 
     ASSERT(!partExt->IsFDO);
@@ -586,6 +578,7 @@ PartitionHandleDeviceControl(
         return STATUS_DEVICE_DOES_NOT_EXIST;
     }
 
+    fdoExtension = partExt->LowerDevice->DeviceExtension;
     switch (ioStack->Parameters.DeviceIoControl.IoControlCode)
     {
         // disk stuff

@@ -1508,7 +1508,7 @@ extern ULONG g_LogToDisplay;
 
 extern "C"
 VOID
-_cdecl
+__cdecl
 _PrintNtConsole(
     PCCH DebugMessage,
     ...

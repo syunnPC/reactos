@@ -260,7 +260,8 @@ MiInitializeSystemSpaceMap(IN PMMSESSION InputSession OPTIONAL)
     Session->SystemSpaceBitMap = ExAllocatePoolWithTag(NonPagedPool,
                                                        BitmapSize,
                                                        TAG_MM);
-    ASSERT(Session->SystemSpaceBitMap);
+    if (!Session->SystemSpaceBitMap)
+        return FALSE;
     RtlInitializeBitMap(Session->SystemSpaceBitMap,
                         (PULONG)(Session->SystemSpaceBitMap + 1),
                         (ULONG)(Size / MI_SYSTEM_VIEW_BUCKET_SIZE));
@@ -283,7 +284,13 @@ MiInitializeSystemSpaceMap(IN PMMSESSION InputSession OPTIONAL)
                                                           PagedPool,
                                                           AllocSize,
                                                           TAG_MM);
-    ASSERT(Session->SystemSpaceViewTable != NULL);
+    if (!Session->SystemSpaceViewTable)
+    {
+        ExFreePoolWithTag(Session->SystemSpaceBitMap, TAG_MM);
+        Session->SystemSpaceBitMap = NULL;
+        Session->SystemSpaceHashSize = 0;
+        return FALSE;
+    }
     RtlZeroMemory(Session->SystemSpaceViewTable, AllocSize);
 
     /* Success */
@@ -927,11 +934,65 @@ Quickie:
     return Status;
 }
 
+/* A process may have unmapped a shared view and reused its address. */
+NTSTATUS
+NTAPI
+MmUnmapViewOfSectionIfMapped(
+    _In_ PEPROCESS Process,
+    _In_ PVOID BaseAddress,
+    _In_ PSECTION Section)
+{
+    PMMVAD Vad;
+    PMEMORY_AREA Area;
+    NTSTATUS Status = STATUS_NOT_MAPPED_VIEW;
+
+    MmLockAddressSpace(&Process->Vm);
+    Vad = MiLocateVad(&Process->VadRoot, BaseAddress);
+    if (Vad && !Vad->u.VadFlags.PrivateMemory && Vad->StartingVpn == ((ULONG_PTR)BaseAddress >> PAGE_SHIFT))
+    {
+        if (MI_IS_MEMORY_AREA_VAD(Vad))
+        {
+            Area = (PMEMORY_AREA)Vad;
+            if (MiIsRosSectionObject(Section) && Area->Type == MEMORY_AREA_SECTION_VIEW &&
+                Area->SectionData.Segment == (PMM_SECTION_SEGMENT)Section->Segment)
+            {
+                Status = MiUnmapViewOfSection(Process, BaseAddress, 1);
+            }
+        }
+        else if (!MiIsRosSectionObject(Section) && Vad->ControlArea == Section->Segment->ControlArea)
+        {
+            Status = MiUnmapViewOfSection(Process, BaseAddress, 1);
+        }
+    }
+    MmUnlockAddressSpace(&Process->Vm);
+    return Status;
+}
+
 static
 NTSTATUS
 MiSessionCommitPageTables(IN PVOID StartVa,
                           IN PVOID EndVa)
 {
+#ifdef MI_PRIVATE_SESSION_PXE
+    PMMPDE Pde, LastPde;
+    PFN_NUMBER Page;
+    NTSTATUS Status;
+
+    /* Each session has its own directory, shared directly by its processes. */
+    LastPde = MiAddressToPde((PUCHAR)EndVa - 1);
+    for (Pde = MiAddressToPde(StartVa); Pde <= LastPde; Pde++)
+    {
+        if (Pde->u.Hard.Valid)
+            continue;
+        Status = MiInitializeAndChargePfn(&Page, Pde, MmSessionSpace->SessionPageDirectoryIndex, TRUE);
+        if (Status == STATUS_RETRY)
+            continue;
+        if (!NT_SUCCESS(Status))
+            return Status;
+        InterlockedIncrementSizeT(&MmSessionSpace->NonPageablePages);
+        InterlockedIncrementSizeT(&MmSessionSpace->CommittedPages);
+    }
+#else
     KIRQL OldIrql;
     ULONG Color, Index;
     PMMPDE StartPde, EndPde;
@@ -1040,9 +1101,13 @@ _WARN("MiSessionCommitPageTables halfplemented for amd64")
         InterlockedExchangeAddSizeT(&MmSessionSpace->CommittedPages, ActualPages);
     }
 
-    /* Return status */
+#endif
     return STATUS_SUCCESS;
 }
+
+static
+ULONG
+MiRemoveFromSystemSpace(IN PMMSESSION Session, IN PVOID Base, OUT PCONTROL_AREA *ControlArea);
 
 NTSTATUS
 MiMapViewInSystemSpace(
@@ -1140,7 +1205,17 @@ MiMapViewInSystemSpace(
         Status = MiSessionCommitPageTables(Base,
                                            (PVOID)((ULONG_PTR)Base +
                                            Buckets * MI_SYSTEM_VIEW_BUCKET_SIZE));
-        ASSERT(NT_SUCCESS(Status));
+        if (!NT_SUCCESS(Status))
+        {
+            KeAcquireGuardedMutex(Session->SystemSpaceViewLockPointer);
+            MiRemoveFromSystemSpace(Session, Base, &ControlArea);
+            RtlClearBits(
+                Session->SystemSpaceBitMap, (ULONG)(((PUCHAR)Base - (PUCHAR)Session->SystemSpaceViewStart) >> 16),
+                Buckets);
+            KeReleaseGuardedMutex(Session->SystemSpaceViewLockPointer);
+            MiDereferenceControlArea(ControlArea);
+            return Status;
+        }
     }
 
     /* Create the actual prototype PTEs for this mapping */
@@ -1625,25 +1700,21 @@ MiGetFileObjectForVad(
     return FileObject;
 }
 
-VOID
+NTSTATUS
 NTAPI
-MmGetImageInformation (OUT PSECTION_IMAGE_INFORMATION ImageInformation)
+MmGetImageInformation(
+    _In_opt_ PSECTION Section,
+    _Out_ PSECTION_IMAGE_INFORMATION ImageInformation)
 {
-    PSECTION SectionObject;
+    if (!Section || !Section->u.Flags.Image)
+        return STATUS_SECTION_NOT_IMAGE;
 
-    /* Get the section object of this process*/
-    SectionObject = PsGetCurrentProcess()->SectionObject;
-    ASSERT(SectionObject != NULL);
-    ASSERT(MiIsRosSectionObject(SectionObject) == TRUE);
+    if (MiIsRosSectionObject(Section))
+        *ImageInformation = ((PMM_IMAGE_SECTION_OBJECT)Section->Segment)->ImageInformation;
+    else
+        *ImageInformation = *Section->Segment->u2.ImageInformation;
 
-    if (SectionObject->u.Flags.Image == 0)
-    {
-        RtlZeroMemory(ImageInformation, sizeof(*ImageInformation));
-        return;
-    }
-
-    /* Return the image information */
-    *ImageInformation = ((PMM_IMAGE_SECTION_OBJECT)SectionObject->Segment)->ImageInformation;
+    return STATUS_SUCCESS;
 }
 
 static
@@ -1908,15 +1979,16 @@ MiFlushTbAndCapture(IN PMMVAD FoundVad,
     KeFlushCurrentTb();
     ASSERT(PreviousPte.u.Hard.Valid == 1);
 
-    //
-    // Windows updates the relevant PFN1 information, we currently don't.
-    //
-    if (UpdateDirty && PreviousPte.u.Hard.Dirty)
+    if (UpdateDirty && MI_IS_PAGE_DIRTY(&PreviousPte))
     {
+#if defined(_M_ARM64) || defined(_M_IA64)
+        Pfn1->u3.e1.Modified = 1;
+#else
         if (!Pfn1->u3.e1.Modified)
         {
             DPRINT1("FIXME: Mark PFN as dirty\n");
         }
+#endif
     }
 
     //
@@ -1985,6 +2057,9 @@ MiRemoveMappedPtes(IN PVOID BaseAddress,
 #endif
             }
 
+#if defined(_M_ARM64) || defined(_M_IA64)
+            MI_ERASE_PTE(PointerPte);
+#endif
             /* Dereference the PDE and the PTE */
             Pfn2 = MiGetPfnEntry(PFN_FROM_PTE(PointerPde));
             MiDecrementShareCount(Pfn2, PFN_FROM_PTE(PointerPde));
@@ -2010,8 +2085,11 @@ MiRemoveMappedPtes(IN PVOID BaseAddress,
             }
         }
 
-        /* Make the PTE into a zero PTE */
-        PointerPte->u.Long = 0;
+        /* Valid mappings were invalidated before releasing the PFN. */
+#if defined(_M_ARM64) || defined(_M_IA64)
+        if (!PteContents.u.Hard.Valid)
+#endif
+            PointerPte->u.Long = 0;
 
         /* Move to the next PTE */
         PointerPte++;

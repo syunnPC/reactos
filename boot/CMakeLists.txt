@@ -1,6 +1,12 @@
 
 include(boot_images.cmake)
 
+if(ARCH STREQUAL "ia64")
+    add_subdirectory(rtl)
+    add_subdirectory(freeldr/freeldr)
+    return()
+endif()
+
 add_subdirectory(bootdata)
 add_subdirectory(freeldr)
 add_subdirectory(rtl)

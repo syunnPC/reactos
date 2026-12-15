@@ -6,29 +6,12 @@
  */
 
 #include <rtl.h>
+#include "fntable.h"
 
 #define NDEBUG
 #include <debug.h>
 
 #define TAG_RTLDYNFNTBL 'tfDP'
-
-typedef
-_Function_class_(GET_RUNTIME_FUNCTION_CALLBACK)
-PRUNTIME_FUNCTION
-GET_RUNTIME_FUNCTION_CALLBACK(
-    _In_ DWORD64 ControlPc,
-    _In_opt_ PVOID Context);
-typedef GET_RUNTIME_FUNCTION_CALLBACK *PGET_RUNTIME_FUNCTION_CALLBACK;
-
-typedef
-_Function_class_(OUT_OF_PROCESS_FUNCTION_TABLE_CALLBACK)
-DWORD
-OUT_OF_PROCESS_FUNCTION_TABLE_CALLBACK(
-    _In_ HANDLE Process,
-    _In_ PVOID TableAddress,
-    _Out_ PDWORD Entries,
-    _Out_ PRUNTIME_FUNCTION* Functions);
-typedef OUT_OF_PROCESS_FUNCTION_TABLE_CALLBACK *POUT_OF_PROCESS_FUNCTION_TABLE_CALLBACK;
 
 typedef enum _FUNCTION_TABLE_TYPE
 {
@@ -51,17 +34,10 @@ typedef struct _DYNAMIC_FUNCTION_TABLE
     PWCHAR OutOfProcessCallbackDll;
     FUNCTION_TABLE_TYPE Type;
     ULONG EntryCount;
-#if (NTDDI_VERSION <= NTDDI_WIN10)
-    // FIXME: RTL_BALANCED_NODE is defined in ntdef.h, it's impossible to get included here due to precompiled header
-    //RTL_BALANCED_NODE TreeNode;
-#else
-    //RTL_BALANCED_NODE TreeNodeMin;
-    //RTL_BALANCED_NODE TreeNodeMax;
-#endif
 } DYNAMIC_FUNCTION_TABLE, *PDYNAMIC_FUNCTION_TABLE;
 
-RTL_SRWLOCK RtlpDynamicFunctionTableLock = { 0 };
-LIST_ENTRY RtlpDynamicFunctionTableList = { &RtlpDynamicFunctionTableList, &RtlpDynamicFunctionTableList };
+RTL_SRWLOCK RtlpDynamicFunctionTableLock = {0};
+LIST_ENTRY RtlpDynamicFunctionTableList = {&RtlpDynamicFunctionTableList, &RtlpDynamicFunctionTableList};
 
 static __inline
 VOID
@@ -92,7 +68,7 @@ ReleaseDynamicFunctionTableLockShared()
 }
 
 /*
- * https://docs.microsoft.com/en-us/windows/win32/devnotes/rtlgetfunctiontablelisthead 
+ * https://docs.microsoft.com/en-us/windows/win32/devnotes/rtlgetfunctiontablelisthead
  */
 PLIST_ENTRY
 NTAPI
@@ -105,14 +81,12 @@ static
 VOID
 RtlpInsertDynamicFunctionTable(PDYNAMIC_FUNCTION_TABLE DynamicTable)
 {
-    //LARGE_INTEGER TimeStamp;
+    DynamicTable->TimeStamp.QuadPart = 0;
 
     AcquireDynamicFunctionTableLockExclusive();
 
     /* Insert it into the list */
     InsertTailList(&RtlpDynamicFunctionTableList, &DynamicTable->ListEntry);
-
-    // TODO: insert into RB-trees
 
     ReleaseDynamicFunctionTableLockExclusive();
 }
@@ -125,6 +99,7 @@ RtlAddFunctionTable(
     _In_ DWORD64 BaseAddress)
 {
     PDYNAMIC_FUNCTION_TABLE dynamicTable;
+    DWORD64 endAddress;
     ULONG i;
 
     /* Allocate a dynamic function table */
@@ -141,6 +116,7 @@ RtlAddFunctionTable(
     dynamicTable->BaseAddress = BaseAddress;
     dynamicTable->Callback = NULL;
     dynamicTable->Context = NULL;
+    dynamicTable->OutOfProcessCallbackDll = NULL;
     dynamicTable->Type = RF_UNSORTED;
 
     /* Loop all entries to find the margins */
@@ -148,10 +124,9 @@ RtlAddFunctionTable(
     dynamicTable->MaximumAddress = 0;
     for (i = 0; i < EntryCount; i++)
     {
-        dynamicTable->MinimumAddress = min(dynamicTable->MinimumAddress,
-                                           FunctionTable[i].BeginAddress);
-        dynamicTable->MaximumAddress = max(dynamicTable->MaximumAddress,
-                                           FunctionTable[i].EndAddress);
+        dynamicTable->MinimumAddress = min(dynamicTable->MinimumAddress, FunctionTable[i].BeginAddress);
+        endAddress = RtlpFunctionEnd(BaseAddress, &FunctionTable[i]);
+        dynamicTable->MaximumAddress = max(dynamicTable->MaximumAddress, endAddress);
     }
 
     /* Adjust the margins to be absolute addresses */
@@ -218,9 +193,7 @@ RtlInstallFunctionTableCallback(
     if (OutOfProcessCallbackDll != NULL)
     {
         dynamicTable->OutOfProcessCallbackDll = (PWCHAR)(dynamicTable + 1);
-        RtlCopyMemory(dynamicTable->OutOfProcessCallbackDll,
-                      OutOfProcessCallbackDll,
-                      stringLength * sizeof(WCHAR));
+        RtlCopyMemory(dynamicTable->OutOfProcessCallbackDll, OutOfProcessCallbackDll, stringLength * sizeof(WCHAR));
     }
     else
     {
@@ -245,8 +218,7 @@ RtlDeleteFunctionTable(
     AcquireDynamicFunctionTableLockExclusive();
 
     /* Loop all tables to find the one to delete */
-    for (listLink = RtlpDynamicFunctionTableList.Flink;
-         listLink != &RtlpDynamicFunctionTableList;
+    for (listLink = RtlpDynamicFunctionTableList.Flink; listLink != &RtlpDynamicFunctionTableList;
          listLink = listLink->Flink)
     {
         dynamicTable = CONTAINING_RECORD(listLink, DYNAMIC_FUNCTION_TABLE, ListEntry);
@@ -287,14 +259,12 @@ RtlpLookupDynamicFunctionEntry(
     AcquireDynamicFunctionTableLockShared();
 
     /* Loop all tables to find the one matching ControlPc */
-    for (listLink = RtlpDynamicFunctionTableList.Flink;
-         listLink != &RtlpDynamicFunctionTableList;
+    for (listLink = RtlpDynamicFunctionTableList.Flink; listLink != &RtlpDynamicFunctionTableList;
          listLink = listLink->Flink)
     {
         dynamicTable = CONTAINING_RECORD(listLink, DYNAMIC_FUNCTION_TABLE, ListEntry);
 
-        if ((ControlPc >= dynamicTable->MinimumAddress) &&
-            (ControlPc < dynamicTable->MaximumAddress))
+        if ((ControlPc >= dynamicTable->MinimumAddress) && (ControlPc < dynamicTable->MaximumAddress))
         {
             /* Check if there is a callback */
             callback = dynamicTable->Callback;
@@ -314,7 +284,7 @@ RtlpLookupDynamicFunctionEntry(
             {
                 /* Check if this entry contains the address */
                 if ((ipOffset >= functionTable[i].BeginAddress) &&
-                    (ipOffset < functionTable[i].EndAddress))
+                    (ipOffset < RtlpFunctionEnd(dynamicTable->BaseAddress, &functionTable[i])))
                 {
                     foundEntry = &functionTable[i];
                     *ImageBase = dynamicTable->BaseAddress;

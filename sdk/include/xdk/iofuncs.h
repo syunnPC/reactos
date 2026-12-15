@@ -380,6 +380,57 @@ NTAPI
 READ_PORT_USHORT(
   IN PUSHORT Port);
 
+#if defined(_M_IA64)
+
+/* UC accesses are sequential. Fence the transfer against cached memory accesses. */
+#define DEFINE_IA64_REGISTER_ACCESS(Type) \
+FORCEINLINE Type READ_REGISTER_##Type( \
+  _In_ volatile Type *Register) \
+{ \
+  Type Value; \
+  __mf(); \
+  Value = *Register; \
+  __mf(); \
+  return Value; \
+} \
+FORCEINLINE VOID WRITE_REGISTER_##Type( \
+  _In_ volatile Type *Register, \
+  _In_ Type Value) \
+{ \
+  __mf(); \
+  *Register = Value; \
+  __mf(); \
+} \
+FORCEINLINE VOID READ_REGISTER_BUFFER_##Type( \
+  _In_ volatile Type *Register, \
+  _Out_writes_all_(Count) P##Type Buffer, \
+  _In_ ULONG Count) \
+{ \
+  __mf(); \
+  while (Count--) \
+    *Buffer++ = *Register++; \
+  __mf(); \
+} \
+FORCEINLINE VOID WRITE_REGISTER_BUFFER_##Type( \
+  _In_ volatile Type *Register, \
+  _In_reads_(Count) P##Type Buffer, \
+  _In_ ULONG Count) \
+{ \
+  __mf(); \
+  while (Count--) \
+    *Register++ = *Buffer++; \
+  __mf(); \
+}
+
+DEFINE_IA64_REGISTER_ACCESS(UCHAR)
+DEFINE_IA64_REGISTER_ACCESS(USHORT)
+DEFINE_IA64_REGISTER_ACCESS(ULONG)
+DEFINE_IA64_REGISTER_ACCESS(ULONG64)
+
+#undef DEFINE_IA64_REGISTER_ACCESS
+
+#else
+
 NTKERNELAPI
 VOID
 NTAPI
@@ -421,6 +472,8 @@ USHORT
 NTAPI
 READ_REGISTER_USHORT(
   IN PUSHORT Register);
+
+#endif /* _M_IA64 */
 
 NTHALAPI
 VOID
@@ -467,6 +520,8 @@ WRITE_PORT_USHORT(
   IN PUSHORT Port,
   IN USHORT Value);
 
+#if !defined(_M_IA64)
+
 NTKERNELAPI
 VOID
 NTAPI
@@ -511,6 +566,8 @@ NTAPI
 WRITE_REGISTER_USHORT(
   IN PUSHORT Register,
   IN USHORT Value);
+
+#endif /* !_M_IA64 */
 
 #else
 
@@ -611,7 +668,14 @@ ULONG
 READ_REGISTER_ULONG(
   IN volatile ULONG *Register)
 {
+#if defined(__GNUC__)
+    /* Use integer MOV for 32-bit MMIO. Some emulators cannot handle SIMD accesses. */
+    ULONG Value;
+  __asm__ __volatile__("movl %1, %0" : "=r" (Value) : "m" (*Register) : "memory");
+    return Value;
+#else
   return *Register;
+#endif
 }
 
 FORCEINLINE
@@ -741,7 +805,12 @@ WRITE_REGISTER_ULONG(
   IN ULONG Value)
 {
   LONG Synch;
+#if defined(__GNUC__)
+  /* See READ_REGISTER_ULONG. */
+  __asm__ __volatile__("movl %1, %0" : "=m" (*Register) : "ir" (Value) : "memory");
+#else
   *Register = Value;
+#endif
   InterlockedOr(&Synch, 1);
 }
 

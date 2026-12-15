@@ -20,7 +20,18 @@ elseif(NOT DEFINED NO_ROSSYM)
     set(NO_ROSSYM FALSE)
 endif()
 
-if(NOT DEFINED USE_PSEH3)
+if(ARCH STREQUAL "arm64" AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    set(USE_PSEH3 0)
+    add_compile_definitions(_M_ARM64=1 _USE_NATIVE_SEH)
+    # Protect faulting memory accesses inside __try, including leaf functions.
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-Xclang -fasync-exceptions>"
+                        "$<$<COMPILE_LANGUAGE:C,CXX>:-funwind-tables>"
+                        -ffreestanding -fno-omit-frame-pointer)
+    # SEH funclets can push branch destinations beyond the compressed table range.
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-mllvm -aarch64-enable-compress-jump-tables=false>")
+elseif(ARCH STREQUAL "ia64")
+    set(USE_PSEH3 0)
+elseif(NOT DEFINED USE_PSEH3)
     set(USE_PSEH3 1)
 endif()
 
@@ -45,7 +56,9 @@ endif()
 add_compile_options(-pipe -fms-extensions -fno-strict-aliasing -fno-common)
 
 # A long double is 64 bits
-add_compile_options(-mlong-double-64)
+if(NOT ARCH STREQUAL "arm64" AND NOT ARCH STREQUAL "ia64")
+    add_compile_options(-mlong-double-64)
+endif()
 
 # Prevent GCC from searching any of the default directories.
 # The case for C++ is handled through the reactos_c++ INTERFACE library
@@ -150,6 +163,13 @@ elseif(CMAKE_C_COMPILER_ID STREQUAL "Clang")
     set(CMAKE_ASM_FLAGS_DEBUG "")
     set(CMAKE_C_FLAGS_DEBUG "")
     set(CMAKE_CXX_FLAGS_DEBUG "")
+    if(USE_LLD)
+        # Clang's -shared adds a CRT entry point even with -nostdlib.
+        foreach(lang C CXX ASM RC)
+            set(CMAKE_SHARED_LIBRARY_CREATE_${lang}_FLAGS "-Wl,--shared")
+            set(CMAKE_SHARED_MODULE_CREATE_${lang}_FLAGS "-Wl,--shared")
+        endforeach()
+    endif()
 endif()
 
 # Debugging
@@ -165,7 +185,9 @@ if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
 endif()
 
 # Tuning
-add_compile_options(-march=${OARCH} -mtune=${TUNE})
+if(NOT ARCH STREQUAL "ia64")
+    add_compile_options(-march=${OARCH} -mtune=${TUNE})
+endif()
 
 # Warnings, errors
 if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang" AND
@@ -277,7 +299,9 @@ else()
     set(ARCH2 ${ARCH})
 endif()
 
-if(SEPARATE_DBG)
+if(ARCH STREQUAL "ia64")
+    include(${CMAKE_CURRENT_LIST_DIR}/ia64.cmake)
+elseif(SEPARATE_DBG)
     # PDB style debug puts all dwarf debug info in a separate dbg file
     message(STATUS "Building separate debug symbols")
     file(MAKE_DIRECTORY ${REACTOS_BINARY_DIR}/symbols)
@@ -351,16 +375,19 @@ set(CMAKE_C_CREATE_SHARED_MODULE ${CMAKE_C_CREATE_SHARED_LIBRARY})
 set(CMAKE_CXX_CREATE_SHARED_MODULE ${CMAKE_CXX_CREATE_SHARED_LIBRARY})
 set(CMAKE_RC_CREATE_SHARED_MODULE ${CMAKE_RC_CREATE_SHARED_LIBRARY})
 
-set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS_INIT} -Wl,--disable-stdcall-fixup,--gc-sections")
-set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS_INIT} -Wl,--disable-stdcall-fixup")
-set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS_INIT} -Wl,--disable-stdcall-fixup")
+if(NOT ARCH STREQUAL "ia64")
+    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS_INIT} -Wl,--disable-stdcall-fixup,--gc-sections")
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS_INIT} -Wl,--disable-stdcall-fixup")
+    set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS_INIT} -Wl,--disable-stdcall-fixup")
+    set(RC_OUTPUT_FORMAT coff)
+endif()
 
 set(CMAKE_C_COMPILE_OBJECT "<CMAKE_C_COMPILER> <DEFINES> ${_compress_debug_sections_flag} <INCLUDES> <FLAGS> -o <OBJECT> -c <SOURCE>")
 # FIXME: Once the GCC toolchain bugs are fixed, add _compress_debug_sections_flag to CXX too
 set(CMAKE_CXX_COMPILE_OBJECT "<CMAKE_CXX_COMPILER> <DEFINES> <INCLUDES> <FLAGS> -o <OBJECT> -c <SOURCE>")
 set(CMAKE_ASM_COMPILE_OBJECT "<CMAKE_ASM_COMPILER> ${_compress_debug_sections_flag} -x assembler-with-cpp -o <OBJECT> -I${REACTOS_SOURCE_DIR}/sdk/include/asm -I${REACTOS_BINARY_DIR}/sdk/include/asm <INCLUDES> <FLAGS> <DEFINES> -D__ASM__ -c <SOURCE>")
 
-set(CMAKE_RC_COMPILE_OBJECT "<CMAKE_RC_COMPILER> -O coff <INCLUDES> <FLAGS> -DRC_INVOKED -D__WIN32__=1 -D__FLAT__=1 ${I18N_DEFS} <DEFINES> <SOURCE> <OBJECT>")
+set(CMAKE_RC_COMPILE_OBJECT "<CMAKE_RC_COMPILER> -O ${RC_OUTPUT_FORMAT} <INCLUDES> <FLAGS> -DRC_INVOKED -D__WIN32__=1 -D__FLAT__=1 ${I18N_DEFS} <DEFINES> <SOURCE> <OBJECT>")
 
 if (CMAKE_C_COMPILER_ID STREQUAL "Clang")
     set(RC_PREPROCESSOR_TARGET "--preprocessor-arg=--target=${CMAKE_C_COMPILER_TARGET}")
@@ -371,9 +398,12 @@ endif()
 # We have to pass args to windres. one... by... one...
 set(CMAKE_DEPFILE_FLAGS_RC "--preprocessor=\"${CMAKE_C_COMPILER}\" ${RC_PREPROCESSOR_TARGET} --preprocessor-arg=-E --preprocessor-arg=-nostdinc --preprocessor-arg=-xc-header --preprocessor-arg=-MMD --preprocessor-arg=-MF --preprocessor-arg=<DEPFILE> --preprocessor-arg=-MT --preprocessor-arg=<OBJECT>")
 
+if(NOT ARCH STREQUAL "ia64")
 # Optional 3rd parameter: stdcall stack bytes
 function(set_entrypoint MODULE ENTRYPOINT)
-    if(${ENTRYPOINT} STREQUAL "0")
+    if(USE_LLD AND ${ENTRYPOINT} STREQUAL "0")
+        target_link_options(${MODULE} PRIVATE "-Wl,--Xlink=/noentry")
+    elseif(${ENTRYPOINT} STREQUAL "0")
         target_link_options(${MODULE} PRIVATE "-Wl,-entry,0")
     elseif(ARCH STREQUAL "i386")
         set(_entrysymbol _${ENTRYPOINT})
@@ -387,6 +417,15 @@ function(set_entrypoint MODULE ENTRYPOINT)
 endfunction()
 
 function(set_subsystem MODULE SUBSYSTEM)
+    if(USE_LLD)
+        if(SUBSYSTEM STREQUAL "7")
+            set(SUBSYSTEM posix)
+        elseif(SUBSYSTEM STREQUAL "10")
+            set(SUBSYSTEM efi_application)
+        elseif(SUBSYSTEM STREQUAL "11")
+            set(SUBSYSTEM efi_boot_service_driver)
+        endif()
+    endif()
     target_link_options(${MODULE} PRIVATE "-Wl,--subsystem,${SUBSYSTEM}:5.01")
 endfunction()
 
@@ -396,8 +435,12 @@ endfunction()
 
 function(set_module_type_toolchain MODULE TYPE)
     # Set the PE image version numbers from the NT OS version ReactOS is based on
-    target_link_options(${MODULE} PRIVATE
-        -Wl,--major-image-version,5 -Wl,--minor-image-version,01 -Wl,--major-os-version,5 -Wl,--minor-os-version,01)
+    if(USE_LLD)
+        target_link_options(${MODULE} PRIVATE -Wl,--Xlink=/version:5.01)
+    else()
+        target_link_options(${MODULE} PRIVATE -Wl,--major-image-version,5 -Wl,--minor-image-version,01)
+    endif()
+    target_link_options(${MODULE} PRIVATE -Wl,--major-os-version,5 -Wl,--minor-os-version,01)
 
     if(TYPE IN_LIST KERNEL_MODULE_TYPES)
         # "kmdfdriver" is treated the same way as "wdmdriver" in toolchain-specific set_module_type
@@ -407,12 +450,19 @@ function(set_module_type_toolchain MODULE TYPE)
 
         target_link_options(${MODULE} PRIVATE -Wl,--exclude-all-symbols,-file-alignment=0x1000,-section-alignment=0x1000)
 
-        if(${TYPE} STREQUAL "wdmdriver")
-            target_link_options(${MODULE} PRIVATE "-Wl,--wdmdriver")
+        if(USE_LLD)
+            if(TYPE STREQUAL "wdmdriver")
+                target_link_options(${MODULE} PRIVATE "-Wl,--Xlink=/driver:wdm")
+            elseif(TYPE STREQUAL "kernelmodedriver")
+                target_link_options(${MODULE} PRIVATE "-Wl,--Xlink=/driver")
+            endif()
+        else()
+            if(TYPE STREQUAL "wdmdriver")
+                target_link_options(${MODULE} PRIVATE "-Wl,--wdmdriver")
+            endif()
+            # Place INIT &.rsrc section at the tail of the module, before .reloc
+            add_linker_script(${MODULE} ${REACTOS_SOURCE_DIR}/sdk/cmake/init-section.lds)
         endif()
-
-        # Place INIT &.rsrc section at the tail of the module, before .reloc
-        add_linker_script(${MODULE} ${REACTOS_SOURCE_DIR}/sdk/cmake/init-section.lds)
 
         # Fixup section characteristics
         #  - Remove flags that LD overzealously puts (alignment flag, Initialized flags for code sections)
@@ -426,6 +476,8 @@ function(set_module_type_toolchain MODULE TYPE)
         set_property(TARGET ${MODULE} APPEND PROPERTY LINK_DEPENDS $<TARGET_PROPERTY:native-pefixup,IMPORTED_LOCATION>)
     endif()
 endfunction()
+
+endif()
 
 function(add_delay_importlibs _module)
     get_target_property(_module_type ${_module} TYPE)
@@ -457,6 +509,16 @@ function(generate_import_lib _libname _dllname _spec_file __version_arg __dbg_ar
         COMMAND native-spec2def ${__version_arg} ${__dbg_arg} -n=${_dllname} -a=${ARCH2} ${ARGN} --implib -d=${CMAKE_CURRENT_BINARY_DIR}/${_libname}_implib.def ${CMAKE_CURRENT_SOURCE_DIR}/${_spec_file}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${_spec_file} native-spec2def)
 
+    if(ARCH STREQUAL "ia64")
+        set(def_file "${CMAKE_CURRENT_BINARY_DIR}/${_libname}_implib.def")
+        add_custom_target(${_libname}_implib_target DEPENDS "${def_file}")
+        _add_library(${_libname} INTERFACE)
+        add_dependencies(${_libname} ${_libname}_implib_target)
+        target_link_options(${_libname} INTERFACE "--implib=${def_file}")
+        set_property(TARGET ${_libname} APPEND PROPERTY INTERFACE_LINK_DEPENDS "${def_file}")
+        return()
+    endif()
+
     # With this, we let DLLTOOL create an import library
     # Note: previously we re-archived the import library created by dlltool into
     # a thin archive ('ar crT'). This is broken with binutils 2.40+ (bug #31614)
@@ -465,11 +527,14 @@ function(generate_import_lib _libname _dllname _spec_file __version_arg __dbg_ar
     # import libraries, but this is replaced by linking the additinal libraries
     # to the import library.
     set(LIBRARY_PRIVATE_DIR ${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/${_libname}.dir)
+    if(ARCH STREQUAL "arm64")
+        set(dlltool_flags -m arm64)
+    endif()
     add_custom_command(
         OUTPUT ${LIBRARY_PRIVATE_DIR}/${_libname}.a
         # ar just puts stuff into the archive, without looking twice. Just delete the lib, we're going to rebuild it anyway
         COMMAND ${CMAKE_COMMAND} -E rm -f ${LIBRARY_PRIVATE_DIR}/${_libname}.a
-        COMMAND ${CMAKE_DLLTOOL} --def ${CMAKE_CURRENT_BINARY_DIR}/${_libname}_implib.def --kill-at --output-lib=${_libname}.a -t ${_libname}
+        COMMAND ${CMAKE_DLLTOOL} ${dlltool_flags} -d ${CMAKE_CURRENT_BINARY_DIR}/${_libname}_implib.def -k -l ${_libname}.a -t ${_libname}
         DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${_libname}_implib.def
         WORKING_DIRECTORY ${LIBRARY_PRIVATE_DIR})
 
@@ -480,6 +545,14 @@ function(generate_import_lib _libname _dllname _spec_file __version_arg __dbg_ar
     _add_library(${_libname} STATIC IMPORTED GLOBAL)
     set_target_properties(${_libname} PROPERTIES IMPORTED_LOCATION ${LIBRARY_PRIVATE_DIR}/${_libname}.a)
     add_dependencies(${_libname} ${_libname}_implib_target)
+
+    if(USE_LLD)
+        # LLD creates the delay import table from the regular import library.
+        _add_library(${_libname}_delayed INTERFACE)
+        target_link_libraries(${_libname}_delayed INTERFACE ${_libname})
+        target_link_options(${_libname}_delayed INTERFACE "-Wl,--delayload=${_dllname}")
+        return()
+    endif()
 
     # Do the same with delay-import libs
     set(LIBRARY_PRIVATE_DIR ${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/${_libname}_delayed.dir)
@@ -543,7 +616,9 @@ function(spec2def _dllname _spec_file)
 
         generate_import_lib(lib${_file} ${_dllname} ${_spec_file} ${_extraflags} "${__version_arg}" "${__dbg_arg}")
         target_include_directories(lib${_file} INTERFACE $<TARGET_PROPERTY:${_file},INTERFACE_INCLUDE_DIRECTORIES>)
-        target_include_directories(lib${_file}_delayed INTERFACE $<TARGET_PROPERTY:${_file},INTERFACE_INCLUDE_DIRECTORIES>)
+        if(TARGET lib${_file}_delayed)
+            target_include_directories(lib${_file}_delayed INTERFACE $<TARGET_PROPERTY:${_file},INTERFACE_INCLUDE_DIRECTORIES>)
+        endif()
     endif()
 endfunction()
 
@@ -633,8 +708,16 @@ if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND ARCH STREQUAL "i386")
     add_compile_options("$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<BOOL:$<TARGET_PROPERTY:WITH_CXX_EXCEPTIONS>>>:-fsjlj-exceptions>")
 endif()
 
+if(ARCH STREQUAL "ia64")
+    add_library(libgcc STATIC IMPORTED)
+    set_target_properties(libgcc PROPERTIES IMPORTED_LOCATION "${ia64_libgcc}")
+    return()
+endif()
+
 # Find default G++ libraries
-if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND ARCH STREQUAL "arm64")
+    set(GXX_EXECUTABLE ${CMAKE_CXX_COMPILER} --target=${CMAKE_CXX_COMPILER_TARGET})
+elseif(CMAKE_C_COMPILER_ID STREQUAL "Clang")
     set(GXX_EXECUTABLE ${CMAKE_CXX_COMPILER_TARGET}-g++)
 else()
     set(GXX_EXECUTABLE ${CMAKE_CXX_COMPILER})

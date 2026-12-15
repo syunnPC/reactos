@@ -108,12 +108,27 @@ RpnStack =
 static const struct
 {
     PCHAR Name;
-    UCHAR Offset;
+    USHORT Offset;
     UCHAR Size;
 }
 RegisterToTrapFrame[] =
 {
-    /* FIXME: X86 only */
+#ifdef _M_ARM64
+#define KDB_REGISTER(Name, Field) { Name, FIELD_OFFSET(CONTEXT, Field), RTL_FIELD_SIZE(CONTEXT, Field) }
+#define KDB_X_REGISTER(Index) KDB_REGISTER("x" #Index, X[Index])
+    KDB_X_REGISTER(0),          KDB_X_REGISTER(1),         KDB_X_REGISTER(2),      KDB_X_REGISTER(3),
+    KDB_X_REGISTER(4),          KDB_X_REGISTER(5),         KDB_X_REGISTER(6),      KDB_X_REGISTER(7),
+    KDB_X_REGISTER(8),          KDB_X_REGISTER(9),         KDB_X_REGISTER(10),     KDB_X_REGISTER(11),
+    KDB_X_REGISTER(12),         KDB_X_REGISTER(13),        KDB_X_REGISTER(14),     KDB_X_REGISTER(15),
+    KDB_X_REGISTER(16),         KDB_X_REGISTER(17),        KDB_X_REGISTER(18),     KDB_X_REGISTER(19),
+    KDB_X_REGISTER(20),         KDB_X_REGISTER(21),        KDB_X_REGISTER(22),     KDB_X_REGISTER(23),
+    KDB_X_REGISTER(24),         KDB_X_REGISTER(25),        KDB_X_REGISTER(26),     KDB_X_REGISTER(27),
+    KDB_X_REGISTER(28),         KDB_X_REGISTER(29),        KDB_X_REGISTER(30),     KDB_REGISTER("fp", Fp),
+    KDB_REGISTER("lr", Lr),     KDB_REGISTER("sp", Sp),    KDB_REGISTER("pc", Pc), KDB_REGISTER("cpsr", Cpsr),
+    KDB_REGISTER("fpcr", Fpcr), KDB_REGISTER("fpsr", Fpsr)
+#undef KDB_X_REGISTER
+#undef KDB_REGISTER
+#else
 #ifdef _M_IX86
     {"eip",     FIELD_OFFSET(KDB_KTRAP_FRAME, Eip),     RTL_FIELD_SIZE(KDB_KTRAP_FRAME, Eip)},
 #else
@@ -151,6 +166,7 @@ RegisterToTrapFrame[] =
     {"dr3",     FIELD_OFFSET(KDB_KTRAP_FRAME, Dr3),     RTL_FIELD_SIZE(KDB_KTRAP_FRAME, Dr3)},
     {"dr6",     FIELD_OFFSET(KDB_KTRAP_FRAME, Dr6),     RTL_FIELD_SIZE(KDB_KTRAP_FRAME, Dr6)},
     {"dr7",     FIELD_OFFSET(KDB_KTRAP_FRAME, Dr7),     RTL_FIELD_SIZE(KDB_KTRAP_FRAME, Dr7)}
+#endif
 };
 static const INT RegisterToTrapFrameCount = sizeof (RegisterToTrapFrame) / sizeof (RegisterToTrapFrame[0]);
 

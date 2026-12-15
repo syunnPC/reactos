@@ -5,6 +5,13 @@ remove_definitions(-D_WIN32_WINNT=0x502 -DWINVER=0x502)
 add_definitions(-D_WIN32_WINNT=0x601 -DWINVER=0x601)
 #add_definitions(-DSDBAPI_DEBUG_ALLOC)
 
+add_library(sdbread_km STATIC sdbread.c)
+add_dependencies(sdbread_km psdk)
+
+if(ARCH STREQUAL "ia64")
+    return()
+endif()
+
 spec2def(apphelp.dll apphelp.spec ADD_IMPORTLIB)
 
 list(APPEND SOURCE
@@ -40,6 +47,3 @@ set_module_type(apphelp win32dll UNICODE ENTRYPOINT DllMain 12)
 add_delay_importlibs(apphelp version)
 add_importlibs(apphelp kernel32 ntdll)
 add_cd_file(TARGET apphelp DESTINATION reactos/system32 FOR all)
-
-add_library(sdbread_km STATIC sdbread.c)
-add_dependencies(sdbread_km psdk)

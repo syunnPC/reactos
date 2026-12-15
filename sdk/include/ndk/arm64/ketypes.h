@@ -109,8 +109,7 @@ typedef struct _KTRAP_FRAME
             ULONG64 TrapFrame;
         };
     };
-    //struct PKARM64_VFP_STATE VfpState;
-    ULONG VfpState;
+    ULONG64 VfpState;
     ULONG Bcr[8];
     ULONG64 Bvr[8];
     ULONG Wcr[2];
@@ -154,15 +153,9 @@ typedef struct _KEXCEPTION_FRAME
     ULONG64 TrapFrame;
     ULONG64 OutputBuffer;
     ULONG64 OutputLength;
-    ULONG64 Pad;
-    ULONG64 D8;
-    ULONG64 D9;
-    ULONG64 D10;
-    ULONG64 D11;
-    ULONG64 D12;
-    ULONG64 D13;
-    ULONG64 D14;
-    ULONG64 D15;
+    ULONG Fpcr;
+    ULONG Fpsr;
+    NEON128 V[32];
     ULONG64 X19;
     ULONG64 X20;
     ULONG64 X21;
@@ -180,7 +173,17 @@ typedef struct _KEXCEPTION_FRAME
 //
 // Defines the Callback Stack Layout for User Mode Callbacks
 //
-typedef KEXCEPTION_FRAME KCALLOUT_FRAME, *PKCALLOUT_FRAME;
+typedef struct _KCALLOUT_FRAME
+{
+    ULONG64 Fp;
+    ULONG64 Return;
+    ULONG64 CallbackStack;
+    ULONG64 InitialStack;
+    ULONG64 TrapFrame;
+    ULONG64 OutputBuffer;
+    ULONG64 OutputLength;
+    ULONG64 Reserved;
+} KCALLOUT_FRAME, *PKCALLOUT_FRAME;
 
 #ifndef NTOS_MODE_USER
 
@@ -189,9 +192,9 @@ typedef KEXCEPTION_FRAME KCALLOUT_FRAME, *PKCALLOUT_FRAME;
 //
 typedef struct _KSWITCH_FRAME
 {
-    KIRQL ApcBypass;
-    UCHAR Fill1[7];
-    ULONG64 Pad;
+    ULONG64 TpidrEl0;
+    ULONG Fpcr;
+    ULONG Fpsr;
     ULONG64 D8;
     ULONG64 D9;
     ULONG64 D10;
@@ -389,10 +392,12 @@ typedef struct _KPRCB
     LARGE_INTEGER IoWriteTransferCount;
     LARGE_INTEGER IoOtherTransferCount;
     ULONG KeContextSwitches;
-    ULONG IpiFrozen;
-    UINT64 TargetSet;
+    volatile ULONG IpiFrozen;
+    volatile KAFFINITY TargetSet;
     volatile ULONG64 RequestSummary;
-    volatile struct _KPRCB *SignalDone;
+    struct _KPRCB *volatile SignalDone;
+    PVOID CurrentPacket[3];
+    PKIPI_WORKER WorkerRoutine;
     KDPC_DATA DpcData[2];
     PVOID DpcStack;
     PVOID SavedSp;
@@ -465,6 +470,7 @@ typedef struct _KPRCB
     UINT64 StartCycles;
     UINT64 CycleTime;
     ULONG FeatureBitsHigh;
+    struct _KINTERRUPT *InterruptObject[256];
 } KPRCB, *PKPRCB;
 
 //

@@ -66,7 +66,7 @@
 #    define __int32 int
 #  endif
 #  ifndef __int64
-#    if defined(_WIN64) && !defined(__MINGW64__)
+#    if defined(__LP64__)
 #      define __int64 long
 #    else
 #      define __int64 long long

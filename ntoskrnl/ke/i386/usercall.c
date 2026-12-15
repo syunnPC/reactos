@@ -13,8 +13,6 @@
 #define NDEBUG
 #include <debug.h>
 
-extern PGDI_BATCHFLUSH_ROUTINE KeGdiFlushUserBatch;
-
 /* PRIVATE FUNCTIONS *********************************************************/
 
 /*++

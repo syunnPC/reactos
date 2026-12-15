@@ -1,0 +1,5 @@
+LIBRARY delayed.dll
+EXPORTS
+    Evaluate
+    EvaluateByOrdinal @121 NONAME
+    Unused

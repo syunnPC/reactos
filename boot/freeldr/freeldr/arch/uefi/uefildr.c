@@ -15,9 +15,16 @@ DBG_DEFAULT_CHANNEL(WARNING);
 EFI_HANDLE GlobalImageHandle;
 EFI_SYSTEM_TABLE *GlobalSystemTable;
 PVOID UefiServiceStack;
+#ifdef _M_IA64
+DECLSPEC_NORETURN VOID
+UefiSwitchStack(PVOID Stack, PVOID BStore);
+#elif defined(_M_ARM64)
+DECLSPEC_NORETURN VOID
+UefiSwitchStack(PVOID Stack);
+#else
 PVOID BasicStack;
-
 void _changestack(VOID);
+#endif
 
 /* FUNCTIONS ******************************************************************/
 
@@ -81,8 +88,15 @@ EfiEntry(
     }
 
     /* Stacks grow downward so set the initial stack pointer to the top of the allocated region */
+#ifdef _M_IA64
+    /* The backing store grows up from the bottom of the allocation. */
+    UefiSwitchStack((PUCHAR)AllocatedStackMem + StackSize, AllocatedStackMem);
+#elif defined(_M_ARM64)
+    UefiSwitchStack((PUCHAR)AllocatedStackMem + StackSize);
+#else
     BasicStack = (PVOID)((ULONG_PTR)AllocatedStackMem + StackSize);
     _changestack();
+#endif
 
 Quit:
     /* If we reach this point, something went wrong before, therefore reboot */
@@ -125,6 +139,8 @@ VOID __cdecl Reboot(VOID)
     {
 #if defined(_M_IX86) || defined(_M_AMD64)
         __halt();
+#elif defined(_M_ARM64) || defined(_M_IA64)
+        YieldProcessor();
 #else
         /* Fallback placeholder loop for other platforms */
         NOTHING;

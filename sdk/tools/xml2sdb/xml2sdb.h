@@ -36,13 +36,13 @@ enum PlatformType
 {
     PLATFORM_NONE = 0,
 
-    // This is all we support for now
     PLATFORM_X86 = 1,
-    // There is another platform here, but we don't support it yet
-    // https://www.geoffchappell.com/studies/windows/km/ntoskrnl/api/kshim/drvmain.htm
     PLATFORM_AMD64 = 4,
+    // ReactOS platform bits above the X86, WOW64, AMD64 and ARM masks.
+    PLATFORM_ARM64 = 0x10,
+    PLATFORM_IA64 = 0x20,
 
-    PLATFORM_ANY = PLATFORM_X86 | PLATFORM_AMD64
+    PLATFORM_ANY = PLATFORM_X86 | PLATFORM_AMD64 | PLATFORM_ARM64 | PLATFORM_IA64
 };
 
 struct str_to_flag

@@ -22,6 +22,9 @@
 #include "btrfs_drv.h"
 #include "xxhash.h"
 #include "crc32c.h"
+#if defined(_ARM_) || defined(_ARM64_)
+#include <arm_neon.h>
+#endif
 #ifndef __REACTOS__
 #ifndef _MSC_VER
 #include <cpuid.h>
@@ -4259,8 +4262,8 @@ static NTSTATUS check_mount_device(_In_ PDEVICE_OBJECT DeviceObject, _Out_ bool*
     NTSTATUS Status;
     ULONG to_read;
     superblock* sb;
-    // UNICODE_STRING pnp_name;
-    // const GUID* guid;
+    UNICODE_STRING pnp_name;
+    const GUID *guid;
 
     to_read = DeviceObject->SectorSize == 0 ? sizeof(superblock) : (ULONG)sector_align(sizeof(superblock), DeviceObject->SectorSize);
 
@@ -4288,21 +4291,15 @@ static NTSTATUS check_mount_device(_In_ PDEVICE_OBJECT DeviceObject, _Out_ bool*
 
     DeviceObject->Flags &= ~DO_VERIFY_VOLUME;
 
-    // pnp_name.Buffer = NULL;
-
-    // Status = get_device_pnp_name(DeviceObject, &pnp_name, &guid);
-    // if (!NT_SUCCESS(Status)) {
-    //     WARN("get_device_pnp_name returned %08lx\n", Status);
-    //     pnp_name.Length = 0;
-    // }
-
-    // *pno_pnp = pnp_name.Length == 0;
-    *pno_pnp = true;
-
-    // if (pnp_name.Buffer)
-    //     ExFreePool(pnp_name.Buffer);
-
-    Status = STATUS_SUCCESS;
+    // A member with a device interface is mounted through the Btrfs volume.
+    Status = get_device_pnp_name(DeviceObject, &pnp_name, &guid);
+    if (NT_SUCCESS(Status))
+        ExFreePool(pnp_name.Buffer);
+    else if (Status == STATUS_NOT_FOUND)
+    {
+        *pno_pnp = true;
+        Status = STATUS_SUCCESS;
+    }
 
 end:
     ExFreePool(sb);
@@ -4469,7 +4466,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
         while (le != &pdode->children) {
             LIST_ENTRY* le2 = le->Flink;
 
-            vc = CONTAINING_RECORD(pdode->children.Flink, volume_child, list_entry);
+            vc = CONTAINING_RECORD(le, volume_child, list_entry);
 
             if (!still_has_superblock(vc->devobj, vc->fileobj)) {
                 remove_volume_child(vde, vc, false);
@@ -6140,6 +6137,7 @@ NTSTATUS __stdcall AddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Physica
     pdo_device_extension* pdode = NULL;
     PDEVICE_OBJECT voldev;
     volume_device_extension* vde;
+    bool enable_interface = false;
     UNICODE_STRING arc_name_us;
     WCHAR* anp;
 
@@ -6258,17 +6256,24 @@ NTSTATUS __stdcall AddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Physica
 
     voldev->Flags &= ~DO_DEVICE_INITIALIZING;
 
-    Status = IoSetDeviceInterfaceState(&vde->bus_name, true);
-    if (!NT_SUCCESS(Status))
-        WARN("IoSetDeviceInterfaceState returned %08lx\n", Status);
-
     Status = STATUS_SUCCESS;
+    if (pdode->members_ready)
+    {
+        ObReferenceObject(voldev);
+        enable_interface = true;
+    }
 
 end2:
     ExReleaseResourceLite(&pdode->child_lock);
 
 end:
     ExReleaseResourceLite(&pdo_list_lock);
+
+    if (enable_interface)
+    {
+        enable_volume_interface(vde);
+        ObDereferenceObject(voldev);
+    }
 
     return Status;
 }

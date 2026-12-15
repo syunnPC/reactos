@@ -991,7 +991,19 @@ LONG_PTR WINAPI NdrpClientCall2( PMIDL_STUB_DESC pStubDesc, PFORMAT_STRING pForm
     return RetVal;
 }
 
-#ifdef __aarch64__
+#ifdef __ia64__
+CLIENT_CALL_RETURN RPC_VAR_ENTRY
+NdrClientCall2(PMIDL_STUB_DESC desc, PFORMAT_STRING fmt, ...)
+{
+    CLIENT_CALL_RETURN ret;
+    va_list args;
+
+    va_start(args, fmt);
+    ret.Simple = NdrpClientCall2(desc, fmt, (void **)args, FALSE);
+    va_end(args);
+    return ret;
+}
+#elif defined(__aarch64__)
 __ASM_GLOBAL_FUNC( NdrClientCall2,
                    "stp x29, x30, [sp, #-0x40]!\n\t"
                    ".seh_save_fplr_x 0x40\n\t"
@@ -1099,8 +1111,64 @@ static void **args_regs_to_stack( void **regs, void **fpu_regs, const NDR_PROC_P
 }
 #endif
 
+#ifdef __ia64__
+/* Each scalar occupies one argument slot, but only floating-point
+ * arguments advance the f8-f15 register index. */
+static void
+ia64_float_args(unsigned char *args, double *regs, const NDR_PROC_PARTIAL_OIF_HEADER *header, BOOL to_stack)
+{
+    const unsigned char *format = (const unsigned char *)(header + 1);
+    const NDR_PARAM_OIF *params;
+    unsigned int i;
+
+    if (header->Oi2Flags.HasExtensions)
+        format += *format;
+    params = (const NDR_PARAM_OIF *)format;
+    for (i = 0; i < header->number_of_params; i++)
+    {
+        unsigned char *slot;
+
+        if (params[i].stack_offset >= 8 * sizeof(void *))
+            break;
+        if (!params[i].attr.IsIn || !params[i].attr.IsBasetype || params[i].attr.IsSimpleRef)
+            continue;
+        slot = args + params[i].stack_offset;
+        switch (params[i].u.type_format_char)
+        {
+            case FC_FLOAT:
+                if (to_stack)
+                    *(float *)slot = *regs++;
+                else
+                    *regs++ = *(float *)slot;
+                break;
+            case FC_DOUBLE:
+                if (to_stack)
+                    *(double *)slot = *regs++;
+                else
+                    *regs++ = *(double *)slot;
+                break;
+        }
+    }
+}
+
+extern LONG_PTR
+NdrpCallServer(SERVER_ROUTINE func, unsigned char *args, unsigned int size, double *regs);
+
+static LONG_PTR
+call_server_func(SERVER_ROUTINE func, unsigned char *args, unsigned int size, const NDR_PROC_PARTIAL_OIF_HEADER *header)
+{
+    double regs[8] = {0};
+
+    if (size % sizeof(void *))
+        RpcRaiseException(RPC_X_BAD_STUB_DATA);
+    if (header)
+        ia64_float_args(args, regs, header, FALSE);
+    return NdrpCallServer(func, args, size, regs);
+}
+#else
 extern LONG_PTR __cdecl call_server_func(SERVER_ROUTINE func, unsigned char * args, unsigned int stack_size,
                                          const NDR_PROC_PARTIAL_OIF_HEADER *header);
+#endif
 
 #ifndef __i386__
 LONG_PTR WINAPI ndr_stubless_client_call( unsigned int index, void **args, void **fpu_regs )
@@ -1118,6 +1186,9 @@ LONG_PTR WINAPI ndr_stubless_client_call( unsigned int index, void **args, void 
         unsigned int hdr_size = (proc->Oi_flags & Oi_HAS_RPCFLAGS) ? sizeof(NDR_PROC_HEADER_RPC) : sizeof(NDR_PROC_HEADER);
         const NDR_PROC_PARTIAL_OIF_HEADER *hdr = (const NDR_PROC_PARTIAL_OIF_HEADER *)(format + hdr_size);
 
+#ifdef __ia64__
+        ia64_float_args((unsigned char *)args, (double *)fpu_regs, hdr, TRUE);
+#else
         if (hdr->Oi2Flags.HasExtensions)
         {
             const NDR_PROC_HEADER_EXTS *ext = (const NDR_PROC_HEADER_EXTS *)(hdr + 1);
@@ -1131,6 +1202,7 @@ LONG_PTR WINAPI ndr_stubless_client_call( unsigned int index, void **args, void 
 #endif
             }
         }
+#endif
     }
 
     ret = NdrpClientCall2( proxy_info->pStubDesc, format, stack_top, TRUE );
@@ -1833,7 +1905,19 @@ cleanup:
     return status;
 }
 
-#ifdef __aarch64__
+#ifdef __ia64__
+CLIENT_CALL_RETURN RPC_VAR_ENTRY
+NdrAsyncClientCall(PMIDL_STUB_DESC desc, PFORMAT_STRING fmt, ...)
+{
+    CLIENT_CALL_RETURN ret;
+    va_list args;
+
+    va_start(args, fmt);
+    ret.Simple = ndr_async_client_call(desc, fmt, (void **)args);
+    va_end(args);
+    return ret;
+}
+#elif defined(__aarch64__)
 __ASM_GLOBAL_FUNC( NdrAsyncClientCall,
                    "stp x29, x30, [sp, #-0x40]!\n\t"
                    ".seh_save_fplr_x 0x40\n\t"
@@ -2212,7 +2296,19 @@ LONG_PTR CDECL ndr64_client_call( MIDL_STUBLESS_PROXY_INFO *info,
     return 0;
 }
 
-#ifdef __aarch64__
+#ifdef __ia64__
+CLIENT_CALL_RETURN RPC_VAR_ENTRY
+NdrClientCall3(MIDL_STUBLESS_PROXY_INFO *info, ULONG proc, void *retval, ...)
+{
+    CLIENT_CALL_RETURN ret;
+    va_list args;
+
+    va_start(args, retval);
+    ret.Simple = ndr64_client_call(info, proc, retval, (void **)args);
+    va_end(args);
+    return ret;
+}
+#elif defined(__aarch64__)
 __ASM_GLOBAL_FUNC( NdrClientCall3,
                    "stp x29, x30, [sp, #-0x40]!\n\t"
                    ".seh_save_fplr_x 0x40\n\t"
@@ -2281,7 +2377,19 @@ LONG_PTR CDECL ndr64_async_client_call( MIDL_STUBLESS_PROXY_INFO *info,
     return 0;
 }
 
-#ifdef __aarch64__
+#ifdef __ia64__
+CLIENT_CALL_RETURN RPC_VAR_ENTRY
+Ndr64AsyncClientCall(MIDL_STUBLESS_PROXY_INFO *info, ULONG proc, void *retval, ...)
+{
+    CLIENT_CALL_RETURN ret;
+    va_list args;
+
+    va_start(args, retval);
+    ret.Simple = ndr64_async_client_call(info, proc, retval, (void **)args, NULL);
+    va_end(args);
+    return ret;
+}
+#elif defined(__aarch64__)
 __ASM_GLOBAL_FUNC( Ndr64AsyncClientCall,
                    "stp x29, x30, [sp, #-0x40]!\n\t"
                    ".seh_save_fplr_x 0x40\n\t"

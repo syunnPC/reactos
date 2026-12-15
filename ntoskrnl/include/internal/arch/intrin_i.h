@@ -29,6 +29,8 @@
 #include <internal/arm/intrin_i.h>
 #elif defined(_M_AMD64)
 #include <internal/amd64/intrin_i.h>
+#elif defined(_M_IA64)
+#include <internal/ia64/intrin_i.h>
 #elif defined(_M_ARM64)
 #include <internal/arm64/intrin_i.h>
 #else

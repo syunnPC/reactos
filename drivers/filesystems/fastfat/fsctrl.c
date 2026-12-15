@@ -7593,6 +7593,18 @@ Return Value:
 
         (VOID) FatFlushVolume( IrpContext, Vcb, FlushType );
     }
+    else
+    {
+
+        //
+        //  The device is gone.  Invalidate open files before purging
+        //  their sections so fast I/O cannot bypass volume verification.
+        //
+
+        FatAcquireExclusiveVolume(IrpContext, Vcb);
+        FatMarkFcbCondition(IrpContext, Vcb->RootDcb, FcbBad, TRUE);
+        FatReleaseVolume(IrpContext, Vcb);
+    }
 
     FatCloseEaFile( IrpContext, Vcb, FALSE );
 

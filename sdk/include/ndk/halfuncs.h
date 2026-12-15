@@ -263,6 +263,31 @@ HalProcessorIdle(
 //
 // Interrupt Functions
 //
+#ifdef _ARM64_
+NTHALAPI
+VOID
+NTAPI
+HalArm64DispatchInterrupt(
+    _Inout_ PKTRAP_FRAME TrapFrame,
+    _In_ BOOLEAN Fiq
+);
+
+#define HalGetSerialPort HalArm64GetSerialPort
+#elif defined(_IA64_)
+#define HalGetSerialPort HalIa64GetSerialPort
+#endif
+
+#if defined(_ARM64_) || defined(_IA64_)
+NTHALAPI
+BOOLEAN
+NTAPI
+HalGetSerialPort(
+    _Out_ PUCHAR *Address,
+    _Out_ PULONG Clock,
+    _Out_ PULONG BaudRate
+);
+#endif
+
 NTHALAPI
 BOOLEAN
 NTAPI

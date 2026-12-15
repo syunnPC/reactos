@@ -116,6 +116,10 @@ if(DEFINED EFI_PLATFORM_ID)
 endif()
 
 
+if(ARCH STREQUAL "ia64")
+    return()
+endif()
+
 # Create user profile directories in the LiveImage
 function(add_allusers_profile_dirs _image_filelist _rootdir)
     file(APPEND ${_image_filelist} "${_rootdir}/Public/Music=${CMAKE_CURRENT_BINARY_DIR}/empty\n")

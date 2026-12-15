@@ -172,6 +172,7 @@ typedef struct {
 #define EM_TINYJ	61	/* Advanced Logic Corp. TinyJ embedded processor
 				   family */
 #define EM_X86_64	62	/* AMD x86-64 architecture */
+#define EM_AARCH64      183     /* ARM 64-bit architecture */
 #define EM_PDSP 	63	/* Sony DSP Processor */
 #define EM_PDP10	64	/* Digital Equipment Corp. PDP-10 */
 #define EM_PDP11	65	/* Digital Equipment Corp. PDP-11 */

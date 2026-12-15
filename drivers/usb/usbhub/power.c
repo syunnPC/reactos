@@ -849,6 +849,7 @@ USBH_PdoPower(IN PUSBHUB_PORT_PDO_EXTENSION PortExtension,
               IN PIRP Irp,
               IN UCHAR Minor)
 {
+    PIO_STACK_LOCATION IoStack = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS Status = Irp->IoStatus.Status;
 
     DPRINT_PWR("USBH_FdoPower: PortExtension - %p, Irp - %p, Minor - %X\n",
@@ -870,6 +871,27 @@ USBH_PdoPower(IN PUSBHUB_PORT_PDO_EXTENSION PortExtension,
 
       case IRP_MN_SET_POWER:
           DPRINT_PWR("USBHUB_PdoPower: IRP_MN_SET_POWER\n");
+          if (IoStack->Parameters.Power.Type == DevicePowerState &&
+              IoStack->Parameters.Power.State.DeviceState == PowerDeviceD3 &&
+              (IoStack->Parameters.Power.ShutdownType == PowerActionShutdown ||
+               IoStack->Parameters.Power.ShutdownType == PowerActionShutdownReset ||
+               IoStack->Parameters.Power.ShutdownType == PowerActionShutdownOff))
+          {
+              if (!PortExtension->HubExtension)
+              {
+                  Status = STATUS_DEVICE_REMOVED;
+              }
+              else
+              {
+                  Status = USBH_SyncDisablePort(PortExtension->HubExtension, PortExtension->PortNumber);
+                  if (NT_SUCCESS(Status))
+                  {
+                      PortExtension->CurrentPowerState = IoStack->Parameters.Power.State;
+                      PoSetPowerState(
+                          PortExtension->Common.SelfDevice, DevicePowerState, PortExtension->CurrentPowerState);
+                  }
+              }
+          }
           PoStartNextPowerIrp(Irp);
           break;
 

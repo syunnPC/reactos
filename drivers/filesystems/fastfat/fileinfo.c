@@ -2538,6 +2538,7 @@ Return Value:
 
             PVCB Vcb;
             PBCB LocalBcb = NULL;
+            BOOLEAN _SEH2_VOLATILE FatAcquired = FALSE;
             UCHAR *LocalBuffer;
             UCHAR TmpChar;
             ULONG BytesToMap;
@@ -2572,6 +2573,10 @@ Return Value:
                     FatRaiseStatus( IrpContext, STATUS_CANT_WAIT );
                 }
 
+                FatAcquireForFatUpdate(IrpContext, Vcb);
+                FatAcquired = TRUE;
+                CcSetDirtyPinnedData(LocalBcb, NULL);
+
                 //
                 //  Make Mm, myself, and Cc think the byte is dirty, and then
                 //  force a writethrough.
@@ -2589,6 +2594,12 @@ Return Value:
 
             } _SEH2_FINALLY {
 
+                if (FatAcquired)
+                {
+
+                    ExReleaseResourceLite(&Vcb->FatResource);
+                }
+
                 if (_SEH2_AbnormalTermination() && (LocalBcb != NULL)) {
 
                     FatUnpinBcb( IrpContext, LocalBcb );
@@ -2596,7 +2607,6 @@ Return Value:
             } _SEH2_END;
 
             CcRepinBcb( LocalBcb );
-            CcSetDirtyPinnedData( LocalBcb, NULL );
             CcUnpinData( LocalBcb );
             DbgDoit( NT_ASSERT( IrpContext->PinCount ));
             DbgDoit( IrpContext->PinCount -= 1 );

@@ -119,7 +119,7 @@ NTSTATUS
 NTAPI
 FatFsdRead (
     _In_ PVOLUME_DEVICE_OBJECT VolumeDeviceObject,
-    _Inout_ PIRP Irp
+    _Inout_ PIRP _SEH2_VOLATILE Irp
     )
 
 /*++
@@ -149,9 +149,9 @@ Return Value:
 {
     PFCB Fcb = NULL;
     NTSTATUS Status;
-    PIRP_CONTEXT IrpContext = NULL;
+    PIRP_CONTEXT _SEH2_VOLATILE IrpContext = NULL;
 
-    BOOLEAN TopLevel = FALSE;
+    BOOLEAN _SEH2_VOLATILE TopLevel = FALSE;
 
     DebugTrace(+1, Dbg, "FatFsdRead\n", 0);
 
@@ -562,10 +562,10 @@ Return Value:
     PFILE_OBJECT FileObject;
     TYPE_OF_OPEN TypeOfOpen;
 
-    BOOLEAN PostIrp = FALSE;
+    BOOLEAN _SEH2_VOLATILE PostIrp = FALSE;
     BOOLEAN OplockPostIrp = FALSE;
 
-    BOOLEAN FcbOrDcbAcquired = FALSE;
+    BOOLEAN _SEH2_VOLATILE FcbOrDcbAcquired = FALSE;
 
     BOOLEAN Wait;
     BOOLEAN PagingIo;
@@ -991,7 +991,7 @@ Return Value:
 
                 if (!NT_SUCCESS( IoStatus.Status)) {
 
-                    try_return( IoStatus.Status );
+                    try_return(Status = IoStatus.Status);
                 }
 
 #ifndef REDUCE_SYNCHRONIZATION

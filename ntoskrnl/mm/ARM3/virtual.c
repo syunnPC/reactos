@@ -84,7 +84,7 @@ MiCalculatePageCommitment(IN ULONG_PTR StartingAddress,
             if (PointerPxe->u.Long == 0)
             {
                 PointerPxe++;
-                PointerPte = MiPxeToPte(PointerPde);
+                PointerPte = MiPxeToPte(PointerPxe);
                 continue;
             }
 
@@ -364,6 +364,30 @@ MiDeleteSystemPageableVm(IN PMMPTE PointerPte,
     return ActualPages;
 }
 
+static
+VOID
+MiUnlockPrivatePage(_In_ PMMPFN Pfn);
+
+/* A cloned page has the same virtual address in each process, but the
+ * containing page table is specific to the mapping being removed. */
+static
+VOID
+MiReleasePrivatePage(
+    _In_ PMMPTE PointerPte,
+    _In_ PFN_NUMBER Page)
+{
+    PMMPFN Pfn = MiGetPfnEntry(Page);
+    PFN_NUMBER Table = PFN_FROM_PTE(MiAddressToPte(PointerPte));
+
+    MiDecrementShareCount(MiGetPfnEntry(Table), Table);
+    if (Pfn->u2.ShareCount == 1)
+    {
+        MiUnlockPrivatePage(Pfn);
+        MI_SET_PFN_DELETED(Pfn);
+    }
+    MiDecrementShareCount(Pfn, Page);
+}
+
 VOID
 NTAPI
 MiDeletePte(IN PMMPTE PointerPte,
@@ -416,6 +440,7 @@ MiDeletePte(IN PMMPTE PointerPte,
             ASSERT(Pfn1->u3.e1.PrototypePte == 0);
 
             /* Delete the PFN */
+            MiUnlockPrivatePage(Pfn1);
             MI_SET_PFN_DELETED(Pfn1);
 
             /* It must be either free (refcount == 0) or being written (refcount == 1) */
@@ -472,10 +497,9 @@ MiDeletePte(IN PMMPTE PointerPte,
         /* Drop the share count */
         MiDecrementShareCount(Pfn1, PageFrameIndex);
 
-        /* Either a fork, or this is the shared user data page */
+        /* Only the shared user data page lacks a matching prototype PTE. */
         if ((PointerPte <= MiHighestUserPte) && (PrototypePte != Pfn1->PteAddress))
         {
-            /* If it's not the shared user page, then crash, since there's no fork() yet */
             if ((PAGE_ALIGN(VirtualAddress) != (PVOID)USER_SHARED_DATA) ||
                  (MmHighestUserAddress <= (PVOID)USER_SHARED_DATA))
             {
@@ -507,15 +531,7 @@ MiDeletePte(IN PMMPTE PointerPte,
         /* Erase the PTE */
         MI_ERASE_PTE(PointerPte);
 
-        /* There should only be 1 shared reference count */
-        ASSERT(Pfn1->u2.ShareCount == 1);
-
-        /* Drop the reference on the page table. */
-        MiDecrementShareCount(MiGetPfnEntry(Pfn1->u4.PteFrame), Pfn1->u4.PteFrame);
-
-        /* Mark the PFN for deletion and dereference what should be the last ref */
-        MI_SET_PFN_DELETED(Pfn1);
-        MiDecrementShareCount(Pfn1, PageFrameIndex);
+        MiReleasePrivatePage(PointerPte, PageFrameIndex);
 
         /* We should eventually do this */
         //CurrentProcess->NumberOfPrivatePages--;
@@ -564,9 +580,6 @@ MiDeleteVirtualAddresses(
         PrototypePte = Vad->FirstPrototypePte;
         LastPrototypePte = Vad->FirstPrototypePte + 1;
     }
-
-    /* In all cases, we don't support fork() yet */
-    ASSERT(CurrentProcess->CloneRoot == NULL);
 
     /* Loop the PTE for each VA (EndingAddress is inclusive!) */
     while (Va <= EndingAddress)
@@ -1569,7 +1582,7 @@ MiQueryAddressState(IN PVOID Va,
     if (ValidPte)
     {
         /* FIXME: watch out for large pages */
-        ASSERT(PointerPde->u.Hard.LargePage == FALSE);
+        ASSERT(!MI_IS_PAGE_LARGE(PointerPde));
 
         /* Capture the PTE */
         TempPte = *PointerPte;
@@ -2052,7 +2065,7 @@ MiIsEntireRangeCommitted(IN ULONG_PTR StartingAddress,
                 if (!Vad->u.VadFlags.MemCommit) return FALSE;
 
                 PointerPxe++;
-                PointerPte = MiPxeToPte(PointerPte);
+                PointerPte = MiPxeToPte(PointerPxe);
                 continue;
             }
         }
@@ -2372,16 +2385,35 @@ MiProtectVirtualMemory(IN PEPROCESS Process,
                 /* We don't support this yet */
                 ASSERT(Pfn1->u3.e1.PrototypePte == 0);
 
+                /* The original protection and transition state are per PFN. */
+                if (Pfn1->u2.ShareCount > 1 || MI_IS_PAGE_COPY_ON_WRITE(&PteContents))
+                {
+                    Status = MiUnsharePage(Process, PointerPte);
+                    if (!NT_SUCCESS(Status))
+                    {
+                        MiUnlockProcessWorkingSetUnsafe(Process, Thread);
+                        goto FailPath;
+                    }
+                    PteContents = *PointerPte;
+                    Pfn1 = MiGetPfnEntry(PFN_FROM_PTE(&PteContents));
+                }
+
                 /* Check if the page should not be accessible at all */
                 if ((NewAccessProtection & PAGE_NOACCESS) ||
                     (NewAccessProtection & PAGE_GUARD))
                 {
                     KIRQL OldIrql = MiAcquirePfnLock();
 
+                    Pfn1->u4.PteFrame = PFN_FROM_PTE(MiAddressToPte(PointerPte));
                     /* Mark the PTE as transition and change its protection */
+#if defined(_M_ARM64) || defined(_M_IA64)
+                    /* Hardware permissions overlap the software prototype bit. */
+                    MI_MAKE_TRANSITION_PTE(&PteContents, PFN_FROM_PTE(&PteContents), ProtectionMask);
+#else
                     PteContents.u.Hard.Valid = 0;
                     PteContents.u.Soft.Transition = 1;
                     PteContents.u.Trans.Protection = ProtectionMask;
+#endif
                     /* Decrease PFN share count and write the PTE */
                     MiDecrementShareCount(Pfn1, PFN_FROM_PTE(&PteContents));
                     // FIXME: remove the page from the WS
@@ -2544,7 +2576,6 @@ MiProcessValidPteList(IN PMMPTE *ValidPteList,
     ULONG i;
     MMPTE TempPte;
     PFN_NUMBER PageFrameIndex;
-    PMMPFN Pfn1, Pfn2;
 
     //
     // Acquire the PFN lock and loop all the PTEs in the list
@@ -2558,20 +2589,8 @@ MiProcessValidPteList(IN PMMPTE *ValidPteList,
         TempPte = *ValidPteList[i];
         ASSERT(TempPte.u.Hard.Valid == 1);
 
-        //
-        // Get the PFN entry for the page itself, and then for its page table
-        //
         PageFrameIndex = PFN_FROM_PTE(&TempPte);
-        Pfn1 = MiGetPfnEntry(PageFrameIndex);
-        Pfn2 = MiGetPfnEntry(Pfn1->u4.PteFrame);
-
-        //
-        // Decrement the share count on the page table, and then on the page
-        // itself
-        //
-        MiDecrementShareCount(Pfn2, Pfn1->u4.PteFrame);
-        MI_SET_PFN_DELETED(Pfn1);
-        MiDecrementShareCount(Pfn1, PageFrameIndex);
+        MiReleasePrivatePage(ValidPteList[i], PageFrameIndex);
 
         //
         // Make the page decommitted
@@ -2690,19 +2709,17 @@ MiDecommitPages(IN PVOID StartingAddress,
                 }
                 else
                 {
-                    //
-                    // We do not support any of these other scenarios at the moment
-                    //
-                    ASSERT(PteContents.u.Soft.Prototype == 0);
-                    ASSERT(PteContents.u.Soft.Transition == 0);
-                    ASSERT(PteContents.u.Soft.PageFileHigh == 0);
-
-                    //
-                    // So the only other possibility is that it is still a demand
-                    // zero PTE, in which case we undo the accounting we did
-                    // earlier and simply make the page decommitted.
-                    //
-                    //Process->NumberOfPrivatePages++;
+                    if (PteContents.u.Soft.Transition)
+                    {
+                        KIRQL OldIrql = MiAcquirePfnLock();
+                        MiDeletePte(PointerPte, MiPteToAddress(PointerPte), Process, NULL);
+                        MiReleasePfnLock(OldIrql);
+                    }
+                    else
+                    {
+                        ASSERT(PteContents.u.Soft.Prototype == 0);
+                        ASSERT(PteContents.u.Soft.PageFileHigh == 0);
+                    }
                     MI_WRITE_INVALID_PTE(PointerPte, MmDecommittedPte);
                 }
             }
@@ -3297,6 +3314,14 @@ MI_UNLOCK_VA(
 }
 
 static
+VOID
+MiUnlockPrivatePage(_In_ PMMPFN Pfn)
+{
+    if (MI_IS_LOCKED_VA(Pfn, MAP_PROCESS | MAP_SYSTEM))
+        MI_UNLOCK_VA(Pfn, MAP_PROCESS | MAP_SYSTEM);
+}
+
+static
 NTSTATUS
 MiCheckVadsForLockOperation(
     _Inout_ PVOID *BaseAddress,
@@ -3456,6 +3481,20 @@ MiLockVirtualMemory(
         /* Get the PFN */
         Pfn1 = MiGetPfnEntry(PFN_FROM_PTE(PointerPte));
         ASSERT(Pfn1 != NULL);
+
+        /* The lock bits live in the PFN. A private mapping must keep its
+         * own lock across writes by either process after a fork. */
+        if (!MI_IS_ROS_PFN(Pfn1) && !Pfn1->u3.e1.PrototypePte && Pfn1->u2.ShareCount > 1)
+        {
+            TempStatus = MiUnsharePage(CurrentProcess, PointerPte);
+            if (!NT_SUCCESS(TempStatus))
+            {
+                MiUnlockProcessWorkingSet(CurrentProcess, PsGetCurrentThread());
+                Status = TempStatus;
+                goto Cleanup;
+            }
+            Pfn1 = MiGetPfnEntry(PFN_FROM_PTE(PointerPte));
+        }
 
         /* Check the previous lock status */
         if (MI_IS_LOCKED_VA(Pfn1, MapType))
@@ -5681,6 +5720,16 @@ NTAPI
 MmGetPhysicalAddress(PVOID Address)
 {
     PHYSICAL_ADDRESS PhysicalAddress;
+#if defined(_M_ARM64) || defined(_M_IA64)
+    ULONG64 Physical = 0;
+#ifdef _M_IA64
+    MiIa64TranslateAddress(Address, &Physical);
+#else
+    MiArm64TranslateAddress(Address, &Physical, NULL);
+#endif
+    PhysicalAddress.QuadPart = Physical;
+    return PhysicalAddress;
+#else
     MMPDE TempPde;
     MMPTE TempPte;
 
@@ -5696,7 +5745,7 @@ MmGetPhysicalAddress(PVOID Address)
     {
         /* Check for large pages */
         TempPde = *MiAddressToPde(Address);
-        if (TempPde.u.Hard.LargePage)
+        if (MI_IS_PAGE_LARGE(&TempPde))
         {
             /* Physical address is base page + large page offset */
             PhysicalAddress.QuadPart = (ULONG64)TempPde.u.Hard.PageFrameNumber << PAGE_SHIFT;
@@ -5709,7 +5758,7 @@ MmGetPhysicalAddress(PVOID Address)
         if (TempPte.u.Hard.Valid)
         {
             /* Physical address is base page + page offset */
-            PhysicalAddress.QuadPart = (ULONG64)TempPte.u.Hard.PageFrameNumber << PAGE_SHIFT;
+            PhysicalAddress.QuadPart = (ULONG64)MiGetPfnFromValidPte(TempPte) << PAGE_SHIFT;
             PhysicalAddress.QuadPart += ((ULONG_PTR)Address & (PAGE_SIZE - 1));
             return PhysicalAddress;
         }
@@ -5719,6 +5768,7 @@ MmGetPhysicalAddress(PVOID Address)
     DPRINT1("MM:MmGetPhysicalAddressFailed base address was %p\n", Address);
     PhysicalAddress.QuadPart = 0;
     return PhysicalAddress;
+#endif
 }
 
 

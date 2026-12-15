@@ -16,14 +16,24 @@
 
 #include <mm/ARM3/miarm.h>
 #include <fltkernel.h>
+#ifdef _M_AMD64
+#include <x86x64/Cpuid.h>
+#endif
 
 extern PMMPTE MmDebugPte;
+
+#if defined(_M_ARM64) || defined(_M_IA64)
+#define MI_BOOT_CACHE_ATTRIBUTE MiCached
+#else
+#define MI_BOOT_CACHE_ATTRIBUTE MiNonCached
+#endif
 
 /* Helper macros */
 #define IS_PAGE_ALIGNED(addr) IS_ALIGNED(addr, PAGE_SIZE)
 
 /* GLOBALS *****************************************************************/
 
+#ifdef _M_AMD64
 /* Template PTE and PDE for a kernel page */
 MMPTE ValidKernelPde = {{PTE_VALID|PTE_EXECUTE_READWRITE|PTE_DIRTY|PTE_ACCESSED}};
 MMPTE ValidKernelPte = {{PTE_VALID|PTE_EXECUTE_READWRITE|PTE_DIRTY|PTE_ACCESSED}};
@@ -31,6 +41,8 @@ MMPTE ValidKernelPte = {{PTE_VALID|PTE_EXECUTE_READWRITE|PTE_DIRTY|PTE_ACCESSED}
 /* The same, but for local pages */
 MMPTE ValidKernelPdeLocal = {{PTE_VALID|PTE_EXECUTE_READWRITE|PTE_DIRTY|PTE_ACCESSED}};
 MMPTE ValidKernelPteLocal = {{PTE_VALID|PTE_EXECUTE_READWRITE|PTE_DIRTY|PTE_ACCESSED}};
+
+#endif
 
 /* Template PDE for a demand-zero page */
 MMPDE DemandZeroPde  = {{MM_EXECUTE_READWRITE << MM_PTE_SOFTWARE_PROTECTION_BITS}};
@@ -47,6 +59,7 @@ MMPTE MmDecommittedPte = {{MM_DECOMMIT << MM_PTE_SOFTWARE_PROTECTION_BITS}};
 PVOID MiSessionViewEnd;
 PVOID MiSystemPteSpaceStart;
 PVOID MiSystemPteSpaceEnd;
+ULONG64 MiMaxPhysicalAddress;
 
 ULONG64 MxPfnSizeInBytes;
 BOOLEAN MiIncludeType[LoaderMaximum];
@@ -95,7 +108,12 @@ MiInitializeSessionSpaceLayout(VOID)
     /* System view space ends at session space, so now that we know where
      * this is, we can compute the base address of system view space itself. */
     MmSystemViewSize = MI_SYSTEM_VIEW_SIZE;
+#ifdef MI_PRIVATE_SESSION_PXE
+    /* Session processes share a private PXE. Keep system views outside it. */
+    MiSystemViewStart = (PUCHAR)MiPxeToAddress(MiAddressToPxe(MmSessionBase)) - MmSystemViewSize;
+#else
     MiSystemViewStart = (PUCHAR)MmSessionBase - MmSystemViewSize;
+#endif
     ASSERT(IS_PAGE_ALIGNED(MiSystemViewStart));
 
     /* Sanity checks */
@@ -111,6 +129,23 @@ MiInitializeSessionSpaceLayout(VOID)
 
     /* Initialize the pointer to the session space structure */
     MmSessionSpace = (PMM_SESSION_SPACE)Add2Ptr(MiSessionImageStart, 0x10000);
+}
+
+static
+VOID
+MiInstallBootTable(
+    _Inout_ PMMPTE Entry,
+    _In_ MMPTE Descriptor)
+{
+#ifdef _M_ARM64
+    MiArm64InstallBootTable(Entry, Descriptor);
+#elif defined(_M_IA64)
+    RtlZeroMemory((PVOID)(MI_IA64_CACHED_BASE | (Descriptor.u.Long & PTE_FRAME_MASK)), PAGE_SIZE);
+    MI_WRITE_VALID_PTE(Entry, Descriptor);
+#else
+    MI_WRITE_VALID_PTE(Entry, Descriptor);
+    RtlZeroMemory(MiPteToAddress(Entry), PAGE_SIZE);
+#endif
 }
 
 VOID
@@ -132,10 +167,7 @@ MiMapPPEs(
         {
             /* No, map it! */
             TmplPde.u.Hard.PageFrameNumber = MxGetNextPage(1);
-            MI_WRITE_VALID_PTE(PointerPpe, TmplPde);
-
-            /* Zero out the page table */
-            RtlZeroMemory(MiPteToAddress(PointerPpe), PAGE_SIZE);
+            MiInstallBootTable(PointerPpe, TmplPde);
         }
     }
 }
@@ -159,10 +191,7 @@ MiMapPDEs(
         {
             /* No, map it! */
             TmplPde.u.Hard.PageFrameNumber = MxGetNextPage(1);
-            MI_WRITE_VALID_PTE(PointerPde, TmplPde);
-
-            /* Zero out the page table */
-            RtlZeroMemory(MiPteToAddress(PointerPde), PAGE_SIZE);
+            MiInstallBootTable(PointerPde, TmplPde);
         }
     }
 }
@@ -199,10 +228,15 @@ VOID
 NTAPI
 MiInitializePageTable(VOID)
 {
+#ifdef _M_AMD64
     ULONG64 PxePhysicalAddress;
+#endif
     MMPTE TmplPte, *PointerPxe;
     PFN_NUMBER PxePfn;
 
+#if defined(_M_ARM64) || defined(_M_IA64)
+    TmplPte = ValidKernelPdeLocal;
+#else
     /* Get current directory base */
     PxePfn = ((PMMPTE)PXE_SELFMAP)->u.Hard.PageFrameNumber;
     PxePhysicalAddress = PxePfn << PAGE_SHIFT;
@@ -231,6 +265,7 @@ MiInitializePageTable(VOID)
     TmplPte.u.Long = 0;
     TmplPte.u.Flush.Valid = 1;
     TmplPte.u.Flush.Write = 1;
+#endif
     HyperTemplatePte = TmplPte;
 
     /* Create PDPTs (72 KB) for shared system address space,
@@ -241,28 +276,35 @@ MiInitializePageTable(VOID)
          PointerPxe <= MiAddressToPxe(MI_HIGHEST_SYSTEM_ADDRESS);
          PointerPxe++)
     {
+#ifdef MI_PRIVATE_SESSION_PXE
+        if (PointerPxe == MiAddressToPxe(MmSessionBase))
+            continue;
+#endif
         /* Is the PXE already valid? */
         if (!PointerPxe->u.Hard.Valid)
         {
             /* It's not Initialize it */
             TmplPte.u.Flush.PageFrameNumber = MxGetNextPage(1);
-            *PointerPxe = TmplPte;
-
-            /* Zero the page. The PXE is the PTE for the PDPT. */
-            RtlZeroMemory(MiPteToAddress(PointerPxe), PAGE_SIZE);
+            MiInstallBootTable(PointerPxe, TmplPte);
         }
     }
     PxePfn = PFN_FROM_PXE(MiAddressToPxe((PVOID)HYPER_SPACE));
     PsGetCurrentProcess()->Pcb.DirectoryTableBase[1] = PxePfn << PAGE_SHIFT;
 
-    /* Map PPEs for paged pool */
+    /* The paged pool end is established later by MiBuildPagedPool. */
+#ifdef _M_AMD64
     MiMapPPEs(MmPagedPoolStart, MmPagedPoolEnd);
+#endif
 
     /* Setup 1 PPE for hyper space */
+#if defined(_M_ARM64) || defined(_M_IA64)
+    MiMapPPEs((PVOID)HYPER_SPACE, (PVOID)MI_WORKING_SET_LIST);
+#else
     MiMapPPEs((PVOID)HYPER_SPACE, (PVOID)HYPER_SPACE_END);
+#endif
 
     /* Setup PPEs for system space view */
-    MiMapPPEs(MiSystemViewStart, (PCHAR)MiSystemViewStart + MmSystemViewSize);
+    MiMapPPEs(MiSystemViewStart, (PCHAR)MiSystemViewStart + MmSystemViewSize - 1);
 
     /* Setup the mapping PDEs */
     MiMapPDEs((PVOID)MI_MAPPING_RANGE_START, (PVOID)MI_MAPPING_RANGE_END);
@@ -349,7 +391,11 @@ MiBuildNonPagedPool(VOID)
     MmMaximumNonPagedPoolInPages = MmMaximumNonPagedPoolInBytes >> PAGE_SHIFT;
 
     /* Non paged pool starts after the PFN database */
+#if defined(_M_ARM64) || defined(_M_IA64)
+    MmNonPagedPoolStart = (PUCHAR)MmPfnDatabase + MxPfnAllocation * PAGE_SIZE;
+#else
     MmNonPagedPoolStart = MmPfnDatabase + MxPfnAllocation * PAGE_SIZE;
+#endif
 
     /* Calculate the nonpaged pool expansion start region */
     MmNonPagedPoolExpansionStart = (PCHAR)MmNonPagedPoolStart +
@@ -358,7 +404,11 @@ MiBuildNonPagedPool(VOID)
 
     /* And this is where the none paged pool ends */
     MmNonPagedPoolEnd = (PCHAR)MmNonPagedPoolStart + MmMaximumNonPagedPoolInBytes;
+#ifdef _M_IA64
+    ASSERT(MmNonPagedPoolEnd < MI_NONPAGED_POOL_END);
+#else
     ASSERT(MmNonPagedPoolEnd < (PVOID)MM_HAL_VA_START);
+#endif
 
     /* Map PPEs and PDEs for non paged pool (including expansion) */
     MiMapPPEs(MmNonPagedPoolStart, MmNonPagedPoolEnd);
@@ -418,18 +468,24 @@ MiSetupPfnForPageTable(
     /* Get the pfn entry for this page */
     Pfn = MiGetPfnEntry(PageFrameIndex);
 
-    /* Check if it's valid memory */
-    if ((PageFrameIndex <= MmHighestPhysicalPage) &&
-        (MmIsAddressValid(Pfn)) &&
+    /* A PFN bordering a hole in the database may be only partly mapped. */
+    if (Pfn && MmIsAddressValid(Pfn) &&
+        (BYTE_OFFSET(Pfn) + sizeof(*Pfn) <= PAGE_SIZE ||
+         MmIsAddressValid((PUCHAR)(Pfn + 1) - 1)) &&
         (Pfn->u3.e1.PageLocation == ActiveAndValid))
     {
         /* Setup the PFN entry */
         Pfn->u1.WsIndex = 0;
         Pfn->u2.ShareCount++;
         Pfn->PteAddress = PointerPte;
+#if defined(_M_ARM64) || defined(_M_IA64)
+        /* Hardware permissions in a valid descriptor alias the prototype bit. */
+        Pfn->OriginalPte = DemandZeroPte;
+#else
         Pfn->OriginalPte = *PointerPte;
+#endif
         Pfn->u3.e1.PageLocation = ActiveAndValid;
-        Pfn->u3.e1.CacheAttribute = MiNonCached;
+        Pfn->u3.e1.CacheAttribute = MI_BOOT_CACHE_ATTRIBUTE;
         Pfn->u3.e2.ReferenceCount = 1;
         Pfn->u4.PteFrame = PFN_FROM_PTE(MiAddressToPte(PointerPte));
     }
@@ -473,7 +529,7 @@ MiBuildPfnDatabaseFromPageTables(VOID)
     Pfn->u1.WsIndex = 0;
     Pfn->u2.ShareCount = 1;
     Pfn->PteAddress = NULL;
-    Pfn->u3.e1.CacheAttribute = MiNonCached;
+    Pfn->u3.e1.CacheAttribute = MI_BOOT_CACHE_ATTRIBUTE;
     Pfn->u3.e2.ReferenceCount = 1;
     Pfn->u4.PteFrame = 0;
 
@@ -485,6 +541,11 @@ MiBuildPfnDatabaseFromPageTables(VOID)
         /* Skip invalid PXEs */
         if (!PointerPxe->u.Hard.Valid) continue;
 
+#if defined(_M_ARM64) || defined(_M_IA64)
+        /* The recursive entry aliases tables already counted by this walk. */
+        if (PointerPxe == (PMMPTE)PXE_SELFMAP)
+            continue;
+#endif
         /* Handle the PFN */
         PageFrameIndex = PFN_FROM_PXE(PointerPxe);
         MiSetupPfnForPageTable(PageFrameIndex, PointerPxe);
@@ -500,6 +561,10 @@ MiBuildPfnDatabaseFromPageTables(VOID)
             /* Skip invalid PPEs */
             if (!PointerPpe->u.Hard.Valid) continue;
 
+#ifdef _M_ARM64
+            if (MI_IS_PAGE_LARGE(PointerPpe))
+                continue;
+#endif
             /* Handle the PFN */
             PageFrameIndex = PFN_FROM_PPE(PointerPpe);
             MiSetupPfnForPageTable(PageFrameIndex, PointerPpe);
@@ -514,6 +579,10 @@ MiBuildPfnDatabaseFromPageTables(VOID)
                 /* Skip invalid PDEs */
                 if (!PointerPde->u.Hard.Valid) continue;
 
+#ifdef _M_ARM64
+                if (MI_IS_PAGE_LARGE(PointerPde))
+                    continue;
+#endif
                 /* Handle the PFN */
                 PageFrameIndex = PFN_FROM_PDE(PointerPde);
                 MiSetupPfnForPageTable(PageFrameIndex, PointerPde);
@@ -563,7 +632,7 @@ MiAddDescriptorToDatabase(
         while (PageCount--)
         {
             /* Add it to the free list */
-            Pfn->u3.e1.CacheAttribute = MiNonCached; // FIXME: Windows ASSERTs MiChached, but why not MiNotMapped?
+            Pfn->u3.e1.CacheAttribute = MI_BOOT_CACHE_ATTRIBUTE;
             MiInsertPageInFreeList(BasePage + PageCount);
 
             /* Go to the previous page */
@@ -698,8 +767,32 @@ MiInitMachineDependent(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 {
     NTSTATUS Status;
     ULONG Flags;
+#ifdef _M_ARM64
+    Status = MiArm64InitializeTranslation();
+    if (!NT_SUCCESS(Status))
+        return Status;
+#elif defined(_M_IA64)
+    ULONG_PTR Root;
+    __asm__ __volatile__("mov %0 = ar.k6" : "=r" (Root));
+    if (((PMMPTE)PXE_SELFMAP)->u.Long != (Root | MI_BOOT_DATA))
+        return STATUS_INVALID_PARAMETER;
+    PsGetCurrentProcess()->Pcb.DirectoryTableBase[0] = Root;
+    MiMaxPhysicalAddress = MI_REGION_OFFSET_MASK;
+#else
+    CPU_INFO CpuInfo;
+    ULONG PhysicalAddressBits = 36;
 
     ASSERT(MxPfnAllocation != 0);
+
+    /* MMIO may be above the highest page of installed RAM. */
+    KiCpuId(&CpuInfo, CPUID_EXTENDED_FUNCTION);
+    if (CpuInfo.Eax >= CPUID_VIR_PHY_ADDRESS_SIZE)
+    {
+        KiCpuId(&CpuInfo, CPUID_VIR_PHY_ADDRESS_SIZE);
+        PhysicalAddressBits = CpuInfo.Eax & 0xFF;
+    }
+    MiMaxPhysicalAddress = (1ULL << min(PhysicalAddressBits, 52)) - 1;
+#endif
 
     /* Set some hardcoded addresses */
     MmHyperSpaceEnd = (PVOID)HYPER_SPACE_END;

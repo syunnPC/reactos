@@ -94,6 +94,7 @@
 
 #ifdef USE_REACTOS_DDK
  #define ULONGIO_PTR     ULONG_PTR
+ #define DDKFASTAPI      FASTCALL
  #define CRNT_ILK_TYPE
  #define CRNT_ILK_PTYPE
  #define REGRTL_STR_PTYPE

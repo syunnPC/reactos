@@ -13,9 +13,16 @@
 
 #else
 
+#if defined(_M_ARM64) || defined(_M_IA64)
+    TEXTAREA
+
+SyscallId = 0x1000
+#else
 .code
 
 SyscallId = HEX(1000)
+#endif
+
 #define SVC_(name, argcount) STUB_U name, argcount
 
 #ifdef _WIN64

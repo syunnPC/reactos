@@ -39,10 +39,15 @@ InitWindowStationImpl(VOID)
                                                 WINSTA_EXECUTE,
                                                 WINSTA_ACCESS_ALL};
 
-    /* Set Winsta Object Attributes */
-    ExWindowStationObjectType->TypeInfo.DefaultNonPagedPoolCharge = sizeof(WINSTATION_OBJECT);
-    ExWindowStationObjectType->TypeInfo.GenericMapping = IntWindowStationMapping;
-    ExWindowStationObjectType->TypeInfo.ValidAccessMask = WINSTA_ACCESS_ALL;
+    /* Only the first session configures the shared object type. */
+    ExEnterCriticalRegionAndAcquireResourceExclusive(&ExWindowStationObjectType->Mutex);
+    if (ExWindowStationObjectType->TypeInfo.ValidAccessMask != WINSTA_ACCESS_ALL)
+    {
+        ExWindowStationObjectType->TypeInfo.DefaultNonPagedPoolCharge = sizeof(WINSTATION_OBJECT);
+        ExWindowStationObjectType->TypeInfo.GenericMapping = IntWindowStationMapping;
+        ExWindowStationObjectType->TypeInfo.ValidAccessMask = WINSTA_ACCESS_ALL;
+    }
+    ExReleaseResourceAndLeaveCriticalRegion(&ExWindowStationObjectType->Mutex);
 
     return STATUS_SUCCESS;
 }

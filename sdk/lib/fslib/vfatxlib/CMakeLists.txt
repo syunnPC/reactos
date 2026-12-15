@@ -6,5 +6,7 @@ list(APPEND SOURCE
 
 add_library(vfatxlib STATIC ${SOURCE})
 add_pch(vfatxlib vfatxlib.h SOURCE)
-target_link_libraries(vfatxlib chkstk)
+if(NOT ARCH STREQUAL "ia64")
+    target_link_libraries(vfatxlib chkstk)
+endif()
 add_dependencies(vfatxlib psdk)

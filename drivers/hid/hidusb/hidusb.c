@@ -9,6 +9,7 @@
  */
 
 #include "hidusb.h"
+#include <drivers/usbpower.h>
 
 /* from usbprotocoldefs.h */
 #define REPORT_DESCRIPTOR 0x22
@@ -1057,9 +1058,7 @@ HidPower(
     PHID_DEVICE_EXTENSION DeviceExtension;
 
     DeviceExtension = DeviceObject->DeviceExtension;
-    PoStartNextPowerIrp(Irp);
-    IoSkipCurrentIrpStackLocation(Irp);
-    return PoCallDriver(DeviceExtension->NextDeviceObject, Irp);
+    return UsbDispatchPower(DeviceExtension->PhysicalDeviceObject, DeviceExtension->NextDeviceObject, Irp);
 }
 
 NTSTATUS

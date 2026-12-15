@@ -123,7 +123,7 @@ FdoDeviceControlQueryProperty(
         AdapterDescriptor->AdapterScansDown = Miniport->PortConfig.AdapterScansDown;
         AdapterDescriptor->CommandQueueing = TRUE; /* Storport requirement */
         AdapterDescriptor->AcceleratedTransfer = TRUE;
-        AdapterDescriptor->BusType = BusTypeSata; /* FIXME: ＲＥＡＤ　ＦＲＯＭ　ＲＥＧＩＳＴＲＹ */
+        AdapterDescriptor->BusType = FdoExtension->DriverExtension->BusType;
         AdapterDescriptor->BusMajorVersion = 2;
         AdapterDescriptor->BusMinorVersion = 0;
         /* TODO: Report PortConfig SrbType and AddressType once PortPdoScsi accepts extended SRBs */
@@ -266,7 +266,7 @@ PdoDeviceControlQueryProperty(
                     .DeviceTypeModifier = InquiryData->DeviceTypeModifier,
                     .RemovableMedia = InquiryData->RemovableMedia,
                     .CommandQueueing = InquiryData->CommandQueue,
-                    .BusType = BusTypeSata, /* FIXME: USE FDO BUS TYPE FROM REGISTRY */
+                    .BusType = PdoExtension->FdoExtension->DriverExtension->BusType,
                 };
 
                 /* Arbitrary data offsets, set them cascading */

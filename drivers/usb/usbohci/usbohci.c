@@ -1612,13 +1612,10 @@ OHCI_ProcessDoneTD(IN POHCI_EXTENSION OhciExtension,
         {
             if (TD->TransferLen)
             {
-                Length = (BufferEnd & (PAGE_SIZE - 1)) -
-                         (Buffer & (PAGE_SIZE - 1));
+                Length = (BufferEnd & (USBPORT_DMA_PAGE_SIZE - 1)) - (Buffer & (USBPORT_DMA_PAGE_SIZE - 1)) + 1;
 
-                Length++;
-
-                if (Buffer >> PAGE_SHIFT != BufferEnd >> PAGE_SHIFT)
-                    Length += PAGE_SIZE;
+                if (Buffer / USBPORT_DMA_PAGE_SIZE != BufferEnd / USBPORT_DMA_PAGE_SIZE)
+                    Length += USBPORT_DMA_PAGE_SIZE;
 
                 TD->TransferLen -= Length;
             }

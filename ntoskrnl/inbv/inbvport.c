@@ -83,6 +83,23 @@ InbvPortInitialize(
     _Out_ PULONG PortId,
     _In_ BOOLEAN IsMMIODevice)
 {
+#if defined(_M_ARM64) || defined(_M_IA64)
+    PUCHAR Address;
+    ULONG Clock, FirmwareBaud;
+
+    if (PortNumber > MAX_COM_PORTS || Port[0].Address || !HalGetSerialPort(&Address, &Clock, &FirmwareBaud) ||
+        (PortAddress && PortAddress != Address))
+    {
+        return FALSE;
+    }
+
+    CpSetSerialPort(Address, Clock, FirmwareBaud);
+    if (!NT_SUCCESS(CpInitialize(&Port[0], Address, BaudRate ? BaudRate : FirmwareBaud)))
+        return FALSE;
+
+    *PortId = 0;
+    return TRUE;
+#else
     /* Not yet supported */
     ASSERT(IsMMIODevice == FALSE);
 
@@ -130,6 +147,7 @@ InbvPortInitialize(
     CpInitialize(&Port[PortNumber - 1], PortAddress, BaudRate);
     *PortId = PortNumber - 1;
     return TRUE;
+#endif
 }
 
 /* EOF */

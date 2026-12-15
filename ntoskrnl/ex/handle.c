@@ -1098,8 +1098,11 @@ NTAPI
 ExDupHandleTable(IN PEPROCESS Process,
                  IN PHANDLE_TABLE HandleTable,
                  IN PEX_DUPLICATE_HANDLE_CALLBACK DupHandleProcedure,
-                 IN ULONG_PTR Mask)
+                 IN ULONG_PTR Mask,
+                 _In_reads_opt_(HandleCount) PHANDLE HandleList,
+                 _In_ SIZE_T HandleCount)
 {
+    SIZE_T Index = 0;
     PHANDLE_TABLE NewTable;
     EXHANDLE Handle;
     PHANDLE_TABLE_ENTRY HandleTableEntry, NewEntry;
@@ -1141,8 +1144,12 @@ ExDupHandleTable(IN PEPROCESS Process,
         /* Loop each entry */
         do
         {
-            /* Check if it doesn't match the audit mask */
-            if (!(HandleTableEntry->Value & Mask))
+            /* The optional inheritance list is sorted by handle value. */
+            while (Index < HandleCount && (ULONG_PTR)HandleList[Index] < Handle.Value)
+                ++Index;
+
+            if (!(HandleTableEntry->Value & Mask) ||
+                (HandleList && (Index == HandleCount || HandleList[Index] != Handle.GenericHandleOverlay)))
             {
                 /* Free it since we won't use it */
                 Failed = TRUE;

@@ -22,7 +22,7 @@ PRTLP_UNHANDLED_EXCEPTION_FILTER RtlpUnhandledExceptionFilter;
 
 /* FUNCTIONS ***************************************************************/
 
-#if !defined(_M_IX86) && !defined(_M_AMD64)
+#if !defined(_M_IX86) && !defined(_M_AMD64) && !defined(_M_ARM64) && !defined(_M_IA64)
 
 /*
  * @implemented
@@ -97,8 +97,9 @@ RtlRaiseStatus(IN NTSTATUS Status)
     ExceptionRecord.NumberParameters = 0;
     ExceptionRecord.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
 
-    /* Write the context flag */
+#ifndef _M_IA64
     Context.ContextFlags = CONTEXT_FULL;
+#endif
 
     /* Check if user mode debugger is active */
     if (RtlpCheckForActiveDebugger())
@@ -222,6 +223,20 @@ static VOID
     DbgPrint("R8: %I64x   R9: %I64x   R10: %I64x   R11: %I64x\n", pc->R8, pc->R9, pc->R10, pc->R11);
     DbgPrint("R12: %I64x   R13: %I64x   R14: %I64x   R15: %I64x\n", pc->R12, pc->R13, pc->R14, pc->R15);
     DbgPrint("EFLAGS: %.8x\n", pc->EFlags);
+#elif defined(_M_IA64)
+    DbgPrint(
+        "IIP: %p   RP: %p   SP: %p   BSP: %p   GP: %p\n", (PVOID)pc->StIIP, (PVOID)pc->BrRp, (PVOID)pc->IntSp,
+        (PVOID)pc->RsBSP, (PVOID)pc->IntGp);
+#elif defined(_M_ARM64)
+    ULONG i;
+
+    DbgPrint("Pc: %p   Lr: %p   Sp: %p   Cpsr: %08lx\n", (PVOID)pc->Pc, (PVOID)pc->Lr, (PVOID)pc->Sp, pc->Cpsr);
+    for (i = 0; i < 30; i += 3)
+    {
+        DbgPrint(
+            "X%02lu: %p   X%02lu: %p   X%02lu: %p\n", i, (PVOID)pc->X[i], i + 1, (PVOID)pc->X[i + 1], i + 2,
+            (PVOID)pc->X[i + 2]);
+    }
 #elif defined(_M_ARM)
     DbgPrint("Pc: %lx   Lr: %lx   Sp: %lx    Cpsr: %lx\n", pc->Pc, pc->Lr, pc->Sp, pc->Cpsr);
     DbgPrint("R0: %lx   R1: %lx   R2: %lx    R3: %lx\n", pc->R0, pc->R1, pc->R2, pc->R3);

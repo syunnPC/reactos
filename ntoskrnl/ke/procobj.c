@@ -20,6 +20,7 @@ LIST_ENTRY KiProcessInSwapListHead, KiProcessOutSwapListHead;
 LIST_ENTRY KiStackInSwapListHead;
 KEVENT KiSwapEvent;
 
+EX_PUSH_LOCK KiServiceTableLock;
 KSERVICE_TABLE_DESCRIPTOR KeServiceDescriptorTable[SSDT_MAX_ENTRIES];
 KSERVICE_TABLE_DESCRIPTOR KeServiceDescriptorTableShadow[SSDT_MAX_ENTRIES];
 
@@ -911,23 +912,36 @@ KeAddSystemServiceTable(IN PULONG_PTR Base,
                         IN PUCHAR Number,
                         IN ULONG Index)
 {
+    PWIN32_SESSION Session;
+    PKSERVICE_TABLE_DESCRIPTOR Table;
+    BOOLEAN Added = FALSE;
     PAGED_CODE();
 
-    /* Check if descriptor table entry is free */
-    if ((Index > SSDT_MAX_ENTRIES - 1) ||
-        (KeServiceDescriptorTable[Index].Base) ||
-        (KeServiceDescriptorTableShadow[Index].Base))
-    {
-        /* It's not, fail */
+    if (Index >= SSDT_MAX_ENTRIES)
         return FALSE;
+
+    Session = (Index == WIN32K_SERVICE_INDEX) ? MmGetWin32Session() : NULL;
+    Table = Session ? Session->ServiceTable : KeServiceDescriptorTableShadow;
+
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&KiServiceTableLock);
+
+    if (!KeServiceDescriptorTable[Index].Base && !Table[Index].Base &&
+        (Index != WIN32K_SERVICE_INDEX || ExpInitWin32ObjectTypes()))
+    {
+        /* Each session extends the native service table independently. */
+        if (Session)
+            Table[0] = KeServiceDescriptorTable[0];
+        Table[Index].Base = Base;
+        Table[Index].Number = Number;
+        Table[Index].Count = Count;
+        Table[Index].Limit = Limit;
+        Added = TRUE;
     }
 
-    /* Initialize the shadow service descriptor table */
-    KeServiceDescriptorTableShadow[Index].Base = Base;
-    KeServiceDescriptorTableShadow[Index].Limit = Limit;
-    KeServiceDescriptorTableShadow[Index].Number = Number;
-    KeServiceDescriptorTableShadow[Index].Count = Count;
-    return TRUE;
+    ExReleasePushLockExclusive(&KiServiceTableLock);
+    KeLeaveCriticalRegion();
+    return Added;
 }
 
 /*
@@ -937,34 +951,34 @@ BOOLEAN
 NTAPI
 KeRemoveSystemServiceTable(IN ULONG Index)
 {
+    PWIN32_SESSION Session;
+    PKSERVICE_TABLE_DESCRIPTOR Table;
+    BOOLEAN Removed = FALSE;
     PAGED_CODE();
 
-    /* Make sure the Index is valid */
-    if (Index > (SSDT_MAX_ENTRIES - 1)) return FALSE;
+    if (Index >= SSDT_MAX_ENTRIES)
+        return FALSE;
 
-    /* Is there a Normal Descriptor Table? */
-    if (!KeServiceDescriptorTable[Index].Base)
+    Session = (Index == WIN32K_SERVICE_INDEX) ? MmGetWin32Session() : NULL;
+    Table = Session ? Session->ServiceTable : KeServiceDescriptorTableShadow;
+
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&KiServiceTableLock);
+
+    if (KeServiceDescriptorTable[Index].Base || Table[Index].Base)
     {
-        /* Not with the index, is there a shadow at least? */
-        if (!KeServiceDescriptorTableShadow[Index].Base) return FALSE;
+        if (Session)
+            WriteBooleanRelease(&Session->Initialized, FALSE);
+        RtlZeroMemory(&Table[Index], sizeof(Table[Index]));
+        if (!Session && Index == WIN32K_SERVICE_INDEX)
+        {
+            RtlZeroMemory(&KeServiceDescriptorTable[Index], sizeof(KeServiceDescriptorTable[Index]));
+        }
+        Removed = TRUE;
     }
 
-    /* Now clear from the Shadow Table. */
-    KeServiceDescriptorTableShadow[Index].Base = NULL;
-    KeServiceDescriptorTableShadow[Index].Number = NULL;
-    KeServiceDescriptorTableShadow[Index].Limit = 0;
-    KeServiceDescriptorTableShadow[Index].Count = NULL;
-
-    /* Check if we should clean from the Master one too */
-    if (Index == 1)
-    {
-        KeServiceDescriptorTable[Index].Base = NULL;
-        KeServiceDescriptorTable[Index].Number = NULL;
-        KeServiceDescriptorTable[Index].Limit = 0;
-        KeServiceDescriptorTable[Index].Count = NULL;
-    }
-
-    /* Return success */
-    return TRUE;
+    ExReleasePushLockExclusive(&KiServiceTableLock);
+    KeLeaveCriticalRegion();
+    return Removed;
 }
 /* EOF */

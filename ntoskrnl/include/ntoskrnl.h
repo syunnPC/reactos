@@ -18,9 +18,12 @@
 
 /* WDK hacks */
 #ifdef _M_AMD64
+#define RtlFillMemoryUlong _RtlFillMemoryUlong
+#endif
+
+#if defined(_M_AMD64) || defined(_M_ARM64)
 #define IoAllocateAdapterChannel _IoAllocateAdapterChannel
 #define KeGetCurrentThread _KeGetCurrentThread
-#define RtlFillMemoryUlong _RtlFillMemoryUlong
 #endif
 
 /* Version Data */
@@ -37,7 +40,7 @@
 #include <arc/arc.h>
 #include <mountmgr.h>
 #undef NTHALAPI
-#define NTHALAPI __declspec(dllimport)
+#define NTHALAPI DECLSPEC_IMPORT
 #include <ndk/asm.h>
 #include <ndk/cctypes.h>
 #include <ndk/cmfuncs.h>

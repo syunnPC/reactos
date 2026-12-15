@@ -6,7 +6,7 @@ set_module_type(pciide kernelmodedriver)
 if(MSVC)
     # Required for NT5.x pciidex.sys
     target_link_options(pciide PRIVATE /SECTION:.rsrc,!D)
-else()
+elseif(NOT ARCH STREQUAL "ia64")
     add_custom_command(
         TARGET pciide POST_BUILD
         COMMAND native-pefixup --section:.rsrc,!D $<TARGET_FILE:pciide>

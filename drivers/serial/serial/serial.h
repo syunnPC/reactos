@@ -10,7 +10,7 @@
 #ifndef _SERIAL_PCH_
 #define _SERIAL_PCH_
 
-#include <ntddk.h>
+#include <ntifs.h>
 #include <ntddser.h>
 
 /* See winbase.h */
@@ -56,7 +56,8 @@ typedef struct _SERIAL_DEVICE_EXTENSION
 
 	ULONG ComPort;
 	ULONG BaudRate;
-	ULONG BaseAddress;
+    ULONG BaudClock;
+    PUCHAR BaseAddress;
 	PKINTERRUPT Interrupt;
 	KDPC ReceivedByteDpc;
 	KDPC SendByteDpc;
@@ -268,14 +269,6 @@ SerialCompleteIrp(
 KSERVICE_ROUTINE SerialInterruptService;
 
 /************************************ pnp.c */
-
-NTSTATUS NTAPI
-SerialAddDeviceInternal(
-	IN PDRIVER_OBJECT DriverObject,
-	IN PDEVICE_OBJECT Pdo,
-	IN UART_TYPE UartType,
-	IN PULONG pComPortNumber OPTIONAL,
-	OUT PDEVICE_OBJECT* pFdo OPTIONAL);
 
 DRIVER_ADD_DEVICE SerialAddDevice;
 

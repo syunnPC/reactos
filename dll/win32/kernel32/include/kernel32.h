@@ -192,13 +192,15 @@ BaseFreeThreadStack(
     _In_ HANDLE hProcess,
     _In_ PINITIAL_TEB InitialTeb);
 
-VOID
+NTSTATUS
 WINAPI
-BaseInitializeContext(IN PCONTEXT Context,
-                       IN PVOID Parameter,
-                       IN PVOID StartAddress,
-                       IN PVOID StackAddress,
-                       IN ULONG ContextType);
+BaseInitializeContext(
+    _In_ HANDLE ProcessHandle,
+    _Inout_ PCONTEXT Context,
+    _In_opt_ PVOID Parameter,
+    _In_ PVOID StartAddress,
+    _In_ PINITIAL_TEB InitialTeb,
+    _In_ ULONG ContextType);
 
 VOID
 WINAPI

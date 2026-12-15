@@ -21,7 +21,11 @@
 /* INCLUDES *******************************************************************/
 
 #include <intrin.h>
+#ifdef _M_IA64
+#include <wdm.h>
+#else
 #include <ioaccess.h>
+#endif
 #include <ntstatus.h>
 #include <cportlib/cportlib.h>
 #include <drivers/serial/ns16550.h>
@@ -32,6 +36,34 @@
 #define TIMEOUT_COUNT   (1024 * 200)
 
 UCHAR RingIndicator;
+
+#ifdef _M_IA64
+static PUCHAR CpConsole;
+static ULONG CpClock;
+static ULONG CpFirmwareBaud;
+
+VOID
+NTAPI
+CpSetSerialPort(PUCHAR Address, ULONG Clock, ULONG BaudRate)
+{
+    CpConsole = Address;
+    CpClock = Clock;
+    CpFirmwareBaud = BaudRate;
+}
+
+static ULONG
+CpBaudDivisor(PUCHAR Address, ULONG BaudRate)
+{
+    ULONG Clock = (Address == CpConsole) ? CpClock : CLOCK_RATE * 16;
+    ULONG64 Divisor;
+
+    if (!BaudRate)
+        return 0;
+
+    Divisor = (Clock + 8ULL * BaudRate) / (16ULL * BaudRate);
+    return (Divisor <= MAXUSHORT) ? (ULONG)Divisor : 0;
+}
+#endif
 
 /* FUNCTIONS ******************************************************************/
 
@@ -138,6 +170,10 @@ NTAPI
 Uart16550DoesPortExist(
     _In_ PUCHAR Address)
 {
+#ifdef _M_IA64
+    if (Address && Address == CpConsole)
+        return TRUE;
+#endif
     return ( ComPortTest1(Address) || ComPortTest2(Address) );
 }
 
@@ -160,7 +196,13 @@ Uart16550SetBaud(
     _In_ ULONG BaudRate)
 {
     UCHAR Lcr;
+#ifdef _M_IA64
+    ULONG Mode = CpBaudDivisor(Port->Address, BaudRate);
+    if (!Mode)
+        return;
+#else
     ULONG Mode = CLOCK_RATE / BaudRate;
+#endif
 
     /* Set the DLAB on */
     Lcr = READ_PORT_UCHAR(Port->Address + LINE_CONTROL_REGISTER);
@@ -185,7 +227,24 @@ Uart16550Initialize(
     _In_ ULONG BaudRate)
 {
     /* Validity checks */
-    if (Port == NULL || Address == NULL || BaudRate == 0)
+    if (Port == NULL || Address == NULL)
+        return STATUS_INVALID_PARAMETER;
+
+#ifdef _M_IA64
+    /* Retain the firmware line settings when the input clock is unknown. */
+    if (Address == CpConsole && (!CpClock || !BaudRate))
+    {
+        if (BaudRate && BaudRate != CpFirmwareBaud)
+            return STATUS_NOT_SUPPORTED;
+        Port->Address = Address;
+        Port->BaudRate = CpFirmwareBaud;
+        Port->Flags = 0;
+        return STATUS_SUCCESS;
+    }
+    if (!CpBaudDivisor(Address, BaudRate))
+#else
+    if (!BaudRate)
+#endif
         return STATUS_INVALID_PARAMETER;
 
     if (!Uart16550DoesPortExist(Address))

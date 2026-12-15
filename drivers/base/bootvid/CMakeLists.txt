@@ -73,5 +73,8 @@ if((ARCH STREQUAL "i386") OR (ARCH STREQUAL "amd64"))
     add_bootvid(bootvid i386/pc/vgabvid.cmake NAME_ON_CD ${VGABVID_NAME_ON_CD})
 elseif(ARCH STREQUAL "arm")
     add_bootvid(bootvid arm/armbvid.cmake)
+elseif(ARCH STREQUAL "arm64" OR ARCH STREQUAL "ia64")
+    # FreeLoader loads lfbbvid.dll under the kernel's bootvid.dll import name.
+    generate_import_lib(libbootvid bootvid.dll bootvid.spec "--version=${DLL_EXPORT_VERSION}" "")
 endif()
 add_bootvid(lfbbvid framebuf/lfbbvid.cmake)

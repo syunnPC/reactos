@@ -48,7 +48,7 @@ _CRT_BEGIN_C_HEADER
 #ifndef _CRTIMP
  #ifdef CRTDLL /* Defined for ntdll, crtdll, msvcrt, etc */
   #define _CRTIMP
- #elif defined(_DLL)
+ #elif defined(_DLL) && !defined(__ia64__)
   #define _CRTIMP __declspec(dllimport)
  #else /* !CRTDLL && !_DLL */
   #define _CRTIMP

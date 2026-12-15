@@ -158,7 +158,7 @@ ROSDATA VK_TO_BIT modifier_keys[] = {
 
 ROSDATA MODIFIERS modifier_bits = {
   modifier_keys,
-  6,
+  7,
   { 0, 1, 4, 5, SHFT_INVALID, SHFT_INVALID, 2, 3 }
 };
 

@@ -68,7 +68,20 @@ FatDeferredFlush (
     _In_ PVOID Parameter
     );
 
+static
+DECLSPEC_NOINLINE
+VOID
+FatWriteFat (
+    IN PIRP_CONTEXT IrpContext,
+    IN PVCB Vcb,
+    IN PIRP Irp,
+    IN VBO StartingVbo,
+    IN ULONG ByteCount,
+    OUT PIO_RUN *AllocatedRuns
+    );
+
 #ifdef ALLOC_PRAGMA
+#pragma alloc_text(PAGE, FatWriteFat)
 #pragma alloc_text(PAGE, FatDeferredFlush)
 #pragma alloc_text(PAGE, FatCommonWrite)
 #endif
@@ -80,7 +93,7 @@ NTSTATUS
 NTAPI
 FatFsdWrite (
     _In_ PVOLUME_DEVICE_OBJECT VolumeDeviceObject,
-    _Inout_ PIRP Irp
+    _Inout_ PIRP _SEH2_VOLATILE Irp
     )
 
 /*++
@@ -105,10 +118,10 @@ Return Value:
 {
     PFCB Fcb;
     NTSTATUS Status;
-    PIRP_CONTEXT IrpContext = NULL;
+    PIRP_CONTEXT _SEH2_VOLATILE IrpContext = NULL;
 
-    BOOLEAN ModWriter = FALSE;
-    BOOLEAN TopLevel = FALSE;
+    BOOLEAN _SEH2_VOLATILE ModWriter = FALSE;
+    BOOLEAN _SEH2_VOLATILE TopLevel = FALSE;
 
     DebugTrace(+1, Dbg, "FatFsdWrite\n", 0);
 
@@ -169,19 +182,11 @@ Return Value:
         }
 
         //
-        //  If this is an Mdl complete request, don't go through
-        //  common write.
+        //  Keep a single call in the protected range for both ordinary
+        //  writes and MDL completions.
         //
 
-        if (FlagOn( IrpContext->MinorFunction, IRP_MN_COMPLETE )) {
-
-            DebugTrace(0, Dbg, "Calling FatCompleteMdl\n", 0 );
-            Status = FatCompleteMdl( IrpContext, Irp );
-
-        } else {
-
-            Status = FatCommonWrite( IrpContext, Irp );
-        }
+        Status = FatCommonWrite(IrpContext, Irp);
 
     } _SEH2_EXCEPT(FatExceptionFilter( IrpContext, _SEH2_GetExceptionInformation() )) {
 
@@ -214,6 +219,284 @@ Return Value:
     UNREFERENCED_PARAMETER( VolumeDeviceObject );
 
     return Status;
+}
+
+
+static
+DECLSPEC_NOINLINE
+VOID
+FatWriteFat (
+    IN PIRP_CONTEXT IrpContext,
+    IN PVCB Vcb,
+    IN PIRP Irp,
+    IN VBO StartingVbo,
+    IN ULONG ByteCount,
+    OUT PIO_RUN *AllocatedRuns
+    )
+{
+    LBO DirtyLbo;
+    LBO CleanLbo;
+
+    VBO DirtyVbo;
+    VBO StartingDirtyVbo;
+
+    ULONG DirtyByteCount;
+    ULONG CleanByteCount;
+
+    ULONG WriteLength;
+
+    BOOLEAN MoreDirtyRuns = TRUE;
+    ULONG Fat;
+    ULONG BytesPerFat;
+    IO_RUN StackIoRuns[2];
+    PIO_RUN IoRuns;
+
+    PAGED_CODE();
+
+    //
+    //  Assert an even number of entries in the Mcb, an odd number would
+    //  mean that the Mcb is corrupt.
+    //
+
+    NT_ASSERT((FsRtlNumberOfRunsInLargeMcb(&Vcb->DirtyFatMcb) & 1) == 0);
+
+    //
+    //  We need to skip over any clean sectors at the start of the write.
+    //
+    //  Also check the two cases where there are no dirty fats in the
+    //  desired write range, and complete them with success.
+    //
+    //      1) There is no Mcb entry corresponding to StartingVbo, meaning
+    //         we are beyond the end of the Mcb, and thus dirty fats.
+    //
+    //      2) The run at StartingVbo is clean and continues beyond the
+    //         desired write range.
+    //
+
+    if (!FatLookupMcbEntry(Vcb, &Vcb->DirtyFatMcb, StartingVbo, &DirtyLbo, &DirtyByteCount, NULL)
+
+        || ((DirtyLbo == 0) && (DirtyByteCount >= ByteCount)))
+    {
+
+        DebugTrace(0, DEBUG_TRACE_DEBUG_HOOKS, "No dirty fat sectors in the write range.\n", 0);
+
+        return;
+    }
+
+    DirtyVbo = (VBO)DirtyLbo;
+
+    //
+    //  If the last run was a hole (clean), up DirtyVbo to the next
+    //  run, which must be dirty.
+    //
+
+    if (DirtyVbo == 0)
+    {
+
+        DirtyVbo = StartingVbo + DirtyByteCount;
+    }
+
+    //
+    //  This is where the write will start.
+    //
+
+    StartingDirtyVbo = DirtyVbo;
+
+    //
+    //
+    //  Now start enumerating the dirty fat sectors spanning the desired
+    //  write range, this first one of which is now DirtyVbo.
+    //
+
+    while (MoreDirtyRuns)
+    {
+
+        //
+        //  Find the next dirty run, if it is not there, the Mcb ended
+        //  in a hole, or there is some other corruption of the Mcb.
+        //
+
+        if (!FatLookupMcbEntry(Vcb, &Vcb->DirtyFatMcb, DirtyVbo, &DirtyLbo, &DirtyByteCount, NULL))
+        {
+
+#ifdef _MSC_VER
+#pragma prefast( suppress:28931, "needed for debug build" )
+#endif
+            DirtyVbo = (VBO)DirtyLbo;
+
+            DebugTrace(0, Dbg, "Last dirty fat Mcb entry was a hole: corrupt.\n", 0);
+
+#ifdef _MSC_VER
+#pragma prefast( suppress:28159, "things are seriously wrong if we get here" )
+#endif
+            FatBugCheck(0, 0, 0);
+        }
+        else
+        {
+
+            DirtyVbo = (VBO)DirtyLbo;
+
+            //
+            //  This has to correspond to a dirty run, and must start
+            //  within the write range since we check it at entry to,
+            //  and at the bottom of this loop.
+            //
+
+            NT_ASSERT((DirtyVbo != 0) && (DirtyVbo < StartingVbo + ByteCount));
+
+            //
+            //  There are three ways we can know that this was the
+            //  last dirty run we want to write.
+            //
+            //      1)  The current dirty run extends beyond or to the
+            //          desired write range.
+            //
+            //      2)  On trying to find the following clean run, we
+            //          discover that this is the last run in the Mcb.
+            //
+            //      3)  The following clean run extend beyond the
+            //          desired write range.
+            //
+            //  In any of these cases we set MoreDirtyRuns = FALSE.
+            //
+
+            //
+            //  If the run is larger than we are writing, we also
+            //  must truncate the WriteLength.  This is benign in
+            //  the equals case.
+            //
+
+            if (DirtyVbo + DirtyByteCount >= StartingVbo + ByteCount)
+            {
+
+                DirtyByteCount = StartingVbo + ByteCount - DirtyVbo;
+
+                MoreDirtyRuns = FALSE;
+            }
+            else
+            {
+
+                //
+                //  Scan the clean hole after this dirty run.  If this
+                //  run was the last, prepare to exit the loop
+                //
+
+                if (!FatLookupMcbEntry(
+                        Vcb, &Vcb->DirtyFatMcb, DirtyVbo + DirtyByteCount, &CleanLbo, &CleanByteCount, NULL))
+                {
+
+                    MoreDirtyRuns = FALSE;
+                }
+                else
+                {
+
+                    //
+                    //  Assert that we actually found a clean run.
+                    //  and compute the start of the next dirty run.
+                    //
+
+                    NT_ASSERT(CleanLbo == 0);
+
+                    //
+                    //  If the next dirty run starts beyond the desired
+                    //  write, we have found all the runs we need, so
+                    //  prepare to exit.
+                    //
+
+                    if (DirtyVbo + DirtyByteCount + CleanByteCount >= StartingVbo + ByteCount)
+                    {
+
+                        MoreDirtyRuns = FALSE;
+                    }
+                    else
+                    {
+
+                        //
+                        //  Compute the start of the next dirty run.
+                        //
+
+                        DirtyVbo += DirtyByteCount + CleanByteCount;
+                    }
+                }
+            }
+        }
+    } // while ( MoreDirtyRuns )
+
+    //
+    //  At this point DirtyVbo and DirtyByteCount correctly reflect the
+    //  final dirty run, constrained to the desired write range.
+    //
+    //  Now compute the length we finally must write.
+    //
+
+    WriteLength = (DirtyVbo + DirtyByteCount) - StartingDirtyVbo;
+
+    //
+    //  Issue one write per FAT from the same range of the MDL.
+    //
+
+    BytesPerFat = FatBytesPerFat(&Vcb->Bpb);
+
+    if ((ULONG)Vcb->Bpb.Fats > 2)
+    {
+
+        IoRuns = FsRtlAllocatePoolWithTag(PagedPool, (ULONG)(Vcb->Bpb.Fats * sizeof(IO_RUN)), TAG_IO_RUNS);
+        *AllocatedRuns = IoRuns;
+    }
+    else
+    {
+
+        IoRuns = StackIoRuns;
+    }
+
+    for (Fat = 0; Fat < (ULONG)Vcb->Bpb.Fats; Fat++)
+    {
+
+        IoRuns[Fat].Vbo = StartingDirtyVbo;
+        IoRuns[Fat].Lbo = Fat * BytesPerFat + StartingDirtyVbo;
+        IoRuns[Fat].Offset = StartingDirtyVbo - StartingVbo;
+        IoRuns[Fat].ByteCount = WriteLength;
+    }
+
+    //
+    //  Keep track of meta-data disk ios.
+    //
+
+    Vcb->Statistics[KeGetCurrentProcessorNumber() % FatData.NumberProcessors].Common.MetaDataDiskWrites +=
+        Vcb->Bpb.Fats;
+
+    FatMultipleAsync(IrpContext, Vcb, Irp, (ULONG)Vcb->Bpb.Fats, IoRuns);
+
+#if (NTDDI_VERSION >= NTDDI_WIN8)
+
+    //
+    //  Account for DASD Ios
+    //
+
+    if (FatDiskAccountingEnabled)
+    {
+
+        PETHREAD ThreadIssuingIo = PsGetCurrentThread();
+
+        PsUpdateDiskCounters(PsGetThreadProcess(ThreadIssuingIo), 0, WriteLength, 0, 1, 0);
+    }
+
+#endif
+    //
+    //  Wait for all the writes to finish
+    //
+
+    FatWaitSync(IrpContext);
+
+    //
+    //  Leave the entire range dirty if any copy failed.
+    //
+
+    if (NT_SUCCESS(Irp->IoStatus.Status))
+    {
+
+        FatRemoveMcbEntry(Vcb, &Vcb->DirtyFatMcb, StartingDirtyVbo, WriteLength);
+    }
 }
 
 
@@ -254,26 +537,26 @@ Return Value:
     VBO StartingVbo;
     ULONG ByteCount;
     ULONG FileSize = 0;
-    ULONG InitialFileSize = 0;
-    ULONG InitialValidDataLength = 0;
+    ULONG _SEH2_VOLATILE InitialFileSize = 0;
+    ULONG _SEH2_VOLATILE InitialValidDataLength = 0;
 
     PIO_STACK_LOCATION IrpSp;
     PFILE_OBJECT FileObject;
     TYPE_OF_OPEN TypeOfOpen;
 
-    BOOLEAN PostIrp = FALSE;
+    BOOLEAN _SEH2_VOLATILE PostIrp = FALSE;
     BOOLEAN OplockPostIrp = FALSE;
-    BOOLEAN ExtendingFile = FALSE;
-    BOOLEAN FcbOrDcbAcquired = FALSE;
+    BOOLEAN _SEH2_VOLATILE ExtendingFile = FALSE;
+    BOOLEAN _SEH2_VOLATILE FcbOrDcbAcquired = FALSE;
     BOOLEAN SwitchBackToAsync = FALSE;
     BOOLEAN CalledByLazyWriter = FALSE;
-    BOOLEAN ExtendingValidData = FALSE;
+    BOOLEAN _SEH2_VOLATILE ExtendingValidData = FALSE;
     BOOLEAN FcbAcquiredExclusive = FALSE;
     BOOLEAN FcbCanDemoteToShared = FALSE;
     BOOLEAN WriteFileSizeToDirent = FALSE;
     BOOLEAN RecursiveWriteThrough = FALSE;
-    BOOLEAN UnwindOutstandingAsync = FALSE;
-    BOOLEAN PagingIoResourceAcquired = FALSE;
+    BOOLEAN _SEH2_VOLATILE UnwindOutstandingAsync = FALSE;
+    BOOLEAN _SEH2_VOLATILE PagingIoResourceAcquired = FALSE;
     BOOLEAN SuccessfulPurge = FALSE;
 
     BOOLEAN SynchronousIo;
@@ -298,6 +581,13 @@ Return Value:
     LARGE_INTEGER StartingByte;
 
     PAGED_CODE();
+
+    if (FlagOn(IrpContext->MinorFunction, IRP_MN_COMPLETE))
+    {
+
+        DebugTrace(0, Dbg, "Calling FatCompleteMdl\n", 0);
+        return FatCompleteMdl(IrpContext, Irp);
+    }
 
     //
     // Get current Irp stack location and file object
@@ -521,20 +811,7 @@ Return Value:
 
     if (TypeOfOpen == VirtualVolumeFile) {
 
-        LBO DirtyLbo;
-        LBO CleanLbo;
-
-        VBO DirtyVbo;
-        VBO StartingDirtyVbo;
-
-        ULONG DirtyByteCount;
-        ULONG CleanByteCount;
-
-        ULONG WriteLength;
-
-        BOOLEAN MoreDirtyRuns = TRUE;
-
-        IO_STATUS_BLOCK RaiseIosb;
+        PIO_RUN AllocatedRuns = NULL;
 
         DebugTrace(0, Dbg, "Type of write is Virtual Volume File\n", 0);
 
@@ -564,312 +841,43 @@ Return Value:
         }
 
         //
-        //  Assert an even number of entries in the Mcb, an odd number would
-        //  mean that the Mcb is corrupt.
+        //  All copies use the same pinned pages. Keep the contents and
+        //  dirty runs stable until the last associated IRP has completed.
         //
 
-        NT_ASSERT( (FsRtlNumberOfRunsInLargeMcb( &Vcb->DirtyFatMcb ) & 1) == 0);
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
 
-        //
-        //  We need to skip over any clean sectors at the start of the write.
-        //
-        //  Also check the two cases where there are no dirty fats in the
-        //  desired write range, and complete them with success.
-        //
-        //      1) There is no Mcb entry corresponding to StartingVbo, meaning
-        //         we are beyond the end of the Mcb, and thus dirty fats.
-        //
-        //      2) The run at StartingVbo is clean and continues beyond the
-        //         desired write range.
-        //
+        ExAcquireResourceExclusiveLite(&Vcb->FatResource, TRUE);
 
-        if (!FatLookupMcbEntry( Vcb, &Vcb->DirtyFatMcb,
-                                StartingVbo,
-                                &DirtyLbo,
-                                &DirtyByteCount,
-                                NULL )
-
-          || ( (DirtyLbo == 0) && (DirtyByteCount >= ByteCount) ) ) {
-
-            DebugTrace(0, DEBUG_TRACE_DEBUG_HOOKS,
-                       "No dirty fat sectors in the write range.\n", 0);
-
-            FatCompleteRequest( IrpContext, Irp, STATUS_SUCCESS );
-            return STATUS_SUCCESS;
-        }
-
-        DirtyVbo = (VBO)DirtyLbo;
-
-        //
-        //  If the last run was a hole (clean), up DirtyVbo to the next
-        //  run, which must be dirty.
-        //
-
-        if (DirtyVbo == 0) {
-
-            DirtyVbo = StartingVbo + DirtyByteCount;
-        }
-
-        //
-        //  This is where the write will start.
-        //
-
-        StartingDirtyVbo = DirtyVbo;
-
-        //
-        //
-        //  Now start enumerating the dirty fat sectors spanning the desired
-        //  write range, this first one of which is now DirtyVbo.
-        //
-
-        while ( MoreDirtyRuns ) {
-
-            //
-            //  Find the next dirty run, if it is not there, the Mcb ended
-            //  in a hole, or there is some other corruption of the Mcb.
-            //
-
-            if (!FatLookupMcbEntry( Vcb, &Vcb->DirtyFatMcb,
-                                    DirtyVbo,
-                                    &DirtyLbo,
-                                    &DirtyByteCount,
-                                    NULL )) {
-
-#ifdef _MSC_VER
-#pragma prefast( suppress:28931, "needed for debug build" )
-#endif
-                DirtyVbo = (VBO)DirtyLbo;
-
-                DebugTrace(0, Dbg, "Last dirty fat Mcb entry was a hole: corrupt.\n", 0);
-
-#ifdef _MSC_VER
-#pragma prefast( suppress:28159, "things are seriously wrong if we get here" )
-#endif
-                FatBugCheck( 0, 0, 0 );
-
-            } else {
-
-                DirtyVbo = (VBO)DirtyLbo;
-
-                //
-                //  This has to correspond to a dirty run, and must start
-                //  within the write range since we check it at entry to,
-                //  and at the bottom of this loop.
-                //
-
-                NT_ASSERT((DirtyVbo != 0) && (DirtyVbo < StartingVbo + ByteCount));
-
-                //
-                //  There are three ways we can know that this was the
-                //  last dirty run we want to write.
-                //
-                //      1)  The current dirty run extends beyond or to the
-                //          desired write range.
-                //
-                //      2)  On trying to find the following clean run, we
-                //          discover that this is the last run in the Mcb.
-                //
-                //      3)  The following clean run extend beyond the
-                //          desired write range.
-                //
-                //  In any of these cases we set MoreDirtyRuns = FALSE.
-                //
-
-                //
-                //  If the run is larger than we are writing, we also
-                //  must truncate the WriteLength.  This is benign in
-                //  the equals case.
-                //
-
-                if (DirtyVbo + DirtyByteCount >= StartingVbo + ByteCount) {
-
-                    DirtyByteCount = StartingVbo + ByteCount - DirtyVbo;
-
-                    MoreDirtyRuns = FALSE;
-
-                } else {
-
-                    //
-                    //  Scan the clean hole after this dirty run.  If this
-                    //  run was the last, prepare to exit the loop
-                    //
-
-                    if (!FatLookupMcbEntry( Vcb, &Vcb->DirtyFatMcb,
-                                            DirtyVbo + DirtyByteCount,
-                                            &CleanLbo,
-                                            &CleanByteCount,
-                                            NULL )) {
-
-                        MoreDirtyRuns = FALSE;
-
-                    } else {
-
-                        //
-                        //  Assert that we actually found a clean run.
-                        //  and compute the start of the next dirty run.
-                        //
-
-                        NT_ASSERT (CleanLbo == 0);
-
-                        //
-                        //  If the next dirty run starts beyond the desired
-                        //  write, we have found all the runs we need, so
-                        //  prepare to exit.
-                        //
-
-                        if (DirtyVbo + DirtyByteCount + CleanByteCount >=
-                                                    StartingVbo + ByteCount) {
-
-                            MoreDirtyRuns = FALSE;
-
-                        } else {
-
-                            //
-                            //  Compute the start of the next dirty run.
-                            //
-
-                            DirtyVbo += DirtyByteCount + CleanByteCount;
-                        }
-                    }
-                }
-            }
-        } // while ( MoreDirtyRuns )
-
-        //
-        //  At this point DirtyVbo and DirtyByteCount correctly reflect the
-        //  final dirty run, constrained to the desired write range.
-        //
-        //  Now compute the length we finally must write.
-        //
-
-        WriteLength = (DirtyVbo + DirtyByteCount) - StartingDirtyVbo;
-
-        //
-        // We must now assume that the write will complete with success,
-        // and initialize our expected status in RaiseIosb.  It will be
-        // modified below if an error occurs.
-        //
-
-        RaiseIosb.Status = STATUS_SUCCESS;
-        RaiseIosb.Information = ByteCount;
-
-        //
-        //  Loop through all the fats, setting up a multiple async to
-        //  write them all.  If there are more than FAT_MAX_PARALLEL_IOS
-        //  then we do several muilple asyncs.
-        //
-
+        _SEH2_TRY
         {
-            ULONG Fat;
-            ULONG BytesPerFat;
-            IO_RUN StackIoRuns[2];
-            PIO_RUN IoRuns;
 
-            BytesPerFat = FatBytesPerFat( &Vcb->Bpb );
+            FatWriteFat(IrpContext, Vcb, Irp, StartingVbo, ByteCount, &AllocatedRuns);
 
-            if ((ULONG)Vcb->Bpb.Fats > 2) {
+        }
+        _SEH2_FINALLY
+        {
 
-                IoRuns = FsRtlAllocatePoolWithTag( PagedPool,
-                                                   (ULONG)(Vcb->Bpb.Fats*sizeof(IO_RUN)),
-                                                   TAG_IO_RUNS );
+            ExReleaseResourceLite(&Vcb->FatResource);
 
-            } else {
+            if (AllocatedRuns != NULL)
+            {
 
-                IoRuns = StackIoRuns;
-            }
-
-            for (Fat = 0; Fat < (ULONG)Vcb->Bpb.Fats; Fat++) {
-
-                IoRuns[Fat].Vbo = StartingDirtyVbo;
-                IoRuns[Fat].Lbo = Fat * BytesPerFat + StartingDirtyVbo;
-                IoRuns[Fat].Offset = StartingDirtyVbo - StartingVbo;
-                IoRuns[Fat].ByteCount = WriteLength;
-            }
-
-            //
-            //  Keep track of meta-data disk ios.
-            //
-
-            Vcb->Statistics[KeGetCurrentProcessorNumber() % FatData.NumberProcessors].Common.MetaDataDiskWrites += Vcb->Bpb.Fats;
-
-            _SEH2_TRY {
-
-                FatMultipleAsync( IrpContext,
-                                  Vcb,
-                                  Irp,
-                                  (ULONG)Vcb->Bpb.Fats,
-                                  IoRuns );
-
-            } _SEH2_FINALLY {
-
-                if (IoRuns != StackIoRuns) {
-
-                    ExFreePool( IoRuns );
-                }
-            } _SEH2_END;
-
-#if (NTDDI_VERSION >= NTDDI_WIN8)
-
-            //
-            //  Account for DASD Ios
-            //
-
-            if (FatDiskAccountingEnabled) {
-
-                PETHREAD ThreadIssuingIo = PsGetCurrentThread();
-
-                PsUpdateDiskCounters( PsGetThreadProcess( ThreadIssuingIo ),
-                                      0,
-                                      WriteLength,
-                                      0,
-                                      1,
-                                      0 );
-            }
-
-#endif
-            //
-            //  Wait for all the writes to finish
-            //
-
-            FatWaitSync( IrpContext );
-
-            //
-            //  If we got an error, or verify required, remember it.
-            //
-
-            if (!NT_SUCCESS( Irp->IoStatus.Status )) {
-
-                DebugTrace( 0,
-                            Dbg,
-                            "Error %X while writing volume file.\n",
-                            Irp->IoStatus.Status );
-
-                RaiseIosb = Irp->IoStatus;
+                ExFreePool(AllocatedRuns);
             }
         }
+        _SEH2_END;
 
-        //
-        //  If the writes were a success, set the sectors clean, else
-        //  raise the error status and mark the volume as needing
-        //  verification.  This will automatically reset the volume
-        //  structures.
-        //
-        //  If not, then mark this volume as needing verification to
-        //  automatically cause everything to get cleaned up.
-        //
+        Status = Irp->IoStatus.Status;
 
-        Irp->IoStatus = RaiseIosb;
-
-        if ( NT_SUCCESS( Status = Irp->IoStatus.Status )) {
-
-            FatRemoveMcbEntry( Vcb, &Vcb->DirtyFatMcb,
-                               StartingDirtyVbo,
-                               WriteLength );
-
-        } else {
+        if (!NT_SUCCESS(Status))
+        {
 
             FatNormalizeAndRaiseStatus( IrpContext, Status );
         }
+
+        Irp->IoStatus.Information = ByteCount;
 
         DebugTrace(-1, Dbg, "CommonWrite -> %08lx\n", Status );
 
@@ -1233,7 +1241,7 @@ Return Value:
                 if (!NT_SUCCESS( IoStatus.Status )) {
 
                     ExReleaseResourceLite( FcbOrDcb->Header.PagingIoResource );
-                    try_return( IoStatus.Status );
+                    try_return(Status = IoStatus.Status);
                 }
 
                 //

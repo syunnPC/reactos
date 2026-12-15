@@ -7,7 +7,7 @@
 
 #include <uefildr.h>
 
-#ifndef _M_ARM
+#if !defined(_M_ARM) && !defined(_M_ARM64) && !defined(_M_IA64)
 /* TODO: Handle this with custom Disk / partition setup */
 UCHAR
 DriveMapGetBiosDriveNumber(PCSTR DeviceName)

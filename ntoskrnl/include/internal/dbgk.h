@@ -55,6 +55,13 @@ DbgkInitialize(
 
 VOID
 NTAPI
+DbgkpSetProcessImageInfo(
+    _In_ PEPROCESS Process,
+    _Inout_ PDBGKM_CREATE_PROCESS CreateProcess
+);
+
+VOID
+NTAPI
 DbgkCreateThread(
     IN PETHREAD Thread,
     IN PVOID StartAddress

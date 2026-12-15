@@ -345,6 +345,8 @@ BOOLEAN MmInitializeMemoryManager(VOID)
     MmCheckFreeldrImageFile();
 
     BiosMemoryMap = MachVtbl.GetMemoryMap(&BiosMemoryMapEntryCount);
+    if (!BiosMemoryMap)
+        return FALSE;
 
 #if DBG
     // Dump the system memory map
@@ -404,6 +406,11 @@ PFN_NUMBER MmGetAddressablePageCountIncludingHoles(VOID)
     //
     while ((MemoryDescriptor = ArcGetMemoryDescriptor(MemoryDescriptor)) != NULL)
     {
+#ifdef _M_IA64
+        /* High memory is passed directly to the kernel in the MAD list. */
+        if (MemoryDescriptor->BasePage >= MM_MAX_PAGE_LOADER)
+            continue;
+#endif
         //
         // Check if we got a higher end page address
         //
@@ -446,7 +453,7 @@ PVOID MmFindLocationForPageLookupTable(PFN_NUMBER TotalPageCount)
 
     // Calculate how much pages we need to keep the page lookup table
     PageLookupTableSize = TotalPageCount * sizeof(PAGE_LOOKUP_TABLE_ITEM);
-    RequiredPages = PageLookupTableSize / MM_PAGE_SIZE;
+    RequiredPages = BYTES_TO_PAGES(PageLookupTableSize);
 
     // Search the highest memory block big enough to contain lookup table
     while ((MemoryDescriptor = ArcGetMemoryDescriptor(MemoryDescriptor)) != NULL)
@@ -467,6 +474,9 @@ PVOID MmFindLocationForPageLookupTable(PFN_NUMBER TotalPageCount)
         CandidateBasePage = MemoryDescriptor->BasePage;
         CandidatePageCount = MemoryDescriptor->PageCount;
     }
+
+    if (!CandidatePageCount)
+        return NULL;
 
     // Calculate the end address for the lookup table
     PageLookupTableEndPage = min(CandidateBasePage + CandidatePageCount,
@@ -519,7 +529,7 @@ VOID MmInitPageLookupTable(PVOID PageLookupTable, PFN_NUMBER TotalPageCount)
 
     // Mark the pages that the lookup table occupies as reserved
     PageLookupTableStartPage = MmGetPageNumberFromAddress(PageLookupTable);
-    PageLookupTablePageCount = MmGetPageNumberFromAddress((PVOID)((ULONG_PTR)PageLookupTable + ROUND_UP(TotalPageCount * sizeof(PAGE_LOOKUP_TABLE_ITEM), MM_PAGE_SIZE))) - PageLookupTableStartPage;
+    PageLookupTablePageCount = BYTES_TO_PAGES(TotalPageCount * sizeof(PAGE_LOOKUP_TABLE_ITEM));
     TRACE("Marking the page lookup table pages as reserved StartPage: 0x%x PageCount: 0x%x\n", PageLookupTableStartPage, PageLookupTablePageCount);
     MmMarkPagesInLookupTable(PageLookupTable, PageLookupTableStartPage, PageLookupTablePageCount, LoaderFirmwareTemporary);
 }

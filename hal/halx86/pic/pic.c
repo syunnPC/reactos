@@ -211,7 +211,9 @@ PHAL_SW_INTERRUPT_HANDLER_2ND_ENTRY SWInterruptHandlerTable2[3] =
     HalpDispatchInterrupt2ndEntry
 };
 
-LONG HalpEisaELCR;
+/* IRQs 0, 1, 2, 8 and 13 are fixed edge-triggered inputs on the PC/AT. */
+#define ELCR_LEVEL_MASK 0xDEF8
+static BOOLEAN HalpElcrFound;
 
 /* FUNCTIONS ******************************************************************/
 
@@ -222,7 +224,6 @@ HalpInitializePICs(IN BOOLEAN EnableInterrupts)
     ULONG EFlags;
     EISA_ELCR Elcr;
     ULONG i, j;
-    BOOLEAN ElcrFound;
 
     /* Save EFlags and disable interrupts */
     EFlags = __readeflags();
@@ -243,22 +244,17 @@ HalpInitializePICs(IN BOOLEAN EnableInterrupts)
         Elcr.Master.Irq7Level = 0;
         Elcr.Slave.Irq8Level = 0;
     }
-    ElcrFound = TRUE;
+    HalpElcrFound = TRUE;
 #else
-    /* IRQs 0, 1, 2, 8, and 13 are system-reserved and must be edge */
-    ElcrFound = (!(Elcr.Master.Irq0Level) && !(Elcr.Master.Irq1Level) && !(Elcr.Master.Irq2Level) &&
-                 !(Elcr.Slave.Irq8Level) && !(Elcr.Slave.Irq13Level));
+    HalpElcrFound = !(Elcr.Bits & ~ELCR_LEVEL_MASK);
 #endif
 
-    if (ElcrFound)
+    if (HalpElcrFound)
     {
-        /* ELCR is as it's supposed to be, save it */
-        HalpEisaELCR = Elcr.Bits;
-
         /* Scan for level interrupts */
         for (i = 1, j = 0; j < 16; i <<= 1, j++)
         {
-            if (HalpEisaELCR & i)
+            if (Elcr.Bits & i)
             {
                 /* Switch handler to level */
                 SWInterruptHandlerTable[j + 4] = HalpHardwareInterruptLevel;
@@ -954,20 +950,33 @@ HalEnableSystemInterrupt(IN ULONG Vector,
 
     /* Validate the IRQ */
     Irq = Vector - PRIMARY_VECTOR_BASE;
-    if (Irq >= CLOCK2_LEVEL) return FALSE;
+    if (Irq >= RTL_NUMBER_OF(HalpSpecialDismissTable))
+        return FALSE;
+
+    _disable();
 
     /* Check for level interrupt */
     if (InterruptMode == LevelSensitive)
     {
+#if !defined(SARCH_PC98) && !defined(SARCH_XBOX)
+        /* Deferred level interrupts must reassert when the PIC is unmasked. */
+        if (HalpElcrFound && (ELCR_LEVEL_MASK & (1 << Irq)))
+        {
+            USHORT Port = (Irq < 8) ? EISA_ELCR_MASTER : EISA_ELCR_SLAVE;
+            UCHAR Mask = 1 << (Irq & 7);
+            UCHAR Elcr = __inbyte(Port);
+
+            if (!(Elcr & Mask))
+                __outbyte(Port, Elcr | Mask);
+        }
+#endif
+
         /* Switch handler to level */
         SWInterruptHandlerTable[Irq + 4] = HalpHardwareInterruptLevel;
 
         /* Switch dismiss to level */
         HalpSpecialDismissTable[Irq] = HalpSpecialDismissLevelTable[Irq];
     }
-
-    /* Disable interrupts */
-    _disable();
 
     /* Update software IDR */
     Pcr->IDR &= ~(1 << Irq);

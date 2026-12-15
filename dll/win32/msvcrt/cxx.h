@@ -32,7 +32,11 @@
 #else
 #ifdef _WIN64
 
+#ifdef __ia64__
+#define VTABLE_ADD_FUNC(name) "\tdata8 @fptr(" THISCALL_NAME(name) ")\n"
+#else
 #define VTABLE_ADD_FUNC(name) "\t.quad " THISCALL_NAME(name) "\n"
+#endif
 
 #define __ASM_VTABLE(name,funcs) \
     __asm__(".data\n" \

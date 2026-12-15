@@ -44,14 +44,18 @@
 #ifdef __REACTOS__
 #include <ntddk.h>
 #include <ntifs.h>
+#ifndef _M_IA64
 #include <ioaccess.h>
+#endif
 #include <arc/arc.h>
 #include <ketypes.h>
 #include <mmtypes.h>
 #include <ndk/asm.h>
 #include <ndk/rtlfuncs.h>
 #include <ndk/ldrtypes.h>
+#ifndef _M_IA64
 #include <ndk/halfuncs.h>
+#endif
 #include <stdlib.h>
 #include <stdio.h>
 #include <ctype.h>
@@ -126,6 +130,13 @@
 #elif defined(_M_AMD64)
 #include <arch/pc/machpc.h>
 #include <arch/amd64/amd64.h>
+#elif (defined(_M_ARM64) || defined(_M_IA64)) && defined(UEFIBOOT)
+#include <arch/pc/pcbios.h>
+#include <arch/i386/drivemap.h>
+extern UCHAR FrldrBootDrive;
+extern ULONG FrldrBootPartition;
+VOID
+StallExecutionProcessor(ULONG Microseconds);
 #elif defined(_M_PPC)
 #include <arch/powerpc/hardware.h>
 #elif defined(_M_ARM)

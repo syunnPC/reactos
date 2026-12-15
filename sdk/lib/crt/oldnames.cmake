@@ -1,12 +1,20 @@
 
-if(NOT MSVC)
+if(ARCH STREQUAL "ia64")
+    set(oldnames_def "${CMAKE_CURRENT_SOURCE_DIR}/moldname-msvcrt.def")
+    add_library(oldnames INTERFACE)
+    target_link_options(oldnames INTERFACE "--implib=${oldnames_def}")
+    set_property(TARGET oldnames APPEND PROPERTY INTERFACE_LINK_DEPENDS "${oldnames_def}")
+elseif(NOT MSVC)
     # Use the same trick as with the other import libs. See gcc.cmake --> generate_import_lib function
     set(LIBRARY_PRIVATE_DIR ${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/oldnames.dir)
+    if(ARCH STREQUAL "arm64")
+        set(oldnames_dlltool_flags -m arm64)
+    endif()
     add_custom_command(
         OUTPUT ${LIBRARY_PRIVATE_DIR}/oldnames.a
         # ar just puts stuff into the archive, without looking twice. Just delete the lib, we're going to rebuild it anyway
         COMMAND ${CMAKE_COMMAND} -E rm -f ${LIBRARY_PRIVATE_DIR}/oldnames.a
-        COMMAND ${CMAKE_DLLTOOL} --def ${CMAKE_CURRENT_SOURCE_DIR}/moldname-msvcrt.def --kill-at --output-lib=oldnames.a -t oldnames
+        COMMAND ${CMAKE_DLLTOOL} ${oldnames_dlltool_flags} -d ${CMAKE_CURRENT_SOURCE_DIR}/moldname-msvcrt.def -k -l oldnames.a -t oldnames
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/moldname-msvcrt.def
         WORKING_DIRECTORY ${LIBRARY_PRIVATE_DIR})
 

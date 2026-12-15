@@ -1654,73 +1654,24 @@ SectorsFromLlBytes(
 #define RawSectorAlign( B) ((((B)+(RAW_SECTOR_SIZE - 1)) / RAW_SECTOR_SIZE) * RAW_SECTOR_SIZE)
 
 //
-//  The following types and macros are used to help unpack the packed and
-//  misaligned fields found in the Bios parameter block
+//  Directory and path records contain fields without natural alignment.
 //
 
-typedef union _UCHAR1 {
-    UCHAR  Uchar[1];
-    UCHAR  ForceAlignment;
-} UCHAR1, *PUCHAR1;
-
-typedef union _UCHAR2 {
-    UCHAR  Uchar[2];
-    USHORT ForceAlignment;
-} UCHAR2, *PUCHAR2;
-
-typedef union _UCHAR4 {
-    UCHAR  Uchar[4];
-    ULONG  ForceAlignment;
-} UCHAR4, *PUCHAR4;
-
-typedef union _USHORT2 {
-    USHORT Ushort[2];
-    ULONG  ForceAlignment;
-} USHORT2, *PUSHORT2;
-
-//
-//  This macro copies an unaligned src byte to an aligned dst byte
-//
-
-#define CopyUchar1(Dst,Src) {                           \
-    *((UCHAR1 *)(Dst)) = *((UNALIGNED UCHAR1 *)(Src));  \
-    }
-
-//
-//  This macro copies an unaligned src word to an aligned dst word
-//
-
-#define CopyUchar2(Dst,Src) {                           \
-    *((UCHAR2 *)(Dst)) = *((UNALIGNED UCHAR2 *)(Src));  \
-    }
-
-//
-//  This macro copies an unaligned src longword to an aligned dsr longword
-//
-
-#define CopyUchar4(Dst,Src) {                           \
-    *((UCHAR4 *)(Dst)) = *((UNALIGNED UCHAR4 *)(Src));  \
-    }
-
-//
-//  This macro copies an unaligned src longword to an aligned dsr longword
-//  accessing the source on a word boundary.
-//
-
-#define CopyUshort2(Dst,Src) {                          \
-    *((USHORT2 *)(Dst)) = *((UNALIGNED USHORT2 *)(Src));\
-    }
+#define CopyUchar1(Dst,Src) RtlCopyMemory((Dst), (Src), sizeof(UCHAR))
+#define CopyUchar2(Dst,Src) RtlCopyMemory((Dst), (Src), sizeof(USHORT))
+#define CopyUchar4(Dst,Src) RtlCopyMemory((Dst), (Src), sizeof(ULONG))
+#define CopyUshort2(Dst,Src) RtlCopyMemory((Dst), (Src), 2 * sizeof(USHORT))
 
 //
 //  This macro copies an unaligned src longword to a dst longword,
 //  performing an little/big endian swap.
 //
 
-#define SwapCopyUchar4(Dst,Src) {                                        \
-    *((UNALIGNED UCHAR1 *)(Dst)) = *((UNALIGNED UCHAR1 *)(Src) + 3);     \
-    *((UNALIGNED UCHAR1 *)(Dst) + 1) = *((UNALIGNED UCHAR1 *)(Src) + 2); \
-    *((UNALIGNED UCHAR1 *)(Dst) + 2) = *((UNALIGNED UCHAR1 *)(Src) + 1); \
-    *((UNALIGNED UCHAR1 *)(Dst) + 3) = *((UNALIGNED UCHAR1 *)(Src));     \
+#define SwapCopyUchar4(Dst,Src) {               \
+    ((PUCHAR)(Dst))[0] = ((PUCHAR)(Src))[3];   \
+    ((PUCHAR)(Dst))[1] = ((PUCHAR)(Src))[2];   \
+    ((PUCHAR)(Dst))[2] = ((PUCHAR)(Src))[1];   \
+    ((PUCHAR)(Dst))[3] = ((PUCHAR)(Src))[0];   \
 }
 
 VOID

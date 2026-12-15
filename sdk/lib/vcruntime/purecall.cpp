@@ -11,13 +11,13 @@
 static volatile _purecall_handler purecall_handler;
 
 extern "C"
-_purecall_handler _cdecl _get_purecall_handler(void)
+_purecall_handler __cdecl _get_purecall_handler(void)
 {
     return purecall_handler;
 }
 
 extern "C"
-_purecall_handler _cdecl _set_purecall_handler(_In_opt_ _purecall_handler _Handler)
+_purecall_handler __cdecl _set_purecall_handler(_In_opt_ _purecall_handler _Handler)
 {
     return reinterpret_cast<_purecall_handler>(
         _InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&purecall_handler),

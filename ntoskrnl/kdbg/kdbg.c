@@ -109,6 +109,15 @@ KdSendPacket(
         if (ManipulateState->ApiNumber == DbgKdGetContextApi)
         {
             KD_CONTINUE_TYPE Result;
+#ifdef _M_ARM64
+            KPROCESSOR_MODE Mode =
+                (KdbgContext.Cpsr & ARM64_PSR_MODE_MASK) == ARM64_PSR_MODE_EL0T ? UserMode : KernelMode;
+
+            KdbpArm64ReadDebugRegisters(&KdbgContext);
+            if (KdbgExceptionRecord.ExceptionCode == STATUS_ASSERTION_FAILURE)
+                KdbgContext.Pc += KD_BREAKPOINT_SIZE;
+#else
+            KPROCESSOR_MODE Mode = KdbgContext.SegCs & 1;
 
             /* Check if this is an assertion failure */
             if (KdbgExceptionRecord.ExceptionCode == STATUS_ASSERTION_FAILURE)
@@ -116,9 +125,9 @@ KdSendPacket(
                 /* Bump EIP to the instruction following the int 2C */
                 KeSetContextPc(&KdbgContext, KeGetContextPc(&KdbgContext) + 2);
             }
-
+#endif
             Result = KdbEnterDebuggerException(&KdbgExceptionRecord,
-                                               KdbgContext.SegCs & 1,
+                                               Mode,
                                                &KdbgContext,
                                                KdbgFirstChanceException);
 #if 0
@@ -157,8 +166,12 @@ KdReceivePacket(
 {
     if (PacketType == PACKET_TYPE_KD_POLL_BREAKIN)
     {
-        // FIXME TODO: Implement break-in for the debugger
-        // and return KdPacketReceived when handled properly.
+#ifdef _M_ARM64
+        UCHAR Key;
+
+        if (KdpDebugMode.Serial && KdPortGetByteEx(&SerialPortInfo, &Key) && Key == 3)
+            return KdPacketReceived;
+#endif
         return KdPacketTimedOut;
     }
 
@@ -177,6 +190,7 @@ KdReceivePacket(
     {
         PDBGKD_MANIPULATE_STATE64 ManipulateState = (PDBGKD_MANIPULATE_STATE64)MessageHeader->Buffer;
         RtlZeroMemory(MessageHeader->Buffer, MessageHeader->MaximumLength);
+        ManipulateState->Processor = KeGetCurrentPrcb()->Number;
         if (KdbgNextApiNumber == DbgKdGetContextApi)
         {
             ManipulateState->ApiNumber = DbgKdGetContextApi;

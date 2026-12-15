@@ -314,7 +314,7 @@ RtlpHandleDpcStackException(IN PEXCEPTION_REGISTRATION_RECORD RegistrationFrame,
     return FALSE;
 }
 
-#if !defined(_ARM_) && !defined(_AMD64_)
+#if !defined(_ARM_) && !defined(_AMD64_) && !defined(_ARM64_) && !defined(_IA64_)
 
 BOOLEAN
 NTAPI
@@ -521,6 +521,39 @@ RtlpGetStackLimits(
     *HighLimit = (ULONG_PTR)CurrentThread->InitialStack;
 #endif
 }
+
+#ifdef _M_ARM64
+BOOLEAN
+NTAPI
+RtlpGetUserStackLimits(
+    _Inout_ PCONTEXT Context,
+    _Out_ PULONG_PTR LowLimit,
+    _Out_ PULONG_PTR HighLimit)
+{
+    PKTHREAD Thread = KeGetCurrentThread();
+    PKTRAP_FRAME Trap;
+    PTEB Teb = Thread->Teb;
+
+    if (!Teb || KeGetCurrentIrql() >= DISPATCH_LEVEL || KeIsAttachedProcess())
+        return FALSE;
+
+    Trap = KeGetTrapFrame(Thread);
+    if (!KiUserTrap(Trap))
+        return FALSE;
+
+    /* RtlWalkFrameChain guards the TEB and frame reads with SEH. */
+    ProbeForRead(Teb, sizeof(NT_TIB), TYPE_ALIGNMENT(NT_TIB));
+    *LowLimit = (ULONG_PTR)Teb->NtTib.StackLimit;
+    *HighLimit = (ULONG_PTR)Teb->NtTib.StackBase;
+    if (*LowLimit > Trap->Sp || Trap->Sp >= *HighLimit)
+        return FALSE;
+    ProbeForRead((PVOID)*LowLimit, *HighLimit - *LowLimit, sizeof(UCHAR));
+
+    Context->Sp = Trap->Sp;
+    Context->Fp = Trap->Fp;
+    return TRUE;
+}
+#endif
 
 /* RTL Atom Tables ************************************************************/
 

@@ -1984,8 +1984,7 @@ NTAPI
 IoWMIDeviceObjectToProviderId(
     IN PDEVICE_OBJECT DeviceObject)
 {
-    UNIMPLEMENTED;
-    return 0;
+    return PtrToUlong(DeviceObject);
 }
 #endif
 

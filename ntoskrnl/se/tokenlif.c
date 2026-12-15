@@ -16,6 +16,10 @@
 
 #define SE_TOKEN_DYNAMIC_SLIM 500
 
+/* The debug fields can leave VariablePart only ULONG-aligned on 64-bit machines. */
+#define SEP_TOKEN_VARIABLE_OFFSET \
+    ALIGN_UP_BY(FIELD_OFFSET(TOKEN, VariablePart), TYPE_ALIGNMENT(SID_AND_ATTRIBUTES))
+
 /* PRIVATE FUNCTIONS *********************************************************/
 
 /**
@@ -172,7 +176,7 @@ SepCreateToken(
     UserGroupsLength += ALIGN_UP_BY(GroupsLength, sizeof(PVOID));
 
     VariableLength = PrivilegesLength + UserGroupsLength;
-    TotalSize = FIELD_OFFSET(TOKEN, VariablePart) + VariableLength;
+    TotalSize = SEP_TOKEN_VARIABLE_OFFSET + VariableLength;
 
     /*
      * A token is considered slim if it has the default dynamic
@@ -282,7 +286,7 @@ SepCreateToken(
 
     /* Assign the data that reside in the token's variable information area */
     AccessToken->VariableLength = VariableLength;
-    EndMem = (PVOID)&AccessToken->VariablePart;
+    EndMem = Add2Ptr(AccessToken, SEP_TOKEN_VARIABLE_OFFSET);
 
     /* Copy the privileges */
     AccessToken->PrivilegeCount = PrivilegeCount;
@@ -491,7 +495,7 @@ SepDuplicateToken(
 
     /* Compute how much size we need to allocate for the token */
     VariableLength = Token->VariableLength;
-    TotalSize = FIELD_OFFSET(TOKEN, VariablePart) + VariableLength;
+    TotalSize = SEP_TOKEN_VARIABLE_OFFSET + VariableLength;
 
     /*
      * Compute how much size we need to allocate
@@ -585,7 +589,7 @@ SepDuplicateToken(
 
     /* Assign the data that reside in the token's variable information area */
     AccessToken->VariableLength = VariableLength;
-    EndMem = (PVOID)&AccessToken->VariablePart;
+    EndMem = Add2Ptr(AccessToken, SEP_TOKEN_VARIABLE_OFFSET);
 
     /* Copy the privileges */
     AccessToken->PrivilegeCount = 0;
@@ -649,7 +653,8 @@ SepDuplicateToken(
     if (Token->RestrictedSids && (Token->RestrictedSidCount > 0))
     {
         AccessToken->RestrictedSidCount = Token->RestrictedSidCount;
-        AccessToken->RestrictedSids = EndMem;
+        AccessToken->RestrictedSids = ALIGN_UP_POINTER_BY(EndMem, TYPE_ALIGNMENT(SID_AND_ATTRIBUTES));
+        VariableLength -= (ULONG)((ULONG_PTR)AccessToken->RestrictedSids - (ULONG_PTR)EndMem);
         EndMem = &AccessToken->RestrictedSids[AccessToken->RestrictedSidCount];
         VariableLength -= ((ULONG_PTR)EndMem - (ULONG_PTR)AccessToken->RestrictedSids);
 
@@ -925,12 +930,12 @@ SepPerformTokenFiltering(
          * but also the sum of the restricted SIDs length.
          */
         VariableLength += RestrictedSidsLength;
-        TotalSize = FIELD_OFFSET(TOKEN, VariablePart) + VariableLength + RestrictedSidsLength;
+        TotalSize = SEP_TOKEN_VARIABLE_OFFSET + VariableLength + RestrictedSidsLength;
     }
     else
     {
         /* Otherwise the size is of the actual current token */
-        TotalSize = FIELD_OFFSET(TOKEN, VariablePart) + VariableLength;
+        TotalSize = SEP_TOKEN_VARIABLE_OFFSET + VariableLength;
     }
 
     /*
@@ -1025,7 +1030,7 @@ SepPerformTokenFiltering(
 
     /* Assign the data that reside in the token's variable information area */
     AccessToken->VariableLength = VariableLength;
-    EndMem = (PVOID)&AccessToken->VariablePart;
+    EndMem = Add2Ptr(AccessToken, SEP_TOKEN_VARIABLE_OFFSET);
 
     /* Copy the privileges from the existing token */
     AccessToken->PrivilegeCount = 0;
@@ -1083,7 +1088,8 @@ SepPerformTokenFiltering(
     if (Token->RestrictedSids && (Token->RestrictedSidCount > 0))
     {
         AccessToken->RestrictedSidCount = Token->RestrictedSidCount;
-        AccessToken->RestrictedSids = EndMem;
+        AccessToken->RestrictedSids = ALIGN_UP_POINTER_BY(EndMem, TYPE_ALIGNMENT(SID_AND_ATTRIBUTES));
+        VariableLength -= (ULONG)((ULONG_PTR)AccessToken->RestrictedSids - (ULONG_PTR)EndMem);
         EndMem = &AccessToken->RestrictedSids[AccessToken->RestrictedSidCount];
         VariableLength -= ((ULONG_PTR)EndMem - (ULONG_PTR)AccessToken->RestrictedSids);
 
@@ -1131,7 +1137,9 @@ SepPerformTokenFiltering(
          * access token from the list the caller gave us.
          */
         AccessToken->RestrictedSidCount = RestrictedSidsCount;
-        AccessToken->RestrictedSids = EndMem;
+        AccessToken->RestrictedSids = ALIGN_UP_POINTER_BY(EndMem, TYPE_ALIGNMENT(SID_AND_ATTRIBUTES));
+        VariableLength -= (ULONG)((ULONG_PTR)AccessToken->RestrictedSids - (ULONG_PTR)EndMem);
+        EndMem = AccessToken->RestrictedSids;
         EndMem = (PVOID)((ULONG_PTR)EndMem + RestrictedSidsLength);
         VariableLength -= RestrictedSidsLength;
 

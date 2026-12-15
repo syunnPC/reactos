@@ -37,14 +37,6 @@ GENERIC_MAPPING ExpDesktopMapping =
     STANDARD_RIGHTS_REQUIRED
 };
 
-PKWIN32_SESSION_CALLOUT ExpWindowStationObjectParse = NULL;
-PKWIN32_SESSION_CALLOUT ExpWindowStationObjectDelete = NULL;
-PKWIN32_SESSION_CALLOUT ExpWindowStationObjectOkToClose = NULL;
-PKWIN32_SESSION_CALLOUT ExpDesktopObjectOkToClose = NULL;
-PKWIN32_SESSION_CALLOUT ExpDesktopObjectDelete = NULL;
-PKWIN32_SESSION_CALLOUT ExpDesktopObjectOpen = NULL;
-PKWIN32_SESSION_CALLOUT ExpDesktopObjectClose = NULL;
-
 /* FUNCTIONS ****************************************************************/
 
 static
@@ -52,50 +44,29 @@ NTSTATUS
 NTAPI
 ExpWin32SessionCallout(
     _In_ PVOID Object,
-    _In_ PKWIN32_SESSION_CALLOUT CalloutProcedure,
+    _In_ ULONG CalloutOffset,
     _Inout_opt_ PVOID Parameter)
 {
-    PWIN32_KERNEL_OBJECT_HEADER Win32ObjectHeader;
-    PVOID SessionEntry = NULL;
+    PWIN32_KERNEL_OBJECT_HEADER Win32ObjectHeader = Object;
+    PWIN32_SESSION Session;
+    PKWIN32_SESSION_CALLOUT Callout;
+    PVOID SessionEntry;
     KAPC_STATE ApcState;
     NTSTATUS Status;
 
-    /* The objects have a common header. And the kernel accesses it!
-       Thanks MS for this kind of retarded "design"! */
-    Win32ObjectHeader = Object;
+    Status = MmAttachSessionById(Win32ObjectHeader->SessionId, &SessionEntry, &ApcState);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-    /* Check if we are not already in the correct session */
-    if (!PsGetCurrentProcess()->ProcessInSession ||
-        (PsGetCurrentProcessSessionId() != Win32ObjectHeader->SessionId))
+    /* Resolve the object method after attaching to the owning session. */
+    Session = PsGetWin32Session();
+    Status = STATUS_NOT_FOUND;
+    if (Session)
     {
-        /* Get the session from the objects session Id */
-        DPRINT("SessionId == %d\n", Win32ObjectHeader->SessionId);
-        SessionEntry = MmGetSessionById(Win32ObjectHeader->SessionId);
-        if (SessionEntry == NULL)
-        {
-            /* The requested session does not even exist! */
-            ASSERT(FALSE);
-            return STATUS_NOT_FOUND;
-        }
-
-        /* Attach to the session */
-        Status = MmAttachSession(SessionEntry, &ApcState);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("Could not attach to 0x%p, object %p, callout 0x%p\n",
-                    SessionEntry,
-                    Win32ObjectHeader,
-                    CalloutProcedure);
-
-            /* Cleanup and return */
-            MmQuitNextSession(SessionEntry);
-            ASSERT(FALSE);
-            return Status;
-        }
+        Callout = *(PKWIN32_SESSION_CALLOUT *)((PUCHAR)&Session->Callouts + CalloutOffset);
+        if (Callout)
+            Status = Callout(Parameter);
     }
-
-    /* Call the callout routine */
-    Status = CalloutProcedure(Parameter);
 
     /* Check if we have a session */
     if (SessionEntry != NULL)
@@ -126,7 +97,7 @@ ExpDesktopOkToClose( IN PEPROCESS Process OPTIONAL,
     Parameters.PreviousMode = AccessMode;
 
     Status = ExpWin32SessionCallout(Object,
-                                    ExpDesktopObjectOkToClose,
+                                    FIELD_OFFSET(WIN32_CALLOUTS_FPNS, DesktopOkToCloseProcedure),
                                     &Parameters);
 
     return NT_SUCCESS(Status);
@@ -149,7 +120,7 @@ ExpWindowStationOkToClose( IN PEPROCESS Process OPTIONAL,
     Parameters.PreviousMode = AccessMode;
 
     Status = ExpWin32SessionCallout(Object,
-                                    ExpWindowStationObjectOkToClose,
+                                    FIELD_OFFSET(WIN32_CALLOUTS_FPNS, WindowStationOkToCloseProcedure),
                                     &Parameters);
 
     return NT_SUCCESS(Status);
@@ -166,7 +137,7 @@ ExpWinStaObjectDelete(PVOID DeletedObject)
     Parameters.Object = DeletedObject;
 
     ExpWin32SessionCallout(DeletedObject,
-                           ExpWindowStationObjectDelete,
+                           FIELD_OFFSET(WIN32_CALLOUTS_FPNS, WindowStationDeleteProcedure),
                            &Parameters);
 }
 
@@ -199,7 +170,7 @@ ExpWinStaObjectParse(IN PVOID ParseObject,
     Parameters.Object = Object;
 
     return ExpWin32SessionCallout(ParseObject,
-                                  ExpWindowStationObjectParse,
+                                  FIELD_OFFSET(WIN32_CALLOUTS_FPNS, WindowStationParseProcedure),
                                   &Parameters);
 }
 
@@ -214,7 +185,7 @@ ExpDesktopDelete(PVOID DeletedObject)
     Parameters.Object = DeletedObject;
 
     ExpWin32SessionCallout(DeletedObject,
-                           ExpDesktopObjectDelete,
+                           FIELD_OFFSET(WIN32_CALLOUTS_FPNS, DesktopDeleteProcedure),
                            &Parameters);
 }
 
@@ -237,7 +208,7 @@ ExpDesktopOpen(IN OB_OPEN_REASON Reason,
     Parameters.HandleCount = HandleCount;
 
     return ExpWin32SessionCallout(ObjectBody,
-                                  ExpDesktopObjectOpen,
+                                  FIELD_OFFSET(WIN32_CALLOUTS_FPNS, DesktopOpenProcedure),
                                   &Parameters);
 }
 
@@ -259,39 +230,45 @@ ExpDesktopClose(IN PEPROCESS Process OPTIONAL,
     Parameters.SystemHandleCount = SystemHandleCount;
 
     ExpWin32SessionCallout(Object,
-                           ExpDesktopObjectClose,
+                           FIELD_OFFSET(WIN32_CALLOUTS_FPNS, DesktopCloseProcedure),
                            &Parameters);
 }
 
-CODE_SEG("INIT")
+CODE_SEG("PAGE")
 BOOLEAN
 NTAPI
-ExpWin32kInit(VOID)
+ExpInitWin32ObjectTypes(VOID)
 {
     OBJECT_TYPE_INITIALIZER ObjectTypeInitializer;
     UNICODE_STRING Name;
     NTSTATUS Status;
-    DPRINT("Creating Win32 Object Types\n");
+    PAGED_CODE();
 
-    /* Create the window station Object Type */
+    /* Object types are permanent and shared by all sessions. */
+    if (ExDesktopObjectType)
+        return TRUE;
+
     RtlZeroMemory(&ObjectTypeInitializer, sizeof(ObjectTypeInitializer));
-    RtlInitUnicodeString(&Name, L"WindowStation");
     ObjectTypeInitializer.Length = sizeof(ObjectTypeInitializer);
-    ObjectTypeInitializer.GenericMapping = ExpWindowStationMapping;
     ObjectTypeInitializer.PoolType = NonPagedPool;
-    ObjectTypeInitializer.DeleteProcedure = ExpWinStaObjectDelete;
-    ObjectTypeInitializer.ParseProcedure = ExpWinStaObjectParse;
-    ObjectTypeInitializer.OkayToCloseProcedure = ExpWindowStationOkToClose;
     ObjectTypeInitializer.SecurityRequired = TRUE;
     ObjectTypeInitializer.InvalidAttributes = OBJ_OPENLINK |
                                               OBJ_PERMANENT |
                                               OBJ_EXCLUSIVE;
     ObjectTypeInitializer.ValidAccessMask = STANDARD_RIGHTS_REQUIRED;
-    Status = ObCreateObjectType(&Name,
-                                &ObjectTypeInitializer,
-                                NULL,
-                                &ExWindowStationObjectType);
-    if (!NT_SUCCESS(Status)) return FALSE;
+
+    /* A previous attempt may have failed creating the desktop type. */
+    if (!ExWindowStationObjectType)
+    {
+        RtlInitUnicodeString(&Name, L"WindowStation");
+        ObjectTypeInitializer.GenericMapping = ExpWindowStationMapping;
+        ObjectTypeInitializer.DeleteProcedure = ExpWinStaObjectDelete;
+        ObjectTypeInitializer.ParseProcedure = ExpWinStaObjectParse;
+        ObjectTypeInitializer.OkayToCloseProcedure = ExpWindowStationOkToClose;
+        Status = ObCreateObjectType(&Name, &ObjectTypeInitializer, NULL, &ExWindowStationObjectType);
+        if (!NT_SUCCESS(Status))
+            return FALSE;
+    }
 
     /* Create desktop object type */
     RtlInitUnicodeString(&Name, L"Desktop");
@@ -305,9 +282,7 @@ ExpWin32kInit(VOID)
                                 &ObjectTypeInitializer,
                                 NULL,
                                 &ExDesktopObjectType);
-    if (!NT_SUCCESS(Status)) return FALSE;
-
-    return TRUE;
+    return NT_SUCCESS(Status);
 }
 
 /* EOF */

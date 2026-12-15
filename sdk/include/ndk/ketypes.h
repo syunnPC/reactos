@@ -112,6 +112,7 @@ Author:
 #define PROCESSOR_ARCHITECTURE_ALPHA64  7
 #define PROCESSOR_ARCHITECTURE_MSIL     8
 #define PROCESSOR_ARCHITECTURE_AMD64    9
+#define PROCESSOR_ARCHITECTURE_ARM64    12
 #define PROCESSOR_ARCHITECTURE_UNKNOWN  0xFFFF
 
 //
@@ -145,6 +146,9 @@ typedef struct _FIBER                                    /* Field offsets:    */
     PVOID StackBase;                                     /* 0x008 0x008 0x010 */
     PVOID StackLimit;                                    /* 0x00C 0x00C 0x018 */
     PVOID DeallocationStack;                             /* 0x010 0x010 0x020 */
+#ifdef _M_IA64
+    PVOID BStoreLimit;
+#endif
     CONTEXT FiberContext;                                /* 0x014 0x018 0x030 */
 #if (NTDDI_VERSION >= NTDDI_LONGHORN)
     PVOID Wx86Tib;                                       /* 0x2E0 0x1b8 0x500 */
@@ -1415,7 +1419,7 @@ typedef struct _KTHREAD
         };
     };
     KSPIN_LOCK ApcQueueLock;
-#if !defined(_M_AMD64) && !defined(_M_ARM64) // [
+#if !defined(_M_AMD64) && !defined(_M_ARM64) && !defined(_M_IA64) // [
     ULONG ContextSwitches;
     volatile UCHAR State;
     UCHAR NpxState;
@@ -1465,7 +1469,7 @@ typedef struct _KTHREAD
         SINGLE_LIST_ENTRY SwapListEntry;
     };
     PKQUEUE Queue;
-#if !defined(_M_AMD64) && !defined(_M_ARM64) // [
+#if !defined(_M_AMD64) && !defined(_M_ARM64) && !defined(_M_IA64) // [
     ULONG WaitTime;
     union
     {

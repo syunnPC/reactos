@@ -52,15 +52,18 @@ SerialSetBaudRate(
 	IN ULONG NewBaudRate)
 {
 	ULONG BaudRate;
-	USHORT divisor;
-	PUCHAR ComPortBase = ULongToPtr(DeviceExtension->BaseAddress);
+    ULONG Divisor;
+    PUCHAR ComPortBase = DeviceExtension->BaseAddress;
 	NTSTATUS Status = STATUS_SUCCESS;
 
 	if (NewBaudRate == 0)
 		return STATUS_INVALID_PARAMETER;
 
-	divisor = (USHORT)(BAUD_CLOCK / (CLOCKS_PER_BIT * NewBaudRate));
-	BaudRate = BAUD_CLOCK / (CLOCKS_PER_BIT * divisor);
+    Divisor = (DeviceExtension->BaudClock / CLOCKS_PER_BIT) / NewBaudRate;
+    if (!Divisor || Divisor > MAXUSHORT)
+        return STATUS_INVALID_PARAMETER;
+
+    BaudRate = DeviceExtension->BaudClock / (CLOCKS_PER_BIT * Divisor);
 
 	Status = IoAcquireRemoveLock(&DeviceExtension->RemoveLock, ULongToPtr(DeviceExtension->ComPort));
 	if (NT_SUCCESS(Status))
@@ -71,8 +74,8 @@ SerialSetBaudRate(
 		Lcr = READ_PORT_UCHAR(SER_LCR(ComPortBase));
 		WRITE_PORT_UCHAR(SER_LCR(ComPortBase), Lcr | SR_LCR_DLAB);
 		/* Write the baud rate */
-		WRITE_PORT_UCHAR(SER_DLL(ComPortBase), divisor & 0xff);
-		WRITE_PORT_UCHAR(SER_DLM(ComPortBase), divisor >> 8);
+        WRITE_PORT_UCHAR(SER_DLL(ComPortBase), Divisor & 0xff);
+        WRITE_PORT_UCHAR(SER_DLM(ComPortBase), Divisor >> 8);
 		/* Switch back to normal registers */
 		WRITE_PORT_UCHAR(SER_LCR(ComPortBase), Lcr);
 
@@ -142,7 +145,7 @@ SerialSetLineControl(
 	}
 
 	/* Update current parameters */
-	ComPortBase = ULongToPtr(DeviceExtension->BaseAddress);
+    ComPortBase = DeviceExtension->BaseAddress;
 	Status = IoAcquireRemoveLock(&DeviceExtension->RemoveLock, ULongToPtr(DeviceExtension->ComPort));
 	if (!NT_SUCCESS(Status))
 		return Status;
@@ -297,7 +300,7 @@ SerialDeviceControl(
 	LengthIn = Stack->Parameters.DeviceIoControl.InputBufferLength;
 	LengthOut = Stack->Parameters.DeviceIoControl.OutputBufferLength;
 	DeviceExtension = (PSERIAL_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
-	ComPortBase = ULongToPtr(DeviceExtension->BaseAddress);
+    ComPortBase = DeviceExtension->BaseAddress;
 	IoControlCode = Stack->Parameters.DeviceIoControl.IoControlCode;
 	SerialGetUserBuffers(Irp, IoControlCode, &BufferIn, &BufferOut);
 

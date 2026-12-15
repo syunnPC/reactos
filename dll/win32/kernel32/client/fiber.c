@@ -57,6 +57,60 @@ BaseRundownFls(_In_ PVOID FlsData)
 
 /* PUBLIC FUNCTIONS ***********************************************************/
 
+#ifdef _M_ARM64
+VOID
+NTAPI
+BasepSwitchFiberContext(_Out_ PCONTEXT Previous, _In_ PCONTEXT Next);
+#endif
+
+#if defined(_M_ARM64) || defined(_M_IA64)
+/*
+ * @implemented
+ */
+VOID
+WINAPI
+SwitchToFiber(_In_ LPVOID lpFiber)
+{
+    PTEB Teb = NtCurrentTeb();
+    PFIBER Previous = Teb->NtTib.FiberData;
+    PFIBER Next = lpFiber;
+#ifdef _M_IA64
+    volatile BOOLEAN Resumed = FALSE;
+
+    /* Capture the caller's complete register frame before changing stacks. */
+    RtlCaptureContext(&Previous->FiberContext);
+    if (Resumed)
+        return;
+    Resumed = TRUE;
+    Previous->BStoreLimit = Teb->BStoreLimit;
+    Teb->DeallocationBStore = Next->DeallocationStack;
+    Teb->BStoreLimit = Next->BStoreLimit;
+#endif
+
+    Previous->ExceptionList = Teb->NtTib.ExceptionList;
+    Previous->StackLimit = Teb->NtTib.StackLimit;
+    Previous->GuaranteedStackBytes = Teb->GuaranteedStackBytes;
+    Previous->FlsData = Teb->FlsData;
+    Previous->ActivationContextStackPointer = Teb->ActivationContextStackPointer;
+
+    Teb->NtTib.FiberData = Next;
+    Teb->NtTib.ExceptionList = Next->ExceptionList;
+    Teb->NtTib.StackBase = Next->StackBase;
+    Teb->NtTib.StackLimit = Next->StackLimit;
+    Teb->DeallocationStack = Next->DeallocationStack;
+    Teb->GuaranteedStackBytes = Next->GuaranteedStackBytes;
+    Teb->FlsData = Next->FlsData;
+    Teb->ActivationContextStackPointer = Next->ActivationContextStackPointer;
+
+#ifdef _M_IA64
+    Next->FiberContext.IntTeb = (ULONG_PTR)Teb;
+    RtlRaiseStatus(NtContinue(&Next->FiberContext, FALSE));
+#else
+    BasepSwitchFiberContext(&Previous->FiberContext, &Next->FiberContext);
+#endif
+}
+#endif
+
 /*
  * @implemented
  */
@@ -277,6 +331,10 @@ CreateFiberEx(_In_ SIZE_T dwStackCommitSize,
     Fiber->StackBase = InitialTeb.StackBase;
     Fiber->StackLimit = InitialTeb.StackLimit;
     Fiber->DeallocationStack = InitialTeb.AllocatedStackBase;
+#ifdef _M_IA64
+    Fiber->BStoreLimit =
+        (PUCHAR)InitialTeb.AllocatedStackBase + ((PUCHAR)InitialTeb.StackBase - (PUCHAR)InitialTeb.StackLimit);
+#endif
     Fiber->FiberData = lpParameter;
     Fiber->ExceptionList = EXCEPTION_CHAIN_END;
     Fiber->GuaranteedStackBytes = 0;
@@ -289,11 +347,16 @@ CreateFiberEx(_In_ SIZE_T dwStackCommitSize,
                                        CONTEXT_FULL;
 
     /* Initialize the context for the fiber */
-    BaseInitializeContext(&Fiber->FiberContext,
-                          lpParameter,
-                          lpStartAddress,
-                          InitialTeb.StackBase,
-                          2);
+    Status =
+        BaseInitializeContext(NtCurrentProcess(), &Fiber->FiberContext, lpParameter, lpStartAddress, &InitialTeb, 2);
+    if (!NT_SUCCESS(Status))
+    {
+        BaseFreeThreadStack(NtCurrentProcess(), &InitialTeb);
+        BaseSetLastNTError(Status);
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Fiber);
+        RtlFreeActivationContextStack(ActivationContextStackPointer);
+        return NULL;
+    }
 
     /* Return the Fiber */
     return Fiber;

@@ -43,8 +43,9 @@ ApiSetResolveToHost(
     }
 
     // Grab the first four chars from the string, converting the first 3 to uppercase
-    PWSTR ApiSetNameBuffer = ApiToResolve->Buffer;
-    ULONGLONG ApiSetNameBufferPrefix = ((ULONGLONG *)ApiSetNameBuffer)[0] & 0xFFFFFFDFFFDFFFDF;
+    ULONGLONG ApiSetNameBufferPrefix;
+    RtlCopyMemory(&ApiSetNameBufferPrefix, ApiToResolve->Buffer, sizeof(ApiSetNameBufferPrefix));
+    ApiSetNameBufferPrefix &= 0xFFFFFFDFFFDFFFDF;
     // Check if it matches either 'api-' or 'ext-'
     if (!(ApiSetNameBufferPrefix == API_ || ApiSetNameBufferPrefix == EXT_))
     {

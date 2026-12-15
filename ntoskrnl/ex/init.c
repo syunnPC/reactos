@@ -10,6 +10,7 @@
 /* INCLUDES ******************************************************************/
 
 #include <ntoskrnl.h>
+#include <internal/alpc.h>
 #include <reactos/buildno.h>
 #include "inbv/logo.h"
 
@@ -569,6 +570,14 @@ ExpLoadInitialProcess(IN PINIT_BUFFER InitBuffer,
                                   NULL,
                                   NULL,
                                   ProcessInformation);
+#ifdef CONFIG_SMP
+    /* System predates AP startup. Give the first user process all active processors. */
+    if (NT_SUCCESS(Status))
+    {
+        Status = ZwSetInformationProcess(
+            ProcessInformation->ProcessHandle, ProcessAffinityMask, &KeActiveProcessors, sizeof(KeActiveProcessors));
+    }
+#endif
     if (!NT_SUCCESS(Status))
     {
         /* Failed, display error */
@@ -733,12 +742,6 @@ ExpInitSystemPhase1(VOID)
         return FALSE;
     }
 
-    /* Initialize Win32K */
-    if (ExpWin32kInit() == FALSE)
-    {
-        DPRINT1("Executive: Win32 initialization failed\n");
-        return FALSE;
-    }
     return TRUE;
 }
 
@@ -1750,7 +1753,8 @@ Phase1InitializationDiscard(IN PVOID Context)
     InbvUpdateProgressBar(20);
 
     /* Initialize LPC */
-    if (!LpcInitSystem()) KeBugCheck(LPC_INITIALIZATION_FAILED);
+    if (!LpcInitSystem() || !AlpcInitSystem())
+        KeBugCheck(LPC_INITIALIZATION_FAILED);
 
     /* Make sure we have a command line */
     if (CommandLine)

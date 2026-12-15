@@ -14,8 +14,6 @@ DBG_DEFAULT_CHANNEL(WARNING);
 
 #define NEXT_MEMORY_DESCRIPTOR(Descriptor, DescriptorSize) \
     (EFI_MEMORY_DESCRIPTOR*)((char*)(Descriptor) + (DescriptorSize))
-#define EXIT_STACK_SIZE 0x1000
-#define UNUSED_MAX_DESCRIPTOR_COUNT 10000
 
 ULONG
 AddMemoryDescriptor(
@@ -30,54 +28,53 @@ AddMemoryDescriptor(
 extern EFI_SYSTEM_TABLE* GlobalSystemTable;
 extern EFI_HANDLE GlobalImageHandle;
 
-EFI_MEMORY_DESCRIPTOR* EfiMemoryMap = NULL;
+static EFI_MEMORY_DESCRIPTOR *EfiMemoryMap;
+static UINTN EfiMemoryMapCapacity;
+static ULONG FreeldrDescCapacity;
 UINT32 FreeldrDescCount;
 PVOID OsLoaderBase;
 SIZE_T OsLoaderSize;
 EFI_HANDLE PublicBootHandle;
-PVOID ExitStack;
-PVOID EndofExitStack;
 
+#ifdef _M_ARM64
+extern PVOID UefiServiceStack;
+VOID
+UefiExitOnFirmwareStack(PVOID Stack);
+#endif
+#if defined(_M_ARM64) || defined(_M_IA64)
+VOID UefiCloseSerialPort(VOID);
+#else
 void _exituefi(VOID);
+#endif
 
 /* FUNCTIONS *****************************************************************/
 
 static
-VOID
-PUEFI_LoadMemoryMap(
+EFI_STATUS
+UefiLoadMemoryMap(
     _Out_ UINTN*  LocMapKey,
     _Out_ UINTN*  LocMapSize,
     _Out_ UINTN*  LocDescriptorSize,
     _Out_ UINT32* LocDescriptorVersion)
 {
     EFI_STATUS Status;
-    UINTN AllocationSize = 0;
-    ULONG Count = 0;
+    EFI_BOOT_SERVICES *BootServices = GlobalSystemTable->BootServices;
 
-    Status = GlobalSystemTable->BootServices->GetMemoryMap(LocMapSize,
-                                                           EfiMemoryMap,
-                                                           LocMapKey,
-                                                           LocDescriptorSize,
-                                                           LocDescriptorVersion);
-
-    /* Reallocate and retrieve again the needed memory map size (since memory
-     * allocated by AllocatePool() counts in the map), until it's OK. */
-    while (Status != EFI_SUCCESS)
+    for (;;)
     {
-        /* Reallocate the memory map buffer */
-        if (EfiMemoryMap)
-            GlobalSystemTable->BootServices->FreePool(EfiMemoryMap);
+        *LocMapSize = EfiMemoryMapCapacity;
+        Status =
+            BootServices->GetMemoryMap(LocMapSize, EfiMemoryMap, LocMapKey, LocDescriptorSize, LocDescriptorVersion);
+        if (Status != EFI_BUFFER_TOO_SMALL)
+            return Status;
 
-        /* If MapSize never reports the correct size after the first time, increment */
-        AllocationSize = *LocMapSize + (*LocDescriptorSize * Count);
-        GlobalSystemTable->BootServices->AllocatePool(EfiLoaderData, AllocationSize,
-                                                      (VOID**)&EfiMemoryMap);
-        Status = GlobalSystemTable->BootServices->GetMemoryMap(LocMapSize,
-                                                               EfiMemoryMap,
-                                                               LocMapKey,
-                                                               LocDescriptorSize,
-                                                               LocDescriptorVersion);
-        Count++;
+        /* Allocating the buffer can split a conventional memory region. */
+        if (EfiMemoryMap)
+            BootServices->FreePool(EfiMemoryMap);
+        EfiMemoryMapCapacity = *LocMapSize + 2 * *LocDescriptorSize;
+        Status = BootServices->AllocatePool(EfiLoaderData, EfiMemoryMapCapacity, (VOID **)&EfiMemoryMap);
+        if (EFI_ERROR(Status))
+            return Status;
     }
 }
 
@@ -86,19 +83,33 @@ VOID
 UefiSetMemory(
     _Inout_ PFREELDR_MEMORY_DESCRIPTOR MemoryMap,
     _In_ ULONG_PTR BaseAddress,
-    _In_ PFN_COUNT SizeInPages,
+    _In_ PFN_NUMBER SizeInPages,
     _In_ TYPE_OF_MEMORY MemoryType)
 {
-    ULONG_PTR BasePage, PageCount;
+    PFN_NUMBER BasePage, EndPage;
 
-    BasePage = BaseAddress / EFI_PAGE_SIZE;
-    PageCount = SizeInPages;
+    /* Only whole NT pages may be reclaimed. A page shared between two
+     * firmware regions remains reserved in the page lookup table. */
+    BasePage = BYTES_TO_PAGES(BaseAddress);
+    EndPage = ((BaseAddress >> EFI_PAGE_SHIFT) + SizeInPages) >> (PAGE_SHIFT - EFI_PAGE_SHIFT);
+    if (EndPage <= BasePage)
+        return;
 
     /* Add the memory descriptor */
+#ifdef _M_IA64
+    /* Keep free RAM beyond the RR7 direct map in a separate descriptor.
+     * The kernel can use it, but the loader cannot allocate from it. */
+    if (MemoryType == LoaderFree && BasePage < MM_MAX_PAGE_LOADER && EndPage > MM_MAX_PAGE_LOADER)
+    {
+        FreeldrDescCount =
+            AddMemoryDescriptor(MemoryMap, FreeldrDescCapacity, BasePage, MM_MAX_PAGE_LOADER - BasePage, MemoryType);
+        BasePage = MM_MAX_PAGE_LOADER;
+    }
+#endif
     FreeldrDescCount = AddMemoryDescriptor(MemoryMap,
-                                           UNUSED_MAX_DESCRIPTOR_COUNT,
+                                           FreeldrDescCapacity,
                                            BasePage,
-                                           PageCount,
+                                           EndPage - BasePage,
                                            MemoryType);
 }
 
@@ -170,13 +181,11 @@ UefiMemGetMemoryMap(ULONG *MemoryMapSize)
     OsLoaderBase = LoadedImage->ImageBase;
     OsLoaderSize = LoadedImage->ImageSize;
     PublicBootHandle = LoadedImage->DeviceHandle;
-    EfiMemoryMap = NULL;
 
     TRACE("UefiMemGetMemoryMap: Gather memory map\n");
-    PUEFI_LoadMemoryMap(&MapKey,
-                        &MapSize,
-                        &DescriptorSize,
-                        &DescriptorVersion);
+    Status = UefiLoadMemoryMap(&MapKey, &MapSize, &DescriptorSize, &DescriptorVersion);
+    if (EFI_ERROR(Status))
+        return NULL;
 
     TRACE("Value of MapKey: %d\n", MapKey);
     TRACE("Value of MapSize: %d\n", MapSize);
@@ -185,7 +194,12 @@ UefiMemGetMemoryMap(ULONG *MemoryMapSize)
 
     EntryCount = (MapSize / DescriptorSize);
 
-    FreeldrMemMapSize = (sizeof(FREELDR_MEMORY_DESCRIPTOR) * EntryCount);
+    /* Reserve room for page zero and the zero-length terminator. */
+    FreeldrDescCapacity = EntryCount + 1;
+#ifdef _M_IA64
+    ++FreeldrDescCapacity; /* A free range may straddle the direct map limit. */
+#endif
+    FreeldrMemMapSize = sizeof(*FreeldrMem) * (FreeldrDescCapacity + 1);
     Status = GlobalSystemTable->BootServices->AllocatePool(EfiLoaderData,
                                                            FreeldrMemMapSize,
                                                            (void**)&FreeldrMem);
@@ -198,9 +212,13 @@ UefiMemGetMemoryMap(ULONG *MemoryMapSize)
 
     RtlZeroMemory(FreeldrMem, FreeldrMemMapSize);
     MapEntry = EfiMemoryMap;
-	for (Index = 0; Index < EntryCount; ++Index)
+    for (Index = 0; Index < EntryCount; ++Index)
     {
         TYPE_OF_MEMORY MemoryType = UefiConvertToFreeldrDesc(MapEntry->Type);
+#if defined(_M_ARM64) || defined(_M_IA64)
+        if (MapEntry->Attribute & EFI_MEMORY_RUNTIME)
+            MemoryType = LoaderFirmwarePermanent;
+#endif
         if (MemoryType == LoaderFree)
         {
             Status = GlobalSystemTable->BootServices->AllocatePages(AllocateAddress,
@@ -228,7 +246,7 @@ UefiMemGetMemoryMap(ULONG *MemoryMapSize)
 
     /* Windows expects the first page to be reserved, otherwise it asserts.
      * However it can be just a free page on some UEFI systems. */
-    UefiSetMemory(FreeldrMem, 0x000000, 1, LoaderFirmwarePermanent);
+    UefiSetMemory(FreeldrMem, 0, PAGE_SIZE / EFI_PAGE_SIZE, LoaderFirmwarePermanent);
     *MemoryMapSize = FreeldrDescCount;
     return FreeldrMem;
 }
@@ -242,16 +260,19 @@ UefiExitBootServices(VOID)
     UINTN DescriptorSize;
     UINT32 DescriptorVersion;
 
-    TRACE("Attempting to exit bootsevices\n");
-    PUEFI_LoadMemoryMap(&MapKey,
-                        &MapSize,
-                        &DescriptorSize,
-                        &DescriptorVersion);
+    TRACE("Attempting to exit boot services\n");
+    UefiCloseTextConsole();
+#if defined(_M_ARM64) || defined(_M_IA64)
+    UefiCloseSerialPort();
+#endif
+    do
+    {
+        Status = UefiLoadMemoryMap(&MapKey, &MapSize, &DescriptorSize, &DescriptorVersion);
+        if (EFI_ERROR(Status))
+            break;
 
-    Status = GlobalSystemTable->BootServices->ExitBootServices(GlobalImageHandle, MapKey);
-    /* UEFI spec demands twice! */
-    if (Status != EFI_SUCCESS)
         Status = GlobalSystemTable->BootServices->ExitBootServices(GlobalImageHandle, MapKey);
+    } while (Status == EFI_INVALID_PARAMETER);
 
     if (Status != EFI_SUCCESS)
     {
@@ -265,11 +286,20 @@ UefiExitBootServices(VOID)
     else
     {
         TRACE("Exited bootservices\n");
+#if defined(_M_ARM64) || defined(_M_IA64)
+        WinLdrSetVirtualAddressMap(EfiMemoryMap, MapSize, DescriptorSize, DescriptorVersion);
+#endif
     }
 }
 
 VOID
 UefiPrepareForReactOS(VOID)
 {
+#ifdef _M_IA64
+    UefiExitBootServices();
+#elif defined(_M_ARM64)
+    UefiExitOnFirmwareStack(UefiServiceStack);
+#else
     _exituefi();
+#endif
 }

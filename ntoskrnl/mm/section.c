@@ -51,10 +51,14 @@
 #include <reactos/exeformat.h>
 
 #include "ARM3/miarm.h"
+#include "elf.h"
 
 #undef MmSetPageEntrySectionSegment
 #define MmSetPageEntrySectionSegment(S,O,E) \
         _MmSetPageEntrySectionSegment((S),(O),(E),__FILE__,__LINE__)
+
+static NTSTATUS NTAPI
+ExeFmtpReadFile(PVOID File, PLARGE_INTEGER Offset, ULONG Length, PVOID *Data, PVOID *AllocBase, PULONG ReadSize);
 
 extern MMSESSION MmSession;
 
@@ -1056,6 +1060,8 @@ MmDereferenceSegmentWithLock(
             MmFreePageTablesSectionSegment(&SectionSegments[i], NULL);
         }
 
+        if (ImageSectionObject->Elf)
+            MiFreeElfImage(ImageSectionObject->Elf);
         ExFreePoolWithTag(ImageSectionObject->Segments, TAG_MM_SECTION_SEGMENT);
         ExFreePoolWithTag(ImageSectionObject, TAG_MM_SECTION_SEGMENT);
     }
@@ -1369,6 +1375,12 @@ MmMakeSegmentResident(
 
             Mdl->MdlFlags |= MDL_PAGES_LOCKED | MDL_IO_PAGE_READ;
 
+            if (!FlagOn(*Segment->Flags, MM_DATAFILE_SEGMENT) && Segment->Image.ElfPageHeader)
+            {
+                Status = MiReadElfPage(Segment, ImageSectionObjectFromSegment(Segment)->Elf, Mdl, ExeFmtpReadFile);
+                goto ReadComplete;
+            }
+
             LARGE_INTEGER FileOffset;
             FileOffset.QuadPart = Segment->Image.FileOffset + ChunkOffset;
 
@@ -1412,6 +1424,7 @@ MmMakeSegmentResident(
                 Status = STATUS_SUCCESS;
             }
 
+ReadComplete:
             if (!NT_SUCCESS(Status))
             {
                 /* Damn. Roll back. */
@@ -1465,6 +1478,34 @@ AssignPagesToSegment:
     return STATUS_SUCCESS;
 }
 
+/* A private section page has a consumer charge for the physical page and
+ * an extra reference for each clone. The segment lock serializes unmaps. */
+static
+VOID
+MiReleasePrivateSectionPage(
+    _In_ PFN_NUMBER Page)
+{
+    KIRQL OldIrql;
+    SWAPENTRY SwapEntry;
+
+    OldIrql = MiAcquirePfnLock();
+    if (MiGetPfnEntry(Page)->u2.ShareCount)
+    {
+        MmDereferencePage(Page);
+        MiReleasePfnLock(OldIrql);
+        return;
+    }
+    MiReleasePfnLock(OldIrql);
+
+    SwapEntry = MmGetSavedSwapEntryPage(Page);
+    if (SwapEntry)
+    {
+        MmFreeSwapPage(SwapEntry);
+        MmSetSavedSwapEntryPage(Page, 0);
+    }
+    MmReleasePageMemoryConsumer(MC_USER, Page);
+}
+
 static VOID
 MmAlterViewAttributes(PMMSUPPORT AddressSpace,
                       PVOID BaseAddress,
@@ -1485,8 +1526,8 @@ MmAlterViewAttributes(PMMSUPPORT AddressSpace,
     Segment = MemoryArea->SectionData.Segment;
     MmLockSectionSegment(Segment);
 
-    if ((Segment->WriteCopy) &&
-            (NewProtect == PAGE_READWRITE || NewProtect == PAGE_EXECUTE_READWRITE))
+    if ((NewProtect == PAGE_READWRITE || NewProtect == PAGE_EXECUTE_READWRITE) &&
+        !(*Segment->Flags & MM_PHYSICALMEMORY_SEGMENT))
     {
         DoCOW = TRUE;
     }
@@ -1513,11 +1554,11 @@ MmAlterViewAttributes(PMMSUPPORT AddressSpace,
             }
             while (TRUE);
 
-            /*
-             * If we doing COW for this segment then check if the page is
-             * already private.
-             */
-            if (DoCOW && (MmIsPagePresent(Process, Address) || MmIsDisabledPage(Process, Address)))
+            if (!MmIsPagePresent(Process, Address) && !MmIsDisabledPage(Process, Address))
+                continue;
+
+            /* A private page may still be shared with another process. */
+            if (DoCOW)
             {
                 LARGE_INTEGER Offset;
                 ULONG_PTR Entry;
@@ -1530,7 +1571,7 @@ MmAlterViewAttributes(PMMSUPPORT AddressSpace,
                  * An MM_WAIT_ENTRY is ok in this case...  It'll just count as
                  * IS_SWAP_FROM_SSE and we'll do the right thing.
                  */
-                Page = MmGetPfnForProcess(Process, Address);
+                Page = MiAddressToPte(Address)->u.Hard.PageFrameNumber;
 
                 /* Choose protection based on what was requested */
                 if (NewProtect == PAGE_EXECUTE_READWRITE)
@@ -1538,17 +1579,22 @@ MmAlterViewAttributes(PMMSUPPORT AddressSpace,
                 else
                     Protect = PAGE_READONLY;
 
-                if (IS_SWAP_FROM_SSE(Entry) || PFN_FROM_SSE(Entry) != Page)
+                if (!IS_SWAP_FROM_SSE(Entry) && PFN_FROM_SSE(Entry) == Page)
+                {
+                    if (!Segment->WriteCopy)
+                        Protect = NewProtect;
+                }
+                else if (MiGetPfnEntry(Page)->u2.ShareCount == 1)
                 {
                     Protect = NewProtect;
                 }
+                else
+                {
+                    Protect = (NewProtect == PAGE_EXECUTE_READWRITE) ? PAGE_EXECUTE_WRITECOPY : PAGE_WRITECOPY;
+                }
             }
 
-            if (MmIsPagePresent(Process, Address) || MmIsDisabledPage(Process, Address))
-            {
-                MmSetPageProtect(Process, Address,
-                                 Protect);
-            }
+            MmSetPageProtect(Process, Address, Protect);
         }
     }
 
@@ -1949,8 +1995,8 @@ MmAccessFaultSectionView(PMMSUPPORT AddressSpace,
     PMM_REGION Region;
     ULONG_PTR Entry;
     PEPROCESS Process = MmGetAddressSpaceOwner(AddressSpace);
-    BOOLEAN Cow = FALSE;
-    ULONG NewProtect;
+    BOOLEAN Cow, Private;
+    ULONG NewProtect, CurrentProtect;
     BOOLEAN Unmapped;
     NTSTATUS Status;
 
@@ -1978,7 +2024,8 @@ MmAccessFaultSectionView(PMMSUPPORT AddressSpace,
     /*
      * Check if the page has already been set readwrite
      */
-    if (MmGetPageProtect(Process, Address) & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))
+    CurrentProtect = MmGetPageProtect(Process, Address);
+    if (CurrentProtect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))
     {
         DPRINT("Address 0x%p\n", Address);
         return STATUS_SUCCESS;
@@ -1986,7 +2033,7 @@ MmAccessFaultSectionView(PMMSUPPORT AddressSpace,
 
     /* Check if we are doing Copy-On-Write */
     Segment = MemoryArea->SectionData.Segment;
-    Cow = Segment->WriteCopy || (Region->Protect & PAGE_IS_WRITECOPY);
+    Cow = Segment->WriteCopy || (Region->Protect & PAGE_IS_WRITECOPY) || (CurrentProtect & PAGE_IS_WRITECOPY);
 
     if (!Cow)
     {
@@ -2026,8 +2073,8 @@ MmAccessFaultSectionView(PMMSUPPORT AddressSpace,
     OldPage = MmGetPfnForProcess(Process, PAddress);
     ASSERT(OldPage != 0);
 
-    if (IS_SWAP_FROM_SSE(Entry) ||
-            PFN_FROM_SSE(Entry) != OldPage)
+    Private = IS_SWAP_FROM_SSE(Entry) || PFN_FROM_SSE(Entry) != OldPage;
+    if (Private && MiGetPfnEntry(OldPage)->u2.ShareCount == 1)
     {
         MmUnlockSectionSegment(Segment);
         /* This is a private page. We must only change the page protection. */
@@ -2048,7 +2095,13 @@ MmAccessFaultSectionView(PMMSUPPORT AddressSpace,
     /*
      * Copy the old page
      */
-    NT_VERIFY(NT_SUCCESS(MiCopyFromUserPage(NewPage, PAddress)));
+    Status = MiCopyFromUserPage(NewPage, PAddress);
+    if (!NT_SUCCESS(Status))
+    {
+        MmReleasePageMemoryConsumer(MC_USER, NewPage);
+        MmUnlockSectionSegment(Segment);
+        return Status;
+    }
 
     /*
      * Unshare the old page.
@@ -2067,7 +2120,10 @@ MmAccessFaultSectionView(PMMSUPPORT AddressSpace,
 
     if (Process)
         MmDeleteRmap(OldPage, Process, PAddress);
-    MmUnsharePageEntrySectionSegment(MemoryArea, Segment, &Offset, FALSE, FALSE, NULL);
+    if (Private)
+        MiReleasePrivateSectionPage(OldPage);
+    else
+        MmUnsharePageEntrySectionSegment(MemoryArea, Segment, &Offset, FALSE, FALSE, NULL);
     MmUnlockSectionSegment(Segment);
 
     /*
@@ -2613,9 +2669,7 @@ extern NTSTATUS NTAPI ElfFmtCreateSection
 static PEXEFMT_LOADER ExeFmtpLoaders[] =
 {
     PeFmtCreateSection,
-#ifdef __ELF
     ElfFmtCreateSection
-#endif
 };
 
 static
@@ -2626,7 +2680,8 @@ ExeFmtpAllocateSegments(IN ULONG NrSegments)
     SIZE_T SizeOfSegments;
     PMM_SECTION_SEGMENT Segments;
 
-    /* TODO: check for integer overflow */
+    if (NrSegments > MAXULONG_PTR / sizeof(MM_SECTION_SEGMENT))
+        return NULL;
     SizeOfSegments = sizeof(MM_SECTION_SEGMENT) * NrSegments;
 
     Segments = ExAllocatePoolWithTag(NonPagedPool,
@@ -3144,12 +3199,19 @@ ExeFmtpCreateImageSection(PFILE_OBJECT FileObject,
     if(ImageSectionObject->ImageInformation.CommittedStackSize == 0)
         ImageSectionObject->ImageInformation.CommittedStackSize = 0x1000;
 
-    if(ImageSectionObject->BasedAddress == NULL)
+    if (!ImageSectionObject->Elf && !ImageSectionObject->BasedAddress)
     {
         if(ImageSectionObject->ImageInformation.ImageCharacteristics & IMAGE_FILE_DLL)
             ImageSectionObject->BasedAddress = (PVOID)0x10000000;
         else
             ImageSectionObject->BasedAddress = (PVOID)0x00400000;
+
+        if (ImageSectionObject->ImageInformation.TransferAddress)
+        {
+            ImageSectionObject->ImageInformation.TransferAddress =
+                (PUCHAR)ImageSectionObject->BasedAddress +
+                (ULONG_PTR)ImageSectionObject->ImageInformation.TransferAddress;
+        }
     }
 
     /*
@@ -3214,7 +3276,8 @@ MmCreateImageSection(PSECTION *SectionObject,
                      PLARGE_INTEGER UMaximumSize,
                      ULONG SectionPageProtection,
                      ULONG AllocationAttributes,
-                     PFILE_OBJECT FileObject)
+                     PFILE_OBJECT FileObject,
+                     BOOLEAN HasWriters)
 {
     PSECTION Section;
     NTSTATUS Status;
@@ -3278,6 +3341,16 @@ grab_image_section_object:
         ImageSectionObject = FileObject->SectionObjectPointer->ImageSectionObject;
     }
 
+    /* A writer open before the first view can update the file without
+     * another open (and hence without a file-system image flush). */
+    if (ImageSectionObject && (ImageSectionObject->SegFlags & MM_IMAGE_SECTION_WRITERS) &&
+        !ImageSectionObject->SectionCount && !ImageSectionObject->MapCount)
+    {
+        MiReleasePfnLock(OldIrql);
+        MmFlushImageSection(FileObject->SectionObjectPointer, MmFlushForWrite);
+        goto grab_image_section_object;
+    }
+
     if (ImageSectionObject == NULL)
     {
         NTSTATUS StatusExeFmt;
@@ -3293,6 +3366,8 @@ grab_image_section_object:
         }
 
         ImageSectionObject->SegFlags = MM_SEGMENT_INCREATE;
+        if (HasWriters)
+            ImageSectionObject->SegFlags |= MM_IMAGE_SECTION_WRITERS;
         ImageSectionObject->RefCount = 1;
         ImageSectionObject->SectionCount = 1;
 
@@ -3321,6 +3396,8 @@ grab_image_section_object:
             FileObject->SectionObjectPointer->ImageSectionObject = NULL;
             MiReleasePfnLock(OldIrql);
 
+            if (ImageSectionObject->Elf)
+                MiFreeElfImage(ImageSectionObject->Elf);
             if(ImageSectionObject->Segments != NULL)
                 ExFreePool(ImageSectionObject->Segments);
 
@@ -3353,6 +3430,9 @@ grab_image_section_object:
             FileObject->SectionObjectPointer->ImageSectionObject = NULL;
             MiReleasePfnLock(OldIrql);
 
+            Section->Segment = NULL;
+            if (ImageSectionObject->Elf)
+                MiFreeElfImage(ImageSectionObject->Elf);
             ExFreePool(ImageSectionObject->Segments);
             ExFreePool(ImageSectionObject);
             ObDereferenceObject(Section);
@@ -3373,6 +3453,8 @@ grab_image_section_object:
     {
         /* If FS driver called for delete, tell them it's not possible anymore. */
         ImageSectionObject->SegFlags &= ~MM_IMAGE_SECTION_FLUSH_DELETE;
+        if (HasWriters)
+            ImageSectionObject->SegFlags |= MM_IMAGE_SECTION_WRITERS;
 
         /* Take one ref */
         InterlockedIncrement64(&ImageSectionObject->RefCount);
@@ -3385,7 +3467,9 @@ grab_image_section_object:
         Status = STATUS_SUCCESS;
     }
 
-    if (Section->SizeOfSection.QuadPart == 0)
+    if (ImageSectionObject->Elf)
+        Section->SizeOfSection.QuadPart = ImageSectionObject->Elf->Info.ImageSize;
+    else if (Section->SizeOfSection.QuadPart == 0)
     {
         Section->SizeOfSection.QuadPart = ImageSectionObject->ImageInformation.ImageFileSize;
     }
@@ -3403,6 +3487,7 @@ static NTSTATUS
 MmMapViewOfSegment(
     PMMSUPPORT AddressSpace,
     BOOLEAN AsImage,
+    SECTION_INHERIT InheritDisposition,
     PMM_SECTION_SEGMENT Segment,
     PVOID* BaseAddress,
     SIZE_T ViewSize,
@@ -3464,6 +3549,7 @@ MmMapViewOfSegment(
 
     InterlockedIncrement64(Segment->ReferenceCount);
 
+    MArea->VadNode.u2.VadFlags2.Inherit = (InheritDisposition == ViewShare);
     MArea->SectionData.Segment = Segment;
     MArea->SectionData.ViewOffset = ViewOffset;
     if (AsImage)
@@ -3484,7 +3570,6 @@ MmFreeSectionPage(PVOID Context, MEMORY_AREA* MemoryArea, PVOID Address,
 {
     ULONG_PTR Entry;
     LARGE_INTEGER Offset;
-    SWAPENTRY SavedSwapEntry;
     PMM_SECTION_SEGMENT Segment;
     PMMSUPPORT AddressSpace;
     PEPROCESS Process;
@@ -3540,14 +3625,8 @@ MmFreeSectionPage(PVOID Context, MEMORY_AREA* MemoryArea, PVOID Address,
             /*
              * Just dereference private pages
              */
-            SavedSwapEntry = MmGetSavedSwapEntryPage(Page);
-            if (SavedSwapEntry != 0)
-            {
-                MmFreeSwapPage(SavedSwapEntry);
-                MmSetSavedSwapEntryPage(Page, 0);
-            }
             MmDeleteRmap(Page, Process, Address);
-            MmReleasePageMemoryConsumer(MC_USER, Page);
+            MiReleasePrivateSectionPage(Page);
         }
         else
         {
@@ -3668,6 +3747,7 @@ MiRosUnmapViewOfSection(
         PMM_SECTION_SEGMENT SectionSegments;
         PMM_SECTION_SEGMENT Segment;
         ULONG MapCount;
+        KIRQL OldIrql;
 
         Segment = MemoryArea->SectionData.Segment;
         ImageSectionObject = ImageSectionObjectFromSegment(Segment);
@@ -3676,20 +3756,9 @@ MiRosUnmapViewOfSection(
 
         MemoryArea->DeleteInProgress = TRUE;
 
-        /* Search for the current segment within the section segments
-         * and calculate the image base address */
-        for (i = 0; i < NrSegments; i++)
-        {
-            if (Segment == &SectionSegments[i])
-            {
-                ImageBaseAddress = (char*)BaseAddress - (ULONG_PTR)SectionSegments[i].Image.VirtualAddress;
-                break;
-            }
-        }
-        if (i >= NrSegments)
-        {
-            KeBugCheck(MEMORY_MANAGEMENT);
-        }
+        /* The last view can hold the final references to the image. */
+        InterlockedIncrement64(&ImageSectionObject->RefCount);
+        ImageBaseAddress = (PVOID)(MA_GetStartingAddress(MemoryArea) - Segment->Image.VirtualAddress);
 
         for (i = 0; i < NrSegments; i++)
         {
@@ -3705,7 +3774,9 @@ MiRosUnmapViewOfSection(
             }
         }
         DPRINT("One mapping less for %p\n", ImageSectionObject->FileObject->SectionObjectPointer);
+        OldIrql = MiAcquirePfnLock();
         MapCount = InterlockedDecrement(&ImageSectionObject->MapCount);
+        MmDereferenceSegmentWithLock(SectionSegments, OldIrql);
         if (MapCount != 0)
             ImageBaseAddress = NULL;
     }
@@ -3792,10 +3863,7 @@ MiRosUnmapViewOfSection(
  *        Handle to the section object. It must be opened with SECTION_QUERY
  *        access.
  * @param SectionInformationClass
- *        Index to a certain information structure. Can be either
- *        SectionBasicInformation or SectionImageInformation. The latter
- *        is valid only for sections that were created with the SEC_IMAGE
- *        flag.
+ *        Selects basic, image or ELF-specific information.
  * @param SectionInformation
  *        Caller supplies storage for resulting information.
  * @param Length
@@ -3857,7 +3925,12 @@ NtQuerySection(
             return STATUS_INFO_LENGTH_MISMATCH;
         }
     }
-    else
+    else if (SectionInformationClass == SectionElfImageInformation)
+    {
+        if (SectionInformationLength < sizeof(ELF_IMAGE_INFORMATION))
+            return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    else if (SectionInformationClass != SectionElfProgramHeaders && SectionInformationClass != SectionElfInterpreter)
     {
         return STATUS_INVALID_INFO_CLASS;
     }
@@ -3874,7 +3947,7 @@ NtQuerySection(
         return Status;
     }
 
-    switch(SectionInformationClass)
+    switch ((ULONG)SectionInformationClass)
     {
         case SectionBasicInformation:
         {
@@ -3928,46 +4001,51 @@ NtQuerySection(
         }
         case SectionImageInformation:
         {
-            if (!Section->u.Flags.Image)
-            {
-                Status = STATUS_SECTION_NOT_IMAGE;
-            }
-            else if (MiIsRosSectionObject(Section))
-            {
-                PMM_IMAGE_SECTION_OBJECT ImageSectionObject = ((PMM_IMAGE_SECTION_OBJECT)Section->Segment);
+            SECTION_IMAGE_INFORMATION Image;
 
-                _SEH2_TRY
-                {
-                    PSECTION_IMAGE_INFORMATION Sii = (PSECTION_IMAGE_INFORMATION)SectionInformation;
-                    *Sii = ImageSectionObject->ImageInformation;
-                    if (ResultLength != NULL)
-                    {
-                        *ResultLength = sizeof(*Sii);
-                    }
-                }
-                _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-                {
-                    Status = _SEH2_GetExceptionCode();
-                }
-                _SEH2_END;
-            }
-            else
+            Status = MmGetImageInformation(Section, &Image);
+            if (!NT_SUCCESS(Status))
+                break;
+
+            _SEH2_TRY
             {
-                _SEH2_TRY
-                {
-                    PSECTION_IMAGE_INFORMATION Sii = (PSECTION_IMAGE_INFORMATION)SectionInformation;
-                    *Sii = *Section->Segment->u2.ImageInformation;
-                    if (ResultLength != NULL)
-                        *ResultLength = sizeof(*Sii);
-                }
-                _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-                {
-                    Status = _SEH2_GetExceptionCode();
-                }
-                _SEH2_END;
+                RtlCopyMemory(SectionInformation, &Image, sizeof(Image));
+                if (ResultLength != NULL)
+                    *ResultLength = sizeof(Image);
             }
+            _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+            {
+                Status = _SEH2_GetExceptionCode();
+            }
+            _SEH2_END;
             break;
         }
+        case SectionElfImageInformation:
+        {
+            ELF_IMAGE_INFORMATION Elf;
+
+            Status = MmGetElfImageInformation(Section, &Elf);
+            if (!NT_SUCCESS(Status))
+                break;
+            _SEH2_TRY
+            {
+                RtlCopyMemory(SectionInformation, &Elf, sizeof(Elf));
+                if (ResultLength)
+                    *ResultLength = sizeof(Elf);
+            }
+            _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+            {
+                Status = _SEH2_GetExceptionCode();
+            }
+            _SEH2_END;
+            break;
+        }
+        case SectionElfProgramHeaders:
+        case SectionElfInterpreter:
+            Status = MmQueryElfImageData(
+                Section, SectionInformationClass == SectionElfInterpreter, SectionInformation, SectionInformationLength,
+                ResultLength);
+            break;
         default:
             DPRINT1("Unknown SectionInformationClass: %d\n", SectionInformationClass);
             Status = STATUS_NOT_SUPPORTED;
@@ -4100,56 +4178,64 @@ MmMapViewOfSection(
         ASSERT(ImageSectionObject->RefCount > 0);
 
         ImageBase = (ULONG_PTR)*BaseAddress;
-        if (ImageBase == 0)
+        if (ImageSectionObject->Elf)
         {
-            ImageBase = (ULONG_PTR)ImageSectionObject->BasedAddress;
-        }
-
-        ImageSize = 0;
-        for (i = 0; i < NrSegments; i++)
-        {
-            ULONG_PTR MaxExtent;
-            MaxExtent = (ULONG_PTR)(SectionSegments[i].Image.VirtualAddress +
-                                    SectionSegments[i].Length.QuadPart);
-            ImageSize = max(ImageSize, MaxExtent);
-        }
-
-        ImageSectionObject->ImageInformation.ImageFileSize = (ULONG)ImageSize;
-
-        /* Check for an illegal base address */
-        if (((ImageBase + ImageSize) > (ULONG_PTR)MM_HIGHEST_VAD_ADDRESS) ||
-                ((ImageBase + ImageSize) < ImageSize))
-        {
-            ASSERT(*BaseAddress == NULL);
-            ImageBase = ALIGN_DOWN_BY((ULONG_PTR)MM_HIGHEST_VAD_ADDRESS - ImageSize,
-                                      MM_VIRTMEM_GRANULARITY);
-            NotAtBase = TRUE;
-        }
-        else if (ImageBase != ALIGN_DOWN_BY(ImageBase, MM_VIRTMEM_GRANULARITY))
-        {
-            ASSERT(*BaseAddress == NULL);
-            ImageBase = ALIGN_DOWN_BY(ImageBase, MM_VIRTMEM_GRANULARITY);
-            NotAtBase = TRUE;
-        }
-
-        /* Check there is enough space to map the section at that point. */
-        if (!MmIsAddressRangeFree(AddressSpace, (PVOID)ImageBase, PAGE_ROUND_UP(ImageSize)))
-        {
-            /* Fail if the user requested a fixed base address. */
-            if ((*BaseAddress) != NULL)
-            {
-                Status = STATUS_CONFLICTING_ADDRESSES;
+            ImageSize = (SIZE_T)ImageSectionObject->Elf->Info.ImageSize;
+            Status = MiChooseElfImageBase(AddressSpace, ImageSectionObject, &ImageBase);
+            if (!NT_SUCCESS(Status))
                 goto Exit;
-            }
-            /* Otherwise find a gap to map the image. */
-            ImageBase = (ULONG_PTR)MmFindGap(AddressSpace, PAGE_ROUND_UP(ImageSize), MM_VIRTMEM_GRANULARITY, FALSE);
+            NotAtBase = ImageBase != (ULONG_PTR)ImageSectionObject->BasedAddress;
+        }
+        else
+        {
             if (ImageBase == 0)
             {
-                Status = STATUS_CONFLICTING_ADDRESSES;
-                goto Exit;
+                ImageBase = (ULONG_PTR)ImageSectionObject->BasedAddress;
             }
-            /* Remember that we loaded image at a different base address */
-            NotAtBase = TRUE;
+
+            ImageSize = 0;
+            for (i = 0; i < NrSegments; i++)
+            {
+                ULONG_PTR MaxExtent;
+                MaxExtent = (ULONG_PTR)(SectionSegments[i].Image.VirtualAddress + SectionSegments[i].Length.QuadPart);
+                ImageSize = max(ImageSize, MaxExtent);
+            }
+
+            ImageSectionObject->ImageInformation.ImageFileSize = (ULONG)ImageSize;
+
+            /* Check for an illegal base address */
+            if (((ImageBase + ImageSize) > (ULONG_PTR)MM_HIGHEST_VAD_ADDRESS) || ((ImageBase + ImageSize) < ImageSize))
+            {
+                ASSERT(*BaseAddress == NULL);
+                ImageBase = ALIGN_DOWN_BY((ULONG_PTR)MM_HIGHEST_VAD_ADDRESS - ImageSize, MM_VIRTMEM_GRANULARITY);
+                NotAtBase = TRUE;
+            }
+            else if (ImageBase != ALIGN_DOWN_BY(ImageBase, MM_VIRTMEM_GRANULARITY))
+            {
+                ASSERT(*BaseAddress == NULL);
+                ImageBase = ALIGN_DOWN_BY(ImageBase, MM_VIRTMEM_GRANULARITY);
+                NotAtBase = TRUE;
+            }
+
+            /* Check there is enough space to map the section at that point. */
+            if (!MmIsAddressRangeFree(AddressSpace, (PVOID)ImageBase, PAGE_ROUND_UP(ImageSize)))
+            {
+                /* Fail if the user requested a fixed base address. */
+                if ((*BaseAddress) != NULL)
+                {
+                    Status = STATUS_CONFLICTING_ADDRESSES;
+                    goto Exit;
+                }
+                /* Otherwise find a gap to map the image. */
+                ImageBase = (ULONG_PTR)MmFindGap(AddressSpace, PAGE_ROUND_UP(ImageSize), MM_VIRTMEM_GRANULARITY, FALSE);
+                if (ImageBase == 0)
+                {
+                    Status = STATUS_CONFLICTING_ADDRESSES;
+                    goto Exit;
+                }
+                /* Remember that we loaded image at a different base address */
+                NotAtBase = TRUE;
+            }
         }
 
         for (i = 0; i < NrSegments; i++)
@@ -4159,6 +4245,7 @@ MmMapViewOfSection(
             MmLockSectionSegment(&SectionSegments[i]);
             Status = MmMapViewOfSegment(AddressSpace,
                                         TRUE,
+                                        InheritDisposition,
                                         &SectionSegments[i],
                                         &SBaseAddress,
                                         SectionSegments[i].Length.QuadPart,
@@ -4172,9 +4259,7 @@ MmMapViewOfSection(
                 while (i--)
                 {
                     SBaseAddress =  ((char*)ImageBase + (ULONG_PTR)SectionSegments[i].Image.VirtualAddress);
-                    MmLockSectionSegment(&SectionSegments[i]);
                     MmUnmapViewOfSegment(AddressSpace, SBaseAddress);
-                    MmUnlockSectionSegment(&SectionSegments[i]);
                 }
 
                 goto Exit;
@@ -4274,6 +4359,7 @@ MmMapViewOfSection(
         MmLockSectionSegment(Segment);
         Status = MmMapViewOfSegment(AddressSpace,
                                     FALSE,
+                                    InheritDisposition,
                                     Segment,
                                     BaseAddress,
                                     *ViewSize,
@@ -4595,6 +4681,7 @@ MmMapViewInSystemSpaceEx (
 
     Status = MmMapViewOfSegment(AddressSpace,
                                 Section->u.Flags.Image,
+                                ViewUnmap,
                                 Segment,
                                 MappedBase,
                                 *ViewSize,
@@ -4688,6 +4775,7 @@ MmCreateSection (OUT PVOID  * Section,
     PSECTION *SectionObject = (PSECTION *)Section;
     BOOLEAN FileLock = FALSE;
     BOOLEAN HaveFileObject = FALSE;
+    BOOLEAN HasWriters = FALSE;
 
     // FIXME: Implement support for large pages
     if (AllocationAttributes & SEC_LARGE_PAGES)
@@ -4765,18 +4853,7 @@ MmCreateSection (OUT PVOID  * Section,
 
             FileLock = TRUE;
 
-            /* Deny access if there are writes on the file */
-#if 0
-            if ((AllocationAttributes & SEC_IMAGE) && (Status == STATUS_FILE_LOCKED_WITH_WRITERS))
-            {
-                DPRINT1("Cannot create image maps with writers open on the file!\n");
-                Status = STATUS_ACCESS_DENIED;
-                goto Quit;
-            }
-#else
-            if ((AllocationAttributes & SEC_IMAGE) && (Status == STATUS_FILE_LOCKED_WITH_WRITERS))
-                DPRINT1("Creating image map with writers open on the file!\n");
-#endif
+            HasWriters = Status == STATUS_FILE_LOCKED_WITH_WRITERS;
         }
     }
     else
@@ -4799,7 +4876,8 @@ MmCreateSection (OUT PVOID  * Section,
                                       MaximumSize,
                                       SectionPageProtection,
                                       AllocationAttributes,
-                                      FileObject);
+                                      FileObject,
+                                      HasWriters || FileObject->WriteAccess);
 
         /* If the file was ivalid, and we got a FileObject passed, fall back to data section */
         if (!NT_SUCCESS(Status) && HaveFileObject)

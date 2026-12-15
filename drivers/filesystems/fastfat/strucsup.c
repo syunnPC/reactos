@@ -457,6 +457,7 @@ Return Value:
         UnwindResource = &Vcb->Resource;
 
         ExInitializeResourceLite( &Vcb->ChangeBitMapResource );
+        ExInitializeResourceLite(&Vcb->FatResource);
         UnwindResource2 = &Vcb->ChangeBitMapResource;
 
         //
@@ -628,7 +629,11 @@ Return Value:
             if (UnwindCacheMap != NULL) { FatSyncUninitializeCacheMap( IrpContext, UnwindCacheMap ); }
             if (UnwindFileObject != NULL) { ObDereferenceObject( UnwindFileObject ); }
             if (UnwindResource != NULL) { FatDeleteResource( UnwindResource ); }
-            if (UnwindResource2 != NULL) { FatDeleteResource( UnwindResource2 ); }
+            if (UnwindResource2 != NULL)
+            {
+                FatDeleteResource(&Vcb->FatResource);
+                FatDeleteResource(UnwindResource2);
+            }
             if (UnwindWeAllocatedMcb) { FsRtlUninitializeLargeMcb( &Vcb->DirtyFatMcb ); }
             if (UnwindWeAllocatedBadBlockMap) { FsRtlUninitializeLargeMcb(&Vcb->BadBlockMcb ); }
             if (UnwindEntryList != NULL) {
@@ -907,6 +912,7 @@ Return Value:
 
     FatDeleteResource( &Vcb->Resource );
     FatDeleteResource( &Vcb->ChangeBitMapResource );
+    FatDeleteResource(&Vcb->FatResource);
 
     //
     //  If allocation support has been setup, free it.

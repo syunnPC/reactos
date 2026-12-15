@@ -505,7 +505,9 @@ MountMgrNextDriveLetterWorker(IN PDEVICE_EXTENSION DeviceExtension,
      * a no-drive entry by querying GPT attributes & database */
     if (NextEntry == &(DeviceInformation->SymbolicLinksListHead))
     {
-        if (!GptDriveLetter || HasNoDriveLetterEntry(DeviceInformation->UniqueId))
+        /* Do not recreate links removed by a volume driver during boot. */
+        if ((!DeviceExtension->AutomaticDriveLetter && IsListEmpty(&DeviceInformation->SymbolicLinksListHead)) ||
+            !GptDriveLetter || HasNoDriveLetterEntry(DeviceInformation->UniqueId))
         {
             DriveLetterInfo->DriveLetterWasAssigned = FALSE;
             DriveLetterInfo->CurrentDriveLetter = 0;
@@ -2705,8 +2707,8 @@ MountMgrDeviceControl(IN PDEVICE_OBJECT DeviceObject,
 
         case IOCTL_MOUNTMGR_AUTO_DL_ASSIGNMENTS:
         // NOTE: On Win7+, this is handled during driver re-initialization.
-            DeviceExtension->AutomaticDriveLetter = TRUE;
             MountMgrAssignDriveLetters(DeviceExtension);
+            DeviceExtension->AutomaticDriveLetter = TRUE;
             ReconcileAllDatabasesWithMaster(DeviceExtension);
             WaitForOnlinesToComplete(DeviceExtension);
             Status = STATUS_SUCCESS;

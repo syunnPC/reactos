@@ -236,7 +236,7 @@ MiMapLockedPagesInUserSpace(
         switch (EffectiveCacheAttribute)
         {
             case MiNonCached:
-                MI_MAKE_PTE_NON_CACHED(&TempPte);
+                MiSetNonCachedPte(&TempPte, IsIoMapping);
                 break;
             case MiCached:
                 MI_MAKE_PTE_CACHED(&TempPte);
@@ -465,7 +465,7 @@ MmBuildMdlForNonPagedPool(IN PMDL Mdl)
         //
         // Write the PFN
         //
-        Pfn = PFN_FROM_PTE(PointerPte++);
+        Pfn = MiGetPfnFromValidPte(*PointerPte++);
         *MdlPages++ = Pfn;
     } while (MdlPages < EndPage);
 
@@ -745,7 +745,7 @@ MmMapLockedPagesSpecifyCache(IN PMDL Mdl,
                 //
                 // Disable caching
                 //
-                MI_MAKE_PTE_NON_CACHED(&TempPte);
+                MiSetNonCachedPte(&TempPte, IsIoMapping);
                 break;
 
             case MiWriteCombined:
@@ -776,7 +776,7 @@ MmMapLockedPagesSpecifyCache(IN PMDL Mdl,
             //
             // Write the PTE
             //
-            TempPte.u.Hard.PageFrameNumber = *MdlPages;
+            MiSetPfnForValidPte(&TempPte, *MdlPages);
             MI_WRITE_VALID_PTE(PointerPte++, TempPte);
         } while (++MdlPages < LastPage);
 
@@ -1285,8 +1285,8 @@ MmProbeAndLockPages(IN PMDL Mdl,
                         // Access the page
                         //
 
-                        //HACK: Pass a placeholder TrapInformation so the fault handler knows we're unlocked
-                        Status = MmAccessFault(TRUE, Address, KernelMode, (PVOID)(ULONG_PTR)0xBADBADA3BADBADA3ULL);
+                        /* Signal a write fault on a present page before pinning the frame. */
+                        Status = MmAccessFault(0x3, Address, KernelMode, (PVOID)(ULONG_PTR)0xBADBADA3BADBADA3ULL);
                         if (!NT_SUCCESS(Status))
                         {
                             //
@@ -1330,7 +1330,7 @@ MmProbeAndLockPages(IN PMDL Mdl,
         //
         // Grab the PFN
         //
-        PageFrameIndex = PFN_FROM_PTE(PointerPte);
+        PageFrameIndex = MiGetPfnFromValidPte(*PointerPte);
         Pfn1 = MiGetPfnEntry(PageFrameIndex);
         if (Pfn1)
         {
@@ -1699,7 +1699,7 @@ MmMapLockedPagesWithReservedMapping(
     {
         case MiNonCached:
             // Disable caching
-            MI_MAKE_PTE_NON_CACHED(&TempPte);
+            MiSetNonCachedPte(&TempPte, IsIoMapping);
             break;
 
         case MiWriteCombined:
@@ -1716,7 +1716,7 @@ MmMapLockedPagesWithReservedMapping(
     for (; (MdlPages < LastPage) && (*MdlPages != LIST_HEAD); ++MdlPages)
     {
         // Write the PTE
-        TempPte.u.Hard.PageFrameNumber = *MdlPages;
+        MiSetPfnForValidPte(&TempPte, *MdlPages);
         MI_WRITE_VALID_PTE(PointerPte++, TempPte);
     }
 

@@ -632,6 +632,7 @@ MountMgrFreeDeadDeviceInfo(IN PDEVICE_INFORMATION DeviceInformation)
 /*
  * @implemented
  */
+static
 VOID
 MountMgrFreeMountedDeviceInfo(IN PDEVICE_INFORMATION DeviceInformation)
 {
@@ -648,6 +649,7 @@ MountMgrFreeMountedDeviceInfo(IN PDEVICE_INFORMATION DeviceInformation)
 
         GlobalDeleteSymbolicLink(&(SymLink->Name));
         FreePool(SymLink->Name.Buffer);
+        FreePool(SymLink);
     }
 
     /* Purge replicated unique IDs list */
@@ -671,17 +673,13 @@ MountMgrFreeMountedDeviceInfo(IN PDEVICE_INFORMATION DeviceInformation)
 
     /* Free the rest of the buffers */
     FreePool(DeviceInformation->SymbolicName.Buffer);
-    if (DeviceInformation->KeepLinks)
+    if (DeviceInformation->UniqueId)
     {
         FreePool(DeviceInformation->UniqueId);
     }
     FreePool(DeviceInformation->DeviceName.Buffer);
 
-    /* Finally, stop waiting for notifications for this device */
-    if (DeviceInformation->TargetDeviceNotificationEntry)
-    {
-        IoUnregisterPlugPlayNotification(DeviceInformation->TargetDeviceNotificationEntry);
-    }
+    FreePool(DeviceInformation);
 }
 
 /*
@@ -792,6 +790,7 @@ MountMgrUnload(IN PDRIVER_OBJECT DriverObject)
         IoCancelIrp(WorkItem->Irp);
         KeWaitForSingleObject(&UnloadEvent, Executive, KernelMode, FALSE, NULL);
 
+        IoFreeWorkItem(WorkItem->WorkItem);
         IoFreeIrp(WorkItem->Irp);
         FreePool(WorkItem->DeviceName.Buffer);
         FreePool(WorkItem->IrpBuffer);
@@ -1288,6 +1287,9 @@ MountMgrMountedDeviceArrival(IN PDEVICE_EXTENSION DeviceExtension,
     /* Finally, insert the device into our devices list */
     InsertTailList(&(DeviceExtension->DeviceListHead), &(DeviceInformation->DeviceListEntry));
 
+    if (!IsListEmpty(&DeviceInformation->SymbolicLinksListHead))
+        MountMgrNotify(DeviceExtension);
+
     /* Copy device unique ID */
     NewUniqueId = AllocatePool(UniqueId->UniqueIdLength + sizeof(MOUNTDEV_UNIQUE_ID));
     if (NewUniqueId)
@@ -1334,19 +1336,19 @@ MountMgrMountedDeviceArrival(IN PDEVICE_EXTENSION DeviceExtension,
     {
         KeWaitForSingleObject(&(DeviceExtension->DeviceLock), Executive, KernelMode, FALSE, NULL);
 
-        ReconcileThisDatabaseWithMaster(DeviceExtension, DeviceInformation);
-
-        NextEntry = DeviceExtension->DeviceListHead.Flink;
-        CurrentDevice = CONTAINING_RECORD(NextEntry, DEVICE_INFORMATION, DeviceListEntry);
-        while (CurrentDevice != DeviceInformation)
+        /* The volume may have been removed while the lock was released. */
+        for (NextEntry = DeviceExtension->DeviceListHead.Flink; NextEntry != &DeviceExtension->DeviceListHead;
+             NextEntry = NextEntry->Flink)
         {
-            if (!CurrentDevice->NoDatabase)
+            CurrentDevice = CONTAINING_RECORD(NextEntry, DEVICE_INFORMATION, DeviceListEntry);
+            if (CurrentDevice == DeviceInformation)
             {
                 ReconcileThisDatabaseWithMaster(DeviceExtension, CurrentDevice);
+                break;
             }
 
-            NextEntry = NextEntry->Flink;
-            CurrentDevice = CONTAINING_RECORD(NextEntry, DEVICE_INFORMATION, DeviceListEntry);
+            if (!CurrentDevice->NoDatabase)
+                ReconcileThisDatabaseWithMaster(DeviceExtension, CurrentDevice);
         }
 
         KeReleaseSemaphore(&(DeviceExtension->DeviceLock), IO_NO_INCREMENT, 1, FALSE);
@@ -1355,167 +1357,95 @@ MountMgrMountedDeviceArrival(IN PDEVICE_EXTENSION DeviceExtension,
     return STATUS_SUCCESS;
 }
 
-/*
- * @implemented
- */
+/* Called with DeviceLock held for both interface and target removal. */
 VOID
-MountMgrMountedDeviceRemoval(IN PDEVICE_EXTENSION DeviceExtension,
-                             IN PUNICODE_STRING DeviceName)
+MountMgrRemoveMountedDevice(IN PDEVICE_INFORMATION DeviceInformation)
 {
-    PLIST_ENTRY NextEntry, DeviceEntry;
-    PUNIQUE_ID_REPLICATE UniqueIdReplicate;
-    PSYMLINK_INFORMATION SymlinkInformation;
+    PDEVICE_EXTENSION DeviceExtension = DeviceInformation->DeviceExtension;
+    PSAVED_LINK_INFORMATION SavedLinks;
+    PLIST_ENTRY Entry, DeviceEntry;
+    PDEVICE_INFORMATION CurrentDevice;
     PASSOCIATED_DEVICE_ENTRY AssociatedDevice;
-    PSAVED_LINK_INFORMATION SavedLinkInformation = NULL;
-    PDEVICE_INFORMATION DeviceInformation, CurrentDevice;
+    BOOLEAN LinksChanged;
 
-    /* Acquire device exclusively */
-    KeWaitForSingleObject(&(DeviceExtension->DeviceLock), Executive, KernelMode, FALSE, NULL);
+    RemoveEntryList(&DeviceInformation->DeviceListEntry);
+    if (DeviceInformation->TargetDeviceNotificationEntry)
+        IoUnregisterPlugPlayNotification(DeviceInformation->TargetDeviceNotificationEntry);
 
-    /* Look for the leaving device */
-    for (NextEntry = DeviceExtension->DeviceListHead.Flink;
-         NextEntry != &(DeviceExtension->DeviceListHead);
-         NextEntry = NextEntry->Flink)
+    if (DeviceInformation->KeepLinks)
     {
-        DeviceInformation = CONTAINING_RECORD(NextEntry, DEVICE_INFORMATION, DeviceListEntry);
-
-        if (!RtlCompareUnicodeString(&(DeviceInformation->SymbolicName), DeviceName, TRUE))
+        SavedLinks = AllocatePool(sizeof(*SavedLinks));
+        if (SavedLinks)
         {
+            SavedLinks->UniqueId = DeviceInformation->UniqueId;
+            DeviceInformation->UniqueId = NULL;
+            InitializeListHead(&SavedLinks->SymbolicLinksListHead);
+            while (!IsListEmpty(&DeviceInformation->SymbolicLinksListHead))
+            {
+                Entry = RemoveHeadList(&DeviceInformation->SymbolicLinksListHead);
+                InsertTailList(&SavedLinks->SymbolicLinksListHead, Entry);
+            }
+            InsertTailList(&DeviceExtension->SavedLinksListHead, &SavedLinks->SavedLinksListEntry);
+        }
+    }
+
+    /* Drop mount point associations held by other volumes. */
+    for (Entry = DeviceExtension->DeviceListHead.Flink; Entry != &DeviceExtension->DeviceListHead; Entry = Entry->Flink)
+    {
+        CurrentDevice = CONTAINING_RECORD(Entry, DEVICE_INFORMATION, DeviceListEntry);
+        DeviceEntry = CurrentDevice->AssociatedDevicesHead.Flink;
+        while (DeviceEntry != &CurrentDevice->AssociatedDevicesHead)
+        {
+            AssociatedDevice = CONTAINING_RECORD(DeviceEntry, ASSOCIATED_DEVICE_ENTRY, AssociatedDevicesEntry);
+            DeviceEntry = DeviceEntry->Flink;
+            if (AssociatedDevice->DeviceInformation == DeviceInformation)
+            {
+                RemoveEntryList(&AssociatedDevice->AssociatedDevicesEntry);
+                FreePool(AssociatedDevice->String.Buffer);
+                FreePool(AssociatedDevice);
+            }
+        }
+    }
+
+    LinksChanged = !IsListEmpty(&DeviceInformation->SymbolicLinksListHead);
+    MountMgrFreeMountedDeviceInfo(DeviceInformation);
+    if (LinksChanged)
+        MountMgrNotify(DeviceExtension);
+}
+
+static
+VOID
+MountMgrMountedDeviceRemoval(IN PDEVICE_EXTENSION DeviceExtension, IN PUNICODE_STRING DeviceName)
+{
+    PLIST_ENTRY Entry;
+    PDEVICE_INFORMATION DeviceInformation;
+
+    KeWaitForSingleObject(&DeviceExtension->DeviceLock, Executive, KernelMode, FALSE, NULL);
+
+    for (Entry = DeviceExtension->DeviceListHead.Flink; Entry != &DeviceExtension->DeviceListHead; Entry = Entry->Flink)
+    {
+        DeviceInformation = CONTAINING_RECORD(Entry, DEVICE_INFORMATION, DeviceListEntry);
+        if (RtlEqualUnicodeString(&DeviceInformation->SymbolicName, DeviceName, TRUE))
+        {
+            MountMgrRemoveMountedDevice(DeviceInformation);
+            goto Exit;
+        }
+    }
+
+    for (Entry = DeviceExtension->OfflineDeviceListHead.Flink; Entry != &DeviceExtension->OfflineDeviceListHead;
+         Entry = Entry->Flink)
+    {
+        DeviceInformation = CONTAINING_RECORD(Entry, DEVICE_INFORMATION, DeviceListEntry);
+        if (RtlEqualUnicodeString(&DeviceInformation->SymbolicName, DeviceName, TRUE))
+        {
+            RemoveEntryList(Entry);
+            MountMgrFreeDeadDeviceInfo(DeviceInformation);
             break;
         }
     }
 
-    /* If we found it */
-    if (NextEntry != &(DeviceExtension->DeviceListHead))
-    {
-        /* If it's asked to keep links, then, prepare to save them */
-        if (DeviceInformation->KeepLinks)
-        {
-            SavedLinkInformation = AllocatePool(sizeof(SAVED_LINK_INFORMATION));
-            if (!SavedLinkInformation)
-            {
-                DeviceInformation->KeepLinks = FALSE;
-            }
-        }
-
-        /* If it's possible (and asked), start to save them */
-        if (DeviceInformation->KeepLinks)
-        {
-            InsertTailList(&(DeviceExtension->SavedLinksListHead), &(SavedLinkInformation->SavedLinksListEntry));
-            InitializeListHead(&(SavedLinkInformation->SymbolicLinksListHead));
-            SavedLinkInformation->UniqueId = DeviceInformation->UniqueId;
-        }
-
-        /* For all the symlinks */
-        while (!IsListEmpty(&(DeviceInformation->SymbolicLinksListHead)))
-        {
-            NextEntry = RemoveHeadList(&(DeviceInformation->SymbolicLinksListHead));
-            SymlinkInformation = CONTAINING_RECORD(NextEntry, SYMLINK_INFORMATION, SymbolicLinksListEntry);
-
-            /* If we have to, save the link */
-            if (DeviceInformation->KeepLinks)
-            {
-                InsertTailList(&(SavedLinkInformation->SymbolicLinksListHead), &(SymlinkInformation->SymbolicLinksListEntry));
-            }
-            /* Otherwise, just release it */
-            else
-            {
-                GlobalDeleteSymbolicLink(&(SymlinkInformation->Name));
-                FreePool(SymlinkInformation->Name.Buffer);
-                FreePool(SymlinkInformation);
-            }
-        }
-
-        /* Free all the replicated unique IDs */
-        while (!IsListEmpty(&(DeviceInformation->ReplicatedUniqueIdsListHead)))
-        {
-            NextEntry = RemoveHeadList(&(DeviceInformation->ReplicatedUniqueIdsListHead));
-            UniqueIdReplicate = CONTAINING_RECORD(NextEntry, UNIQUE_ID_REPLICATE, ReplicatedUniqueIdsListEntry);
-
-
-            FreePool(UniqueIdReplicate->UniqueId);
-            FreePool(UniqueIdReplicate);
-        }
-
-        while (!IsListEmpty(&(DeviceInformation->AssociatedDevicesHead)))
-        {
-            NextEntry = RemoveHeadList(&(DeviceInformation->AssociatedDevicesHead));
-            AssociatedDevice = CONTAINING_RECORD(NextEntry, ASSOCIATED_DEVICE_ENTRY, AssociatedDevicesEntry);
-
-            DeviceInformation->NoDatabase = TRUE;
-            FreePool(AssociatedDevice->String.Buffer);
-            FreePool(AssociatedDevice);
-        }
-
-        /* Remove device from the device list */
-        RemoveEntryList(&(DeviceInformation->DeviceListEntry));
-
-        /* If there are still devices, check if some were associated with ours */
-        if (!IsListEmpty(&(DeviceInformation->DeviceListEntry)))
-        {
-            for (NextEntry = DeviceExtension->DeviceListHead.Flink;
-                 NextEntry != &(DeviceExtension->DeviceListHead);
-                 NextEntry = NextEntry->Flink)
-            {
-                CurrentDevice = CONTAINING_RECORD(NextEntry, DEVICE_INFORMATION, DeviceListEntry);
-
-                /* And then, remove them */
-                DeviceEntry = CurrentDevice->AssociatedDevicesHead.Flink;
-                while (DeviceEntry != &(CurrentDevice->AssociatedDevicesHead))
-                {
-                    AssociatedDevice = CONTAINING_RECORD(NextEntry, ASSOCIATED_DEVICE_ENTRY, AssociatedDevicesEntry);
-                    DeviceEntry = DeviceEntry->Flink;
-
-                    if (AssociatedDevice->DeviceInformation != DeviceInformation)
-                    {
-                        continue;
-                    }
-
-                    RemoveEntryList(&(AssociatedDevice->AssociatedDevicesEntry));
-                    FreePool(AssociatedDevice->String.Buffer);
-                    FreePool(AssociatedDevice);
-                }
-            }
-        }
-
-        /* Finally, clean up device name, symbolic name */
-        FreePool(DeviceInformation->SymbolicName.Buffer);
-        if (!DeviceInformation->KeepLinks)
-        {
-            FreePool(DeviceInformation->UniqueId);
-        }
-        FreePool(DeviceInformation->DeviceName.Buffer);
-
-        /* Unregister notifications */
-        if (DeviceInformation->TargetDeviceNotificationEntry)
-        {
-            IoUnregisterPlugPlayNotification(DeviceInformation->TargetDeviceNotificationEntry);
-        }
-
-        /*  And leave */
-        FreePool(DeviceInformation);
-    }
-    else
-    {
-        /* We didn't find device, perhaps because it was offline */
-        for (NextEntry = DeviceExtension->OfflineDeviceListHead.Flink;
-             NextEntry != &(DeviceExtension->OfflineDeviceListHead);
-             NextEntry = NextEntry->Flink)
-        {
-            DeviceInformation = CONTAINING_RECORD(NextEntry, DEVICE_INFORMATION, DeviceListEntry);
-
-            /* It was, remove it */
-            if (RtlCompareUnicodeString(&(DeviceInformation->SymbolicName), DeviceName, TRUE) == 0)
-            {
-                RemoveEntryList(&(DeviceInformation->DeviceListEntry));
-                MountMgrFreeDeadDeviceInfo(DeviceInformation);
-                break;
-            }
-        }
-    }
-
-    /* Release driver */
-    KeReleaseSemaphore(&(DeviceExtension->DeviceLock), IO_NO_INCREMENT, 1, FALSE);
+Exit:
+    KeReleaseSemaphore(&DeviceExtension->DeviceLock, IO_NO_INCREMENT, 1, FALSE);
 }
 
 /*
@@ -1769,6 +1699,8 @@ DriverEntry(IN PDRIVER_OBJECT DriverObject,
 
     GlobalCreateSymbolicLink(&DosDevicesMount, &DeviceMount);
 
+    gdeviceObject = DeviceObject;
+
     /* Register for device arrival & removal. Ask to be notified for already
      * present devices
      */
@@ -1791,8 +1723,6 @@ DriverEntry(IN PDRIVER_OBJECT DriverObject,
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = MountMgrDeviceControl;
     DriverObject->MajorFunction[IRP_MJ_CLEANUP]        = MountMgrCleanup;
     DriverObject->MajorFunction[IRP_MJ_SHUTDOWN]       = MountMgrShutdown;
-
-    gdeviceObject = DeviceObject;
 
     Status = IoRegisterShutdownNotification(DeviceObject);
     if (!NT_SUCCESS(Status))

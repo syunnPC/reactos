@@ -103,6 +103,9 @@ typedef struct _USBPORT_TRANSFER_PARAMETERS {
 
 C_ASSERT(sizeof(USBPORT_TRANSFER_PARAMETERS) == 28);
 
+/* OHCI and EHCI buffer pointers use 4 KiB pages regardless of the OS page size. */
+#define USBPORT_DMA_PAGE_SIZE 0x1000
+
 typedef struct _USBPORT_SCATTER_GATHER_ELEMENT {
   PHYSICAL_ADDRESS SgPhysicalAddress;
   ULONG Reserved1;

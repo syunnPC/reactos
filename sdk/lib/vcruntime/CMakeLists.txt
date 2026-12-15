@@ -43,6 +43,11 @@ elseif(${ARCH} STREQUAL "arm")
         arm/__longjmp_noframe.s
         arm/_setjmp.s
     )
+elseif(ARCH STREQUAL "ia64")
+    list(APPEND VCRT_SETJMP_SOURCES
+        ia64/longjmp.c
+        ia64/setjmp.S
+    )
 elseif(${ARCH} STREQUAL "arm64")
     list(APPEND VCRT_SETJMP_SOURCES
         arm64/longjmp.c
@@ -55,7 +60,10 @@ add_asm_files(vcrt_setjmp_asm ${VCRT_SETJMP_ASM_SOURCES})
 
 # Separate library, so we can link it to ftfd
 add_library(setjmp ${VCRT_SETJMP_SOURCES} ${vcrt_setjmp_asm})
-add_dependencies(setjmp psdk asm)
+add_dependencies(setjmp psdk)
+if(TARGET asm)
+    add_dependencies(setjmp asm)
+endif()
 
 
 if(${ARCH} STREQUAL "i386")

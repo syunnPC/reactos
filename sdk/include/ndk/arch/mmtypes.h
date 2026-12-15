@@ -24,6 +24,8 @@ Author:
 //
 #if defined(_M_IX86)
 #include <i386/mmtypes.h>
+#elif defined(_M_IA64)
+#include <ia64/mmtypes.h>
 #elif defined(_M_PPC)
 #include <powerpc/mmtypes.h>
 #elif defined(_M_ARM)

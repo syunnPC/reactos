@@ -226,6 +226,33 @@ MmAccessFault(IN ULONG FaultCode,
     NTSTATUS Status;
     BOOLEAN IsArm3Fault = FALSE;
 
+#ifdef _M_IA64
+    if (!MiIa64IsCanonical(Address))
+        return STATUS_ACCESS_VIOLATION;
+#endif
+#ifdef MiResolveAccessFault
+    /* Never resolve a fault in the gap between user and kernel space. */
+    if (Address > MM_HIGHEST_USER_ADDRESS && (Mode == UserMode || Address < MmSystemRangeStart))
+        return STATUS_ACCESS_VIOLATION;
+
+    /* Do not take a working set lock above APC level. */
+    if (KeGetCurrentIrql() > APC_LEVEL)
+        return MmArmAccessFault(FaultCode, Address, Mode, TrapInformation);
+
+    if (!MI_IS_NOT_PRESENT_FAULT(FaultCode) && Address <= MM_HIGHEST_USER_ADDRESS)
+    {
+        PEPROCESS Process = PsGetCurrentProcess();
+        PETHREAD Thread = PsGetCurrentThread();
+        BOOLEAN Resolved;
+
+        MiLockProcessWorkingSet(Process, Thread);
+        Resolved = MiResolveAccessFault(Address, FaultCode);
+        MiUnlockProcessWorkingSet(Process, Thread);
+        if (Resolved)
+            return STATUS_SUCCESS;
+    }
+#endif
+
     /* Cute little hack for ROS */
     if ((ULONG_PTR)Address >= (ULONG_PTR)MmSystemRangeStart)
     {

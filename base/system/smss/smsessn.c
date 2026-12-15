@@ -20,14 +20,11 @@ typedef struct _SMP_SESSION
     LIST_ENTRY Entry;
     ULONG SessionId;
     PSMP_SUBSYSTEM Subsystem;
-    PSMP_SUBSYSTEM OtherSubsystem;
+    HANDLE ProcessId;
 } SMP_SESSION, *PSMP_SESSION;
 
-RTL_CRITICAL_SECTION SmpSessionListLock;
 LIST_ENTRY SmpSessionListHead;
 ULONG SmpNextSessionId;
-BOOLEAN SmpNextSessionIdScanMode;
-BOOLEAN SmpDbgSsLoaded;
 HANDLE SmpSessionsObjectDirectory;
 
 /* FUNCTIONS ******************************************************************/
@@ -93,74 +90,96 @@ SmpSessionIdToSession(IN ULONG SessionId)
     return FoundSession;
 }
 
-VOID
+NTSTATUS
 NTAPI
-SmpDeleteSession(IN ULONG SessionId)
+SmpDeleteSession(IN ULONG SessionId, IN PSMP_SUBSYSTEM Subsystem)
 {
     PSMP_SESSION Session;
+    NTSTATUS Status = STATUS_NOT_FOUND;
 
-    /* Enter the lock and get the session structure */
-    RtlEnterCriticalSection(&SmpSessionListLock);
+    RtlEnterCriticalSection(&SmpKnownSubSysLock);
     Session = SmpSessionIdToSession(SessionId);
     if (Session)
     {
-        /* Remove it from the list */
-        RemoveEntryList(&Session->Entry);
-        RtlLeaveCriticalSection(&SmpSessionListLock);
-
-        /* Now free the structure outside of the lock */
-        RtlFreeHeap(SmpHeap, 0, Session);
+        if (Session->Subsystem == Subsystem)
+        {
+            RemoveEntryList(&Session->Entry);
+            RtlFreeHeap(SmpHeap, 0, Session);
+            Status = STATUS_SUCCESS;
+        }
+        else
+        {
+            Status = STATUS_ACCESS_DENIED;
+        }
     }
-    else
+    RtlLeaveCriticalSection(&SmpKnownSubSysLock);
+    return Status;
+}
+
+VOID
+NTAPI
+SmpDeleteSubsystemSessions(IN PSMP_SUBSYSTEM Subsystem)
+{
+    PLIST_ENTRY Entry;
+    PSMP_SESSION Session;
+
+    /* The subsystem is being removed under SmpKnownSubSysLock. */
+    Entry = SmpSessionListHead.Flink;
+    while (Entry != &SmpSessionListHead)
     {
-        /* ID doesn't map to one of our structures, nothing to do... */
-        RtlLeaveCriticalSection(&SmpSessionListLock);
+        Session = CONTAINING_RECORD(Entry, SMP_SESSION, Entry);
+        Entry = Entry->Flink;
+        if (Session->Subsystem == Subsystem)
+        {
+            RemoveEntryList(&Session->Entry);
+            RtlFreeHeap(SmpHeap, 0, Session);
+        }
     }
 }
 
-ULONG
+NTSTATUS
 NTAPI
 SmpAllocateSessionId(IN PSMP_SUBSYSTEM Subsystem,
-                     IN PSMP_SUBSYSTEM OtherSubsystem)
+                     IN HANDLE ProcessId,
+                     OUT PULONG SessionId)
 {
-    ULONG SessionId;
     PSMP_SESSION Session;
+    PLIST_ENTRY Entry;
+    NTSTATUS Status;
 
-    /* Allocate a new ID while under the lock */
-    RtlEnterCriticalSection(&SmpSessionListLock);
-    SessionId = SmpNextSessionId++;
+    RtlEnterCriticalSection(&SmpKnownSubSysLock);
+    Status = Subsystem->Status;
+    if (!NT_SUCCESS(Status))
+        goto Done;
 
-    /* Check for overflow */
-    if (SmpNextSessionIdScanMode)
+    for (Entry = SmpSessionListHead.Flink; Entry != &SmpSessionListHead; Entry = Entry->Flink)
     {
-        /* Break if it happened */
-        UNIMPLEMENTED_DBGBREAK("SMSS: SessionId's Wrapped\n");
-    }
-    else
-    {
-        /* Detect it for next time */
-        if (!SmpNextSessionId)
-            SmpNextSessionIdScanMode = TRUE;
-    }
-
-    /* Allocate a session structure */
-    Session = RtlAllocateHeap(SmpHeap, 0, sizeof(SMP_SESSION));
-    if (Session)
-    {
-        /* Write the session data and insert it into the session list */
-        Session->Subsystem = Subsystem;
-        Session->SessionId = SessionId;
-        Session->OtherSubsystem = OtherSubsystem;
-        InsertTailList(&SmpSessionListHead, &Session->Entry);
-    }
-    else
-    {
-        DPRINT1("SMSS: Unable to keep track of session ID -- no memory available\n");
+        Session = CONTAINING_RECORD(Entry, SMP_SESSION, Entry);
+        if (Session->ProcessId == ProcessId)
+        {
+            Status = STATUS_OBJECT_NAME_COLLISION;
+            goto Done;
+        }
     }
 
-    /* Release the session lock */
-    RtlLeaveCriticalSection(&SmpSessionListLock);
-    return SessionId;
+    Session = RtlAllocateHeap(SmpHeap, 0, sizeof(*Session));
+    if (!Session)
+    {
+        Status = STATUS_NO_MEMORY;
+        goto Done;
+    }
+    do
+    {
+        *SessionId = SmpNextSessionId++;
+    } while (!*SessionId || SmpSessionIdToSession(*SessionId));
+
+    Session->SessionId = *SessionId;
+    Session->Subsystem = Subsystem;
+    Session->ProcessId = ProcessId;
+    InsertTailList(&SmpSessionListHead, &Session->Entry);
+Done:
+    RtlLeaveCriticalSection(&SmpKnownSubSysLock);
+    return Status;
 }
 
 NTSTATUS

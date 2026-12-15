@@ -301,7 +301,7 @@ MmDeleteVirtualMappingEx(
             ASSERT(OldPte.u.Hard.Valid || !FlagOn(OldPte.u.Long, 0x800));
             if (WasDirty != NULL)
             {
-                *WasDirty = !!OldPte.u.Hard.Dirty;
+                *WasDirty = MI_IS_PAGE_DIRTY(&OldPte);
             }
             if (Page != NULL)
             {
@@ -323,7 +323,7 @@ MmDeleteVirtualMappingEx(
             }
         }
 
-        if (!IsPhysical && OldPte.u.Hard.Valid)
+        if (!IsPhysical && OldPte.u.Long != 0)
         {
             PMMPFN Pfn1;
             KIRQL OldIrql;
@@ -426,6 +426,11 @@ MmIsPagePresent(PEPROCESS Process, PVOID Address)
     if (Address >= MmSystemRangeStart)
     {
         ASSERT(Process == NULL);
+#ifdef _M_IA64
+        return MiIa64TranslateAddress(Address, NULL);
+#elif defined(_M_ARM64)
+        return MiArm64TranslateAddress(Address, NULL, NULL);
+#else
 #if _MI_PAGING_LEVELS == 2
         if (!MiSynchronizeSystemPde(MiAddressToPde(Address)))
 #else
@@ -437,6 +442,7 @@ MmIsPagePresent(PEPROCESS Process, PVOID Address)
         }
 
         return MiAddressToPte(Address)->u.Hard.Valid;
+#endif
     }
 
     ASSERT(Process != NULL);
@@ -686,7 +692,15 @@ MmCreateVirtualMappingUnsafeEx(
 
     MI_MAKE_HARDWARE_PTE(&TempPte, PointerPte, ProtectionMask, Page);
 
+#if defined(_M_ARM64) || defined(_M_IA64)
+    if (IsPhysical && (ProtectionMask & MM_PROTECT_SPECIAL) == MM_NOCACHE)
+        MiSetNonCachedPte(&TempPte, MiGetPfnEntry(Page) == NULL);
+    Pte = PointerPte->u.Long;
+    if (!Pte)
+        MI_WRITE_VALID_PTE(PointerPte, TempPte);
+#else
     Pte = InterlockedExchangePte(PointerPte, TempPte.u.Long);
+#endif
     /* There should not have been anything valid here */
     if (Pte != 0)
     {
@@ -764,12 +778,21 @@ MmGetPageProtect(PEPROCESS Process, PVOID Address)
 {
     PMMPTE PointerPte;
     ULONG Protect;
+#ifdef _M_ARM64
+    ULONG Level = 0;
+#endif
 
     if (Address >= MmSystemRangeStart)
     {
         ASSERT(Process == NULL);
 
-#if _MI_PAGING_LEVELS == 2
+#ifdef _M_IA64
+        if (MI_IS_PHYSICAL_ADDRESS(Address))
+            return PAGE_READWRITE | ((ULONG_PTR)Address < MI_IA64_CACHED_BASE ? PAGE_NOCACHE : 0);
+        if (!MiIsPdeForAddressValid(Address))
+#elif defined(_M_ARM64)
+        if (!MiArm64TranslateAddress(Address, NULL, &Level))
+#elif _MI_PAGING_LEVELS == 2
         if (!MiSynchronizeSystemPde(MiAddressToPde(Address)))
 #else
         if (!MiIsPdeForAddressValid(Address))
@@ -797,7 +820,14 @@ MmGetPageProtect(PEPROCESS Process, PVOID Address)
         MiMakePdeExistAndMakeValid(MiAddressToPde(Address), Process, MM_NOIRQL);
     }
 
-    PointerPte = MiAddressToPte(Address);
+#ifdef _M_ARM64
+    if (Level == 2)
+        PointerPte = MiAddressToPpe(Address);
+    else if (Level == 1)
+        PointerPte = MiAddressToPde(Address);
+    else
+#endif
+        PointerPte = MiAddressToPte(Address);
 
     if (!PointerPte->u.Flush.Valid)
     {
@@ -807,10 +837,29 @@ MmGetPageProtect(PEPROCESS Process, PVOID Address)
     {
         if (PointerPte->u.Flush.CopyOnWrite)
             Protect = PAGE_WRITECOPY;
+#ifdef _M_ARM64
+        else if (MI_IS_PAGE_WRITEABLE(PointerPte))
+#else
         else if (PointerPte->u.Flush.Write)
+#endif
             Protect = PAGE_READWRITE;
         else
             Protect = PAGE_READONLY;
+#if defined(_M_ARM64) || defined(_M_IA64)
+        if (MI_IS_PAGE_EXECUTABLE(PointerPte))
+            Protect <<= 4;
+#ifdef _M_IA64
+        if (PointerPte->u.Hard.Cache == 4)
+            Protect |= PAGE_NOCACHE;
+        else if (PointerPte->u.Hard.Cache == 6)
+            Protect |= PAGE_WRITECOMBINE;
+#else
+        if ((PointerPte->u.Long & MI_ARM64_NON_CACHED) || (PointerPte->u.Hard.CacheType == MI_CACHE_TYPE_DEVICE))
+            Protect |= PAGE_NOCACHE;
+        else if (PointerPte->u.Hard.CacheType == MI_CACHE_TYPE_WRITE_COMBINED)
+            Protect |= PAGE_WRITECOMBINE;
+#endif
+#else
 #if _MI_PAGING_LEVELS >= 3
         /* PAE & AMD64 long mode support NoExecute bit */
         if (!PointerPte->u.Flush.NoExecute)
@@ -820,6 +869,7 @@ MmGetPageProtect(PEPROCESS Process, PVOID Address)
             Protect |= PAGE_NOCACHE;
         if (PointerPte->u.Flush.WriteThrough)
             Protect |= PAGE_WRITETHROUGH;
+#endif
     }
 
     if (Address < MmSystemRangeStart)
@@ -855,22 +905,38 @@ MmSetPageProtect(PEPROCESS Process, PVOID Address, ULONG flProtect)
     PointerPte = MiAddressToPte(Address);
 
     /* Sanity check */
-    ASSERT(PointerPte->u.Hard.Owner == 1);
+    ASSERT(PointerPte->u.Hard.Owner != 0);
 
     TempPte.u.Long = 0;
     TempPte.u.Hard.PageFrameNumber = PointerPte->u.Hard.PageFrameNumber;
     TempPte.u.Long |= MmProtectToPteMask[ProtectionMask];
-    TempPte.u.Hard.Owner = 1;
 
     /* Only set valid bit if we have to */
-    if ((ProtectionMask != MM_NOACCESS) && !FlagOn(ProtectionMask, MM_GUARDPAGE))
+    if ((ProtectionMask != MM_NOACCESS) && ((ProtectionMask & MM_PROTECT_SPECIAL) != MM_GUARDPAGE))
         TempPte.u.Hard.Valid = 1;
+    MI_MAKE_OWNER_PAGE(&TempPte);
 
+#ifdef _M_ARM64
+    OldPte = *PointerPte;
+    if (OldPte.u.Hard.CacheType == MI_CACHE_TYPE_DEVICE)
+        MiSetNonCachedPte(&TempPte, TRUE);
+    if (MI_IS_PAGE_DIRTY(&OldPte))
+        MI_MAKE_DIRTY_PAGE(&TempPte);
+    else
+        MI_MAKE_CLEAN_PAGE(&TempPte);
+    MiArm64WritePte(PointerPte, TempPte);
+#else
     /* Keep dirty & accessed bits */
     TempPte.u.Hard.Accessed = PointerPte->u.Hard.Accessed;
     TempPte.u.Hard.Dirty = PointerPte->u.Hard.Dirty;
 
+#ifdef _M_IA64
+    OldPte = *PointerPte;
+    MiStorePte(PointerPte, TempPte);
+#else
     OldPte.u.Long = InterlockedExchangePte(PointerPte, TempPte.u.Long);
+#endif
+#endif
 
     // We should be able to bring a page back from PAGE_NOACCESS
     if (!OldPte.u.Hard.Valid && (FlagOn(OldPte.u.Long, 0x800) || (OldPte.u.Hard.PageFrameNumber == 0)))
@@ -879,8 +945,10 @@ MmSetPageProtect(PEPROCESS Process, PVOID Address, ULONG flProtect)
         KeBugCheck(MEMORY_MANAGEMENT);
     }
 
+#if !defined(_M_ARM64) && !defined(_M_IA64)
     if (OldPte.u.Long != TempPte.u.Long)
         KeInvalidateTlbEntry(Address);
+#endif
 
     MiUnlockProcessWorkingSetUnsafe(Process, PsGetCurrentThread());
 }
@@ -911,10 +979,19 @@ MmSetDirtyBit(PEPROCESS Process, PVOID Address, BOOLEAN Bit)
         KeBugCheck(MEMORY_MANAGEMENT);
     }
 
+#if defined(_M_ARM64) || defined(_M_IA64)
+    MMPTE Pte = *PointerPte;
+    if (Bit)
+        MI_MAKE_DIRTY_PAGE(&Pte);
+    else
+        MI_MAKE_CLEAN_PAGE(&Pte);
+    MiStorePte(PointerPte, Pte);
+#else
     PointerPte->u.Hard.Dirty = !!Bit;
 
     if (!Bit)
         KeInvalidateTlbEntry(Address);
+#endif
 
     MiUnlockProcessWorkingSetUnsafe(Process, PsGetCurrentThread());
 }

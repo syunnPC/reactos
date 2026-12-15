@@ -226,9 +226,11 @@ SIZE_T MmBootImageSize;
 // These three variables keep track of the core separation of address space that
 // exists between kernel mode and user mode.
 //
+#ifndef _M_IA64
 ULONG_PTR MmUserProbeAddress;
 PVOID MmHighestUserAddress;
 PVOID MmSystemRangeStart;
+#endif
 
 /* And these store the respective highest PTE/PDE address */
 PMMPTE MiHighestUserPte;
@@ -598,7 +600,7 @@ MiInitializeColorTables(VOID)
     }
 }
 
-#ifndef _M_AMD64
+#if _MI_PAGING_LEVELS < 4
 CODE_SEG("INIT")
 BOOLEAN
 NTAPI
@@ -1077,7 +1079,7 @@ MiInitializePfnDatabase(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     /* Finally add the pages for the PFN database itself */
     MiBuildPfnDatabaseSelf();
 }
-#endif /* !_M_AMD64 */
+#endif /* _MI_PAGING_LEVELS < 4 */
 
 CODE_SEG("INIT")
 VOID
@@ -1168,7 +1170,11 @@ MmFreeLoaderBlock(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
                 ASSERT(MI_IS_PHYSICAL_ADDRESS(MiPteToAddress(Pfn1->PteAddress)) == FALSE);
 
                 /* Drop a dereference on this page, which should delete it */
+#ifdef _M_ARM64
+                MI_ERASE_PTE(Pfn1->PteAddress);
+#else
                 Pfn1->PteAddress->u.Long = 0;
+#endif
                 MI_SET_PFN_DELETED(Pfn1);
                 MiDecrementShareCount(Pfn1, BasePage);
                 LoaderPages++;
@@ -1404,6 +1410,7 @@ MiInitializeMemoryEvents(VOID)
     return TRUE;
 }
 
+#ifndef _M_IA64
 CODE_SEG("INIT")
 VOID
 NTAPI
@@ -1460,6 +1467,7 @@ MiAddHalIoMappings(VOID)
         PointerPde++;
     }
 }
+#endif
 
 VOID
 NTAPI
@@ -1988,7 +1996,8 @@ MiBuildPagedPool(VOID)
     ASSERT(MiLowPagedPoolThreshold < MiHighPagedPoolThreshold);
 
     /* Setup the global session space */
-    MiInitializeSystemSpaceMap(NULL);
+    if (!MiInitializeSystemSpaceMap(NULL))
+        KeBugCheckEx(INSTALL_MORE_MEMORY, MmNumberOfPhysicalPages, MmLowestPhysicalPage, MmHighestPhysicalPage, 0x201);
 }
 
 CODE_SEG("INIT")
@@ -2304,7 +2313,8 @@ MmArmInitSystem(IN ULONG Phase,
         MxPfnAllocation++;
 
         /* Initialize the platform-specific parts */
-        MiInitMachineDependent(LoaderBlock);
+        if (!NT_SUCCESS(MiInitMachineDependent(LoaderBlock)))
+            return FALSE;
 
         //
         // x86 uses the loader-gap region
@@ -2404,7 +2414,9 @@ MmArmInitSystem(IN ULONG Phase,
         MiSyncCachedRanges();
 
         /* Loop for HAL Heap I/O device mappings that need coherency tracking */
+#ifndef _M_IA64
         MiAddHalIoMappings();
+#endif
 
         /* Set the initial resident page count */
         MmResidentAvailablePages = MmAvailablePages - 32;
@@ -2530,13 +2542,13 @@ MmArmInitSystem(IN ULONG Phase,
         }
 
         /* Define limits for system cache */
-#ifdef _M_AMD64
+#if _MI_PAGING_LEVELS == 4
         MmSizeOfSystemCacheInPages = ((MI_SYSTEM_CACHE_END + 1) - MI_SYSTEM_CACHE_START) / PAGE_SIZE;
 #else
         MmSizeOfSystemCacheInPages = ((ULONG_PTR)MI_PAGED_POOL_START - (ULONG_PTR)MI_SYSTEM_CACHE_START) / PAGE_SIZE;
 #endif
         MmSystemCacheEnd = (PVOID)((ULONG_PTR)MmSystemCacheStart + (MmSizeOfSystemCacheInPages * PAGE_SIZE) - 1);
-#ifdef _M_AMD64
+#if _MI_PAGING_LEVELS == 4
         ASSERT(MmSystemCacheEnd == (PVOID)MI_SYSTEM_CACHE_END);
 #else
         ASSERT(MmSystemCacheEnd == (PVOID)((ULONG_PTR)MI_PAGED_POOL_START - 1));

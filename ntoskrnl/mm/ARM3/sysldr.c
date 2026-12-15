@@ -565,14 +565,13 @@ MiDereferenceImports(IN PLOAD_IMPORTS ImportList)
 
     /* Check if there's no imports or if we're a boot driver */
     if ((ImportList == MM_SYSLDR_NO_IMPORTS) ||
-        (ImportList == MM_SYSLDR_BOOT_LOADED) ||
-        (ImportList->Count == 0))
+        (ImportList == MM_SYSLDR_BOOT_LOADED))
     {
         /* Then there's nothing to do */
         return STATUS_SUCCESS;
     }
 
-    /* Check for single-entry */
+    /* Decode a tagged single entry before reading the import count. */
     if ((ULONG_PTR)ImportList & MM_SYSLDR_SINGLE_ENTRY)
     {
         /* Set it up */
@@ -1540,7 +1539,11 @@ MiFindInitializationCode(OUT PVOID *StartVa,
     DBG_UNREFERENCED_LOCAL_VARIABLE(InitSection);
 
     /* So we don't free our own code yet */
+#ifdef _M_IA64
+    InitCode = ((PPLABEL_DESCRIPTOR)MiFindInitializationCode)->EntryPoint;
+#else
     InitCode = (ULONG_PTR)&MiFindInitializationCode;
+#endif
 
     /* Assume failure */
     *StartVa = NULL;
@@ -1785,6 +1788,9 @@ MiReloadBootLoadedDrivers(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     PFN_COUNT PteCount;
     PMMPFN Pfn1;
     MMPTE TempPte, OldPte;
+#if defined(_M_ARM64) || defined(_M_IA64)
+    KIRQL OldIrql;
+#endif
 
     /* Loop driver list */
     for (NextEntry = LoaderBlock->LoadOrderListHead.Flink;
@@ -1952,7 +1958,22 @@ MiReloadBootLoadedDrivers(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
                                 NtHeader->OptionalHeader.AddressOfEntryPoint);
         LdrEntry->SizeOfImage = PteCount << PAGE_SHIFT;
 
-        /* FIXME: We'll need to fixup the PFN linkage when switching to ARM3 */
+#if defined(_M_ARM64) || defined(_M_IA64)
+        /* Transfer the mapping to the system PTEs and retire the writable
+         * loader alias before granting execute access to the image. */
+        OldIrql = MiAcquirePfnLock();
+        MiUnmapPages(MiAddressToPte(DllBase), PteCount);
+        while (PointerPte < LastPte)
+        {
+            Pfn1 = MiGetPfnEntry(PFN_FROM_PTE(PointerPte));
+            MiDecrementShareCount(MiGetPfnEntry(Pfn1->u4.PteFrame), Pfn1->u4.PteFrame);
+            Pfn1->PteAddress = PointerPte;
+            Pfn1->u4.PteFrame = PFN_FROM_PTE(MiAddressToPte(PointerPte));
+            MiGetPfnEntry(Pfn1->u4.PteFrame)->u2.ShareCount++;
+            PointerPte++;
+        }
+        MiReleasePfnLock(OldIrql);
+#endif
     }
 }
 
@@ -2319,6 +2340,13 @@ MiInitializeLoadedModuleList(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
             continue;
         }
 
+#if defined(_M_ARM64) || defined(_M_IA64)
+        /* The system PTEs start out non-executable. Apply the section
+         * protections after the last thunk fixup and before boot video. */
+        if (LdrEntry->Flags & LDRP_SYSTEM_MAPPED)
+            MiWriteProtectSystemImage(LdrEntry->DllBase);
+#endif
+
         /* Calculate the size we'll need and allocate a copy */
         EntrySize = sizeof(LDR_DATA_TABLE_ENTRY) +
                     LdrEntry->BaseDllName.MaximumLength +
@@ -2506,9 +2534,25 @@ MiSetSystemCodeProtection(
         }
 
         /* Update the protection */
+#if defined(_M_ARM64) || defined(_M_IA64)
+        if (Protection & IMAGE_SCN_MEM_WRITE)
+        {
+            MI_MAKE_WRITE_PAGE(&TempPte);
+            MI_MAKE_DIRTY_PAGE(&TempPte);
+        }
+        else
+        {
+            MI_MAKE_READ_ONLY_PAGE(&TempPte);
+        }
+        if (Protection & IMAGE_SCN_MEM_EXECUTE)
+            MI_MAKE_EXECUTABLE_PAGE(&TempPte);
+        else
+            MI_MAKE_NO_EXECUTE_PAGE(&TempPte);
+#else
         TempPte.u.Hard.Write = BooleanFlagOn(Protection, IMAGE_SCN_MEM_WRITE);
 #if _MI_HAS_NO_EXECUTE
         TempPte.u.Hard.NoExecute = !BooleanFlagOn(Protection, IMAGE_SCN_MEM_EXECUTE);
+#endif
 #endif
 
         MI_UPDATE_VALID_PTE(PointerPte, TempPte);

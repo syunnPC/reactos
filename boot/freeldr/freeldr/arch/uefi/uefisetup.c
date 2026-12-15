@@ -51,9 +51,10 @@ MachInit(const char *CmdLine)
     MachVtbl.HwDetect = UefiHwDetect;
     MachVtbl.HwIdle = UefiHwIdle;
 
-    /* Setup GOP */
+    /* Select the framebuffer or firmware text console. */
     if (UefiInitializeVideo() != EFI_SUCCESS)
     {
-        ERR("Failed to setup GOP\n");
+        ERR("Unable to initialize the UEFI console\n");
+        Reboot();
     }
 }

@@ -13,6 +13,7 @@
 #include <cache/section/newmm.h>
 #define NDEBUG
 #include <debug.h>
+#include "ARM3/miarm.h"
 
 /* TYPES ********************************************************************/
 
@@ -145,9 +146,11 @@ GetEntry:
         MmLockSectionSegment(Segment);
 
         Entry = MmGetPageEntrySectionSegment(Segment, &Offset);
-        if (Entry && MM_IS_WAIT_PTE(Entry))
+        /* Private pages shared by clones cannot be replaced by a swap
+         * entry belonging to a single process. */
+        if ((Entry && MM_IS_WAIT_PTE(Entry)) ||
+            ((IS_SWAP_FROM_SSE(Entry) || Page != PFN_FROM_SSE(Entry)) && MiGetPfnEntry(Page)->u2.ShareCount > 1))
         {
-            /* The segment is being read or something. Give up */
             MmUnlockSectionSegment(Segment);
             if (Process != PsInitialSystemProcess)
                 KeDetachProcess();
@@ -322,10 +325,12 @@ WriteSegment:
     return STATUS_UNSUCCESSFUL;
 }
 
-VOID
+BOOLEAN
 NTAPI
-MmInsertRmap(PFN_NUMBER Page, PEPROCESS Process,
-             PVOID Address)
+MiTryInsertRmap(
+    _In_ PFN_NUMBER Page,
+    _In_ PEPROCESS Process,
+    _In_ PVOID Address)
 {
     PMM_RMAP_ENTRY current_entry;
     PMM_RMAP_ENTRY new_entry;
@@ -337,9 +342,7 @@ MmInsertRmap(PFN_NUMBER Page, PEPROCESS Process,
 
     new_entry = ExAllocateFromNPagedLookasideList(&RmapLookasideList);
     if (new_entry == NULL)
-    {
-        KeBugCheck(MEMORY_MANAGEMENT);
-    }
+        return FALSE;
     new_entry->Address = Address;
     new_entry->Process = (PEPROCESS)Process;
 #if DBG
@@ -406,6 +409,15 @@ MmInsertRmap(PFN_NUMBER Page, PEPROCESS Process,
             Process->Vm.PeakWorkingSetSize = PrevSize + PAGE_SIZE;
         }
     }
+    return TRUE;
+}
+
+VOID
+NTAPI
+MmInsertRmap(PFN_NUMBER Page, PEPROCESS Process, PVOID Address)
+{
+    if (!MiTryInsertRmap(Page, Process, Address))
+        KeBugCheck(MEMORY_MANAGEMENT);
 }
 
 VOID

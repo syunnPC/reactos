@@ -1011,23 +1011,27 @@ IopTranslateDeviceResources(
              (PUCHAR)DeviceNode->ResourceListTranslated +
              ((PUCHAR)DescriptorRaw - (PUCHAR)DeviceNode->ResourceList));
 
+         /* The packed resource descriptors cannot supply naturally aligned
+          * output buffers for the HAL. */
          switch (DescriptorRaw->Type)
          {
             case CmResourceTypePort:
             {
+               PHYSICAL_ADDRESS TranslatedAddress;
                ULONG AddressSpace = 1; /* IO space */
                if (!HalTranslateBusAddress(
                   DeviceNode->ResourceList->List[i].InterfaceType,
                   DeviceNode->ResourceList->List[i].BusNumber,
                   DescriptorRaw->u.Port.Start,
                   &AddressSpace,
-                  &DescriptorTranslated->u.Port.Start))
+                  &TranslatedAddress))
                {
                   Status = STATUS_UNSUCCESSFUL;
                   DPRINT1("Failed to translate port resource (Start: 0x%I64x)\n", DescriptorRaw->u.Port.Start.QuadPart);
                   goto cleanup;
                }
 
+               DescriptorTranslated->u.Port.Start = TranslatedAddress;
                if (AddressSpace == 0)
                {
                    DPRINT1("Guessed incorrect address space: 1 -> 0\n");
@@ -1041,6 +1045,7 @@ IopTranslateDeviceResources(
             }
             case CmResourceTypeInterrupt:
             {
+               KAFFINITY Affinity;
                KIRQL Irql;
                DescriptorTranslated->u.Interrupt.Vector = HalGetInterruptVector(
                   DeviceNode->ResourceList->List[i].InterfaceType,
@@ -1048,8 +1053,7 @@ IopTranslateDeviceResources(
                   DescriptorRaw->u.Interrupt.Level,
                   DescriptorRaw->u.Interrupt.Vector,
                   &Irql,
-                  &DescriptorTranslated->u.Interrupt.Affinity);
-               DescriptorTranslated->u.Interrupt.Level = Irql;
+                  &Affinity);
                if (!DescriptorTranslated->u.Interrupt.Vector)
                {
                    Status = STATUS_UNSUCCESSFUL;
@@ -1057,23 +1061,27 @@ IopTranslateDeviceResources(
                                                                                                    DescriptorRaw->u.Interrupt.Level);
                    goto cleanup;
                }
+               DescriptorTranslated->u.Interrupt.Level = Irql;
+               DescriptorTranslated->u.Interrupt.Affinity = Affinity;
                break;
             }
             case CmResourceTypeMemory:
             {
+               PHYSICAL_ADDRESS TranslatedAddress;
                ULONG AddressSpace = 0; /* Memory space */
                if (!HalTranslateBusAddress(
                   DeviceNode->ResourceList->List[i].InterfaceType,
                   DeviceNode->ResourceList->List[i].BusNumber,
                   DescriptorRaw->u.Memory.Start,
                   &AddressSpace,
-                  &DescriptorTranslated->u.Memory.Start))
+                  &TranslatedAddress))
                {
                   Status = STATUS_UNSUCCESSFUL;
                   DPRINT1("Failed to translate memory resource (Start: 0x%I64x)\n", DescriptorRaw->u.Memory.Start.QuadPart);
                   goto cleanup;
                }
 
+               DescriptorTranslated->u.Memory.Start = TranslatedAddress;
                if (AddressSpace != 0)
                {
                    DPRINT1("Guessed incorrect address space: 0 -> 1\n");

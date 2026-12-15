@@ -18,7 +18,15 @@ WITHOUT WARRANTIES OR REPRESENTATIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED.
 ///
 /// Define the processor type so other code can make processor based choices.
 ///
+#if defined(_M_ARM64)
+#define MDE_CPU_AARCH64
+#elif defined(_M_IA64)
+#define MDE_CPU_IPF
+#elif defined(_M_AMD64)
+#define MDE_CPU_X64
+#else
 #define MDE_CPU_IA32
+#endif
 
 //
 // Make sure we are using the correct packing rules per EFI specification
@@ -225,24 +233,15 @@ typedef INT64   INTN;
 // Processor specific defines
 //
 
-///
-/// A value of native width with the highest bit set.
-///
-#define MAX_BIT     0x80000000
-///
-/// A value of native width with the two highest bits set.
-///
-#define MAX_2_BITS  0xC0000000
+#define MAX_BIT       ((UINTN)1 << (sizeof(UINTN) * 8 - 1))
+#define MAX_2_BITS    (MAX_BIT | (MAX_BIT >> 1))
+#define MAX_ADDRESS   ((UINTN)-1)
 
-///
-/// Maximum legal IA-32 address.
-///
-#define MAX_ADDRESS   0xFFFFFFFF
-
-///
-/// The stack alignment required for IA-32.
-///
+#if defined(MDE_CPU_AARCH64) || defined(MDE_CPU_IPF)
+#define CPU_STACK_ALIGNMENT   16
+#else
 #define CPU_STACK_ALIGNMENT   sizeof(UINTN)
+#endif
 
 //
 // Modifier to ensure that all protocol member functions and EFI intrinsics
@@ -253,6 +252,8 @@ typedef INT64   INTN;
 ///
 /// If EFIAPI is already defined, then we use that definition.
 ///
+#elif defined(MDE_CPU_IPF)
+#define EFIAPI
 #elif defined(_MSC_EXTENSIONS)
 ///
 /// Microsoft* compiler specific method for EFIAPI calling convention.
@@ -289,7 +290,11 @@ so the implementation of this macro is very simple.
 @return The pointer to the first instruction of a function given a function pointer.
 
 **/
+#if defined(MDE_CPU_IPF)
+#define FUNCTION_ENTRY_POINT(FunctionPointer) ((VOID *)(*(CONST UINTN *)(UINTN)(FunctionPointer)))
+#else
 #define FUNCTION_ENTRY_POINT(FunctionPointer) (VOID *)(UINTN)(FunctionPointer)
+#endif
 
 #endif
 

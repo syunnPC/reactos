@@ -11,7 +11,7 @@
 #define _MI_HAS_NO_EXECUTE 1
 
 /* Same layout as amd64, the loader shares the root table between TTBR0 and TTBR1 */
-#define MI_USER_PROBE_ADDRESS           (PVOID)0x000007FFFFFF0000ULL
+#define MI_USER_PROBE_ADDRESS           (PVOID)0x00007FFFFFFF0000ULL
 #define MI_DEFAULT_SYSTEM_RANGE_START   (PVOID)0xFFFF080000000000ULL
 #define MI_REAL_SYSTEM_RANGE_START             0xFFFF800000000000ULL
 #define HYPER_SPACE                            0xFFFFF70000000000ULL
@@ -66,7 +66,7 @@
 #define MI_MAX_ALLOCATION_FRAGMENT              (2  * _1MB)
 
 /* Misc constants */
-#define MM_PTE_SOFTWARE_PROTECTION_BITS         5
+#define MM_PTE_SOFTWARE_PROTECTION_BITS         1
 #define MI_MIN_SECONDARY_COLORS                 8
 #define MI_SECONDARY_COLORS                     64
 #define MI_MAX_SECONDARY_COLORS                 1024
@@ -83,7 +83,10 @@
 
 /* MAIR_EL1 slots the loader programs */
 #define MI_CACHE_TYPE_CACHED            0
-#define MI_CACHE_TYPE_WRITE_COMBINED    1
+#define MI_CACHE_TYPE_NORMAL_NC         1
+#define MI_CACHE_TYPE_WRITE_COMBINED    MI_CACHE_TYPE_NORMAL_NC
+/* Distinguish PAGE_NOCACHE from PAGE_WRITECOMBINE on normal memory. */
+#define MI_ARM64_NON_CACHED             (1ULL << 58)
 #define MI_CACHE_TYPE_DEVICE            3
 
 /* Easy accessing PFN in PTE */
@@ -96,32 +99,42 @@
  * Writable is a software bit, the hardware only sees AP[2] (NotDirty).
  * A writable page stays read only until the first write marks it dirty.
  */
-#define MI_MAKE_DIRTY_PAGE(x)      ((x)->u.Hard.NotDirty = ((x)->u.Hard.Writable == 0))
-#define MI_MAKE_CLEAN_PAGE(x)      ((x)->u.Hard.NotDirty = 1)
+/* Save dirty state in a software bit while AP[2] enforces read-only access. */
+#define MI_ARM64_SAVED_DIRTY       (1ULL << 57)
+#define MI_MAKE_DIRTY_PAGE(x)      ((x)->u.Long |= MI_ARM64_SAVED_DIRTY, \
+                                    (x)->u.Hard.NotDirty = !(x)->u.Hard.Writable)
+#define MI_MAKE_CLEAN_PAGE(x)      ((x)->u.Long &= ~MI_ARM64_SAVED_DIRTY, \
+                                    (x)->u.Hard.NotDirty = 1)
 #define MI_MAKE_ACCESSED_PAGE(x)   ((x)->u.Hard.Accessed = 1)
 #define MI_IS_PAGE_LARGE(x)        ((x)->u.Hard.NotLargePage == 0)
 #define MI_IS_PAGE_WRITEABLE(x)    ((x)->u.Hard.Writable == 1)
 #define MI_IS_PAGE_COPY_ON_WRITE(x)((x)->u.Hard.CopyOnWrite == 1)
 #define MI_IS_PAGE_EXECUTABLE(x)   \
     (((x)->u.Hard.Owner ? (x)->u.Hard.UserNoExecute : (x)->u.Hard.PrivilegedNoExecute) == 0)
-#define MI_IS_PAGE_DIRTY(x)        ((x)->u.Hard.NotDirty == 0)
+#define MI_IS_PAGE_DIRTY(x)        (!(x)->u.Hard.NotDirty || ((x)->u.Long & MI_ARM64_SAVED_DIRTY))
 #define MI_MAKE_WRITE_PAGE(x)      ((x)->u.Hard.Writable = 1)
-#define MI_MAKE_READ_ONLY_PAGE(x)  ((x)->u.Hard.Writable = 0, (x)->u.Hard.NotDirty = 1)
-#define MI_MAKE_EXECUTABLE_PAGE(x) ((x)->u.Hard.PrivilegedNoExecute = 0, (x)->u.Hard.UserNoExecute = 0)
+#define MI_MAKE_READ_ONLY_PAGE(x)  ((x)->u.Long |= (x)->u.Hard.NotDirty ? 0 : MI_ARM64_SAVED_DIRTY, \
+                                    (x)->u.Hard.Writable = 0, (x)->u.Hard.NotDirty = 1)
+#define MI_MAKE_EXECUTABLE_PAGE(x) \
+    ((x)->u.Hard.PrivilegedNoExecute = (x)->u.Hard.Owner, \
+     (x)->u.Hard.UserNoExecute = !(x)->u.Hard.Owner)
 #define MI_MAKE_NO_EXECUTE_PAGE(x) ((x)->u.Hard.PrivilegedNoExecute = 1, (x)->u.Hard.UserNoExecute = 1)
 #define MI_IS_PAGE_GLOBAL(x)       ((x)->u.Hard.NonGlobal == 0)
 
-/* User pages are tagged with the ASID and never run at EL1 */
-#define MI_MAKE_OWNER_PAGE(x)              \
-    ((x)->u.Hard.Owner = 1,                \
-     (x)->u.Hard.NonGlobal = 1,            \
+/* Invalid entries use bit 11 for transition and swap state. */
+#define MI_MAKE_OWNER_PAGE(x)                           \
+    ((x)->u.Hard.Owner = 1,                             \
+     (x)->u.Hard.NonGlobal = (x)->u.Hard.Valid,         \
      (x)->u.Hard.PrivilegedNoExecute = 1)
 
-#define MI_MAKE_PTE_CACHED(Pte)         ((Pte)->u.Hard.CacheType = MI_CACHE_TYPE_CACHED)
-#define MI_MAKE_PTE_NON_CACHED(Pte)     ((Pte)->u.Hard.CacheType = MI_CACHE_TYPE_DEVICE)
-#define MI_MAKE_PTE_WRITE_COMBINE(Pte)  ((Pte)->u.Hard.CacheType = MI_CACHE_TYPE_WRITE_COMBINED)
+#define MI_MAKE_PTE_CACHED(Pte)         ((Pte)->u.Long &= ~MI_ARM64_NON_CACHED, \
+                                         (Pte)->u.Hard.CacheType = MI_CACHE_TYPE_CACHED)
+#define MI_MAKE_PTE_NON_CACHED(Pte)     ((Pte)->u.Long |= MI_ARM64_NON_CACHED, \
+                                         (Pte)->u.Hard.CacheType = MI_CACHE_TYPE_NORMAL_NC)
+#define MI_MAKE_PTE_WRITE_COMBINE(Pte)  ((Pte)->u.Long &= ~MI_ARM64_NON_CACHED, \
+                                         (Pte)->u.Hard.CacheType = MI_CACHE_TYPE_WRITE_COMBINED)
 
-/* Fault status from ESR_EL1, passed to MmAccessFault as the fault code */
+/* Normalized abort flags passed by the exception dispatcher */
 #define MI_IS_NOT_PRESENT_FAULT(FaultCode)  !BooleanFlagOn(FaultCode, 0x00000001)
 #define MI_IS_WRITE_ACCESS(FaultCode)        BooleanFlagOn(FaultCode, 0x00000002)
 #define MI_IS_INSTRUCTION_FETCH(FaultCode)   BooleanFlagOn(FaultCode, 0x00000010)
@@ -187,11 +200,10 @@ MiArm64EntryToAddress(
     _In_ PVOID Entry,
     _In_ ULONG Level)
 {
-    LONG64 Value;
+    ULONG64 Value;
 
-    Value = (LONG64)((ULONG64)Entry << (MI_VA_LEVEL_SHIFT(Level) - 3));
-    Value <<= (64 - MI_VA_SIGNIFICANT_BITS);
-    return (PVOID)(Value >> (64 - MI_VA_SIGNIFICANT_BITS));
+    Value = (ULONG64)Entry << (MI_VA_LEVEL_SHIFT(Level) - 3 + 64 - MI_VA_SIGNIFICANT_BITS);
+    return (PVOID)((LONG64)Value >> (64 - MI_VA_SIGNIFICANT_BITS));
 }
 
 #define MiPteToAddress(x) MiArm64EntryToAddress((x), 0)
@@ -222,7 +234,7 @@ MiArm64EntryToAddress(
     (PMMPTE)(((LONG64)(x)->u.Long) >> 16)
 
 #define MiSubsectionPteToSubsection(x) \
-    (PMMPTE)((LONG64)(x)->u.Subsect.SubsectionAddress)
+    (PMMPTE)(((LONG64)(x)->u.Long) >> 16)
 
 FORCEINLINE
 VOID
@@ -262,7 +274,44 @@ BOOLEAN
 MiIsPdeForAddressValid(
     _In_ PVOID Address)
 {
-    return ((MiAddressToPxe(Address)->u.Hard.Valid) &&
-            (MiAddressToPpe(Address)->u.Hard.Valid) &&
-            (MiAddressToPde(Address)->u.Hard.Valid));
+    return (
+        (MiAddressToPxe(Address)->u.Long & 3) == 3 && (MiAddressToPpe(Address)->u.Long & 3) == 3 &&
+        (MiAddressToPde(Address)->u.Long & 3) == 3);
 }
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+VOID
+MiArm64WritePte(
+    _Inout_ PMMPTE PointerPte,
+    _In_ MMPTE Pte);
+
+VOID
+MiArm64UnmapPages(
+    _Inout_ PMMPTE FirstPte,
+    _In_ ULONG_PTR Count);
+
+BOOLEAN
+MiArm64ResolveAccessFault(
+    _In_ PVOID Address,
+    _In_ ULONG FaultCode);
+
+BOOLEAN
+MiArm64TranslateAddress(
+    _In_ PVOID Address,
+    _Out_opt_ PULONG64 PhysicalAddress,
+    _Out_opt_ PULONG Level);
+
+NTSTATUS
+MiArm64InitializeTranslation(VOID);
+
+VOID
+MiArm64InstallBootTable(
+    _Inout_ PMMPTE Entry,
+    _In_ MMPTE Descriptor);
+
+#ifdef __cplusplus
+}
+#endif

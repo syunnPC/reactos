@@ -15,6 +15,19 @@
 
 /* FUNCTIONS *****************************************************************/
 
+#ifndef _M_IA64
+static
+NTSTATUS
+KdpCopyBreakpoint(
+    _In_ ULONG_PTR Address,
+    _Inout_ KD_BREAKPOINT_TYPE *Content,
+    _In_ BOOLEAN Write)
+{
+    return KdpCopyMemoryChunks(
+        Address, Content, KD_BREAKPOINT_SIZE, 0, MMDBG_COPY_UNSAFE | (Write ? MMDBG_COPY_WRITE : 0), NULL);
+}
+#endif
+
 ULONG
 NTAPI
 KdpAddBreakpoint(IN PVOID Address)
@@ -63,12 +76,7 @@ KdpAddBreakpoint(IN PVOID Address)
         KdpBreakpointTable[i].DirectoryTableBase = KeGetCurrentThread()->ApcState.Process->DirectoryTableBase[0];
 
     /* Try to save the old instruction */
-    Status = KdpCopyMemoryChunks((ULONG_PTR)Address,
-                                 &Content,
-                                 KD_BREAKPOINT_SIZE,
-                                 0,
-                                 MMDBG_COPY_UNSAFE,
-                                 NULL);
+    Status = KdpCopyBreakpoint((ULONG_PTR)Address, &Content, FALSE);
     if (NT_SUCCESS(Status))
     {
         /* Memory accessible, set the breakpoint */
@@ -76,12 +84,7 @@ KdpAddBreakpoint(IN PVOID Address)
         KdpBreakpointTable[i].Flags   = KD_BREAKPOINT_ACTIVE;
 
         /* Write the breakpoint */
-        Status = KdpCopyMemoryChunks((ULONG_PTR)Address,
-                                     &KdpBreakpointInstruction,
-                                     KD_BREAKPOINT_SIZE,
-                                     0,
-                                     MMDBG_COPY_UNSAFE | MMDBG_COPY_WRITE,
-                                     NULL);
+        Status = KdpCopyBreakpoint((ULONG_PTR)Address, &KdpBreakpointInstruction, TRUE);
         if (!NT_SUCCESS(Status))
         {
             /* This should never happen */
@@ -138,12 +141,7 @@ KdSetOwedBreakpoints(VOID)
             }
 
             /* Try to save the old instruction */
-            Status = KdpCopyMemoryChunks((ULONG_PTR)KdpBreakpointTable[i].Address,
-                                         &Content,
-                                         KD_BREAKPOINT_SIZE,
-                                         0,
-                                         MMDBG_COPY_UNSAFE,
-                                         NULL);
+            Status = KdpCopyBreakpoint((ULONG_PTR)KdpBreakpointTable[i].Address, &Content, FALSE);
             if (!NT_SUCCESS(Status))
             {
                 /* Memory is still inaccessible, breakpoint setting will be deferred again */
@@ -160,12 +158,7 @@ KdSetOwedBreakpoints(VOID)
                 KdpBreakpointTable[i].Content = Content;
 
                 /* Write the breakpoint */
-                Status = KdpCopyMemoryChunks((ULONG_PTR)KdpBreakpointTable[i].Address,
-                                             &KdpBreakpointInstruction,
-                                             KD_BREAKPOINT_SIZE,
-                                             0,
-                                             MMDBG_COPY_UNSAFE | MMDBG_COPY_WRITE,
-                                             NULL);
+                Status = KdpCopyBreakpoint((ULONG_PTR)KdpBreakpointTable[i].Address, &KdpBreakpointInstruction, TRUE);
                 if (!NT_SUCCESS(Status))
                 {
                     /* This should never happen */
@@ -185,12 +178,8 @@ KdSetOwedBreakpoints(VOID)
             if (KdpBreakpointTable[i].Flags & KD_BREAKPOINT_EXPIRED)
             {
                 /* Write it back */
-                Status = KdpCopyMemoryChunks((ULONG_PTR)KdpBreakpointTable[i].Address,
-                                             &KdpBreakpointTable[i].Content,
-                                             KD_BREAKPOINT_SIZE,
-                                             0,
-                                             MMDBG_COPY_UNSAFE | MMDBG_COPY_WRITE,
-                                             NULL);
+                Status =
+                    KdpCopyBreakpoint((ULONG_PTR)KdpBreakpointTable[i].Address, &KdpBreakpointTable[i].Content, TRUE);
                 if (!NT_SUCCESS(Status))
                 {
                     /* This should never happen */
@@ -243,12 +232,8 @@ KdpLowWriteContent(IN ULONG BpIndex)
     }
 
     /* We have an active breakpoint with an instruction to bring back. Do it. */
-    Status = KdpCopyMemoryChunks((ULONG_PTR)KdpBreakpointTable[BpIndex].Address,
-                                 &KdpBreakpointTable[BpIndex].Content,
-                                 KD_BREAKPOINT_SIZE,
-                                 0,
-                                 MMDBG_COPY_UNSAFE | MMDBG_COPY_WRITE,
-                                 NULL);
+    Status =
+        KdpCopyBreakpoint((ULONG_PTR)KdpBreakpointTable[BpIndex].Address, &KdpBreakpointTable[BpIndex].Content, TRUE);
     if (!NT_SUCCESS(Status))
     {
         /* Memory is inaccessible now, restoring original instruction is deferred */
@@ -285,12 +270,7 @@ KdpLowRestoreBreakpoint(IN ULONG BpIndex)
     }
 
     /* Ok, we actually have to overwrite the instruction now */
-    Status = KdpCopyMemoryChunks((ULONG_PTR)KdpBreakpointTable[BpIndex].Address,
-                                 &KdpBreakpointInstruction,
-                                 KD_BREAKPOINT_SIZE,
-                                 0,
-                                 MMDBG_COPY_UNSAFE | MMDBG_COPY_WRITE,
-                                 NULL);
+    Status = KdpCopyBreakpoint((ULONG_PTR)KdpBreakpointTable[BpIndex].Address, &KdpBreakpointInstruction, TRUE);
     if (!NT_SUCCESS(Status))
     {
         /* Memory is inaccessible now, restoring breakpoint is deferred */

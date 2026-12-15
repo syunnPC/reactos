@@ -20,7 +20,6 @@
 
 #pragma once
 
-#define TAG_HW_RESOURCE_LIST    'lRwH'
 #define TAG_HW_DISK_CONTEXT     'cDwH'
 
 /*
@@ -82,20 +81,6 @@ VOID DetectAcpiBios(PCONFIGURATION_COMPONENT_DATA SystemKey, ULONG *BusNumber);
 
 /* hwapm.c */
 VOID DetectApmBios(PCONFIGURATION_COMPONENT_DATA SystemKey, ULONG *BusNumber);
-
-/* hwpci.c */
-typedef
-BOOLEAN
-(*DETECT_PCI_BUS)(
-    _In_ PCONFIGURATION_COMPONENT_DATA SystemKey,
-    _Inout_ PULONG BusNumber,
-    _Out_ PPCI_REGISTRY_INFO BusData);
-
-VOID
-DetectPciBus(
-    _In_ PCONFIGURATION_COMPONENT_DATA SystemKey,
-    _Inout_ PULONG BusNumber,
-    _In_ DETECT_PCI_BUS MachDetectPciBus);
 
 /* i386pnp.S */
 ULONG_PTR __cdecl PnpBiosSupported(VOID);

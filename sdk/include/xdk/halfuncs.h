@@ -74,7 +74,16 @@ HalGetDmaAlignment(
 
 $endif  (_WDMDDK_)
 $if (_NTDDK_)
-/* Nothing here */
+#if defined(_M_IA64) && defined(_NTOSKRNL_)
+NTHALAPI
+NTSTATUS
+NTAPI
+HalAllocateAdapterChannel(
+  _In_ PADAPTER_OBJECT AdapterObject,
+  _In_ PWAIT_CONTEXT_BLOCK Wcb,
+  _In_ ULONG NumberOfMapRegisters,
+  _In_ PDRIVER_CONTROL ExecutionRoutine);
+#endif
 
 #else /* USE_DMA_MACROS ... */
 

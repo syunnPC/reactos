@@ -50,12 +50,18 @@ static inline StdProxyImpl *impl_from_proxy_obj( void *iface )
     return CONTAINING_RECORD(iface, StdProxyImpl, PVtbl);
 }
 
+#ifdef __ia64__
+extern const void *const stubless_clients[NB_THUNK_ENTRIES - 3];
+#else
 extern void ObjectStublessClient3(void);
 extern void ObjectStublessClient4(void);
+#endif
 
 BOOL fill_stubless_table( IUnknownVtbl *vtbl, DWORD num )
 {
+#ifndef __ia64__
     size_t entry_size = (char *)ObjectStublessClient4 - (char *)ObjectStublessClient3;
+#endif
     const void **entry = (const void **)(vtbl + 1);
     DWORD i;
 
@@ -65,7 +71,12 @@ BOOL fill_stubless_table( IUnknownVtbl *vtbl, DWORD num )
         return FALSE;
     }
     for (i = 0; i < num - 3; i++, entry++)
-        if (*entry == (void *)-1) *entry = (char *)ObjectStublessClient3 + i * entry_size;
+        if (*entry == (void *)-1)
+#ifdef __ia64__
+            *entry = stubless_clients[i];
+#else
+            *entry = (char *)ObjectStublessClient3 + i * entry_size;
+#endif
 
     return TRUE;
 }

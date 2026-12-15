@@ -300,17 +300,11 @@ KbdBuildImage(
         if (pNt->Signature != IMAGE_NT_SIGNATURE)
             _SEH2_YIELD(return NULL);
 
-#ifdef _M_AMD64
+#ifdef _WIN64
         if (pNt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
-            pNt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64)
+            pNt->FileHeader.Machine == IMAGE_FILE_MACHINE_NATIVE)
         {
-            imageBase = (ULONG_PTR)((PIMAGE_NT_HEADERS64)pNt)->OptionalHeader.ImageBase;
-        }
-#elif defined(_M_ARM64)
-        if (pNt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
-            pNt->FileHeader.Machine == IMAGE_FILE_MACHINE_ARM64)
-        {
-            imageBase = (ULONG_PTR)((PIMAGE_NT_HEADERS64)pNt)->OptionalHeader.ImageBase;
+            imageBase = pNt->OptionalHeader.ImageBase;
         }
 #elif defined(_M_ARM)
         if (pNt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&

@@ -173,6 +173,11 @@ BOOLEAN
 NTAPI
 MmIsAddressValid(IN PVOID VirtualAddress)
 {
+#ifdef _M_IA64
+    return MiIa64TranslateAddress(VirtualAddress, NULL);
+#elif defined(_M_ARM64)
+    return MiArm64TranslateAddress(VirtualAddress, NULL, NULL);
+#else
 #if _MI_PAGING_LEVELS >= 4
     /* Check if the PXE is valid */
     if (MiAddressToPxe(VirtualAddress)->u.Hard.Valid == 0) return FALSE;
@@ -194,6 +199,7 @@ MmIsAddressValid(IN PVOID VirtualAddress)
     /* This address is valid now, but it will only stay so if the caller holds
      * the PFN lock */
     return TRUE;
+#endif
 }
 
 /*

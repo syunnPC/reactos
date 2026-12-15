@@ -8,7 +8,24 @@
 
 #pragma once
 
-#ifndef _ZOOM2_
+#if defined(_M_IA64)
+/* The RR7 direct map starts 4 GiB into the region. Image bases can
+ * also be physical preferred addresses before relocation. */
+FORCEINLINE
+PVOID
+VaToPa(PVOID Va)
+{
+    ULONG_PTR Address = (ULONG_PTR)Va;
+    return (Address >= KSEG0_BASE) ? (PVOID)(Address - KSEG0_BASE) : Va;
+}
+
+FORCEINLINE
+PVOID
+PaToVa(PVOID Pa)
+{
+    return Pa ? (PVOID)(KSEG0_BASE + (ULONG_PTR)Pa) : NULL;
+}
+#elif !defined(_ZOOM2_)
 /* Arch-specific addresses translation implementation */
 FORCEINLINE
 PVOID

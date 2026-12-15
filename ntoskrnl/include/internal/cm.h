@@ -108,9 +108,9 @@
 #define CMP_UNLOCK_REGISTRY_LOCKED               0x2
 
 //
-// Maximum size of Value Cache
+// Keep cached values within two hive blocks, independent of the CPU page size.
 //
-#define MAXIMUM_CACHED_DATA                             (2 * PAGE_SIZE)
+#define MAXIMUM_CACHED_DATA                             (2 * HBLOCK_SIZE)
 
 //
 // Hives to load on startup

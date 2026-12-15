@@ -370,6 +370,11 @@ KiSwapContextExit(IN PKTHREAD OldThread,
     /* Clear GS */
     Ke386SetGs(0);
 
+    if (((PETHREAD)OldThread)->ElfDispatcher || ((PETHREAD)NewThread)->ElfDispatcher)
+    {
+        RtlCopyMemory(&Pcr->GDT[ELF_TLS_FIRST], ((PETHREAD)NewThread)->ElfTls, sizeof(((PETHREAD)NewThread)->ElfTls));
+    }
+
     /* Set the TEB */
     KiSetTebBase((PKPCR)Pcr, &NewThread->Teb->NtTib);
 

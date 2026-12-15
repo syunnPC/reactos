@@ -234,6 +234,10 @@ BOOL WINAPI SetWorldTransformForMetafile(HDC hdc, const XFORM *pxform);
 #endif
 #ifdef _M_ARM
 #define DbgRaiseAssertionFailure() __emit(0xdefc)
+#elif defined(_M_ARM64)
+#define DbgRaiseAssertionFailure() __break(0xf001)
+#elif defined(_M_IA64)
+#define DbgRaiseAssertionFailure() __asm__ __volatile__("break.i 0x10002c;;" ::: "memory")
 #else
 #define DbgRaiseAssertionFailure() __int2c()
 #endif // _M_ARM

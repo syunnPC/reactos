@@ -66,6 +66,10 @@ __INTRIN_INLINE void _ReadWriteBarrier(void)
 #define _ReadBarrier _ReadWriteBarrier
 #define _WriteBarrier _ReadWriteBarrier
 
+/* Keep IRQ masking inline even inside an SEH region. */
+#define _disable() __asm__ __volatile__("msr daifset, #2" ::: "memory")
+#define _enable()  __asm__ __volatile__("msr daifclr, #2" ::: "memory")
+
 #if !HAS_BUILTIN(_byteswap_ushort)
 __INTRIN_INLINE unsigned short _byteswap_ushort(unsigned short value)
 {

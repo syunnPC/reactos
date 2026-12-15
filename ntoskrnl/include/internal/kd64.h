@@ -37,7 +37,11 @@
 // and https://www.drdobbs.com/rebasing-win32-dlls/184416272
 // for a tentative explanation.
 //
+#if defined(_M_IA64)
+#define KD_HIGHEST_USER_BREAKPOINT_ADDRESS  MmHighestUserAddress
+#else
 #define KD_HIGHEST_USER_BREAKPOINT_ADDRESS  (PVOID)0x60000000  // MmHighestUserAddress
+#endif
 
 //
 // Breakpoint Status Flags

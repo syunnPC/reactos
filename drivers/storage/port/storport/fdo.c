@@ -343,6 +343,12 @@ PortFdoConnectInterrupt(
                                       &InterruptMode,
                                       &ShareVector,
                                       &Affinity);
+    if (Status == STATUS_NOT_FOUND && !DeviceExtension->Miniport.PortConfig.BusInterruptLevel &&
+        !DeviceExtension->Miniport.PortConfig.BusInterruptVector)
+    {
+        /* Some PCI functions have MMIO resources but no routable interrupt. */
+        return STATUS_SUCCESS;
+    }
     if (!NT_SUCCESS(Status))
     {
         DPRINT("GetResourceListInterrupt() failed (Status 0x%08lx)\n", Status);
@@ -406,6 +412,55 @@ PortFdoDisconnectInterrupt(
     DeviceExtension->InterruptIrql = 0;
 }
 
+
+static
+VOID
+PortFdoReleaseMiniport(
+    _Inout_ PFDO_DEVICE_EXTENSION Extension)
+{
+    PMINIPORT Miniport = &Extension->Miniport;
+
+    PortFdoDisconnectInterrupt(Extension);
+    MiniportFreeAdapterResources(Miniport);
+
+    /* Aborted SRBs still need their SG lists and the request reserve. */
+    ExWaitForRundownProtectionRelease(&Extension->RequestRundown);
+    ExRundownCompleted(&Extension->RequestRundown);
+    KeFlushQueuedDpcs();
+    PortFlushStarvedRequests(Extension);
+    PortFreeRequestReserve(Extension);
+
+    if (Extension->UncachedExtensionVirtualBase)
+    {
+        MmFreeContiguousMemorySpecifyCache(
+            Extension->UncachedExtensionVirtualBase, Extension->UncachedExtensionSize, MmCached);
+        Extension->UncachedExtensionVirtualBase = NULL;
+        Extension->UncachedExtensionSize = 0;
+    }
+    if (Extension->DmaAdapter)
+    {
+        Extension->DmaAdapter->DmaOperations->PutDmaAdapter(Extension->DmaAdapter);
+        Extension->DmaAdapter = NULL;
+    }
+
+    if (Miniport->PortConfig.AccessRanges)
+        ExFreePoolWithTag(Miniport->PortConfig.AccessRanges, TAG_ACCRESS_RANGE);
+    if (Miniport->MiniportExtension)
+        ExFreePoolWithTag(Miniport->MiniportExtension, TAG_MINIPORT_DATA);
+    RtlZeroMemory(Miniport, sizeof(*Miniport));
+    Extension->HwPassiveInitRoutine = NULL;
+
+    if (Extension->BusInitialized)
+    {
+        Extension->BusInterface.InterfaceDereference(Extension->BusInterface.Context);
+        Extension->BusInitialized = FALSE;
+    }
+    if (Extension->AllocatedResources)
+        ExFreePoolWithTag(Extension->AllocatedResources, TAG_RESOURCE_LIST);
+    if (Extension->TranslatedResources)
+        ExFreePoolWithTag(Extension->TranslatedResources, TAG_RESOURCE_LIST);
+    Extension->AllocatedResources = Extension->TranslatedResources = NULL;
+}
 
 static
 NTSTATUS
@@ -551,8 +606,7 @@ PortFdoStartDevice(
         }
     }
 
-    /* Change to the 'started' state */
-    DeviceExtension->PnpState = dsStarted;
+    ExInitializeRundownProtection(&DeviceExtension->RequestRundown);
 
     /* Copy the raw and translated resource lists into the device extension */
     if (Stack->Parameters.StartDevice.AllocatedResources != NULL &&
@@ -566,7 +620,11 @@ PortFdoStartDevice(
         DeviceExtension->TranslatedResources = CopyResourceList(NonPagedPool,
                                                                 Stack->Parameters.StartDevice.AllocatedResourcesTranslated);
         if (DeviceExtension->TranslatedResources == NULL)
+        {
+            ExFreePoolWithTag(DeviceExtension->AllocatedResources, TAG_RESOURCE_LIST);
+            DeviceExtension->AllocatedResources = NULL;
             return STATUS_NO_MEMORY;
+        }
     }
 
     /* Get the bus interface of the lower (bus) device */
@@ -589,12 +647,13 @@ PortFdoStartDevice(
     {
         DPRINT1("FdoStartMiniport() failed (Status 0x%08lx)\n", Status);
         DeviceExtension->PnpState = dsStopped;
+        PortFdoReleaseMiniport(DeviceExtension);
+        return Status;
     }
-    else
-    {
-        /* SrbExtensionSize is only known once the miniport is up */
-        PortAllocateRequestReserve(DeviceExtension);
-    }
+
+    /* SrbExtensionSize is only known once the miniport is up */
+    PortAllocateRequestReserve(DeviceExtension);
+    DeviceExtension->PnpState = dsStarted;
 
     /* Claim and increase SCSI port number */
     /* TODO: Reverse this when stopping adapter */
@@ -1127,16 +1186,20 @@ PortFdoScanBus(
             DPRINT("  Scanning target %ld:%ld\n", Bus, Target);
 
             DPRINT("    Scanning logical unit %ld:%ld:%ld\n", Bus, Target, 0);
-            Status = PortCreatePdo(DeviceExtension, Bus, Target, 0, &PdoExtension);
-            if (!NT_SUCCESS(Status))
-                continue;
+            PdoExtension = FdoFindLun(DeviceExtension, Bus, Target, 0);
+            if (!PdoExtension)
+            {
+                Status = PortCreatePdo(DeviceExtension, Bus, Target, 0, &PdoExtension);
+                if (!NT_SUCCESS(Status))
+                    continue;
+            }
 
             /* Ask the target which units it has before probing any of them */
             LunCount = 0;
             PortSendReportLuns(PdoExtension, &LunCount, LunList, RTL_NUMBER_OF(LunList));
 
             /* Scan LUN 0 */
-            Status = PortSendInquiry(PdoExtension);
+            Status = PdoExtension->InquiryBuffer ? STATUS_SUCCESS : PortSendInquiry(PdoExtension);
             DPRINT("PortSendInquiry returned 0x%08lx\n", Status);
             if (!NT_SUCCESS(Status))
             {
@@ -1156,7 +1219,7 @@ PortFdoScanBus(
                 ULONG Lun = LunList[Index];
 
                 /* Unit zero was done above, and the report may not name it */
-                if (Lun == 0)
+                if (Lun == 0 || FdoFindLun(DeviceExtension, Bus, Target, Lun))
                     continue;
 
                 /* The miniport cannot address units past the limit it gave */
@@ -1548,20 +1611,17 @@ PortFdoPnp(
         case IRP_MN_REMOVE_DEVICE: /* 0x02 */
             DPRINT1("IRP_MJ_PNP / IRP_MN_REMOVE_DEVICE\n");
             PortFdoStopAdapter(DeviceExtension);
-            PortFdoDisconnectInterrupt(DeviceExtension);
+            DeviceExtension->PnpState = dsRemoved;
 
             /* Nothing may tell PnP about this adapter once it is gone */
             KeRemoveQueueDpc(&DeviceExtension->BusChangeDpc);
-            KeFlushQueuedDpcs();
-            MiniportFreeAdapterResources(&DeviceExtension->Miniport);
-            PortFlushStarvedRequests(DeviceExtension);
-            PortFreeRequestReserve(DeviceExtension);
+            PortFdoReleaseMiniport(DeviceExtension);
             if (DeviceExtension->RequestReferenceLookasideInitialized)
             {
                 ExDeleteNPagedLookasideList(&DeviceExtension->RequestReferenceLookaside);
                 DeviceExtension->RequestReferenceLookasideInitialized = FALSE;
             }
-            DeviceExtension->PnpState = dsRemoved;
+            Status = STATUS_SUCCESS;
             break;
 
         case IRP_MN_CANCEL_REMOVE_DEVICE: /* 0x03 */
@@ -1571,9 +1631,9 @@ PortFdoPnp(
         case IRP_MN_STOP_DEVICE: /* 0x04 */
             DPRINT1("IRP_MJ_PNP / IRP_MN_STOP_DEVICE\n");
             PortFdoStopAdapter(DeviceExtension);
-            PortFdoDisconnectInterrupt(DeviceExtension);
-            MiniportFreeAdapterResources(&DeviceExtension->Miniport);
             DeviceExtension->PnpState = dsStopped;
+            PortFdoReleaseMiniport(DeviceExtension);
+            Status = STATUS_SUCCESS;
             break;
 
         case IRP_MN_QUERY_STOP_DEVICE: /* 0x05 */
@@ -1618,6 +1678,10 @@ PortFdoPnp(
 
         case IRP_MN_SURPRISE_REMOVAL: /* 0x17 */
             DPRINT1("IRP_MJ_PNP / IRP_MN_SURPRISE_REMOVAL\n");
+            DeviceExtension->PnpState = dsSurpriseRemoved;
+            PortFdoStopAdapter(DeviceExtension);
+            PortFdoReleaseMiniport(DeviceExtension);
+            Status = STATUS_SUCCESS;
             break;
 
         default:

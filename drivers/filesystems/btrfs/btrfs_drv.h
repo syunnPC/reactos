@@ -890,6 +890,7 @@ typedef struct pdo_device_extension {
     PDEVICE_OBJECT pdo;
     bool removable;
     bool dont_report;
+    bool members_ready;
 
     uint64_t num_children;
     uint64_t children_loaded;
@@ -1606,6 +1607,8 @@ NTSTATUS vol_close(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp);
 NTSTATUS vol_read(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp);
 NTSTATUS vol_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp);
 NTSTATUS vol_device_control(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp);
+void
+enable_volume_interface(volume_device_extension *vde);
 void add_volume_device(superblock* sb, PUNICODE_STRING devpath, uint64_t length, ULONG disk_num, ULONG part_num);
 NTSTATUS mountmgr_add_drive_letter(PDEVICE_OBJECT mountmgr, PUNICODE_STRING devpath);
 

@@ -41,6 +41,11 @@ MemoryBarrier (
 #define MemoryBarrier                         __faststorefence
 #define PrefetchForWrite(p)                   _m_prefetchw(p)
 #define ReadForWriteAccess(p)                 (_m_prefetchw(p), *(p))
+#elif defined(_M_IA64)
+#define MemoryBarrier()                       __mf()
+#define _AcquireBarrier()                     __mf()
+#define _ReleaseBarrier()                     __mf()
+#define ReadForWriteAccess(p)                 (*(p))
 #elif defined(_M_ARM)
 # define MemoryBarrier()                      __dmb(_ARM_BARRIER_SY)
 # define _AcquireBarrier()                    __dmb(_ARM_BARRIER_ISH)
@@ -57,7 +62,7 @@ MemoryBarrier (
 #error Unsupported architecture
 #endif /* _M_ARM */
 
-#if defined(_M_IX86) || defined(_M_AMD64)
+#if defined(_M_IX86) || defined(_M_AMD64) || defined(_M_IA64)
 #define __iso_volatile_load8(p) (*(volatile char*)(p))
 #define __iso_volatile_load16(p) (*(volatile short*)(p))
 #define __iso_volatile_load32(p) (*(volatile int*)(p))

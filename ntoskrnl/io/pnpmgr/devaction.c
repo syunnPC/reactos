@@ -1739,11 +1739,6 @@ IopSendRemoveDevice(IN PDEVICE_OBJECT DeviceObject)
 
     PiSetDevNodeState(DeviceNode, DeviceNodeRemoved);
     PiNotifyTargetDeviceChange(&GUID_TARGET_DEVICE_REMOVE_COMPLETE, DeviceObject, NULL);
-    LONG_PTR refCount = ObDereferenceObject(DeviceObject);
-    if (refCount != 0)
-    {
-        DPRINT1("Leaking device %wZ, refCount = %d\n", &DeviceNode->InstancePath, (INT32)refCount);
-    }
 }
 
 static
@@ -1757,6 +1752,7 @@ IopSendRemoveDeviceRelations(PDEVICE_RELATIONS DeviceRelations)
     for (i = 0; i < DeviceRelations->Count; i++)
     {
         IopSendRemoveDevice(DeviceRelations->Objects[i]);
+        ObDereferenceObject(DeviceRelations->Objects[i]);
         DeviceRelations->Objects[i] = NULL;
     }
 
@@ -1767,20 +1763,28 @@ static
 VOID
 IopSendRemoveChildDevices(PDEVICE_NODE ParentDeviceNode)
 {
-    PDEVICE_NODE ChildDeviceNode, NextDeviceNode;
+    PDEVICE_NODE ChildDeviceNode;
     KIRQL OldIrql;
 
     KeAcquireSpinLock(&IopDeviceTreeLock, &OldIrql);
-    ChildDeviceNode = ParentDeviceNode->Child;
-    while (ChildDeviceNode != NULL)
+    while ((ChildDeviceNode = ParentDeviceNode->Child) != NULL)
     {
-        NextDeviceNode = ChildDeviceNode->Sibling;
         KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
 
         IopSendRemoveDevice(ChildDeviceNode->PhysicalDeviceObject);
 
-        ChildDeviceNode = NextDeviceNode;
+        /* Open files can keep the PDO alive past the removal of its parent.
+         * Unlink the child before releasing the bus relations reference. */
+        KeAcquireSpinLock(&IopDeviceTreeLock, &OldIrql);
+        ASSERT(ParentDeviceNode->Child == ChildDeviceNode);
+        ParentDeviceNode->Child = ChildDeviceNode->Sibling;
+        if (!ParentDeviceNode->Child)
+            ParentDeviceNode->LastChild = NULL;
+        ChildDeviceNode->Parent = NULL;
+        ChildDeviceNode->Sibling = NULL;
+        KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
 
+        ObDereferenceObject(ChildDeviceNode->PhysicalDeviceObject);
         KeAcquireSpinLock(&IopDeviceTreeLock, &OldIrql);
     }
     KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
@@ -2094,6 +2098,7 @@ IopRemoveDevice(PDEVICE_NODE DeviceNode)
         {
             IopQueueTargetDeviceEvent(&GUID_DEVICE_SAFE_REMOVAL, &DeviceNode->InstancePath);
         }
+        ObDereferenceObject(DeviceNode->PhysicalDeviceObject);
         return STATUS_SUCCESS;
     }
 
@@ -2597,17 +2602,26 @@ PipDeviceActionWorker(
                 break;
 
             case PiActionStartDevice:
-                // This action is triggered from usermode, when a driver is installed
-                // for a non-critical PDO
+                /* Enumeration can finish starting the device while the
+                 * user-mode request is waiting on the action queue. */
+                if (deviceNode->State == DeviceNodeStarted && !(deviceNode->Flags & DNF_HAS_PROBLEM))
+                {
+                    break;
+                }
                 if (deviceNode->State == DeviceNodeInitialized &&
                     !(deviceNode->Flags & DNF_HAS_PROBLEM))
                 {
                     PiDevNodeStateMachine(deviceNode);
                 }
+                else if (deviceNode->State == DeviceNodeRemoved)
+                {
+                    status = STATUS_NO_SUCH_DEVICE;
+                }
                 else
                 {
-                    DPRINT1("NOTE: attempt to start an already started/uninitialized device %wZ\n",
-                            &deviceNode->InstancePath);
+                    DPRINT1(
+                        "Cannot start device %wZ in state 0x%x (problem %lu)\n", &deviceNode->InstancePath,
+                        deviceNode->State, deviceNode->Problem);
                     status = STATUS_UNSUCCESSFUL;
                 }
                 break;

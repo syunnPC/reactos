@@ -1,0 +1,11 @@
+[Version]
+Signature="$Windows NT$"
+
+[AddReg]
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","First",0,"smtest.exe /first"
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Second",0,"smtest.exe /second"
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Duplicate",0,"smtest.exe /duplicate"
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Broken",0,"smtest.exe /broken"
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Disconnect",0,"smtest.exe /disconnect"
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Required",0x00010000,"First"
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Optional",0x00010000,"Second","Duplicate","Broken","Disconnect"

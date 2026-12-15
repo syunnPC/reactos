@@ -201,6 +201,88 @@ PspDumpThreadInfoClassName(
 }
 #endif // #if DBG
 
+static NTSTATUS
+PspQueryImageInformation(
+    _In_ HANDLE ProcessHandle,
+    _In_ PROCESSINFOCLASS Class,
+    _Out_writes_bytes_(Length) PVOID Buffer,
+    _In_ ULONG Length,
+    _Out_opt_ PULONG ReturnLength,
+    _In_ KPROCESSOR_MODE PreviousMode)
+{
+    union
+    {
+        SECTION_IMAGE_INFORMATION Image;
+        ELF_IMAGE_INFORMATION Elf;
+    } Information;
+    PEPROCESS Process;
+    PSECTION Section;
+    SIZE_T Size = 0;
+    NTSTATUS Status;
+
+    Status = ObReferenceObjectByHandle(
+        ProcessHandle, PROCESS_QUERY_INFORMATION, PsProcessType, PreviousMode, (PVOID *)&Process, NULL);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    /* Retain the section independently while copying variable-length data. */
+    if (!ExAcquireRundownProtection(&Process->RundownProtect))
+    {
+        ObDereferenceObject(Process);
+        return STATUS_PROCESS_IS_TERMINATING;
+    }
+
+    Section = Process->SectionObject;
+    if (Class == ProcessImageInformation)
+    {
+        Status = MmGetProcessImageInformation(Process, &Information.Image);
+        Size = sizeof(Information.Image);
+    }
+    else if (Class == ProcessElfImageInformation)
+    {
+        Status = MmGetElfImageInformation(Section, &Information.Elf);
+        Size = sizeof(Information.Elf);
+    }
+    else if (Section)
+    {
+        ObReferenceObject(Section);
+    }
+    else
+    {
+        Status = STATUS_SECTION_NOT_IMAGE;
+    }
+    ExReleaseRundownProtection(&Process->RundownProtect);
+    ObDereferenceObject(Process);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (Class == ProcessElfProgramHeaders || Class == ProcessElfInterpreter)
+    {
+        Status = MmQueryElfImageData(Section, Class == ProcessElfInterpreter, Buffer, Length, &Size);
+        ObDereferenceObject(Section);
+        if (Status == STATUS_BUFFER_TOO_SMALL)
+            Status = STATUS_INFO_LENGTH_MISMATCH;
+        else if (!NT_SUCCESS(Status))
+            return Status;
+        if (Size > MAXULONG)
+            return STATUS_INTEGER_OVERFLOW;
+    }
+
+    _SEH2_TRY
+    {
+        if (Class == ProcessImageInformation || Class == ProcessElfImageInformation)
+            RtlCopyMemory(Buffer, &Information, Size);
+        if (ReturnLength)
+            *ReturnLength = (ULONG)Size;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = _SEH2_GetExceptionCode();
+    }
+    _SEH2_END;
+    return Status;
+}
+
 /* PUBLIC FUNCTIONS **********************************************************/
 
 /*
@@ -223,6 +305,22 @@ NtQueryInformationProcess(
 
     PAGED_CODE();
 
+    if (ProcessInformationClass >= ProcessElfImageInformation && ProcessInformationClass <= ProcessElfInterpreter)
+    {
+        static const INFORMATION_CLASS_INFO ElfClasses[] = {
+            IQS_SAME(ELF_IMAGE_INFORMATION, ULONG, ICIF_QUERY), IQS_NO_TYPE_LENGTH(UCHAR, ICIF_QUERY),
+            IQS_NO_TYPE_LENGTH(UCHAR, ICIF_QUERY)};
+
+        Status = DefaultQueryInfoBufferCheck(
+            ProcessInformationClass - ProcessElfImageInformation, ElfClasses, RTL_NUMBER_OF(ElfClasses),
+            ICIF_PROBE_READ, ProcessInformation, ProcessInformationLength, ReturnLength, NULL, PreviousMode);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        return PspQueryImageInformation(
+            ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength, ReturnLength,
+            PreviousMode);
+    }
+
     /* Validate the information class */
     Status = DefaultQueryInfoBufferCheck(ProcessInformationClass,
                                          PsProcessInfoClass,
@@ -242,8 +340,7 @@ NtQueryInformationProcess(
         return Status;
     }
 
-    if (((ProcessInformationClass == ProcessCookie) ||
-         (ProcessInformationClass == ProcessImageInformation)) &&
+    if ((ProcessInformationClass == ProcessCookie) &&
         (ProcessHandle != NtCurrentProcess()))
     {
         /*
@@ -1105,32 +1202,9 @@ NtQueryInformationProcess(
         }
 
         case ProcessImageInformation:
-
-            if (ProcessInformationLength != sizeof(SECTION_IMAGE_INFORMATION))
-            {
-                /* Break out */
-                Status = STATUS_INFO_LENGTH_MISMATCH;
-                break;
-            }
-
-            /* Set the length required and validate it */
-            Length = sizeof(SECTION_IMAGE_INFORMATION);
-
-            /* Indicate success */
-            Status = STATUS_SUCCESS;
-
-            /* Enter SEH to protect write */
-            _SEH2_TRY
-            {
-                MmGetImageInformation((PSECTION_IMAGE_INFORMATION)ProcessInformation);
-            }
-            _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-            {
-                /* Get the exception code */
-                Status = _SEH2_GetExceptionCode();
-            }
-            _SEH2_END;
-            break;
+            return PspQueryImageInformation(
+                ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength, ReturnLength,
+                PreviousMode);
 
         case ProcessDebugObjectHandle:
         {
@@ -2314,6 +2388,14 @@ NtSetInformationThread(
     PAGED_CODE();
 
     /* Validate the information class */
+#if defined(_M_IX86) || defined(_M_AMD64) || defined(_M_ARM64) || defined(_M_IA64)
+    if (ThreadInformationClass == ThreadElfDispatcher || ThreadInformationClass == ThreadElfTls)
+    {
+        if (ThreadHandle != NtCurrentThread() || PreviousMode != UserMode)
+            return STATUS_INVALID_HANDLE;
+        return PspSetElfThreadInformation(ThreadInformationClass, ThreadInformation, ThreadInformationLength);
+    }
+#endif
     Status = DefaultSetInfoBufferCheck(ThreadInformationClass,
                                        PsThreadInfoClass,
                                        RTL_NUMBER_OF(PsThreadInfoClass),

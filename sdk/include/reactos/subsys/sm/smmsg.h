@@ -301,6 +301,11 @@ SmExecPgm(
 
 NTSTATUS
 NTAPI
+SmResumeUserProcess(
+    _Inout_ PRTL_USER_PROCESS_INFORMATION ProcessInformation);
+
+NTSTATUS
+NTAPI
 SmLoadDeferedSubsystem(
     _In_ HANDLE SmApiPort,
     _In_ PUNICODE_STRING DeferedSubsystem);

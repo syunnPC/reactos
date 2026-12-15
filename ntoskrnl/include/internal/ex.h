@@ -195,10 +195,10 @@ C_ASSERT(RTL_FIELD_SIZE(UUID_CACHED_VALUES_STRUCT, GuidInit) == RTL_FIELD_SIZE(U
 
 /* INITIALIZATION FUNCTIONS *************************************************/
 
-CODE_SEG("INIT")
+CODE_SEG("PAGE")
 BOOLEAN
 NTAPI
-ExpWin32kInit(VOID);
+ExpInitWin32ObjectTypes(VOID);
 
 VOID
 NTAPI
@@ -509,7 +509,9 @@ ExDupHandleTable(
     IN PEPROCESS Process,
     IN PHANDLE_TABLE HandleTable,
     IN PEX_DUPLICATE_HANDLE_CALLBACK DupHandleProcedure,
-    IN ULONG_PTR Mask
+    IN ULONG_PTR Mask,
+    _In_reads_opt_(HandleCount) PHANDLE HandleList,
+    _In_ SIZE_T HandleCount
 );
 
 BOOLEAN

@@ -50,6 +50,7 @@
 #define SMP_SUBSYSTEM_FLAG  0x08
 #define SMP_INVALID_PATH    0x10
 #define SMP_DEFERRED_FLAG   0x20
+#define SMP_WINDOWS_FLAG    0x40
 #define SMP_POSIX_FLAG      0x100
 #define SMP_OS2_FLAG        0x200
 
@@ -61,6 +62,7 @@ typedef struct _SMP_REGISTRY_VALUE
     UNICODE_STRING Name;
     UNICODE_STRING Value;
     PCHAR AnsiValue;
+    ULONG ImageType;
 } SMP_REGISTRY_VALUE, *PSMP_REGISTRY_VALUE;
 
 typedef struct _SMP_SUBSYSTEM
@@ -69,7 +71,8 @@ typedef struct _SMP_SUBSYSTEM
     HANDLE Event;
     HANDLE ProcessHandle;
     ULONG ImageType;
-    HANDLE PortHandle;
+    PUNICODE_STRING CommandLine;
+    NTSTATUS Status;
     HANDLE SbApiPort;
     CLIENT_ID ClientId;
     ULONG MuSessionId;
@@ -81,11 +84,8 @@ typedef struct _SMP_SUBSYSTEM
 
 extern RTL_CRITICAL_SECTION SmpKnownSubSysLock;
 extern LIST_ENTRY SmpKnownSubSysHead;
-extern RTL_CRITICAL_SECTION SmpSessionListLock;
 extern LIST_ENTRY SmpSessionListHead;
 extern ULONG SmpNextSessionId;
-extern BOOLEAN SmpNextSessionIdScanMode;
-extern BOOLEAN SmpDbgSsLoaded;
 extern HANDLE SmpWindowsSubSysProcess;
 extern HANDLE SmpSessionsObjectDirectory;
 extern HANDLE SmpWindowsSubSysProcessId;
@@ -103,6 +103,8 @@ extern LIST_ENTRY SmpSubSystemsToDefer;
 extern LIST_ENTRY SmpExecuteList;
 extern ULONG AttachedSessionId;
 extern BOOLEAN SmpDebug;
+extern BOOLEAN SmpMinWin;
+extern BOOLEAN SmpWindowsRequired;
 
 /* FUNCTIONS ******************************************************************/
 
@@ -167,10 +169,8 @@ SmpApiLoop(
 NTSTATUS
 NTAPI
 SmpSbCreateSession(
-    IN PVOID Reserved,
-    IN PSMP_SUBSYSTEM OtherSubsystem,
+    IN ULONG MuSessionId,
     IN PRTL_USER_PROCESS_INFORMATION ProcessInformation,
-    IN ULONG DbgSessionId,
     IN PCLIENT_ID DbgUiClientId
 );
 
@@ -182,17 +182,25 @@ SmpCheckDuplicateMuSessionId(
     IN ULONG MuSessionId
 );
 
-VOID
+NTSTATUS
 NTAPI
 SmpDeleteSession(
-    IN ULONG SessionId
+    IN ULONG SessionId,
+    IN PSMP_SUBSYSTEM Subsystem
 );
 
-ULONG
+VOID
+NTAPI
+SmpDeleteSubsystemSessions(
+    IN PSMP_SUBSYSTEM Subsystem
+);
+
+NTSTATUS
 NTAPI
 SmpAllocateSessionId(
     IN PSMP_SUBSYSTEM Subsystem,
-    IN PSMP_SUBSYSTEM OtherSubsystem
+    IN HANDLE ProcessId,
+    OUT PULONG SessionId
 );
 
 NTSTATUS
@@ -235,7 +243,7 @@ NTSTATUS
 NTAPI
 SmpExecuteInitialCommand(IN ULONG MuSessionId,
                          IN PUNICODE_STRING InitialCommand,
-                         IN HANDLE InitialCommandProcess,
+                         OUT PHANDLE InitialCommandProcess,
                          OUT PHANDLE ReturnPid);
 
 NTSTATUS
@@ -251,6 +259,21 @@ SmpUnhandledExceptionFilter(
     _In_ PEXCEPTION_POINTERS ExceptionInfo);
 
 /* smsubsys.c */
+
+NTSTATUS
+NTAPI
+SmpLoadDeferredSubsystem(
+    IN ULONG MuSessionId,
+    IN PUNICODE_STRING Name OPTIONAL,
+    IN ULONG ImageType
+);
+
+VOID
+NTAPI
+SmpRemoveSubsystem(
+    IN PSMP_SUBSYSTEM Subsystem,
+    IN NTSTATUS Status
+);
 
 VOID
 NTAPI

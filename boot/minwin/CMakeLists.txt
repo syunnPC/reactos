@@ -1,0 +1,164 @@
+
+# The boot images and ISO options are shared with the installation media.
+foreach(option ISO_COMMON_OPTIONS ISO_BOOT_OPTIONS ISO_BOOT_FILES_OPTIONS ISO_LAYOUT_OPTIONS ISO_HYBRID_DEPENDS)
+    get_directory_property(${option} DIRECTORY ${REACTOS_SOURCE_DIR}/boot DEFINITION ${option})
+endforeach()
+
+set(boot_dir ${REACTOS_BINARY_DIR}/boot)
+set(freeldr_ini ${CMAKE_CURRENT_SOURCE_DIR}/freeldr.ini)
+if(ARCH STREQUAL "arm64" OR ARCH STREQUAL "ia64")
+    # Keep the boot volume accessible after UEFI Block I/O is gone.
+    set(ramdisk_image liveimg.iso)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${freeldr_ini})
+    file(READ ${freeldr_ini} menu)
+    # The firmware console and serial debugger share one UART.
+    string(REGEX REPLACE "MinWin_Serial=[^\n]*" "MinWin_Serial=\"ReactOS MinWin (Console on COM1)\"" menu "${menu}")
+    string(REGEX REPLACE "Options=[^\n]*/MINWINCONSOLE=COM2"
+        "Options=/NODEBUG /FASTDETECT /DETECTHAL /MININT /MINWINCONSOLE=COM1" menu "${menu}")
+    string(REPLACE "SystemPath=" "SystemPath=ramdisk(0)" menu "${menu}")
+    string(REPLACE "Options=" "Options=/RDPATH=${ramdisk_image} /RDEXPORTASCD " menu "${menu}")
+    set(freeldr_ini ${CMAKE_CURRENT_BINARY_DIR}/freeldr.ini)
+    file(GENERATE OUTPUT ${freeldr_ini} CONTENT "${menu}")
+endif()
+
+set(boot_files
+    "${boot_dir}/empty"
+    "freeldr.ini=${freeldr_ini}")
+set(files
+    "reactos/TEMP=${boot_dir}/empty"
+    "reactos/AppPatch/drvmain.sdb=${REACTOS_BINARY_DIR}/media/sdb/drvmain.sdb"
+    "reactos/winsxs/manifests/systemcompatible.manifest=${CMAKE_CURRENT_SOURCE_DIR}/systemcompatible.manifest"
+    "reactos/vgafonts.cab=${REACTOS_BINARY_DIR}/media/vgafonts/vgafonts.cab")
+
+if(TARGET isoboot)
+    list(APPEND boot_files
+        "loader/isoboot.bin=${boot_dir}/freeldr/bootsect/isoboot.bin"
+        "loader/freeldr.sys=${boot_dir}/freeldr/freeldr/freeldr.sys"
+        "loader/rosload.exe=$<TARGET_FILE:rosload>")
+    list(APPEND loaders isoboot freeldr rosload)
+endif()
+if(TARGET efisys)
+    get_directory_property(EFI_PLATFORM_ID DIRECTORY ${REACTOS_SOURCE_DIR}/boot DEFINITION EFI_PLATFORM_ID)
+    list(APPEND boot_files
+        "loader/efisys.bin=${boot_dir}/efisys.bin"
+        "efi/boot/boot${EFI_PLATFORM_ID}.efi=$<TARGET_FILE:uefildr>")
+    list(APPEND loaders efisys uefildr)
+endif()
+
+set(system_files
+    ntoskrnl hal kdcom lfbbvid
+    ntdll smss autochk ntinit ntsh elfss psxss)
+foreach(module lxabi ntkrnlmp halacpi halaacpi halapic halmacpi halmp)
+    if(TARGET ${module} AND NOT (ARCH STREQUAL "ia64" AND module STREQUAL "ntkrnlmp"))
+        list(APPEND system_files ${module})
+    endif()
+endforeach()
+if(SARCH STREQUAL "pc98")
+    set(video pc98bvid)
+elseif(SARCH STREQUAL "xbox")
+    set(video xboxbvid)
+elseif(TARGET bootvid)
+    set(video bootvid)
+else()
+    set(video lfbbvid)
+endif()
+list(APPEND files "reactos/system32/bootvid.dll=$<TARGET_FILE:${video}>")
+
+# Native keyboard layout tables and NLS data, including generated code pages.
+get_property(layouts DIRECTORY ${REACTOS_SOURCE_DIR}/dll/keyboard PROPERTY BUILDSYSTEM_TARGETS)
+list(FILTER layouts INCLUDE REGEX "^kbd[a-z0-9]+$")
+get_property(nls GLOBAL PROPERTY LIVECD_FILE_LIST)
+list(FILTER nls INCLUDE REGEX "^reactos/system32/[^/]+\\.nls=")
+list(APPEND files ${nls})
+foreach(module IN LISTS system_files layouts)
+    list(APPEND files "reactos/system32/$<TARGET_FILE_NAME:${module}>=$<TARGET_FILE:${module}>")
+endforeach()
+
+set(drivers
+    pci isapnp wmilib wdfldr wdf01000
+    blue null ksecdd serial
+    i8042prt kbdclass mouclass
+    hidclass hidparse hidusb kbdhid mouhid
+    usbd usbport usbuhci usbohci usbehci usbhub usbccgp usbstor
+    ucx01000 usbxhci usbhub3
+    atapi pciidex scsiport buslogic
+    classpnp disk cdrom partmgr mountmgr ramdisk
+    fs_rec fastfat ntfs cdfs btrfs npfs msfs)
+if(ENABLE_UNIATA)
+    list(APPEND drivers uniata)
+else()
+    list(APPEND drivers pciide)
+endif()
+foreach(driver acpi legide nvme exfat pl011)
+    if(TARGET ${driver})
+        list(APPEND drivers ${driver})
+    endif()
+endforeach()
+if(TARGET nvme)
+    list(APPEND drivers storport)
+endif()
+foreach(driver IN LISTS drivers)
+    list(APPEND files "reactos/system32/drivers/$<TARGET_FILE_NAME:${driver}>=$<TARGET_FILE:${driver}>")
+endforeach()
+
+# UniATA also uses the pciide service name.
+set(services ${drivers} pciide)
+set(inf_names ${services})
+list(TRANSFORM inf_names APPEND "_reg.inf")
+get_property(driver_infs GLOBAL PROPERTY REGISTRY_INF_LIST)
+foreach(inf IN LISTS driver_infs)
+    get_filename_component(name ${inf} NAME)
+    if(name IN_LIST inf_names)
+        list(APPEND registry ${inf})
+        list(APPEND driver_registrations ${name})
+    endif()
+endforeach()
+
+include(hardware.cmake)
+list(PREPEND registry ${CMAKE_CURRENT_BINARY_DIR}/hardware.inf)
+list(APPEND registry ${CMAKE_CURRENT_SOURCE_DIR}/minwin.inf)
+function(add_minwin_image target)
+    set(image ${REACTOS_BINARY_DIR}/${target}.iso)
+    if(TARGET isoboot)
+        set(hybrid COMMAND native-isohybrid -b ${boot_dir}/freeldr/bootsect/isombr.bin -t 0x96 ${image})
+    endif()
+
+    foreach(hive system software default sam security)
+        list(APPEND hives ${CMAKE_CURRENT_BINARY_DIR}/${hive})
+        list(APPEND files "reactos/system32/config/${hive}=${CMAKE_CURRENT_BINARY_DIR}/${hive}")
+    endforeach()
+    add_custom_command(
+        OUTPUT ${hives}
+        COMMAND native-mkhive -h:SYSTEM,SOFTWARE,DEFAULT,SAM,SECURITY -d:${CMAKE_CURRENT_BINARY_DIR} ${registry}
+        DEPENDS native-mkhive ${registry}
+        VERBATIM)
+    add_custom_target(${target}_hives DEPENDS ${hives})
+
+    if(ramdisk_image)
+        set(live_image ${CMAKE_CURRENT_BINARY_DIR}/${ramdisk_image})
+        set(live_manifest ${CMAKE_CURRENT_BINARY_DIR}/liveimg.$<CONFIG>.lst)
+        list(JOIN files "\n" live_files)
+        file(GENERATE OUTPUT ${live_manifest} CONTENT "${live_files}\n")
+        set(make_ramdisk
+            BYPRODUCTS ${live_image}
+            COMMAND native-mkisofs -quiet -o ${live_image}
+                ${ISO_COMMON_OPTIONS} ${ISO_LAYOUT_OPTIONS} -path-list ${live_manifest})
+        set(files "${ramdisk_image}=${live_image}")
+    endif()
+    list(PREPEND files ${boot_files})
+    list(JOIN files "\n" file_list)
+    set(manifest ${CMAKE_CURRENT_BINARY_DIR}/${target}.$<CONFIG>.lst)
+    file(GENERATE OUTPUT ${manifest} CONTENT "${file_list}\n")
+    add_custom_target(${target}
+        ${make_ramdisk}
+        COMMAND native-mkisofs -quiet -o ${image}
+            ${ISO_COMMON_OPTIONS} ${ISO_BOOT_OPTIONS} ${ISO_BOOT_FILES_OPTIONS} ${ISO_LAYOUT_OPTIONS}
+            -path-list ${manifest}
+        ${hybrid}
+        DEPENDS native-mkisofs ${ISO_HYBRID_DEPENDS} ${target}_hives
+        VERBATIM)
+    add_dependencies(${target} ${loaders} ${system_files} ${video} ${drivers} ${layouts} gen_nls vgafonts compatdb ${ARGN})
+endfunction()
+
+add_minwin_image(minwin)
+add_subdirectory(win32)

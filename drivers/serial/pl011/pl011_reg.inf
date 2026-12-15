@@ -1,0 +1,6 @@
+[AddReg]
+HKLM,"SYSTEM\CurrentControlSet\Services\pl011","Type",0x00010001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\pl011","Start",0x00010001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\pl011","ErrorControl",0x00010001,0
+HKLM,"SYSTEM\CurrentControlSet\Services\pl011","Group",0,"Extended Base"
+HKLM,"SYSTEM\CurrentControlSet\Services\pl011","ImagePath",0x00020000,"system32\drivers\pl011.sys"

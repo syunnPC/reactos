@@ -43,6 +43,7 @@ list(APPEND SOURCE
     avltable.c
     bitmap.c
     bootdata.c
+    clone.c
     compress.c
     crc32.c
     critical.c
@@ -61,6 +62,7 @@ list(APPEND SOURCE
     heappage.c
     heapuser.c
     image.c
+    imageexec.c
     interlck.c
     largeint.c
     locale.c
@@ -95,6 +97,8 @@ list(APPEND SOURCE
     trace.c
     unicode.c
     unicodeprefix.c
+    unix.c
+    userstack.c
     vectoreh.c
     version.c
     wait.c
@@ -121,7 +125,8 @@ elseif(ARCH STREQUAL "amd64")
     list(APPEND SOURCE
         bitmap64.c
         byteswap.c
-        amd64/dynfntbl.c
+        dynfntbl.c
+        lookup.c
         amd64/except.c
         amd64/unwind.c
         amd64/stubs.c
@@ -132,6 +137,32 @@ elseif(ARCH STREQUAL "arm")
         arm/except.c
         byteswap.c
         mem.c)
+elseif(ARCH STREQUAL "ia64")
+    list(APPEND ASM_SOURCE
+        ia64/context.S
+        ia64/debug_asm.S)
+    list(APPEND SOURCE
+        ia64/except.c
+        ia64/thread.c
+        ia64/unwind.c
+        bitmap64.c
+        byteswap.c
+        dynfntbl.c
+        lookup.c
+        mem.c)
+elseif(ARCH STREQUAL "arm64")
+    list(APPEND ASM_SOURCE
+        arm64/debug_asm.S
+        arm64/except_asm.S)
+    list(APPEND SOURCE
+        arm64/except.c
+        arm64/thread.c
+        arm64/unwind.c
+        bitmap64.c
+        byteswap.c
+        dynfntbl.c
+        lookup.c
+        mem.c)
 endif()
 
 add_asm_files(rtl_asm ${ASM_SOURCE})
@@ -139,7 +170,10 @@ add_library(rtl ${SOURCE} ${rtl_asm})
 target_compile_definitions(rtl PRIVATE _WIN32_WINNT=0x502)
 target_link_libraries(rtl PRIVATE pseh)
 add_pch(rtl rtl.h SOURCE)
-add_dependencies(rtl psdk asm)
+add_dependencies(rtl psdk)
+if(NOT ARCH STREQUAL "ia64")
+    add_dependencies(rtl asm)
+endif()
 
 add_asm_files(rtl_vista_asm ntuserdisp.s)
 list(APPEND SOURCE_VISTA

@@ -158,10 +158,13 @@ _Check_return_ _CRTIMP double __cdecl modf(_In_ double x, _Out_ double *y);
 _Check_return_ _CRTIMP int __cdecl _set_SSE2_enable(_In_ int flag);
 #endif
 
-#if defined(__x86_64) || defined(_M_AMD64)
-_Check_return_ _CRTIMP float __cdecl _nextafterf(_In_ float x, _In_ float y);
+#if defined(__x86_64) || defined(_M_AMD64) || defined(__arm64__) || defined(_M_ARM64) || defined(_M_IA64)
 _Check_return_ _CRTIMP int __cdecl _isnanf(_In_ float x);
 _Check_return_ _CRTIMP int __cdecl _fpclassf(_In_ float x);
+#endif
+
+#if defined(__x86_64) || defined(_M_AMD64) || defined(_M_IA64)
+_Check_return_ _CRTIMP float __cdecl _nextafterf(_In_ float x, _In_ float y);
 #if defined(_MSC_VER) && !defined(__clang__)
 /* Prevent the compiler from generating calls to __vdecl_floor2 */
 #pragma function(floor)
@@ -170,7 +173,7 @@ _Check_return_ _CRTIMP int __cdecl _fpclassf(_In_ float x);
 
 #if defined(__x86_64) || defined(_M_AMD64) || \
     defined(__arm__) || defined(_M_ARM)  || \
-    defined(__arm64__) || defined(_M_ARM64)
+    defined(__arm64__) || defined(_M_ARM64) || defined(_M_IA64)
 _Check_return_ _CRTIMP int __cdecl _finitef(_In_ float x);
 _Check_return_ _CRTIMP float __cdecl _logbf(_In_ float x);
 #endif /* _M_AMD64 || _M_ARM || _M_ARM64 */

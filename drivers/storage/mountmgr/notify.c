@@ -206,39 +206,44 @@ NTAPI
 MountMgrTargetDeviceNotification(IN PVOID NotificationStructure,
                                  IN PVOID Context)
 {
-    PDEVICE_EXTENSION DeviceExtension;
+    PDEVICE_EXTENSION DeviceExtension = gdeviceObject->DeviceExtension;
+    PTARGET_DEVICE_REMOVAL_NOTIFICATION Notification = NotificationStructure;
     PDEVICE_INFORMATION DeviceInformation;
-    PTARGET_DEVICE_CUSTOM_NOTIFICATION Notification;
+    PLIST_ENTRY Entry;
+    BOOLEAN Removed;
 
-    DeviceInformation = Context;
-    DeviceExtension = DeviceInformation->DeviceExtension;
-    Notification = NotificationStructure;
+    Removed = IsEqualGUID(&Notification->Event, &GUID_TARGET_DEVICE_REMOVE_COMPLETE);
+    if (!Removed && !IsEqualGUID(&Notification->Event, &GUID_IO_VOLUME_MOUNT))
+        return STATUS_SUCCESS;
 
-    /* The notification have to be unregistered already (in device interface change handler) */
-    ASSERT(!IsEqualGUID(&Notification->Event, &GUID_TARGET_DEVICE_REMOVE_COMPLETE));
-
-    /* It it's to signal that a volume has been mounted
-     * Verify if a database sync is required and execute it
-     */
-    if (IsEqualGUID(&(Notification->Event), &GUID_IO_VOLUME_MOUNT))
+    /* An interface removal can unregister us while a notification is in flight.
+     * Match the registration, even if a new volume reuses the same name. */
+    KeWaitForSingleObject(&DeviceExtension->DeviceLock, Executive, KernelMode, FALSE, NULL);
+    for (Entry = DeviceExtension->DeviceListHead.Flink; Entry != &DeviceExtension->DeviceListHead; Entry = Entry->Flink)
     {
-        /* If we were already mounted, then mark us unmounted */
-        if (InterlockedCompareExchange(&(DeviceInformation->MountState),
-                                       FALSE,
-                                       FALSE) == TRUE)
+        DeviceInformation = CONTAINING_RECORD(Entry, DEVICE_INFORMATION, DeviceListEntry);
+        if (!DeviceInformation->TargetDeviceNotificationEntry ||
+            DeviceInformation->TargetNotificationId != (ULONG_PTR)Context)
         {
-            InterlockedDecrement(&(DeviceInformation->MountState));
+            continue;
         }
-        /* Otherwise, start mounting the device and first, reconcile its DB if required */
-        else
+
+        if (Removed)
         {
-            if (DeviceInformation->NeedsReconcile)
-            {
-                DeviceInformation->NeedsReconcile = FALSE;
-                ReconcileThisDatabaseWithMaster(DeviceExtension, DeviceInformation);
-            }
+            MountMgrRemoveMountedDevice(DeviceInformation);
         }
+        else if (DeviceInformation->MountState == TRUE)
+        {
+            InterlockedDecrement(&DeviceInformation->MountState);
+        }
+        else if (DeviceInformation->NeedsReconcile)
+        {
+            DeviceInformation->NeedsReconcile = FALSE;
+            ReconcileThisDatabaseWithMaster(DeviceExtension, DeviceInformation);
+        }
+        break;
     }
+    KeReleaseSemaphore(&DeviceExtension->DeviceLock, IO_NO_INCREMENT, 1, FALSE);
 
     return STATUS_SUCCESS;
 }
@@ -264,12 +269,12 @@ RegisterForTargetDeviceNotification(IN PDEVICE_EXTENSION DeviceExtension,
         return;
     }
 
-    /* And simply register for notifications */
+    DeviceInformation->TargetNotificationId = ++DeviceExtension->NextNotificationId;
     Status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange,
                                             0, FileObject,
                                             DeviceExtension->DriverObject,
                                             MountMgrTargetDeviceNotification,
-                                            DeviceInformation,
+                                            (PVOID)DeviceInformation->TargetNotificationId,
                                             &(DeviceInformation->TargetDeviceNotificationEntry));
     if (!NT_SUCCESS(Status))
     {
@@ -315,6 +320,7 @@ MountMgrNotify(IN PDEVICE_EXTENSION DeviceExtension)
         Irp = CONTAINING_RECORD(NextEntry, IRP, Tail.Overlay.ListEntry);
 
         *((PULONG)Irp->AssociatedIrp.SystemBuffer) = DeviceExtension->EpicNumber;
+        Irp->IoStatus.Status = STATUS_SUCCESS;
         Irp->IoStatus.Information = sizeof(DeviceExtension->EpicNumber);
 
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -471,6 +477,7 @@ RemoveWorkItem(IN PUNIQUE_ID_WORK_ITEM WorkItem)
         /* Otherwise, remove it from the list, and delete it */
         RemoveEntryList(&(WorkItem->UniqueIdWorkerItemListEntry));
         KeReleaseSemaphore(&(DeviceExtension->DeviceLock), IO_NO_INCREMENT, 1, FALSE);
+        IoFreeWorkItem(WorkItem->WorkItem);
         IoFreeIrp(WorkItem->Irp);
         FreePool(WorkItem->DeviceName.Buffer);
         FreePool(WorkItem->IrpBuffer);
@@ -591,7 +598,7 @@ IssueUniqueIdChangeNotifyWorker(IN PUNIQUE_ID_WORK_ITEM WorkItem,
     Irp = WorkItem->Irp;
     IoInitializeIrp(Irp, IoSizeOfIrp(WorkItem->StackSize), (CCHAR)WorkItem->StackSize);
 
-    if (InterlockedExchange((PLONG)&(WorkItem->Event), 0) != 0)
+    if (InterlockedCompareExchangePointer((PVOID *)&WorkItem->Event, NULL, NULL))
     {
         ObDereferenceObject(FileObject);
         ObDereferenceObject(DeviceObject);

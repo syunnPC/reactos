@@ -35,6 +35,7 @@ BOOLEAN WinLdrTerminalConnected;
 ULONG WinLdrTerminalDeviceId;
 ULONG WinLdrTerminalDelay;
 
+#ifndef _M_IA64
 CPPORT Port[4] =
 {
     {NULL, 0, TRUE},
@@ -82,6 +83,10 @@ WinLdrPortInitialize(
     if (BaudRate == 0)
         BaudRate = DEFAULT_BAUD_RATE;
 
+#ifdef _M_ARM64
+    if (PortNumber != 1 || !PortAddress || !LoaderRedirectionInformation.IsMMIODevice)
+        return FALSE;
+#else
     /* Check if the port or address is given */
     if (PortNumber)
     {
@@ -117,6 +122,7 @@ WinLdrPortInitialize(
 
     /* Not yet supported */
     ASSERT(LoaderRedirectionInformation.IsMMIODevice == FALSE);
+#endif
 
     /* Check if port exists */
     if (CpDoesPortExist(PortAddress))
@@ -125,7 +131,8 @@ WinLdrPortInitialize(
         if (!!TerminalConnected == (Port[PortNumber - 1].Address != NULL))
         {
             /* Initialize the port and return it */
-            CpInitialize(&Port[PortNumber - 1], PortAddress, BaudRate);
+            if (!NT_SUCCESS(CpInitialize(&Port[PortNumber - 1], PortAddress, BaudRate)))
+                return FALSE;
             *PortId = PortNumber - 1;
             return TRUE;
         }
@@ -179,6 +186,15 @@ WinLdrInitializeHeadlessPort(VOID)
     PortAddress = LoaderRedirectionInformation.PortAddress;
     BaudRate = LoaderRedirectionInformation.BaudRate;
 
+#ifdef _M_ARM64
+    extern BOOLEAN UefiGetHeadlessPort(PHEADLESS_LOADER_BLOCK Headless);
+
+    WinLdrTerminalConnected = FALSE;
+    if ((!PortAddress && PortNumber != 1) || !UefiGetHeadlessPort(&LoaderRedirectionInformation))
+        return;
+    PortNumber = LoaderRedirectionInformation.PortNumber;
+    BaudRate = LoaderRedirectionInformation.BaudRate;
+#else
     /* Pick a port address */
     if (PortNumber)
     {
@@ -196,6 +212,7 @@ WinLdrInitializeHeadlessPort(VOID)
         return;
     }
 
+#endif
     /* Call arch code to initialize the port */
     PortAddress = LoaderRedirectionInformation.PortAddress;
     WinLdrTerminalConnected = WinLdrPortInitialize(BaudRate,
@@ -228,6 +245,19 @@ WinLdrInitializeHeadlessPort(VOID)
     }
 }
 
+#else
+VOID
+WinLdrInitializeHeadlessPort(VOID)
+{
+    extern BOOLEAN UefiGetHeadlessPort(PHEADLESS_LOADER_BLOCK Headless);
+
+    /* Firmware owns the UART until the HAL takes over. */
+    WinLdrTerminalConnected =
+        (LoaderRedirectionInformation.PortNumber == 1 || LoaderRedirectionInformation.PortAddress) &&
+        UefiGetHeadlessPort(&LoaderRedirectionInformation);
+}
+#endif
+
 VOID
 WinLdrSetupEms(
     _In_ PCSTR BootOptions)
@@ -251,9 +281,13 @@ WinLdrSetupEms(
         }
         else if (_strnicmp(Option, "usebiossettings", 15) == 0)
         {
-            // FIXME: TODO!
+#if defined(_M_ARM64) || defined(_M_IA64)
+            LoaderRedirectionInformation.PortNumber = 1;
+            LoaderRedirectionInformation.UsedBiosSettings = TRUE;
+#else
             UiDrawStatusText("ACPI SRT/SPCR Table Not Supported...");
             return;
+#endif
         }
         else
         {

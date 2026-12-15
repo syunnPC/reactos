@@ -1,6 +1,7 @@
 #pragma once
 
 #include <internal/arch/mm.h>
+#include <reactos/elf/reactos.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -81,7 +82,7 @@ typedef ULONG_PTR SWAPENTRY;
 //
 #define MMDBG_COPY_MAX_SIZE         0x8
 
-#if defined(_X86_) // intenal for marea.c
+#if defined(_X86_) || defined(_M_ARM64)
 #define MI_STATIC_MEMORY_AREAS              (14)
 #else
 #define MI_STATIC_MEMORY_AREAS              (13)
@@ -173,13 +174,13 @@ typedef ULONG_PTR SWAPENTRY;
 //
 #ifdef _M_IX86
 #define MM_WAIT_ENTRY            0x7ffffc00
-#elif defined(_M_AMD64)
+#elif defined(_M_AMD64) || defined(_M_ARM64) || defined(_M_IA64)
 #define MM_WAIT_ENTRY            0x7FFFFFFFFFFFFC00ULL
 #else
 #error Unsupported architecture!
 #endif
 
-#ifdef _M_AMD64
+#if defined(_M_AMD64) || defined(_M_ARM64) || defined(_M_IA64)
 #define InterlockedCompareExchangePte(PointerPte, Exchange, Comperand) \
     InterlockedCompareExchange64((PLONG64)(PointerPte), Exchange, Comperand)
 
@@ -213,6 +214,7 @@ typedef struct _MM_SECTION_SEGMENT
 		ULONGLONG FileOffset;		/* start offset into the file for image sections */
 		ULONG_PTR VirtualAddress;	/* start offset into the address range for image sections */
 		ULONG Characteristics;
+        ULONG ElfPageHeader; /* first program header for a partial page, plus one */
 	} Image;
 
 	ULONG SegFlags;
@@ -234,6 +236,7 @@ typedef struct _MM_IMAGE_SECTION_OBJECT
     PVOID BasedAddress;
     ULONG NrSegments;
     PMM_SECTION_SEGMENT Segments;
+    struct _MM_ELF_IMAGE *Elf;
 } MM_IMAGE_SECTION_OBJECT, *PMM_IMAGE_SECTION_OBJECT;
 
 #define MM_PHYSICALMEMORY_SEGMENT           (0x1)
@@ -241,6 +244,7 @@ typedef struct _MM_IMAGE_SECTION_OBJECT
 #define MM_SEGMENT_INDELETE                 (0x4)
 #define MM_SEGMENT_INCREATE                 (0x8)
 #define MM_IMAGE_SECTION_FLUSH_DELETE       (0x10)
+#define MM_IMAGE_SECTION_WRITERS            (0x20)
 
 
 #define MA_GetStartingAddress(_MemoryArea) ((_MemoryArea)->VadNode.StartingVpn << PAGE_SHIFT)
@@ -569,6 +573,24 @@ MmIsSessionAddress(
     IN PVOID Address
 );
 
+typedef struct _WIN32_SESSION
+{
+    KSERVICE_TABLE_DESCRIPTOR ServiceTable[SSDT_MAX_ENTRIES];
+    WIN32_CALLOUTS_FPNS Callouts;
+    BOOLEAN Initialized;
+} WIN32_SESSION, *PWIN32_SESSION;
+
+PWIN32_SESSION
+NTAPI
+MmGetWin32Session(VOID);
+
+NTSTATUS
+NTAPI
+MmAttachSessionById(
+    _In_ ULONG SessionId,
+    _Out_ PVOID *SessionEntry,
+    _Out_ PKAPC_STATE ApcState);
+
 ULONG
 NTAPI
 MmGetSessionId(
@@ -775,6 +797,7 @@ MmCreateTeb(
     IN PEPROCESS Process,
     IN PCLIENT_ID ClientId,
     IN PINITIAL_TEB InitialTeb,
+    IN PULONG CreateFlags OPTIONAL,
     OUT PTEB* BaseTeb
 );
 
@@ -1385,10 +1408,39 @@ _MmUnlockSectionSegment(PMM_SECTION_SEGMENT Segment,
 
 #define MmUnlockSectionSegment(x) _MmUnlockSectionSegment(x,__FILE__,__LINE__)
 
-VOID
+NTSTATUS
 NTAPI
 MmGetImageInformation(
-    OUT PSECTION_IMAGE_INFORMATION ImageInformation
+    _In_opt_ PSECTION Section,
+    _Out_ PSECTION_IMAGE_INFORMATION ImageInformation);
+
+NTSTATUS
+NTAPI
+MmGetProcessImageInformation(
+    _In_ PEPROCESS Process,
+    _Out_ PSECTION_IMAGE_INFORMATION ImageInformation);
+
+NTSTATUS
+NTAPI
+MmGetElfImageInformation(
+    _In_opt_ PSECTION Section,
+    _Out_ PELF_IMAGE_INFORMATION Information);
+
+NTSTATUS
+NTAPI
+MmQueryElfImageData(
+    _In_opt_ PSECTION Section,
+    _In_ BOOLEAN Interpreter,
+    _Out_writes_bytes_(Length) PVOID Buffer,
+    _In_ SIZE_T Length,
+    _Out_opt_ PSIZE_T ResultLength);
+
+NTSTATUS
+NTAPI
+MmUnmapViewOfSectionIfMapped(
+    _In_ PEPROCESS Process,
+    _In_ PVOID BaseAddress,
+    _In_ PSECTION Section
 );
 
 PFILE_OBJECT

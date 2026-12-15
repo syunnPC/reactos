@@ -459,7 +459,11 @@ typedef struct STRUCT(_TEB)
     ULONG LockCount;
 #else
     BOOLEAN SafeThunkCall;
-    BOOLEAN BooleanSpare[3];
+    union
+    {
+        BOOLEAN BooleanSpare[3];
+        BOOLEAN SkipThreadAttach;
+    };
 #endif
 
 #if (NTDDI_VERSION >= NTDDI_WIN10) // since 10.0.10041.0

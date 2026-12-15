@@ -217,7 +217,7 @@
 @ cdecl -version=0x600+ __dstbias() __p__dstbias
 @ cdecl __fpecode()
 @ cdecl __getmainargs(ptr ptr ptr long ptr)
-@ extern -arch=i386,x86_64 __initenv MSVCRT___initenv
+@ extern -arch=i386,x86_64,ia64 __initenv MSVCRT___initenv
 @ cdecl __iob_func()
 @ cdecl __isascii(long)
 @ cdecl __iscsym(long)
@@ -634,7 +634,7 @@
 @ cdecl _ismbstrail(ptr ptr)
 @ cdecl -version=0x600+ _ismbstrail_l(ptr ptr ptr)
 @ cdecl _isnan(double)
-@ cdecl -arch=x86_64 _isnanf(float)
+@ cdecl -arch=x86_64,arm64,ia64 _isnanf(float)
 @ cdecl -version=0x600+ _isprint_l(long ptr)
 @ cdecl -version=0x600+ _isspace_l(long ptr)
 @ cdecl -version=0x600+ _isupper_l(long ptr)
@@ -843,7 +843,7 @@
 # stub -version=0x600+ -arch=win32 _msize_debug(ptr long)
 # stub -version=0x600+ -arch=win64 _msize_dbg(ptr long)
 @ cdecl _nextafter(double double) nextafter
-@ cdecl -arch=x86_64 _nextafterf(float float) nextafterf
+@ cdecl -arch=x86_64,ia64 _nextafterf(float float) nextafterf
 @ extern _onexit # Declaring it as extern let us use the symbol from msvcrtex while having the __imp_ symbol defined in the import lib
 @ varargs _open(str long)
 @ cdecl _open_osfhandle(long long)
@@ -883,7 +883,7 @@
 @ cdecl -arch=i386 _safe_fprem()
 @ cdecl -arch=i386 _safe_fprem1()
 @ cdecl _scalb(double long)
-@ cdecl -arch=x86_64 _scalbf(float long)
+@ cdecl -arch=x86_64,ia64 _scalbf(float long)
 @ varargs -version=0x600+ _scanf_l(str ptr)
 @ varargs -version=0x600+ _scanf_s_l(str ptr)
 @ varargs _scprintf(str)
@@ -1363,6 +1363,7 @@
 @ cdecl isxdigit(long)
 @ cdecl labs(long)
 @ cdecl ldexp(double long)
+@ cdecl -arch=ia64 ldexpf(float long) _scalbf
 @ cdecl -ret64 ldiv(long long)
 @ cdecl localeconv()
 @ cdecl -arch=win32 localtime(ptr) _localtime32
@@ -1466,6 +1467,7 @@
 @ varargs -version=0x600+ swscanf_s(wstr wstr)
 @ cdecl system(str)
 @ cdecl tan(double)
+@ cdecl -arch=ia64 tanl(double) tan
 @ cdecl tanh(double)
 @ cdecl -arch=!i386 tanf(float)
 @ cdecl -arch=!i386 tanhf(float)

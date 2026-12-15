@@ -82,6 +82,7 @@ typedef struct _DRIVER_OBJECT_EXTENSION
     KSPIN_LOCK AdapterListLock;
     LIST_ENTRY AdapterListHead;
     ULONG AdapterCount;
+    STORAGE_BUS_TYPE BusType;
 
     LIST_ENTRY InitDataListHead;
 } DRIVER_OBJECT_EXTENSION, *PDRIVER_OBJECT_EXTENSION;
@@ -257,6 +258,7 @@ typedef struct _FDO_DEVICE_EXTENSION
     PCM_RESOURCE_LIST TranslatedResources;
     BUS_INTERFACE_STANDARD BusInterface;
     BOOLEAN BusInitialized;
+    EX_RUNDOWN_REF RequestRundown;
     PMAPPED_ADDRESS MappedAddressList;
     PVOID UncachedExtensionVirtualBase;
     PHYSICAL_ADDRESS UncachedExtensionPhysicalBase;
@@ -379,6 +381,7 @@ typedef struct _QUEUED_REQUEST_REFERENCE
     PIRP Irp;
     PSTOR_SCATTER_GATHER_LIST ScatterGatherList;
     PVOID MappedSystemVa;
+    ULONG DataOffset;
     /* TODO: Nothing counts this down yet, a timer should call HwResetBus when it expires */
     ULONG TimeoutCounter;
     /*

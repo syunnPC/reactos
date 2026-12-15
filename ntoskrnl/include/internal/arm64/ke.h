@@ -256,16 +256,6 @@ KiUserTrap(
 
 FORCEINLINE
 VOID
-KiEndInterrupt(
-    _In_ KIRQL Irql,
-    _In_ PKTRAP_FRAME TrapFrame)
-{
-    UNREFERENCED_PARAMETER(Irql);
-    UNREFERENCED_PARAMETER(TrapFrame);
-}
-
-FORCEINLINE
-VOID
 Ki386PerfEnd(VOID)
 {
 }
@@ -277,34 +267,23 @@ KiGetUserModeStackAddress(VOID)
     return &PsGetCurrentThread()->Tcb.TrapFrame->Sp;
 }
 
-DECLSPEC_NORETURN
-VOID
-KiSwitchToBootStack(
-    _In_ ULONG_PTR InitialStack);
+C_ASSERT(FIELD_OFFSET(KIPCR, Prcb.CurrentThread) == 0x988);
+C_ASSERT(FIELD_OFFSET(KIPCR, Prcb.Number) == 0x9A4);
 
-VOID
-KiArm64InitializeTraps(VOID);
+BOOLEAN
+KiProcessorFreezeHandler(PKTRAP_FRAME TrapFrame, PKEXCEPTION_FRAME ExceptionFrame);
+VOID KiArm64InitializeTraps(VOID);
+VOID NTAPI KiArm64ApcInterrupt(VOID);
+VOID NTAPI KiArm64DispatchInterrupt(VOID);
+VOID KiArm64InitializeCpu(VOID);
+VOID KiArm64FlushUserBatch(VOID);
+DECLSPEC_NORETURN VOID
+KiThreadStartup(PKTHREAD OldThread);
 
-VOID
-KiSetProcessorType(VOID);
-
-ULONG64
-KiGetFeatureBits(VOID);
-
-VOID
-KeArm64InitThreadWithContext(
-    _In_ PKTHREAD Thread,
-    _In_ PKSYSTEM_ROUTINE SystemRoutine,
-    _In_ PKSTART_ROUTINE StartRoutine,
-    _In_ PVOID StartContext,
-    _In_opt_ PCONTEXT Context);
-#define KeArchInitThreadWithContext(Thread,SystemRoutine,StartRoutine,StartContext,Context) \
-    KeArm64InitThreadWithContext(Thread,SystemRoutine,StartRoutine,StartContext,Context)
-
-#ifdef _NTOSKRNL_
-VOID
-KiThreadStartup(VOID);
-#endif
+BOOLEAN
+KiArm64PushUserContext(
+    _In_ PKEXCEPTION_FRAME Exception,
+    _Inout_ PKTRAP_FRAME Trap);
 
 VOID
 KiGetTrapContext(
@@ -316,11 +295,6 @@ KiSetTrapContext(
     _Out_ PKTRAP_FRAME TrapFrame,
     _In_ PCONTEXT Context,
     _In_ KPROCESSOR_MODE RequestorMode);
-
-DECLSPEC_NORETURN
-VOID
-KiUserCallbackExit(
-    _In_ PKTRAP_FRAME TrapFrame);
 
 DECLSPEC_NORETURN
 VOID

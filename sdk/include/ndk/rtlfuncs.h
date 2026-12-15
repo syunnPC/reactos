@@ -839,8 +839,63 @@ RtlUnwind(
 
 #define RTL_STACK_WALKING_MODE_FRAMES_TO_SKIP_SHIFT 8
 
-#ifdef _M_AMD64
+#if defined(_M_AMD64) || defined(_M_ARM64) || defined(_M_IA64)
 
+#ifdef NTOS_MODE_USER
+NTSYSAPI
+PLIST_ENTRY
+NTAPI
+RtlGetFunctionTableListHead(VOID);
+
+NTSYSAPI
+PRUNTIME_FUNCTION
+NTAPI
+RtlLookupFunctionTable(
+    _In_ ULONG64 ControlPc,
+    _Out_ PULONG64 ImageBase,
+    _Out_ PULONG Length
+);
+#endif
+
+#ifdef _M_IA64
+NTSYSAPI
+PRUNTIME_FUNCTION
+NTAPI
+RtlLookupFunctionEntry(
+    _In_ ULONG64 ControlPc,
+    _Out_ PULONG64 ImageBase,
+    _Out_opt_ PULONG64 TargetGp);
+
+NTSYSAPI
+ULONG64
+NTAPI
+RtlVirtualUnwind(
+    _In_ ULONG64 ImageBase,
+    _In_ ULONG64 ControlPc,
+    _In_opt_ PRUNTIME_FUNCTION FunctionEntry,
+    _Inout_ PCONTEXT Context,
+    _Out_ PBOOLEAN InFunction,
+    _Out_ PFRAME_POINTERS EstablisherFrame,
+    _Inout_opt_ PKNONVOLATILE_CONTEXT_POINTERS ContextPointers);
+
+NTSYSAPI
+VOID
+NTAPI
+RtlUnwindEx(
+    _In_ FRAME_POINTERS TargetFrame,
+    _In_opt_ PVOID TargetPc,
+    _In_opt_ PEXCEPTION_RECORD ExceptionRecord,
+    _In_ PVOID ReturnValue,
+    _In_ PCONTEXT ContextRecord,
+    _In_opt_ PUNWIND_HISTORY_TABLE HistoryTable);
+
+NTSYSAPI
+VOID
+NTAPI
+RtlRestoreContext(
+    _In_ PCONTEXT ContextRecord,
+    _In_opt_ PEXCEPTION_RECORD ExceptionRecord);
+#else
 NTSYSAPI
 PRUNTIME_FUNCTION
 NTAPI
@@ -864,7 +919,30 @@ RtlVirtualUnwind(
     _Inout_opt_ PKNONVOLATILE_CONTEXT_POINTERS ContextPointers
 );
 
-#endif // _M_AMD64
+#endif /* _M_IA64 */
+#endif /* _M_AMD64 || _M_ARM64 || _M_IA64 */
+
+#ifdef _M_ARM64
+
+NTSYSAPI
+VOID
+NTAPI
+RtlUnwindEx(
+    _In_opt_ PVOID TargetFrame,
+    _In_opt_ PVOID TargetPc,
+    _In_opt_ PEXCEPTION_RECORD ExceptionRecord,
+    _In_ PVOID ReturnValue,
+    _In_ PCONTEXT ContextRecord,
+    _In_opt_ PUNWIND_HISTORY_TABLE HistoryTable);
+
+NTSYSAPI
+VOID
+NTAPI
+RtlRestoreContext(
+    _In_ PCONTEXT ContextRecord,
+    _In_opt_ PEXCEPTION_RECORD ExceptionRecord);
+
+#endif /* _M_ARM64 */
 
 //
 // Tracing Functions
@@ -2728,6 +2806,17 @@ RtlCreateProcessParameters (
 NTSYSAPI
 NTSTATUS
 NTAPI
+RtlCloneUserProcess(
+    _In_ ULONG ProcessFlags,
+    _In_opt_ PSECURITY_DESCRIPTOR ProcessSecurityDescriptor,
+    _In_opt_ PSECURITY_DESCRIPTOR ThreadSecurityDescriptor,
+    _In_opt_ HANDLE DebugPort,
+    _Out_ PRTL_USER_PROCESS_INFORMATION ProcessInformation
+);
+
+NTSYSAPI
+NTSTATUS
+NTAPI
 RtlCreateUserProcess(
     _In_ PUNICODE_STRING ImageFileName,
     _In_ ULONG Attributes,
@@ -2786,6 +2875,13 @@ NTSTATUS
 NTAPI
 RtlDestroyProcessParameters(
     _In_ PRTL_USER_PROCESS_PARAMETERS ProcessParameters);
+
+NTSYSAPI
+VOID
+NTAPI
+RtlUserThreadStart(
+    _In_ PUSER_THREAD_START_ROUTINE Function,
+    _In_opt_ PVOID Parameter);
 
 NTSYSAPI
 VOID
@@ -4716,7 +4812,6 @@ BOOLEAN
 NTAPI
 RtlGetNtProductType(_Out_ PNT_PRODUCT_TYPE ProductType);
 
-#if (_WIN32_WINNT >= _WIN32_WINNT_VISTA)
 //
 // Synchronization functions
 //
@@ -4754,57 +4849,27 @@ RtlSleepConditionVariableSRW(
     _Inout_ PRTL_SRWLOCK SRWLock,
     _In_opt_ PLARGE_INTEGER TimeOut,
     _In_ ULONG Flags);
-#endif
-
-//
-// Synchronization functions
-//
 NTSYSAPI
-VOID
-NTAPI
-RtlInitializeConditionVariable(OUT PRTL_CONDITION_VARIABLE ConditionVariable);
-
-NTSYSAPI
-VOID
-NTAPI
-RtlWakeConditionVariable(IN OUT PRTL_CONDITION_VARIABLE ConditionVariable);
-
-NTSYSAPI
-VOID
-NTAPI
-RtlWakeAllConditionVariable(IN OUT PRTL_CONDITION_VARIABLE ConditionVariable);
-
-NTSYSAPI
-NTSTATUS
-NTAPI
-RtlSleepConditionVariableCS(IN OUT PRTL_CONDITION_VARIABLE ConditionVariable,
-                            IN OUT PRTL_CRITICAL_SECTION CriticalSection,
-                            IN const PLARGE_INTEGER TimeOut OPTIONAL);
-
-NTSYSAPI
-NTSTATUS
-NTAPI
-RtlSleepConditionVariableSRW(IN OUT PRTL_CONDITION_VARIABLE ConditionVariable,
-                             IN OUT PRTL_SRWLOCK SRWLock,
-                             IN PLARGE_INTEGER TimeOut OPTIONAL,
-                             IN ULONG Flags);
-
 VOID
 NTAPI
 RtlInitializeSRWLock(OUT PRTL_SRWLOCK SRWLock);
 
+NTSYSAPI
 VOID
 NTAPI
 RtlAcquireSRWLockShared(IN OUT PRTL_SRWLOCK SRWLock);
 
+NTSYSAPI
 VOID
 NTAPI
 RtlReleaseSRWLockShared(IN OUT PRTL_SRWLOCK SRWLock);
 
+NTSYSAPI
 VOID
 NTAPI
 RtlAcquireSRWLockExclusive(IN OUT PRTL_SRWLOCK SRWLock);
 
+NTSYSAPI
 VOID
 NTAPI
 RtlReleaseSRWLockExclusive(IN OUT PRTL_SRWLOCK SRWLock);
@@ -5076,7 +5141,7 @@ RtlGetNativeSystemInformation(
     _Out_opt_ PULONG ReturnLength
 );
 
-#if (_WIN32_WINNT >= _WIN32_WINNT_VISTA) || (DLL_EXPORT_VERSION >= _WIN32_WINNT_VISTA)
+#if (_WIN32_WINNT >= _WIN32_WINNT_VISTA) || (DLL_EXPORT_VERSION >= _WIN32_WINNT_VISTA) || defined(__REACTOS__)
 
 NTSYSAPI
 VOID
@@ -5111,6 +5176,9 @@ RtlRunOnceComplete(
     _In_ ULONG Flags,
     _In_opt_ PVOID Context);
 
+#endif
+
+#if (_WIN32_WINNT >= _WIN32_WINNT_VISTA) || (DLL_EXPORT_VERSION >= _WIN32_WINNT_VISTA)
 #if (NTDDI_VERSION >= NTDDI_WIN10)
 #define RTLP_NUMBER_OF_NTUSER_WNDPROCS 24
 #else
@@ -5140,32 +5208,6 @@ RtlRetrieveNtUserPfn(
 #endif
 
 #if (_WIN32_WINNT >= _WIN32_WINNT_VISTA) || (defined(__REACTOS__) && defined(_NTDLLBUILD_))
-/* Put NTSYSAPI back when this will be really exported. Only statically linked for now */
-// NTSYSAPI
-VOID
-NTAPI
-RtlInitializeSRWLock(OUT PRTL_SRWLOCK SRWLock);
-
-// NTSYSAPI
-VOID
-NTAPI
-RtlAcquireSRWLockShared(IN OUT PRTL_SRWLOCK SRWLock);
-
-// NTSYSAPI
-VOID
-NTAPI
-RtlAcquireSRWLockExclusive(IN OUT PRTL_SRWLOCK SRWLock);
-
-// NTSYSAPI
-VOID
-NTAPI
-RtlReleaseSRWLockShared(IN OUT PRTL_SRWLOCK SRWLock);
-
-// NTSYSAPI
-VOID
-NTAPI
-RtlReleaseSRWLockExclusive(IN OUT PRTL_SRWLOCK SRWLock);
-
 NTSYSAPI
 NTSTATUS
 NTAPI
@@ -5256,19 +5298,42 @@ RtlFlsGetValue2(
 
 #endif /* NTDDI_VERSION >= NTDDI_WIN11 */
 
-#if (_WIN32_WINNT >= _WIN32_WINNT_WIN7) || (defined(__REACTOS__) && defined(_NTDLLBUILD_))
+#if (_WIN32_WINNT >= _WIN32_WINNT_WIN7) || defined(__REACTOS__)
 
-// NTSYSAPI
+NTSYSAPI
 BOOLEAN
 NTAPI
-RtlTryAcquireSRWLockShared(PRTL_SRWLOCK SRWLock);
+RtlTryAcquireSRWLockShared(_Inout_ PRTL_SRWLOCK SRWLock);
 
-// NTSYSAPI
+NTSYSAPI
 BOOLEAN
 NTAPI
-RtlTryAcquireSRWLockExclusive(PRTL_SRWLOCK SRWLock);
+RtlTryAcquireSRWLockExclusive(_Inout_ PRTL_SRWLOCK SRWLock);
 
-#endif /* Win7 or ReactOS Ntdll build */
+#endif
+
+#if (_WIN32_WINNT >= _WIN32_WINNT_WIN8) || defined(__REACTOS__)
+
+NTSYSAPI
+NTSTATUS
+NTAPI
+RtlWaitOnAddress(
+    _In_ const volatile VOID *Address,
+    _In_ PVOID CompareAddress,
+    _In_ SIZE_T AddressSize,
+    _In_opt_ PLARGE_INTEGER Timeout);
+
+NTSYSAPI
+VOID
+NTAPI
+RtlWakeAddressAll(_In_ const volatile VOID *Address);
+
+NTSYSAPI
+VOID
+NTAPI
+RtlWakeAddressSingle(_In_ const volatile VOID *Address);
+
+#endif
 
 #endif // NTOS_MODE_USER
 

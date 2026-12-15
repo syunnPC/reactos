@@ -12,6 +12,9 @@
 #if defined(SARCH_PC98)
 #define DEFAULT_DEBUG_PORT      2 /* COM2 */
 #define DEFAULT_DEBUG_BAUD_RATE 9600
+#elif defined(_M_ARM64) || defined(_M_IA64)
+#define DEFAULT_DEBUG_PORT      1
+#define DEFAULT_DEBUG_BAUD_RATE 115200
 #else
 #define DEFAULT_DEBUG_PORT      2 /* COM2 */
 #define DEFAULT_DEBUG_BAUD_RATE 115200
@@ -20,6 +23,8 @@
 /* Serial connection */
 #if defined(SARCH_PC98)
 #define DEFAULT_BAUD_RATE   9600
+#elif defined(_M_ARM64) || defined(_M_IA64)
+#define DEFAULT_BAUD_RATE   DEFAULT_DEBUG_BAUD_RATE
 #else
 #define DEFAULT_BAUD_RATE   19200
 #endif
@@ -34,6 +39,9 @@ static const ULONG BaseArray[] = {0, 0x3F8, 0x2F8, 0x3E8, 0x2E8};
 static const ULONG BaseArray[] = {0, 0x800003F8};
 #elif defined(_M_MIPS)
 static const ULONG BaseArray[] = {0, 0x80006000, 0x80007000};
+#elif defined(_M_ARM64) || defined(_M_IA64)
+/* The HAL supplies the mapped firmware console. */
+#define MAX_COM_PORTS 1
 #elif defined(_M_ARM)
 static const ULONG BaseArray[] = {0, 0xF1012000};
 // #define QEMUUART ((ULONG)0x09000000)
@@ -41,6 +49,8 @@ static const ULONG BaseArray[] = {0, 0xF1012000};
 #error Unknown architecture
 #endif
 
+#ifndef MAX_COM_PORTS
 #define MAX_COM_PORTS   (sizeof(BaseArray) / sizeof(BaseArray[0]) - 1)
+#endif
 
 /* EOF */

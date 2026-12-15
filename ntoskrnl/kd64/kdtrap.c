@@ -33,6 +33,16 @@
 #define KdpGetParameterThree(Context)  ((Context)->R8)
 #define KdpGetParameterFour(Context)   ((Context)->R9)
 
+#elif defined(_IA64_)
+
+#define KdpGetParameterThree(Context)  ((Context)->IntT7)
+#define KdpGetParameterFour(Context)   ((Context)->IntT8)
+
+#elif defined(_ARM64_)
+
+#define KdpGetParameterThree(Context)  ((Context)->X3)
+#define KdpGetParameterFour(Context)   ((Context)->X4)
+
 #elif defined(_ARM_)
 
 //
@@ -140,7 +150,9 @@ KdpTrap(IN PKTRAP_FRAME TrapFrame,
         IN BOOLEAN SecondChanceException)
 {
     BOOLEAN Unload;
+#ifndef _M_IA64
     ULONG_PTR ProgramCounter;
+#endif
     BOOLEAN Handled;
     NTSTATUS ReturnStatus;
     USHORT ReturnLength;
@@ -154,7 +166,9 @@ KdpTrap(IN PKTRAP_FRAME TrapFrame,
         (ExceptionRecord->ExceptionInformation[0] != BREAKPOINT_BREAK))
     {
         /* Save Program Counter */
+#ifndef _M_IA64
         ProgramCounter = KeGetContextPc(ContextRecord);
+#endif
 
         /* Check what kind of operation was requested from us */
         Unload = FALSE;
@@ -235,6 +249,7 @@ KdpTrap(IN PKTRAP_FRAME TrapFrame,
                 break;
         }
 
+#ifndef _M_IA64
         /*
          * If the PC was not updated, we'll increment it ourselves so execution
          * continues past the breakpoint.
@@ -245,6 +260,7 @@ KdpTrap(IN PKTRAP_FRAME TrapFrame,
             KeSetContextPc(ContextRecord,
                            ProgramCounter + KD_BREAKPOINT_SIZE);
         }
+#endif
     }
     else
     {
@@ -281,9 +297,11 @@ KdpStub(IN PKTRAP_FRAME TrapFrame,
          (ExceptionCommand == BREAKPOINT_COMMAND_STRING) ||
          (ExceptionCommand == BREAKPOINT_PRINT)))
     {
+#ifndef _M_IA64
         /* This we can handle: simply bump the Program Counter */
         KeSetContextPc(ContextRecord,
                        KeGetContextPc(ContextRecord) + KD_BREAKPOINT_SIZE);
+#endif
         return TRUE;
     }
     else if (KdPitchDebugger)

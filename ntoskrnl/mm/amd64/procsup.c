@@ -17,6 +17,20 @@
 #define MODULE_INVOLVED_IN_ARM3
 #include <mm/ARM3/miarm.h>
 
+static
+VOID
+MiRemapProcessTable(
+    _Inout_ PMMPTE SystemPte,
+    _In_ MMPTE Mapping)
+{
+#if defined(_M_ARM64) || defined(_M_IA64)
+    MiStorePte(SystemPte, Mapping);
+#else
+    *SystemPte = Mapping;
+    KeInvalidateTlbEntry(MiPteToAddress(SystemPte));
+#endif
+}
+
 BOOLEAN
 MiArchCreateProcessAddressSpace(
     _In_ PEPROCESS Process,
@@ -46,6 +60,8 @@ MiArchCreateProcessAddressSpace(
     {
         HyperPdPfn = MiRemoveAnyPage(PageColor);
         MiReleasePfnLock(OldIrql);
+        if (!HyperPdPfn)
+            return FALSE;
         MiZeroPhysicalPage(HyperPdPfn);
         OldIrql = MiAcquirePfnLock();
     }
@@ -54,6 +70,12 @@ MiArchCreateProcessAddressSpace(
     if(!HyperPtPfn)
     {
         HyperPtPfn = MiRemoveAnyPage(PageColor);
+        if (!HyperPtPfn)
+        {
+            MiInsertPageInFreeList(HyperPdPfn);
+            MiReleasePfnLock(OldIrql);
+            return FALSE;
+        }
         MiReleasePfnLock(OldIrql);
         MiZeroPhysicalPage(HyperPtPfn);
     }
@@ -65,7 +87,13 @@ MiArchCreateProcessAddressSpace(
     /* Get a PTE to map the page directory */
     SystemPte = MiReserveSystemPtes(1, SystemPteSpace);
     if (!SystemPte)
+    {
+        OldIrql = MiAcquirePfnLock();
+        MiInsertPageInFreeList(HyperPtPfn);
+        MiInsertPageInFreeList(HyperPdPfn);
+        MiReleasePfnLock(OldIrql);
         return FALSE;
+    }
 
     /* Get its address */
     PageTablePointer = MiPteToAddress(SystemPte);
@@ -75,7 +103,11 @@ MiArchCreateProcessAddressSpace(
     MI_WRITE_VALID_PTE(SystemPte, PdePte);
 
     /* Copy the kernel mappings and zero out the rest */
+#ifdef _M_IA64
+    TableIndex = MiAddressToPxi(IA64_EFI_RUNTIME_BASE);
+#else
     TableIndex = PXE_PER_PAGE / 2;
+#endif
     RtlZeroMemory(PageTablePointer, TableIndex * sizeof(MMPTE));
     RtlCopyMemory(PageTablePointer + TableIndex,
                   MiAddressToPxe(0) + TableIndex,
@@ -85,7 +117,11 @@ MiArchCreateProcessAddressSpace(
     ASSERT(MiAddressToPxi(MmHyperSpaceEnd) >= TableIndex);
 
     /* Setup a PTE for the page directory mappings */
+#ifdef _M_ARM64
+    TempPte = ValidKernelPdeLocal;
+#else
     TempPte = ValidKernelPte;
+#endif
 
     /* Update the self mapping of the PML4 */
     TableIndex = MiAddressToPxi((PVOID)PXE_SELFMAP);
@@ -99,8 +135,7 @@ MiArchCreateProcessAddressSpace(
 
     /* Map the hyperspace PDPT to the system PTE */
     PdePte.u.Hard.PageFrameNumber = HyperPfn;
-    *SystemPte = PdePte;
-    __invlpg(PageTablePointer);
+    MiRemapProcessTable(SystemPte, PdePte);
 
     /* Write the hyperspace entry for the first PD */
     TempPte.u.Hard.PageFrameNumber = HyperPdPfn;
@@ -108,8 +143,7 @@ MiArchCreateProcessAddressSpace(
 
     /* Map the hyperspace PD to the system PTE */
     PdePte.u.Hard.PageFrameNumber = HyperPdPfn;
-    *SystemPte = PdePte;
-    __invlpg(PageTablePointer);
+    MiRemapProcessTable(SystemPte, PdePte);
 
     /* Write the hyperspace entry for the first PT */
     TempPte.u.Hard.PageFrameNumber = HyperPtPfn;
@@ -117,10 +151,12 @@ MiArchCreateProcessAddressSpace(
 
     /* Map the hyperspace PT to the system PTE */
     PdePte.u.Hard.PageFrameNumber = HyperPtPfn;
-    *SystemPte = PdePte;
-    __invlpg(PageTablePointer);
+    MiRemapProcessTable(SystemPte, PdePte);
 
     /* Write the hyperspace PTE for the working set list index */
+#ifdef _M_ARM64
+    TempPte = ValidKernelPteLocal;
+#endif
     TempPte.u.Hard.PageFrameNumber = Process->WorkingSetPage;
     TableIndex = MiAddressToPti(MmWorkingSetList);
     PageTablePointer[TableIndex] = TempPte;

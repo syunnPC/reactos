@@ -120,7 +120,7 @@
 #if defined(_AMD64_) || defined(_X86_)
  #define PROBE_ALIGNMENT(_s) TYPE_ALIGNMENT($ULONG)
 #elif defined(_IA64_) || defined(_ARM_) || defined(_ARM64_)
- #define PROBE_ALIGNMENT(_s) max((TYPE_ALIGNMENT(_s), TYPE_ALIGNMENT($ULONG))
+ #define PROBE_ALIGNMENT(_s) max(TYPE_ALIGNMENT(_s), TYPE_ALIGNMENT($ULONG))
 #elif !defined(RC_INVOKED)
  #error "Unknown architecture"
 #endif
@@ -164,11 +164,19 @@
 /* Import and Export Specifiers */
 
 #ifndef DECLSPEC_IMPORT
- #define DECLSPEC_IMPORT __declspec(dllimport) // MIDL?
+ #if defined(_M_IA64) && defined(__ELF__)
+/* The PE linker generates import thunks from ELF symbols. */
+  #define DECLSPEC_IMPORT
+ #else
+  #define DECLSPEC_IMPORT __declspec(dllimport) // MIDL?
+ #endif
 #endif /* DECLSPEC_IMPORT */
 
 #ifndef DECLSPEC_EXPORT
- #if defined(__REACTOS__) || defined(__WINESRC__)
+ #if defined(_M_IA64) && defined(__ELF__)
+/* Exports are specified in the module definition file. */
+  #define DECLSPEC_EXPORT
+ #elif defined(__REACTOS__) || defined(__WINESRC__)
   #define DECLSPEC_EXPORT __declspec(dllexport)
  #endif
 #endif /* DECLSPEC_EXPORT */
@@ -217,7 +225,12 @@
 
 /* Inlines */
 #ifndef FORCEINLINE
- #define FORCEINLINE __forceinline
+ #if defined(_M_ARM64) && defined(__clang__) && !defined(_MSC_VER) && !defined(__cplusplus)
+/* Clang may keep calls across SEH regions even with always_inline. */
+  #define FORCEINLINE static __inline__ __attribute__((__always_inline__))
+ #else
+  #define FORCEINLINE __forceinline
+ #endif
 #endif /* FORCEINLINE */
 
 #ifndef DECLSPEC_NOINLINE
@@ -775,7 +788,7 @@ $endif(_WINNT_)
  #define UInt32x32To64(a,b) ((unsigned __int64)(unsigned int)(a)*(unsigned __int64)(unsigned int)(b))
 #endif
 
-#if defined(MIDL_PASS)|| defined(RC_INVOKED) || defined(_M_CEE_PURE) || defined(_M_ARM) || defined(_M_ARM64)
+#if defined(MIDL_PASS)|| defined(RC_INVOKED) || defined(_M_CEE_PURE) || defined(_M_ARM) || defined(_M_ARM64) || defined(_M_IA64)
 /* Use native math */
  #define Int64ShllMod32(a,b) ((unsigned __int64)(a)<<(b))
  #define Int64ShraMod32(a,b) (((__int64)(a))>>(b))

@@ -26,7 +26,7 @@ RtlRunOnceBeginInitialize(
 {
     if (Flags & RTL_RUN_ONCE_CHECK_ONLY)
     {
-        ULONG_PTR val = (ULONG_PTR)RunOnce->Ptr;
+        ULONG_PTR val = (ULONG_PTR)ReadPointerAcquire(&RunOnce->Ptr);
 
         if (Flags & RTL_RUN_ONCE_ASYNC) return STATUS_INVALID_PARAMETER;
         if ((val & 3) != 2) return STATUS_UNSUCCESSFUL;
@@ -36,7 +36,7 @@ RtlRunOnceBeginInitialize(
 
     for (;;)
     {
-        ULONG_PTR next, val = (ULONG_PTR)RunOnce->Ptr;
+        ULONG_PTR next, val = (ULONG_PTR)ReadPointerAcquire(&RunOnce->Ptr);
 
         switch (val & 3)
         {
@@ -86,11 +86,13 @@ RtlRunOnceComplete(
 
     for (;;)
     {
-        ULONG_PTR val = (ULONG_PTR)RunOnce->Ptr;
+        ULONG_PTR val = (ULONG_PTR)ReadPointerAcquire(&RunOnce->Ptr);
 
         switch (val & 3)
         {
         case 1:  /* in progress */
+            if (Flags & RTL_RUN_ONCE_ASYNC)
+                return STATUS_INVALID_PARAMETER;
             if (interlocked_cmpxchg_ptr( &RunOnce->Ptr, Context, (void *)val ) != (void *)val) break;
             val &= ~3;
             while (val)

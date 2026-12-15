@@ -227,6 +227,9 @@ KiPrepareUserDebugData(void)
                                          LDR_DATA_TABLE_ENTRY,
                                          InLoadOrderLinks);
 
+            if (((PIMAGE_DOS_HEADER)LdrEntry->DllBase)->e_magic != IMAGE_DOS_SIGNATURE)
+                continue;
+
             KiPageInDirectory((PVOID)LdrEntry->DllBase,
                               IMAGE_DIRECTORY_ENTRY_DEBUG);
 

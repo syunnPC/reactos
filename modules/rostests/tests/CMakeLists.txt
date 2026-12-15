@@ -1,3 +1,45 @@
 add_subdirectory(mmixer_test)
 add_subdirectory(dllexport)
 add_subdirectory(spec2def)
+add_subdirectory(ntsync)
+add_subdirectory(ntthread)
+
+add_executable(ntelf_test WIN32 EXCLUDE_FROM_ALL ntelf.c)
+set_module_type(ntelf_test nativecui)
+add_importlibs(ntelf_test ntdll)
+add_dependencies(ntelf_test psdk)
+
+add_executable(ntclone_test WIN32 EXCLUDE_FROM_ALL ntclone.c)
+set_module_type(ntclone_test nativecui)
+add_importlibs(ntclone_test ntdll)
+add_dependencies(ntclone_test psdk)
+
+add_executable(ntelfprocess_test WIN32 EXCLUDE_FROM_ALL ntelfprocess.c)
+set_module_type(ntelfprocess_test nativecui)
+add_importlibs(ntelfprocess_test ntdll)
+add_dependencies(ntelfprocess_test psdk)
+
+add_executable(ntimageexec_test WIN32 EXCLUDE_FROM_ALL ntimageexec.c)
+set_module_type(ntimageexec_test nativecui)
+add_importlibs(ntimageexec_test ntdll)
+add_dependencies(ntimageexec_test psdk)
+
+add_executable(ntuserprocess_test WIN32 EXCLUDE_FROM_ALL ntuserprocess.c ntuserprocess.rc)
+set_module_type(ntuserprocess_test nativecui)
+add_importlibs(ntuserprocess_test ntdll)
+add_dependencies(ntuserprocess_test psdk)
+
+add_executable(ntalpc_test WIN32 EXCLUDE_FROM_ALL ntalpc.c)
+set_module_type(ntalpc_test nativecui)
+add_importlibs(ntalpc_test ntdll)
+add_dependencies(ntalpc_test psdk)
+
+add_executable(ntalpcview_test WIN32 EXCLUDE_FROM_ALL ntalpcview.c)
+set_module_type(ntalpcview_test nativecui)
+add_importlibs(ntalpcview_test ntdll)
+add_dependencies(ntalpcview_test psdk)
+
+add_executable(ntalpclist_test WIN32 EXCLUDE_FROM_ALL ntalpclist.c)
+set_module_type(ntalpclist_test nativecui)
+add_importlibs(ntalpclist_test ntdll)
+add_dependencies(ntalpclist_test psdk)

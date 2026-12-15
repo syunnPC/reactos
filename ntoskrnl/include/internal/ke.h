@@ -153,7 +153,7 @@ extern BOOLEAN KiTimeAdjustmentEnabled;
 extern LONG KiTickOffset;
 extern ULONG KiFreezeFlag;
 extern ULONG KiDPCTimeout;
-extern PGDI_BATCHFLUSH_ROUTINE KeGdiFlushUserBatch;
+VOID NTAPI KeGdiFlushUserBatch(VOID);
 extern ULONGLONG BootCycles, BootCyclesEnd;
 extern ULONG ProcessCount;
 extern VOID __cdecl KiInterruptTemplate(VOID);

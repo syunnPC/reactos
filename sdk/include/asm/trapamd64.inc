@@ -190,7 +190,7 @@ ENDM
  *  ExitTrap - Restore registers and free stack space
  */
 MACRO(ExitTrap, Flags)
-    LOCAL kernel_mode_return
+    LOCAL kernel_mode_return, restore_fs, keep_fs
 
     ASSERT_TRAP_FRAME_IRQL_VALID rbp
 
@@ -198,7 +198,15 @@ MACRO(ExitTrap, Flags)
         /* Restore segment selectors */
         mov ds, [rbp + KTRAP_FRAME_SegDs]
         mov es, [rbp + KTRAP_FRAME_SegEs]
+        /* Reloading the selector would reset a thread's MSR_FS_BASE. */
+        mov rax, gs:[PcCurrentThread]
+        test rax, rax
+        jz restore_fs
+        cmp qword ptr [rax + EtElfDispatcher], 0
+        jne keep_fs
+restore_fs:
         mov fs, [rbp + KTRAP_FRAME_SegFs]
+keep_fs:
     endif
 
     /* Check if we came from user mode */

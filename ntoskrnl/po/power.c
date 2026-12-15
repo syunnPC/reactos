@@ -236,6 +236,8 @@ PopSendSetSystemPowerState(PDEVICE_OBJECT DeviceObject, SYSTEM_POWER_STATE Syste
     IrpSp->Parameters.Power.State.SystemState = SystemState;
     IrpSp->Parameters.Power.ShutdownType = PowerAction;
 
+    /* Device power requests inherit the action while the system IRP is active. */
+    PopAction.NextSystemState = SystemState;
     Status = PoCallDriver(DeviceObject, Irp);
     if (Status == STATUS_PENDING)
     {
@@ -246,6 +248,7 @@ PopSendSetSystemPowerState(PDEVICE_OBJECT DeviceObject, SYSTEM_POWER_STATE Syste
                               NULL);
         Status = IoStatusBlock.Status;
     }
+    PopAction.NextSystemState = PowerSystemUnspecified;
 
     return Status;
 }
@@ -327,6 +330,44 @@ PopSetSystemPowerStateTraverse(PDEVICE_NODE DeviceNode,
 #endif
 }
 
+/* Visit each child stack before its bus, without recursing on the kernel stack. */
+static
+VOID
+PopPowerDownDeviceTree(
+    _In_ PPOWER_STATE_TRAVERSE_CONTEXT PowerContext)
+{
+    PDEVICE_NODE Node = IopRootDeviceNode;
+    KIRQL OldIrql;
+
+    KeAcquireSpinLock(&IopDeviceTreeLock, &OldIrql);
+    while (Node->Child)
+        Node = Node->Child;
+
+    while (Node != IopRootDeviceNode)
+    {
+        /* Pin the node while drivers handle the IRP with the tree unlocked. */
+        if (ObReferenceObjectSafe(Node->PhysicalDeviceObject))
+        {
+            KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
+            PopSetSystemPowerStateTraverse(Node, PowerContext);
+            KeAcquireSpinLock(&IopDeviceTreeLock, &OldIrql);
+            ObDereferenceObjectDeferDelete(Node->PhysicalDeviceObject);
+        }
+
+        if (Node->Sibling)
+        {
+            Node = Node->Sibling;
+            while (Node->Child)
+                Node = Node->Child;
+        }
+        else
+        {
+            Node = Node->Parent;
+        }
+    }
+    KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
+}
+
 NTSTATUS
 NTAPI
 PopSetSystemPowerState(SYSTEM_POWER_STATE PowerState, POWER_ACTION PowerAction)
@@ -370,13 +411,15 @@ PopSetSystemPowerState(SYSTEM_POWER_STATE PowerState, POWER_ACTION PowerAction)
         DPRINT1("Query system power state failed; changing state anyway\n");
     }
 
-    /* Set system power change */
-    IopInitDeviceTreeTraverseContext(&Context,
-                                     IopRootDeviceNode,
-                                     PopSetSystemPowerStateTraverse,
-                                     &PowerContext);
-
-    IopTraverseDeviceTree(&Context);
+    if (PowerState == PowerSystemWorking)
+    {
+        IopInitDeviceTreeTraverseContext(&Context, IopRootDeviceNode, PopSetSystemPowerStateTraverse, &PowerContext);
+        IopTraverseDeviceTree(&Context);
+    }
+    else
+    {
+        PopPowerDownDeviceTree(&PowerContext);
+    }
 
     if (!PopAcpiPresent) return STATUS_NOT_IMPLEMENTED;
 
@@ -707,6 +750,9 @@ PoRequestPowerIrp(
     {
         Stack->Parameters.Power.Type = DevicePowerState;
         Stack->Parameters.Power.State = PowerState;
+        if (MinorFunction == IRP_MN_SET_POWER && PowerState.DeviceState > PowerDeviceD0 &&
+            PopAction.NextSystemState != PowerSystemUnspecified)
+            Stack->Parameters.Power.ShutdownType = PopAction.Action;
     }
 
     if (pIrp != NULL)

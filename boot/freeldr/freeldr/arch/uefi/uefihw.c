@@ -325,9 +325,169 @@ DetectInternal(PCONFIGURATION_COMPONENT_DATA SystemKey, ULONG *BusNumber)
 
     /* Detect devices that do not belong to "standard" buses */
     DetectDisplayController(BusKey);
+#ifdef _M_IA64
+    UefiDetectSerialController(BusKey);
+#endif
 
     /* FIXME: Detect more devices */
 }
+
+#ifdef _M_IA64
+#define ACPI_FADT_8042 (1 << 1)
+
+BOOLEAN
+UefiAcpiTableValid(
+    _In_ const DESCRIPTION_HEADER *Header)
+{
+    ULONG Index;
+    UCHAR Sum = 0;
+
+    for (Index = 0; Index < Header->Length; ++Index)
+        Sum += ((const UCHAR *)Header)[Index];
+    return Sum == 0;
+}
+
+static
+PCSTR
+UefiKeyboardIdentifier(_In_ ULONG Id)
+{
+    switch (Id)
+    {
+        case EISA_PNP_ID(0x0303):
+            return "101-KEY";
+        case EISA_PNP_ID(0x030B):
+            return "PCAT_ENHANCED";
+        default:
+            return NULL;
+    }
+}
+
+static
+PCSTR
+UefiFindIsaKeyboard(VOID)
+{
+    EFI_GUID InputGuid = EFI_SIMPLE_TEXT_INPUT_PROTOCOL_GUID;
+    EFI_GUID PathGuid = EFI_DEVICE_PATH_PROTOCOL_GUID;
+    EFI_BOOT_SERVICES *Services = GlobalSystemTable->BootServices;
+    EFI_DEVICE_PATH_PROTOCOL *Node, *Next;
+    EFI_HANDLE *Handles;
+    EFI_STATUS Status;
+    PCSTR Identifier = NULL;
+    UINTN Count, Index;
+    USHORT Length;
+
+    /* ConIn may be a serial console even when a keyboard is connected. */
+    Status = Services->LocateHandleBuffer(ByProtocol, &InputGuid, NULL, &Count, &Handles);
+    if (EFI_ERROR(Status))
+        return NULL;
+
+    for (Index = 0; Index < Count && !Identifier; ++Index)
+    {
+        Status = Services->HandleProtocol(Handles[Index], &PathGuid, (VOID **)&Node);
+        if (EFI_ERROR(Status))
+            continue;
+
+        for (; !IsDevicePathEnd(Node); Node = Next)
+        {
+            /* Variable-length device path nodes need not be word aligned. */
+            RtlCopyMemory(&Length, Node->Length, sizeof(Length));
+            if (Length < sizeof(*Node))
+                break;
+            Next = (EFI_DEVICE_PATH_PROTOCOL *)((PUCHAR)Node + Length);
+            if (DevicePathType(Node) != ACPI_DEVICE_PATH || !IsDevicePathEndType(Next))
+                continue;
+
+            if (DevicePathSubType(Node) == ACPI_DP && Length == sizeof(ACPI_HID_DEVICE_PATH))
+            {
+                Identifier = UefiKeyboardIdentifier(((ACPI_HID_DEVICE_PATH *)Node)->HID);
+            }
+            else if (DevicePathSubType(Node) == ACPI_EXTENDED_DP && Length >= sizeof(ACPI_EXTENDED_HID_DEVICE_PATH))
+            {
+                ACPI_EXTENDED_HID_DEVICE_PATH *Acpi = (ACPI_EXTENDED_HID_DEVICE_PATH *)Node;
+                Identifier = UefiKeyboardIdentifier(Acpi->HID);
+                if (!Identifier)
+                    Identifier = UefiKeyboardIdentifier(Acpi->CID);
+            }
+            if (Identifier)
+                break;
+        }
+    }
+
+    Services->FreePool(Handles);
+    return Identifier;
+}
+
+static
+VOID
+UefiDetectIsaKeyboard(
+    _In_ PCONFIGURATION_COMPONENT_DATA SystemKey,
+    _Inout_ PULONG BusNumber)
+{
+    PFADT Fadt = (PFADT)UefiFindAcpiTable(FADT_SIGNATURE);
+    PCONFIGURATION_COMPONENT_DATA BusKey = NULL, ControllerKey = NULL, PeripheralKey;
+    PCM_PARTIAL_RESOURCE_LIST Resources;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor;
+    PCSTR Identifier;
+    ULONG Index, Size;
+
+    /* The FADT 8042 bit describes only the controller at ports 60h and 64h. */
+    if (!Fadt || Fadt->Header.Revision < 3 || Fadt->Header.Length < RTL_SIZEOF_THROUGH_FIELD(FADT, boot_arch) ||
+        !(Fadt->boot_arch & ACPI_FADT_8042) || !UefiAcpiTableValid(&Fadt->Header))
+        return;
+
+    Identifier = UefiFindIsaKeyboard();
+    if (!Identifier)
+        return;
+
+    /* Retain the ISA interrupt source for the HAL's MADT overrides. */
+    FldrCreateComponentKey(SystemKey, AdapterClass, MultiFunctionAdapter, 0, 0, MAXULONG, "ISA", NULL, 0, &BusKey);
+    if (!BusKey)
+        return;
+    (*BusNumber)++;
+
+    Size = FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST, PartialDescriptors[3]);
+    Resources = FrLdrHeapAlloc(Size, TAG_HW_RESOURCE_LIST);
+    if (!Resources)
+        return;
+
+    RtlZeroMemory(Resources, Size);
+    Resources->Version = Resources->Revision = 1;
+    Resources->Count = 3;
+    Descriptor = Resources->PartialDescriptors;
+    Descriptor->Type = CmResourceTypeInterrupt;
+    Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
+    Descriptor->Flags = CM_RESOURCE_INTERRUPT_LATCHED;
+    Descriptor->u.Interrupt.Level = Descriptor->u.Interrupt.Vector = 1;
+    Descriptor->u.Interrupt.Affinity = (KAFFINITY)-1;
+    for (Index = 0; Index < 2; ++Index)
+    {
+        ++Descriptor;
+        Descriptor->Type = CmResourceTypePort;
+        Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
+        Descriptor->Flags = CM_RESOURCE_PORT_IO;
+        Descriptor->u.Port.Start.QuadPart = Index ? 0x64 : 0x60;
+        Descriptor->u.Port.Length = 1;
+    }
+
+    FldrCreateComponentKey(
+        BusKey, ControllerClass, KeyboardController, Input | ConsoleIn, 0, MAXULONG, NULL, Resources, Size,
+        &ControllerKey);
+    if (!ControllerKey)
+        return;
+
+    /* The firmware mapper uses the peripheral's list header for the merged resources. */
+    Size = FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST, PartialDescriptors);
+    Resources = FrLdrHeapAlloc(Size, TAG_HW_RESOURCE_LIST);
+    if (!Resources)
+        return;
+
+    Resources->Version = Resources->Revision = 1;
+    Resources->Count = 0;
+    FldrCreateComponentKey(
+        ControllerKey, PeripheralClass, KeyboardPeripheral, Input | ConsoleIn, 0, MAXULONG, Identifier, Resources, Size,
+        &PeripheralKey);
+}
+#endif
 
 #if defined(_M_IX86) || defined(_M_AMD64)
 static
@@ -512,7 +672,10 @@ UefiHwDetect(
 
     /* Detect buses */
     DetectInternal(SystemKey, &BusNumber);
-#if defined(_M_IX86) || defined(_M_AMD64)
+#ifdef _M_IA64
+    UefiDetectIsaKeyboard(SystemKey, &BusNumber);
+#endif
+#if defined(_M_IX86) || defined(_M_AMD64) || defined(_M_ARM64) || defined(_M_IA64)
     DetectPciBus(SystemKey, &BusNumber, UefiDetectPciBus);
 #endif
     DetectAcpiBios(SystemKey, &BusNumber);

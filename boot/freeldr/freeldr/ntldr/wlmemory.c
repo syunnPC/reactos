@@ -38,7 +38,12 @@ static const PCSTR MemTypeDesc[] = {
     "MemoryData        ", // not used
     "NlsData           ", // used
     "SpecialMemory     ", // == Bad
-    "BBTMemory         " // == Bad
+    "BBTMemory         ", // == Bad
+    "Reserve           ",
+    "XIPRom            ",
+    "HALCachedMemory   ",
+    "LargePageFiller   ",
+    "ErrorLogMemory    "
     };
 
 static VOID
@@ -49,8 +54,7 @@ WinLdrInsertDescriptor(IN OUT PLOADER_PARAMETER_BLOCK LoaderBlock,
 
 MEMORY_ALLOCATION_DESCRIPTOR *Mad;
 ULONG MadCount = 0;
-/* 200 MADs fit into 1 page, that should really be enough! */
-#define MAX_MAD_COUNT 200
+static ULONG MadCapacity;
 
 /* FUNCTIONS **************************************************************/
 
@@ -79,10 +83,9 @@ MempAddMemoryBlock(IN OUT PLOADER_PARAMETER_BLOCK LoaderBlock,
     }
 
     /* Check if we have slots left */
-    if (MadCount >= MAX_MAD_COUNT)
+    if (MadCount >= MadCapacity)
     {
-        ERR("Error: no MAD slots left!\n");
-        return;
+        FrLdrBugCheckWithMessage(MEMORY_INIT_FAILURE, __FILE__, __LINE__, "No memory descriptor slots left.");
     }
 
     /* Set Base page, page count and type */
@@ -95,7 +98,8 @@ MempAddMemoryBlock(IN OUT PLOADER_PARAMETER_BLOCK LoaderBlock,
     MadCount++;
 }
 
-VOID
+#if !defined(_M_ARM64) && !defined(_M_IA64)
+static VOID
 MempSetupPagingForRegion(
     PFN_NUMBER BasePage,
     PFN_NUMBER PageCount,
@@ -166,8 +170,6 @@ MempSetupPagingForRegion(
     }
 }
 
-#ifdef _M_ARM
-#define PKTSS PVOID
 #endif
 
 BOOLEAN
@@ -177,45 +179,38 @@ WinLdrSetupMemoryLayout(IN OUT PLOADER_PARAMETER_BLOCK LoaderBlock)
     PFN_NUMBER LastPageIndex, MemoryMapStartPage;
     PPAGE_LOOKUP_TABLE_ITEM MemoryMap;
     ULONG LastPageType;
-    //PKTSS Tss;
+    PFREELDR_MEMORY_DESCRIPTOR BiosMemoryMap;
+    ULONG BiosMemoryMapEntryCount;
+#if !defined(_M_ARM64) && !defined(_M_IA64)
     BOOLEAN Status;
+#endif
 
     /* Cleanup heap */
     FrLdrHeapCleanupAll();
 
-    //
-    // Creating a suitable memory map for Windows can be tricky, so let's
-    // give a few advices:
-    // 1) One must not map the whole available memory pages to PDE!
-    //    Map only what's needed - 16Mb, 24Mb, 32Mb max I think,
-    //    thus occupying 4, 6 or 8 PDE entries for identical mapping,
-    //    the same quantity for KSEG0_BASE mapping, one more entry for
-    //    hyperspace and one more entry for HAL physical pages mapping.
-    // 2) Memory descriptors must map *the whole* physical memory
-    //    showing any memory above 16/24/32 as FirmwareTemporary
-    //
-    // 3) Overall memory blocks count must not exceed 30 (?? why?)
-    //
-
-    //
-    // During MmInitMachineDependent, the kernel zeroes PDE at the following address
-    // 0xC0300000 - 0xC03007FC
-    //
-    // Then it finds the best place for non-paged pool:
-    // StartPde C0300F70, EndPde C0300FF8, NumberOfPages C13, NextPhysPage 3AD
-    //
-
-    // Allocate memory for memory allocation descriptors
-    Mad = MmAllocateMemoryWithType(sizeof(MEMORY_ALLOCATION_DESCRIPTOR) * MAX_MAD_COUNT,
-                                   LoaderMemoryData);
-
-    // Setup an entry for each descriptor
     MemoryMap = MmGetMemoryMap(&NoEntries);
-    if (MemoryMap == NULL)
-    {
-        UiMessageBox("Can not retrieve the current memory map.");
+    if (!MemoryMap)
         return FALSE;
+
+    BiosMemoryMapEntryCount = MmGetBiosMemoryMap(&BiosMemoryMap);
+
+    /* Each free run may acquire a prefix of translation tables. Allow for
+     * the descriptor array and the lookup table splitting two more runs. */
+    MadCapacity = BiosMemoryMapEntryCount + 4;
+    for (i = 0; i < NoEntries; ++i)
+    {
+        if (!i || MemoryMap[i].PageAllocated != MemoryMap[i - 1].PageAllocated)
+        {
+            MadCapacity++;
+            if (MemoryMap[i].PageAllocated == LoaderFree)
+                MadCapacity++;
+        }
     }
+
+    MadCount = 0;
+    Mad = MmAllocateMemoryWithType(sizeof(*Mad) * MadCapacity, LoaderMemoryData);
+    if (!Mad)
+        return FALSE;
 
     // Calculate parameters of the memory map
     MemoryMapStartPage = (ULONG_PTR)MemoryMap >> MM_PAGE_SHIFT;
@@ -223,6 +218,9 @@ WinLdrSetupMemoryLayout(IN OUT PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     TRACE("Got memory map with %d entries\n", NoEntries);
 
+#if defined(_M_ARM64) || defined(_M_IA64)
+    MempMapLoaderMemory(MemoryMap, NoEntries);
+#else
     // Always map first page of memory
     Status = MempSetupPaging(0, 1, FALSE);
     if (!Status)
@@ -245,6 +243,8 @@ WinLdrSetupMemoryLayout(IN OUT PLOADER_PARAMETER_BLOCK LoaderBlock)
         }
     }
 
+#endif
+
     // Construct a good memory map from what we've got,
     // but mark entries which the memory allocation bitmap takes
     // as free entries (this is done in order to have the ability
@@ -263,8 +263,7 @@ WinLdrSetupMemoryLayout(IN OUT PLOADER_PARAMETER_BLOCK LoaderBlock)
         }
 
         // Process entry
-        if (MemoryMap[i].PageAllocated == LastPageType &&
-            (i != NoEntries-1) )
+        if (MemoryMap[i].PageAllocated == LastPageType)
         {
             PagesCount++;
         }
@@ -280,45 +279,17 @@ WinLdrSetupMemoryLayout(IN OUT PLOADER_PARAMETER_BLOCK LoaderBlock)
         }
     }
 
-    // TEMP, DEBUG!
-    // adding special reserved memory zones for vmware workstation
-#if 0
+    MempAddMemoryBlock(LoaderBlock, LastPageIndex, PagesCount, LastPageType);
+
+    /* The lookup table ends at the end of the last usable RAM region. */
+    for (i = 0; i < BiosMemoryMapEntryCount; ++i)
     {
-        Mad[MadCount].BasePage = 0xfec00;
-        Mad[MadCount].PageCount = 0x10;
-        Mad[MadCount].MemoryType = LoaderSpecialMemory;
-        WinLdrInsertDescriptor(LoaderBlock, &Mad[MadCount]);
-        MadCount++;
-
-        Mad[MadCount].BasePage = 0xfee00;
-        Mad[MadCount].PageCount = 0x1;
-        Mad[MadCount].MemoryType = LoaderSpecialMemory;
-        WinLdrInsertDescriptor(LoaderBlock, &Mad[MadCount]);
-        MadCount++;
-
-        Mad[MadCount].BasePage = 0xfffe0;
-        Mad[MadCount].PageCount = 0x20;
-        Mad[MadCount].MemoryType = LoaderSpecialMemory;
-        WinLdrInsertDescriptor(LoaderBlock, &Mad[MadCount]);
-        MadCount++;
-    }
-#endif
-    PFREELDR_MEMORY_DESCRIPTOR BiosMemoryMap;
-    ULONG BiosMemoryMapEntryCount;
-
-    BiosMemoryMapEntryCount = MmGetBiosMemoryMap(&BiosMemoryMap);
-
-    /* Now we need to add high descriptors from the bios memory map */
-    for (i = 0; i < BiosMemoryMapEntryCount; i++)
-    {
-        /* Check if its higher than the lookup table */
-        if (BiosMemoryMap->BasePage > MmGetHighestPhysicalPage())
+        if (BiosMemoryMap[i].BasePage >= MmGetHighestPhysicalPage())
         {
-            /* Copy this descriptor */
             MempAddMemoryBlock(LoaderBlock,
-                               BiosMemoryMap->BasePage,
-                               BiosMemoryMap->PageCount,
-                               BiosMemoryMap->MemoryType);
+                               BiosMemoryMap[i].BasePage,
+                               BiosMemoryMap[i].PageCount,
+                               BiosMemoryMap[i].MemoryType);
         }
     }
 
@@ -326,7 +297,7 @@ WinLdrSetupMemoryLayout(IN OUT PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     WinLdrpDumpMemoryDescriptors(LoaderBlock); //FIXME: Delete!
 
-#ifdef UEFIBOOT
+#if defined(UEFIBOOT) && !defined(_M_ARM64) && !defined(_M_IA64)
     extern PVOID OsLoaderBase;
     extern SIZE_T OsLoaderSize;
     /* UEFILDR can be above the 2GB-ish range, we don't want to map the whole area */

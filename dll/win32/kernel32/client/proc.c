@@ -4081,11 +4081,15 @@ StartScan:
     }
 
     /* Create the Thread's Context */
-    BaseInitializeContext(&Context,
-                          RemotePeb,
-                          ImageInformation.TransferAddress,
-                          InitialTeb.StackBase,
-                          0);
+    Status =
+        BaseInitializeContext(ProcessHandle, &Context, RemotePeb, ImageInformation.TransferAddress, &InitialTeb, 0);
+    if (!NT_SUCCESS(Status))
+    {
+        BaseFreeThreadStack(ProcessHandle, &InitialTeb);
+        BaseSetLastNTError(Status);
+        Result = FALSE;
+        goto Quickie;
+    }
 
     /* Convert the thread attributes */
     ObjectAttributes = BaseFormatObjectAttributes(&LocalObjectAttributes,

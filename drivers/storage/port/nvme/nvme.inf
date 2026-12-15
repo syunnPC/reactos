@@ -1,0 +1,47 @@
+[Version]
+Signature = "$Windows NT$"
+Class = SCSIAdapter
+ClassGuid = {4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider = %ReactOS%
+DriverVer = 01/01/2026,1.0.0.0
+
+[Manufacturer]
+%ReactOS% = Controllers
+
+[Controllers]
+%Controller% = Nvme_Install, PCI\CC_010802
+
+[SourceDisksNames]
+1 = %ReactOS%
+
+[SourceDisksFiles]
+nvme.sys = 1
+
+[DestinationDirs]
+Nvme_Copy = 12
+
+[Nvme_Install.NT]
+CopyFiles = Nvme_Copy
+
+[Nvme_Copy]
+nvme.sys
+
+[Nvme_Install.NT.Services]
+AddService = nvme, 0x00000002, Nvme_Service
+
+[Nvme_Service]
+DisplayName = %Controller%
+ServiceType = 1
+StartType = 0
+ErrorControl = 1
+ServiceBinary = %12%\nvme.sys
+LoadOrderGroup = SCSI Miniport
+AddReg = Nvme_Parameters
+
+[Nvme_Parameters]
+HKR, "Parameters\PnpInterface", "5", 0x00010001, 1
+HKR, "Parameters", "BusType", 0x00010001, 17
+
+[Strings]
+ReactOS = "ReactOS"
+Controller = "Standard NVM Express Controller"

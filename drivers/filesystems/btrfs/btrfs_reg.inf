@@ -5,3 +5,6 @@ HKLM,"SYSTEM\CurrentControlSet\Services\btrfs","Group",0x00000000,"Boot File Sys
 HKLM,"SYSTEM\CurrentControlSet\Services\btrfs","ImagePath",0x00020000,"system32\drivers\btrfs.sys"
 HKLM,"SYSTEM\CurrentControlSet\Services\btrfs","Start",0x00010001,0x00000003
 HKLM,"SYSTEM\CurrentControlSet\Services\btrfs","Type",0x00010001,0x00000002
+
+HKLM,"SYSTEM\CurrentControlSet\Control\CriticalDeviceDatabase\BtrfsVolume","Service",0x00000000,"btrfs"
+HKLM,"SYSTEM\CurrentControlSet\Control\CriticalDeviceDatabase\BtrfsVolume","ClassGUID",0x00000000,"{71A27CDD-812A-11D0-BEC7-08002BE2092F}"

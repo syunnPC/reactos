@@ -29,7 +29,8 @@ DBG_DEFAULT_CHANNEL(HEAP);
 #define REDZONE_LOW_OFFSET 16
 #define REDZONE_SIZE(Block) ((ULONG64*)Block->Data)
 #define REDZONE_LOW(Block) ((ULONG64*)Block->Data + 1)
-#define REDZONE_HI(Block) ((ULONG64*)((PUCHAR)Block->Data + 16 + *REDZONE_SIZE(Block)))
+/* The requested allocation size need not be naturally aligned. */
+#define REDZONE_HI(Block) ((PUCHAR)(Block)->Data + REDZONE_LOW_OFFSET + *REDZONE_SIZE(Block))
 
 static PVOID FrLdrDefaultHeap;
 static PVOID FrLdrTempHeap;
@@ -171,7 +172,7 @@ FrLdrHeapVerify(
             /* Verify size and redzones */
             ASSERT(*REDZONE_SIZE(Block) <= Block->Size * sizeof(HEAP_BLOCK));
             ASSERT(*REDZONE_LOW(Block) == REDZONE_MARK);
-            ASSERT(*REDZONE_HI(Block) == REDZONE_MARK);
+            ASSERT(RtlEqualMemory(REDZONE_HI(Block), REDZONE_LOW(Block), sizeof(ULONG64)));
             continue;
         }
     }
@@ -201,7 +202,7 @@ FrLdrHeapRelease(
             /* Verify size and redzones */
             ASSERT(*REDZONE_SIZE(Block) <= Block->Size * sizeof(HEAP_BLOCK));
             ASSERT(*REDZONE_LOW(Block) == REDZONE_MARK);
-            ASSERT(*REDZONE_HI(Block) == REDZONE_MARK);
+            ASSERT(RtlEqualMemory(REDZONE_HI(Block), REDZONE_LOW(Block), sizeof(ULONG64)));
 #endif
             continue;
         }
@@ -326,7 +327,7 @@ FrLdrHeapAllocateEx(
     PHEAP Heap = HeapHandle;
     PHEAP_BLOCK Block, NextBlock;
     USHORT BlockSize, Remaining;
-#if DBG && !defined(_M_ARM)
+#if DBG && (defined(_M_IX86) || defined(_M_AMD64))
     ULONGLONG Time = __rdtsc();
 #endif
 
@@ -408,7 +409,7 @@ FrLdrHeapAllocateEx(
         Heap->MaxAllocBytes = max(Heap->MaxAllocBytes, Heap->CurrentAllocBytes);
         Heap->LargestAllocation = max(Heap->LargestAllocation,
                                       Block->Size * sizeof(HEAP_BLOCK));
-#if DBG && !defined(_M_ARM)
+#if DBG && (defined(_M_IX86) || defined(_M_AMD64))
         Heap->AllocationTime += (__rdtsc() - Time);
 #endif
         TRACE("HeapAllocate(%p, %ld, %.4s) -> return %p\n",
@@ -421,7 +422,7 @@ FrLdrHeapAllocateEx(
         /* Write size and redzones */
         *REDZONE_SIZE(Block) = ByteSize - REDZONE_ALLOCATION;
         *REDZONE_LOW(Block) = REDZONE_MARK;
-        *REDZONE_HI(Block) = REDZONE_MARK;
+        RtlCopyMemory(REDZONE_HI(Block), REDZONE_LOW(Block), sizeof(ULONG64));
 
         /* Allocation starts after size field and redzone */
         return (PUCHAR)Block->Data + REDZONE_LOW_OFFSET;
@@ -443,7 +444,7 @@ FrLdrHeapFreeEx(
 {
     PHEAP Heap = HeapHandle;
     PHEAP_BLOCK Block, PrevBlock, NextBlock;
-#if DBG && !defined(_M_ARM)
+#if DBG && (defined(_M_IX86) || defined(_M_AMD64))
     ULONGLONG Time = __rdtsc();
 #endif
 
@@ -470,7 +471,7 @@ FrLdrHeapFreeEx(
     /* Verify size and redzones */
     ASSERT(*REDZONE_SIZE(Block) <= Block->Size * sizeof(HEAP_BLOCK));
     ASSERT(*REDZONE_LOW(Block) == REDZONE_MARK);
-    ASSERT(*REDZONE_HI(Block) == REDZONE_MARK);
+    ASSERT(RtlEqualMemory(REDZONE_HI(Block), REDZONE_LOW(Block), sizeof(ULONG64)));
 #endif
 
     /* Check if the tag matches */
@@ -524,7 +525,7 @@ FrLdrHeapFreeEx(
 
     /* Update the next block's back link */
     NextBlock->PreviousSize = Block->Size;
-#if DBG && !defined(_M_ARM)
+#if DBG && (defined(_M_IX86) || defined(_M_AMD64))
     Heap->FreeTime += (__rdtsc() - Time);
 #endif
 }

@@ -84,12 +84,41 @@ DbgkpResumeProcess(VOID)
 
 VOID
 NTAPI
+DbgkpSetProcessImageInfo(
+    _In_ PEPROCESS Process,
+    _Inout_ PDBGKM_CREATE_PROCESS CreateProcess)
+{
+    SECTION_IMAGE_INFORMATION Image;
+    PIMAGE_NT_HEADERS Headers;
+
+    CreateProcess->BaseOfImage = Process->SectionBaseAddress;
+    CreateProcess->InitialThread.StartAddress = NULL;
+    CreateProcess->DebugInfoFileOffset = 0;
+    CreateProcess->DebugInfoSize = 0;
+    if (!NT_SUCCESS(MmGetProcessImageInformation(Process, &Image)))
+        return;
+
+    CreateProcess->InitialThread.StartAddress = Image.TransferAddress;
+    if (Image.SubSystemType == IMAGE_SUBSYSTEM_ELF)
+        return;
+
+    Headers = RtlImageNtHeader(Process->SectionBaseAddress);
+    if (Headers)
+    {
+        CreateProcess->DebugInfoFileOffset = Headers->FileHeader.PointerToSymbolTable;
+        CreateProcess->DebugInfoSize = Headers->FileHeader.NumberOfSymbols;
+    }
+}
+
+VOID
+NTAPI
 DbgkCreateThread(IN PETHREAD Thread,
                  IN PVOID StartAddress)
 {
     PEPROCESS Process = PsGetCurrentProcess();
     ULONG ProcessFlags;
     IMAGE_INFO ImageInfo;
+    SECTION_IMAGE_INFORMATION Image;
     PIMAGE_NT_HEADERS NtHeader;
     POBJECT_NAME_INFORMATION ModuleName;
     UNICODE_STRING NtDllName;
@@ -123,13 +152,8 @@ DbgkCreateThread(IN PETHREAD Thread,
         ImageInfo.ImageSelector = 0;
         ImageInfo.ImageSectionNumber = 0;
 
-        /* Get the NT Headers */
-        NtHeader = RtlImageNtHeader(Process->SectionBaseAddress);
-        if (NtHeader)
-        {
-            /* Set image size */
-            ImageInfo.ImageSize = NtHeader->OptionalHeader.SizeOfImage;
-        }
+        if (NT_SUCCESS(MmGetProcessImageInformation(Process, &Image)))
+            ImageInfo.ImageSize = Image.ImageFileSize;
 
         /* Get the image name */
         Status = MmGetFileNameForSection(Process->SectionObject, &ModuleName);
@@ -182,29 +206,12 @@ DbgkCreateThread(IN PETHREAD Thread,
     {
         /* Setup the information structure for the new thread */
         CreateProcess->InitialThread.SubSystemKey = 0;
-        CreateProcess->InitialThread.StartAddress = NULL;
 
         /* And for the new process */
         CreateProcess->SubSystemKey = 0;
         CreateProcess->FileHandle = DbgkpSectionToFileHandle(Process->
                                                              SectionObject);
-        CreateProcess->BaseOfImage = Process->SectionBaseAddress;
-        CreateProcess->DebugInfoFileOffset = 0;
-        CreateProcess->DebugInfoSize = 0;
-
-        /* Get the NT Header */
-        NtHeader = RtlImageNtHeader(Process->SectionBaseAddress);
-        if (NtHeader)
-        {
-            /* Fill out data from the header */
-            CreateProcess->InitialThread.StartAddress =
-                (PVOID)((ULONG_PTR)NtHeader->OptionalHeader.ImageBase +
-                        NtHeader->OptionalHeader.AddressOfEntryPoint);
-            CreateProcess->DebugInfoFileOffset = NtHeader->FileHeader.
-                                                 PointerToSymbolTable;
-            CreateProcess->DebugInfoSize = NtHeader->FileHeader.
-                                           NumberOfSymbols;
-        }
+        DbgkpSetProcessImageInfo(Process, CreateProcess);
 
         /* Setup the API Message */
         ApiMessage.h.u1.Length = sizeof(DBGKM_MSG) << 16 |

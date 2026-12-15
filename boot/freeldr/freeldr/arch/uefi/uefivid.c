@@ -573,7 +573,7 @@ UefiInitializeAppleGraphics(VOID)
     Status = GlobalSystemTable->BootServices->LocateProtocol(&AppleGraphInfoProtocol, 0, (VOID**)&AppleGraph);
     if (Status != EFI_SUCCESS)
     {
-        ERR("Failed to find Apple Graphics Info with status %d\n", Status);
+        TRACE("Failed to find Apple Graphics Info with status %d\n", Status);
         return Status;
     }
 
@@ -632,9 +632,8 @@ UefiInitializeVideo(VOID)
     if (Status == EFI_SUCCESS)
         return Status;
 
-    /* We didn't find GOP or Apple Graphics Info, probably a UGA-only system */
-    ERR("Cannot find framebuffer!\n");
-    return Status;
+    /* Firmware may expose only a serial terminal or a BLT-only display. */
+    return UefiInitializeTextConsole();
 }
 
 

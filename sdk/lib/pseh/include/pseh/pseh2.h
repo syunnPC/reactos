@@ -40,6 +40,10 @@
 
 #define __endtry
 
+#elif defined(__GNUC__) && defined(_M_IA64)
+
+#include "pseh2_ia64.h"
+
 #elif defined(__GNUC__) && !defined(__clang__) && defined(_M_AMD64)
 
 #include "pseh2_64.h"

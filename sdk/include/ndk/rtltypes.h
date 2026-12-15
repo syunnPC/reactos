@@ -36,6 +36,13 @@ extern "C" {
 #define RTL_MAXIMUM_ATOM_LENGTH                             255
 
 //
+// RtlCloneUserProcess flags
+//
+#define RTL_CLONE_PROCESS_FLAGS_CREATE_SUSPENDED            0x00000001
+#define RTL_CLONE_PROCESS_FLAGS_INHERIT_HANDLES             0x00000002
+#define RTL_CLONE_PROCESS_FLAGS_NO_SYNCHRONIZE              0x00000004
+
+//
 // Process Parameters Flags
 //
 #define RTL_USER_PROCESS_PARAMETERS_NORMALIZED              0x01
@@ -204,6 +211,8 @@ C_ASSERT(HEAP_CREATE_VALID_MASK == 0x0007F0FF);
 #define IMAGE_FILE_MACHINE_NATIVE IMAGE_FILE_MACHINE_ARM
 #elif defined(_M_AMD64)
 #define IMAGE_FILE_MACHINE_NATIVE IMAGE_FILE_MACHINE_AMD64
+#elif defined(_M_IA64)
+#define IMAGE_FILE_MACHINE_NATIVE IMAGE_FILE_MACHINE_IA64
 #elif defined(_M_ARM64)
 #define IMAGE_FILE_MACHINE_NATIVE IMAGE_FILE_MACHINE_ARM64
 #else
@@ -2036,6 +2045,48 @@ typedef struct _RUNTIME_FUNCTION {
     ULONG UnwindData;
 } RUNTIME_FUNCTION, *PRUNTIME_FUNCTION;
 
+#elif defined(_M_ARM64)
+
+#define UNW_FLAG_NHANDLER 0x0
+#define UNW_FLAG_EHANDLER 0x1
+#define UNW_FLAG_UHANDLER 0x2
+#define CONTEXT_ARM64_UNWOUND_TO_CALL 0x20000000
+
+typedef struct _RUNTIME_FUNCTION
+{
+    ULONG BeginAddress;
+    union
+    {
+        ULONG UnwindData;
+        struct
+        {
+            ULONG Flag : 2;
+            ULONG FunctionLength : 11;
+            ULONG RegF : 3;
+            ULONG RegI : 4;
+            ULONG H : 1;
+            ULONG CR : 2;
+            ULONG FrameSize : 9;
+        };
+    };
+} RUNTIME_FUNCTION, *PRUNTIME_FUNCTION;
+
+typedef struct _KNONVOLATILE_CONTEXT_POINTERS
+{
+    PULONG64 X19, X20, X21, X22, X23, X24, X25, X26, X27, X28, Fp, Lr;
+    PULONG64 D8, D9, D10, D11, D12, D13, D14, D15;
+} KNONVOLATILE_CONTEXT_POINTERS, *PKNONVOLATILE_CONTEXT_POINTERS;
+
+#endif
+
+#ifdef _M_IA64
+#define UNW_FLAG_NHANDLER 0x0
+#define UNW_FLAG_EHANDLER 0x1
+#define UNW_FLAG_UHANDLER 0x2
+#endif
+
+#if defined(_M_AMD64) || defined(_M_ARM64) || defined(_M_IA64)
+
 #define UNWIND_HISTORY_TABLE_SIZE 12
 
 typedef struct _UNWIND_HISTORY_TABLE_ENTRY
@@ -2056,7 +2107,7 @@ typedef struct _UNWIND_HISTORY_TABLE
     UNWIND_HISTORY_TABLE_ENTRY Entry[UNWIND_HISTORY_TABLE_SIZE];
 } UNWIND_HISTORY_TABLE, *PUNWIND_HISTORY_TABLE;
 
-#endif /* _M_AMD64 */
+#endif /* _M_AMD64 || _M_ARM64 || _M_IA64 */
 
 #endif /* !NTOS_MODE_USER */
 

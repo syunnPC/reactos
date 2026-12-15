@@ -233,7 +233,9 @@ MiReserveAlignedSystemPtes(IN ULONG NumberOfPtes,
     //
     // Flush the TLB
     //
+#ifndef MiUnmapPages
     KeFlushProcessTb();
+#endif
 
     //
     // Return the reserved PTEs
@@ -279,7 +281,11 @@ MiReleaseSystemPtes(IN PMMPTE StartingPte,
     //
     // Zero PTEs
     //
+#ifdef MiUnmapPages
+    MiUnmapPages(StartingPte, NumberOfPtes);
+#else
     RtlZeroMemory(StartingPte, NumberOfPtes * sizeof(MMPTE));
+#endif
 
     //
     // Acquire the System PTE lock

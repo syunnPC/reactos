@@ -7,6 +7,9 @@
 #define SPECIAL_CRTEXE
 
 #include <oscalls.h>
+#ifdef _M_IA64
+#include <pseh/pseh2.h>
+#endif
 #include <internal.h>
 #include <process.h>
 #include <signal.h>
@@ -26,7 +29,7 @@ _CRTIMP extern char** __initenv;
 #endif
 
 /* Hack, for bug in ld.  Will be removed soon.  */
-#if defined(__GNUC__)
+#if defined(__GNUC__) && !defined(__ia64__)
 #define __ImageBase __MINGW_LSYMBOL(_image_base__)
 #endif
 
@@ -143,7 +146,14 @@ int __cdecl WinMainCRTStartup (void);
 int __cdecl WinMainCRTStartup (void)
 {
   int ret = 255;
-#ifdef __SEH__
+  /* ARM64 .seh_handlerdata ends the current function's unwind range. */
+#ifdef _M_IA64
+  _SEH2_TRY
+  {
+#elif defined(_M_ARM64)
+  __try
+  {
+#elif defined(__SEH__)
   asm ("\t.l_startw:\n"
     "\t.seh_handler __C_specific_handler, @except\n"
     "\t.seh_handlerdata\n"
@@ -155,7 +165,20 @@ int __cdecl WinMainCRTStartup (void)
   mingw_app_type = 1;
   __security_init_cookie ();
   ret = __tmainCRTStartup ();
-#ifdef __SEH__
+#ifdef _M_IA64
+  }
+  _SEH2_EXCEPT(_gnu_exception_handler(_SEH2_GetExceptionInformation()))
+  {
+      ret = 255;
+  }
+  _SEH2_END;
+#elif defined(_M_ARM64)
+  }
+  __except (_gnu_exception_handler(GetExceptionInformation()))
+  {
+      return 255;
+  }
+#elif defined(__SEH__)
   asm ("\tnop\n"
     "\t.l_endw: nop\n");
 #endif
@@ -165,7 +188,7 @@ int __cdecl WinMainCRTStartup (void)
 int __cdecl mainCRTStartup (void);
 BOOL crt_process_init(void);
 
-#ifdef _WIN64
+#ifdef _M_AMD64
 int __mingw_init_ehandler (void);
 #endif
 
@@ -178,7 +201,13 @@ int __cdecl mainCRTStartup (void)
       return -1;
   }
 #endif
-#ifdef __SEH__
+#ifdef _M_IA64
+  _SEH2_TRY
+  {
+#elif defined(_M_ARM64)
+  __try
+  {
+#elif defined(__SEH__)
   asm ("\t.l_start:\n"
     "\t.seh_handler __C_specific_handler, @except\n"
     "\t.seh_handlerdata\n"
@@ -190,7 +219,20 @@ int __cdecl mainCRTStartup (void)
   mingw_app_type = 0;
   __security_init_cookie ();
   ret = __tmainCRTStartup ();
-#ifdef __SEH__
+#ifdef _M_IA64
+  }
+  _SEH2_EXCEPT(_gnu_exception_handler(_SEH2_GetExceptionInformation()))
+  {
+      ret = 255;
+  }
+  _SEH2_END;
+#elif defined(_M_ARM64)
+  }
+  __except (_gnu_exception_handler(GetExceptionInformation()))
+  {
+      return 255;
+  }
+#elif defined(__SEH__)
   asm ("\tnop\n"
     "\t.l_end: nop\n");
 #endif
@@ -258,9 +300,11 @@ __tmainCRTStartup (void)
     if (__dyn_tls_init_callback != NULL)
       __dyn_tls_init_callback (NULL, DLL_THREAD_ATTACH, NULL);
 
+#ifndef _M_IA64
     _pei386_runtime_relocator ();
+#endif
     __mingw_oldexcpt_handler = SetUnhandledExceptionFilter (_gnu_exception_handler);
-#ifdef _WIN64
+#ifdef _M_AMD64
     __mingw_init_ehandler ();
 #endif
     __mingw_prepare_except_for_msvcr80_and_higher ();

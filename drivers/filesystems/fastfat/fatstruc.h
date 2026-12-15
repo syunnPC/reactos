@@ -373,6 +373,14 @@ typedef struct _VCB {
     LARGE_MCB DirtyFatMcb;
 
     //
+    //  FAT updates hold this shared from dirtying the pinned pages through
+    //  changing their contents. Paging writes hold it exclusively until
+    //  all copies are on disk and the corresponding dirty runs are removed.
+    //
+
+    ERESOURCE FatResource;
+
+    //
     //  The following MCB contains a list of all the bad clusters on the volume.
     //  It is empty until the first time the bad sectors on the volume are queried
     //  by calling FSCTL_GET_RETRIEVAL_POINTERS with a volume handle.

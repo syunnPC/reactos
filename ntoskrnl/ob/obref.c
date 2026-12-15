@@ -474,6 +474,10 @@ ObReferenceObjectByName(IN PUNICODE_STRING ObjectPath,
             /* Return the object */
             *ObjectPtr = Object;
         }
+        else
+        {
+            ObDereferenceObject(Object);
+        }
     }
 
     /* Free the access state */

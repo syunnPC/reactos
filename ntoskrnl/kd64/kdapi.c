@@ -104,7 +104,24 @@ KdpCopyMemoryChunks(
         }
 
         /* Do the copy */
-        Status = MmDbgCopyMemory(Address, Buffer, CopyChunk, Flags);
+#if defined(_M_IA64)
+        /* KD packet fields need not have the alignment of the target address.
+         * Preserve the requested access width for device memory. */
+        if ((ULONG_PTR)Buffer & (CopyChunk - 1))
+        {
+            ULONG64 Aligned;
+
+            if (Flags & MMDBG_COPY_WRITE)
+                RtlCopyMemory(&Aligned, Buffer, CopyChunk);
+            Status = MmDbgCopyMemory(Address, &Aligned, CopyChunk, Flags);
+            if (NT_SUCCESS(Status) && !(Flags & MMDBG_COPY_WRITE))
+                RtlCopyMemory(Buffer, &Aligned, CopyChunk);
+        }
+        else
+#endif
+        {
+            Status = MmDbgCopyMemory(Address, Buffer, CopyChunk, Flags);
+        }
         if (!NT_SUCCESS(Status))
         {
             /* Copy failed, break out */
@@ -118,7 +135,11 @@ KdpCopyMemoryChunks(
     }
 
     /* We may have modified executable code, flush the instruction cache */
-    KeSweepICache((PVOID)(ULONG_PTR)Address, TotalSize);
+    if ((Flags & MMDBG_COPY_WRITE) && !(Flags & MMDBG_COPY_PHYSICAL))
+    {
+        ULONG Copied = TotalSize - RemainingLength;
+        KeSweepICache((PVOID)(ULONG_PTR)(Address - Copied), Copied);
+    }
 
     /*
      * Return the size we managed to copy and return
@@ -953,6 +974,7 @@ KdpCauseBugCheck(IN PDBGKD_MANIPULATE_STATE64 State)
     KeBugCheck(MANUALLY_INITIATED_CRASH);
 }
 
+#if !defined(_M_ARM64) && !defined(_M_IA64)
 VOID
 NTAPI
 KdpReadMachineSpecificRegister(IN PDBGKD_MANIPULATE_STATE64 State,
@@ -1008,6 +1030,7 @@ KdpWriteMachineSpecificRegister(IN PDBGKD_MANIPULATE_STATE64 State,
                  NULL,
                  &KdpContext);
 }
+#endif
 
 VOID
 NTAPI
@@ -1215,6 +1238,7 @@ KdpWriteIoSpaceExtended(IN PDBGKD_MANIPULATE_STATE64 State,
                  &KdpContext);
 }
 
+#if !defined(_M_ARM64) && !defined(_M_IA64)
 VOID
 NTAPI
 KdpCheckLowMemory(IN PDBGKD_MANIPULATE_STATE64 State)
@@ -1234,6 +1258,7 @@ KdpCheckLowMemory(IN PDBGKD_MANIPULATE_STATE64 State)
                  NULL,
                  &KdpContext);
 }
+#endif
 
 VOID
 NTAPI
@@ -1498,6 +1523,7 @@ SendPacket:
                 KdpNotSupported(&ManipulateState);
                 break;
 
+#if !defined(_M_ARM64) && !defined(_M_IA64)
             case DbgKdReadMachineSpecificRegister:
 
                 /* Read from the specified MSR */
@@ -1509,6 +1535,7 @@ SendPacket:
                 /* Write to the specified MSR */
                 KdpWriteMachineSpecificRegister(&ManipulateState, &Data, Context);
                 break;
+#endif
 
             case DbgKdSearchMemoryApi:
 
@@ -1528,11 +1555,13 @@ SendPacket:
                 KdpSetBusData(&ManipulateState, &Data, Context);
                 break;
 
+#if !defined(_M_ARM64) && !defined(_M_IA64)
             case DbgKdCheckLowMemoryApi:
 
                 /* Check for memory corruption in the lower 4 GB */
                 KdpCheckLowMemory(&ManipulateState);
                 break;
+#endif
 
             case DbgKdClearAllInternalBreakpointsApi:
 
@@ -2485,6 +2514,7 @@ KdSystemDebugControl(
             }
             break;
 
+#if !defined(_M_ARM64) && !defined(_M_IA64)
         case SysDbgReadMsr:
             if (InputBufferLength != sizeof(SYSDBG_MSR))
             {
@@ -2508,6 +2538,7 @@ KdSystemDebugControl(
                 Status = KdpSysWriteMsr(Request->Address, &Request->Data);
             }
             break;
+#endif
 
         case SysDbgReadBusData:
             if (InputBufferLength != sizeof(SYSDBG_BUS_DATA))
@@ -2571,9 +2602,11 @@ KdSystemDebugControl(
             }
             break;
 
+#if !defined(_M_ARM64) && !defined(_M_IA64)
         case SysDbgCheckLowMemory:
             Status = KdpSysCheckLowMemory(0);
             break;
+#endif
 
         default:
             Status = STATUS_INVALID_INFO_CLASS;

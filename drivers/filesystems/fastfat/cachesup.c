@@ -38,6 +38,13 @@ FatIsCurrentOperationSynchedForDcbTeardown (
 
 #endif
 
+static
+VOID
+FatDirtyVolume (
+    IN PIRP_CONTEXT IrpContext,
+    IN PVCB Vcb OPTIONAL
+    );
+
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, FatCloseEaFile)
 #pragma alloc_text(PAGE, FatCompleteMdl)
@@ -193,22 +200,16 @@ FatPrepareWriteVolumeFile (
     IN ULONG ByteCount,
     OUT PBCB *Bcb,
     OUT PVOID *Buffer,
-    IN BOOLEAN Reversible,
-    IN BOOLEAN Zero
+    IN BOOLEAN Reversible
     )
 
 /*++
 
 Routine Description:
 
-    This routine first looks to see if the specified range of sectors,
-    is already in the cache.  If so, it increments the BCB PinCount,
-    sets the BCB dirty, and returns with the location of the sectors.
-
-    If the sectors are not in the cache and Wait is TRUE, it finds a
-    free BCB (potentially causing a flush), and clears out the entire
-    buffer.  Once this is done, it increments the BCB PinCount, sets the
-    BCB dirty, and returns with the location of the sectors.
+    Pin the sectors and prepare the volume for modification.  The caller
+    marks the pinned data dirty under FatResource after pinning all pages
+    needed for the update.
 
     If the sectors are not in the cache and Wait is FALSE, this routine
     raises STATUS_CANT_WAIT.
@@ -229,8 +230,6 @@ Arguments:
         be repinned so that the operation can be reversed in a controlled
         fashion if errors are encountered.
 
-    Zero - Supplies TRUE if the specified range of bytes should be zeroed
-
 --*/
 
 {
@@ -250,7 +249,6 @@ Arguments:
     DebugTrace( 0, Dbg, "Vcb         = %p\n", Vcb);
     DebugTrace( 0, Dbg, "StartingVbo = %08lx\n", (ULONG)StartingVbo);
     DebugTrace( 0, Dbg, "ByteCount   = %08lx\n", ByteCount);
-    DebugTrace( 0, Dbg, "Zero        = %08lx\n", Zero);
 
     //
     //  Call the Cache manager to attempt the transfer.
@@ -283,12 +281,13 @@ Arguments:
 
     _SEH2_TRY {
 
-        if (Zero) {
+        if (Reversible)
+        {
 
-            RtlZeroMemory( *Buffer, ByteCount );
+            FatRepinBcb(IrpContext, *Bcb);
         }
 
-        FatSetDirtyBcb( IrpContext, *Bcb, Vcb, Reversible );
+        FatDirtyVolume(IrpContext, Vcb);
 
     } _SEH2_FINALLY {
 
@@ -1199,7 +1198,19 @@ Return Value:
     //
 
     CcSetDirtyPinnedData( Bcb, NULL );
+    FatDirtyVolume(IrpContext, Vcb);
 
+    DebugTrace(-1, Dbg, "FatSetDirtyBcb -> VOID\n", 0);
+}
+
+
+static
+VOID
+FatDirtyVolume (
+    IN PIRP_CONTEXT IrpContext,
+    IN PVCB Vcb OPTIONAL
+    )
+{
     //
     //  If volume dirtying isn't disabled for this operation (for
     //  instance, when we're changing the dirty state), set the
@@ -1308,8 +1319,6 @@ Return Value:
                         &Vcb->CleanVolumeDpc );
         }
     }
-
-    DebugTrace(-1, Dbg, "FatSetDirtyBcb -> VOID\n", 0 );
 }
 
 
@@ -1735,7 +1744,7 @@ FatCompleteMdl (
 Routine Description:
 
     This routine performs the function of completing Mdl read and write
-    requests.  It should be called only from FatFsdRead and FatFsdWrite.
+    requests.  It should be called only from FatFsdRead and FatCommonWrite.
 
 Arguments:
 

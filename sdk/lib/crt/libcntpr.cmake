@@ -31,4 +31,7 @@ target_compile_definitions(libcntpr
     _LIBCNT_
     __CRT__NO_INLINE
     CRTDLL)
-add_dependencies(libcntpr psdk asm)
+add_dependencies(libcntpr psdk)
+if(LIBCNTPR_ASM_SOURCE)
+    add_dependencies(libcntpr asm)
+endif()

@@ -192,9 +192,43 @@ PsReferenceProcessFilePointer(
     _Outptr_ PFILE_OBJECT *FileObject
 );
 
+NTSTATUS
+NTAPI
+PspCaptureAttributes(
+    _In_opt_ PPS_ATTRIBUTE_LIST AttributeList,
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _Out_writes_(PsAttributeMax) PPS_ATTRIBUTE Attributes);
+
+NTSTATUS
+NTAPI
+PspCreateUserThread(
+    _Out_ PHANDLE ThreadHandle,
+    _In_ ACCESS_MASK DesiredAccess,
+    _In_opt_ POBJECT_ATTRIBUTES ThreadAttributes,
+    _In_ PEPROCESS Process,
+    _In_ PVOID StartRoutine,
+    _In_opt_ PVOID Argument,
+    _In_ ULONG Flags,
+    _In_ SIZE_T ZeroBits,
+    _In_ SIZE_T StackCommit,
+    _In_ SIZE_T StackReserve,
+    _Out_opt_ PCLIENT_ID ClientId,
+    _Out_opt_ PVOID *TebAddress,
+    _In_ KAFFINITY Affinity,
+    _In_ UCHAR IdealProcessor);
+
 //
 // Process Routines
 //
+typedef struct _PSP_USER_PROCESS_CONTEXT
+{
+    PHANDLE HandleList;
+    SIZE_T HandleCount;
+    HANDLE Token;
+    UCHAR PriorityClass;
+    PEPROCESS Process;
+} PSP_USER_PROCESS_CONTEXT, *PPSP_USER_PROCESS_CONTEXT;
+
 NTSTATUS
 NTAPI
 PspCreateProcess(
@@ -206,7 +240,8 @@ PspCreateProcess(
     IN HANDLE SectionHandle OPTIONAL,
     IN HANDLE DebugPort OPTIONAL,
     IN HANDLE ExceptionPort OPTIONAL,
-    IN BOOLEAN InJob
+    IN BOOLEAN InJob,
+    _Inout_opt_ PPSP_USER_PROCESS_CONTEXT UserContext
 );
 
 //
@@ -541,6 +576,16 @@ VOID
 NTAPI
 ApphelpCacheShutdown(VOID);
 
+FORCEINLINE
+PWIN32_SESSION
+PsGetWin32Session(VOID)
+{
+    PWIN32_SESSION Session = MmGetWin32Session();
+    if (!Session || !ReadBooleanAcquire(&Session->Initialized))
+        return NULL;
+    return Session;
+}
+
 //
 // Global data inside the Process Manager
 //
@@ -562,11 +607,21 @@ extern EX_CALLBACK PspLoadImageNotifyRoutine[PSP_MAX_LOAD_IMAGE_NOTIFY];
 extern PLEGO_NOTIFY_ROUTINE PspLegoNotifyRoutine;
 extern ULONG PspThreadNotifyRoutineCount, PspProcessNotifyRoutineCount;
 extern BOOLEAN PsImageNotifyEnabled;
-extern PKWIN32_PROCESS_CALLOUT PspW32ProcessCallout;
-extern PKWIN32_THREAD_CALLOUT PspW32ThreadCallout;
-extern PKWIN32_JOB_CALLOUT PspW32JobCallout;
 extern PVOID PspSystemDllEntryPoint;
+extern PVOID PspUserThreadStart;
 extern PVOID PspSystemDllBase;
+extern SIZE_T PspSystemDllSize;
+
+#if defined(_M_IX86) || defined(_M_AMD64) || defined(_M_ARM64) || defined(_M_IA64)
+NTSTATUS
+PspSetElfThreadInformation(
+    THREADINFOCLASS Class,
+    PVOID Buffer,
+    ULONG Length);
+
+BOOLEAN
+PspDispatchElfCall(PKTRAP_FRAME Frame);
+#endif
 extern BOOLEAN PspUseJobSchedulingClasses;
 extern CHAR PspJobSchedulingClasses[PSP_JOB_SCHEDULING_CLASSES];
 extern ULONG PsRawPrioritySeparation;

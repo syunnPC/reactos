@@ -12,7 +12,7 @@
 
 /* SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_RW_RES_R: SYSTEM all, Administrators read/write/execute,
  * Everyone read/write, restricted code read only */
-DECLARE_GLOBAL_CONST_UNICODE_STRING(UcxRootHubPdoSddl,
+static const UNICODE_STRING UcxRootHubPdoSddl = RTL_CONSTANT_STRING(
     L"D:P(A;;GA;;;SY)(A;;GRGWGX;;;BA)(A;;GRGW;;;WD)(A;;GR;;;RC)");
 
 static IO_COMPLETION_ROUTINE UcxDeviceMgmtCompletion;

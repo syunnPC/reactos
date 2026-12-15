@@ -759,15 +759,18 @@ PspExitThread(IN NTSTATUS ExitStatus)
         }
     }
 
-    /* Rundown Win32 Thread if there is one */
-    if (Thread->Tcb.Win32Thread) PspW32ThreadCallout(Thread,
-                                                     PsW32ThreadCalloutExit);
-
-    /* If we are the last thread and have a W32 Process */
-    if ((Last) && (CurrentProcess->Win32Process))
+    if (Thread->Tcb.Win32Thread || (Last && CurrentProcess->Win32Process))
     {
-        /* Run it down too */
-        PspW32ProcessCallout(CurrentProcess, FALSE);
+        PWIN32_SESSION Session = PsGetWin32Session();
+
+        if (Session)
+        {
+            if (Thread->Tcb.Win32Thread)
+                Session->Callouts.ThreadCallout(Thread, PsW32ThreadCalloutExit);
+
+            if (Last && CurrentProcess->Win32Process)
+                Session->Callouts.ProcessCallout(CurrentProcess, FALSE);
+        }
     }
 
     /* Make sure Stack Swap is enabled */

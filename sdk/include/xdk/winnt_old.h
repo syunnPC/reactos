@@ -1198,35 +1198,7 @@ typedef struct _ACL_SIZE_INFORMATION {
   DWORD AclBytesFree;
 } ACL_SIZE_INFORMATION, *PACL_SIZE_INFORMATION;
 
-#ifndef _LDT_ENTRY_DEFINED
-#define _LDT_ENTRY_DEFINED
-
-typedef struct _LDT_ENTRY {
-  WORD LimitLow;
-  WORD BaseLow;
-  union {
-    struct {
-      BYTE BaseMid;
-      BYTE Flags1;
-      BYTE Flags2;
-      BYTE BaseHi;
-    } Bytes;
-    struct {
-      DWORD BaseMid:8;
-      DWORD Type:5;
-      DWORD Dpl:2;
-      DWORD Pres:1;
-      DWORD LimitHi:4;
-      DWORD Sys:1;
-      DWORD Reserved_0:1;
-      DWORD Default_Big:1;
-      DWORD Granularity:1;
-      DWORD BaseHi:8;
-    } Bits;
-  } HighWord;
-} LDT_ENTRY, *PLDT_ENTRY, *LPLDT_ENTRY;
-
-#endif /* _LDT_ENTRY_DEFINED */
+$include(ldt.h)
 
 #define ARM64_MAX_BREAKPOINTS 8
 #define ARM64_MAX_WATCHPOINTS 2
@@ -1523,9 +1495,6 @@ typedef struct _KNONVOLATILE_CONTEXT_POINTERS {
     } DUMMYUNIONNAME2;
 } KNONVOLATILE_CONTEXT_POINTERS, *PKNONVOLATILE_CONTEXT_POINTERS;
 
-#define UNW_FLAG_NHANDLER 0x0
-#define UNW_FLAG_EHANDLER 0x1
-#define UNW_FLAG_UHANDLER 0x2
 #define UNW_FLAG_CHAININFO 0x4
 #define UNW_FLAG_NO_EPILOGUE  0x80000000UL
 
@@ -1536,49 +1505,6 @@ typedef struct _RUNTIME_FUNCTION {
     DWORD EndAddress;
     DWORD UnwindData;
 } RUNTIME_FUNCTION,*PRUNTIME_FUNCTION;
-
-#ifndef _APISETRTLSUPPORT_
-#define _APISETRTLSUPPORT_
-
-#define UNWIND_HISTORY_TABLE_SIZE 12
-
-typedef struct _UNWIND_HISTORY_TABLE_ENTRY
-{
-    DWORD64 ImageBase;
-    PRUNTIME_FUNCTION FunctionEntry;
-} UNWIND_HISTORY_TABLE_ENTRY, *PUNWIND_HISTORY_TABLE_ENTRY;
-
-typedef struct _UNWIND_HISTORY_TABLE
-{
-    DWORD Count;
-    BYTE  LocalHint;
-    BYTE  GlobalHint;
-    BYTE  Search;
-    BYTE  Once;
-    ULONG64 LowAddress;
-    ULONG64 HighAddress;
-    UNWIND_HISTORY_TABLE_ENTRY Entry[UNWIND_HISTORY_TABLE_SIZE];
-} UNWIND_HISTORY_TABLE, *PUNWIND_HISTORY_TABLE;
-
-#endif /* _APISETRTLSUPPORT_ */
-
-typedef
-_Function_class_(GET_RUNTIME_FUNCTION_CALLBACK)
-PRUNTIME_FUNCTION
-GET_RUNTIME_FUNCTION_CALLBACK(
-    _In_ DWORD64 ControlPc,
-    _In_opt_ PVOID Context);
-typedef GET_RUNTIME_FUNCTION_CALLBACK *PGET_RUNTIME_FUNCTION_CALLBACK;
-
-typedef
-_Function_class_(OUT_OF_PROCESS_FUNCTION_TABLE_CALLBACK)
-DWORD
-OUT_OF_PROCESS_FUNCTION_TABLE_CALLBACK(
-    _In_ HANDLE Process,
-    _In_ PVOID TableAddress,
-    _Out_ PDWORD Entries,
-    _Out_ PRUNTIME_FUNCTION* Functions);
-typedef OUT_OF_PROCESS_FUNCTION_TABLE_CALLBACK *POUT_OF_PROCESS_FUNCTION_TABLE_CALLBACK;
 
 struct _EXCEPTION_POINTERS;
 typedef
@@ -1603,7 +1529,7 @@ typedef struct _DISPATCHER_CONTEXT
     struct _CONTEXT *ContextRecord;
     PEXCEPTION_ROUTINE LanguageHandler;
     PVOID HandlerData;
-    PUNWIND_HISTORY_TABLE HistoryTable;
+    struct _UNWIND_HISTORY_TABLE *HistoryTable;
     ULONG ScopeIndex;
     ULONG Fill0;
 } DISPATCHER_CONTEXT, *PDISPATCHER_CONTEXT;
@@ -1620,68 +1546,6 @@ typedef struct _SCOPE_TABLE_AMD64
     } ScopeRecord[1];
 } SCOPE_TABLE_AMD64, *PSCOPE_TABLE_AMD64;
 typedef SCOPE_TABLE_AMD64 SCOPE_TABLE, *PSCOPE_TABLE;
-
-#define OUT_OF_PROCESS_FUNCTION_TABLE_CALLBACK_EXPORT_NAME "OutOfProcessFunctionTableCallback"
-
-NTSYSAPI
-VOID
-__cdecl
-RtlRestoreContext(struct _CONTEXT *ContextRecord,
-                  struct _EXCEPTION_RECORD *ExceptionRecord);
-
-NTSYSAPI
-BOOLEAN
-__cdecl
-RtlAddFunctionTable(PRUNTIME_FUNCTION FunctionTable,
-                    DWORD EntryCount,
-                    DWORD64 BaseAddress);
-
-NTSYSAPI
-BOOLEAN
-__cdecl
-RtlInstallFunctionTableCallback(DWORD64 TableIdentifier,
-                                DWORD64 BaseAddress,
-                                DWORD Length,
-                                PGET_RUNTIME_FUNCTION_CALLBACK Callback,
-                                PVOID Context,
-                                PCWSTR OutOfProcessCallbackDll);
-
-NTSYSAPI
-BOOLEAN
-__cdecl
-RtlDeleteFunctionTable(PRUNTIME_FUNCTION FunctionTable);
-
-NTSYSAPI
-PRUNTIME_FUNCTION
-NTAPI
-RtlLookupFunctionEntry(
-    _In_ DWORD64 ControlPc,
-    _Out_ PDWORD64 ImageBase,
-    _Inout_opt_ PUNWIND_HISTORY_TABLE HistoryTable);
-
-NTSYSAPI
-PEXCEPTION_ROUTINE
-NTAPI
-RtlVirtualUnwind(
-    _In_ DWORD HandlerType,
-    _In_ DWORD64 ImageBase,
-    _In_ DWORD64 ControlPc,
-    _In_ PRUNTIME_FUNCTION FunctionEntry,
-    _Inout_ struct _CONTEXT *ContextRecord,
-    _Out_ PVOID *HandlerData,
-    _Out_ PDWORD64 EstablisherFrame,
-    _Inout_opt_ PKNONVOLATILE_CONTEXT_POINTERS ContextPointers);
-
-NTSYSAPI
-VOID
-NTAPI
-RtlUnwindEx(
-    _In_opt_ PVOID TargetFrame,
-    _In_opt_ PVOID TargetIp,
-    _In_opt_ struct _EXCEPTION_RECORD *ExceptionRecord,
-    _In_ PVOID ReturnValue,
-    _In_ struct _CONTEXT *ContextRecord,
-    _In_opt_ PUNWIND_HISTORY_TABLE HistoryTable);
 
 #elif defined(_PPC_)
 #define CONTEXT_CONTROL    1L
@@ -2115,6 +1979,10 @@ typedef struct _CONTEXT {
     DWORD Fill[2];
 
 } CONTEXT;
+#elif defined(_IA64_)
+
+$include(ia64/context.h)
+
 #elif defined(_ARM_)
 
 #ifndef PAGE_SIZE
@@ -2390,6 +2258,141 @@ typedef KNONVOLATILE_CONTEXT_POINTERS_ARM64 KNONVOLATILE_CONTEXT_POINTERS, *PKNO
 #else
 #error "undefined processor type"
 #endif
+
+#if defined(_AMD64_) || defined(_ARM64_) || defined(_IA64_)
+
+#define UNW_FLAG_NHANDLER 0x0
+#define UNW_FLAG_EHANDLER 0x1
+#define UNW_FLAG_UHANDLER 0x2
+
+#ifndef _APISETRTLSUPPORT_
+#define _APISETRTLSUPPORT_
+
+#define UNWIND_HISTORY_TABLE_SIZE 12
+
+typedef struct _UNWIND_HISTORY_TABLE_ENTRY
+{
+    DWORD64 ImageBase;
+    PRUNTIME_FUNCTION FunctionEntry;
+} UNWIND_HISTORY_TABLE_ENTRY, *PUNWIND_HISTORY_TABLE_ENTRY;
+
+typedef struct _UNWIND_HISTORY_TABLE
+{
+    DWORD Count;
+    BYTE LocalHint;
+    BYTE GlobalHint;
+    BYTE Search;
+    BYTE Once;
+    ULONG64 LowAddress;
+    ULONG64 HighAddress;
+    UNWIND_HISTORY_TABLE_ENTRY Entry[UNWIND_HISTORY_TABLE_SIZE];
+} UNWIND_HISTORY_TABLE, *PUNWIND_HISTORY_TABLE;
+
+#endif /* _APISETRTLSUPPORT_ */
+
+typedef
+_Function_class_(GET_RUNTIME_FUNCTION_CALLBACK)
+PRUNTIME_FUNCTION
+GET_RUNTIME_FUNCTION_CALLBACK(
+    _In_ DWORD64 ControlPc,
+    _In_opt_ PVOID Context);
+typedef GET_RUNTIME_FUNCTION_CALLBACK *PGET_RUNTIME_FUNCTION_CALLBACK;
+
+typedef
+_Function_class_(OUT_OF_PROCESS_FUNCTION_TABLE_CALLBACK)
+DWORD
+OUT_OF_PROCESS_FUNCTION_TABLE_CALLBACK(
+    _In_ HANDLE Process,
+    _In_ PVOID TableAddress,
+    _Out_ PDWORD Entries,
+    _Out_ PRUNTIME_FUNCTION* Functions);
+typedef OUT_OF_PROCESS_FUNCTION_TABLE_CALLBACK *POUT_OF_PROCESS_FUNCTION_TABLE_CALLBACK;
+
+#define OUT_OF_PROCESS_FUNCTION_TABLE_CALLBACK_EXPORT_NAME "OutOfProcessFunctionTableCallback"
+
+NTSYSAPI
+VOID
+__cdecl
+RtlRestoreContext(struct _CONTEXT *ContextRecord, struct _EXCEPTION_RECORD *ExceptionRecord);
+
+NTSYSAPI
+BOOLEAN
+__cdecl
+RtlAddFunctionTable(PRUNTIME_FUNCTION FunctionTable, DWORD EntryCount, DWORD64 BaseAddress);
+
+NTSYSAPI
+BOOLEAN
+__cdecl
+RtlInstallFunctionTableCallback(
+    DWORD64 TableIdentifier,
+    DWORD64 BaseAddress,
+    DWORD Length,
+    PGET_RUNTIME_FUNCTION_CALLBACK Callback,
+    PVOID Context,
+    PCWSTR OutOfProcessCallbackDll);
+
+NTSYSAPI
+BOOLEAN
+__cdecl
+RtlDeleteFunctionTable(PRUNTIME_FUNCTION FunctionTable);
+
+#ifdef _IA64_
+NTSYSAPI
+PRUNTIME_FUNCTION
+NTAPI
+RtlLookupFunctionEntry(DWORD64, PDWORD64, PDWORD64);
+
+NTSYSAPI
+DWORD64
+NTAPI
+RtlVirtualUnwind(
+    DWORD64,
+    DWORD64,
+    PRUNTIME_FUNCTION,
+    struct _CONTEXT *,
+    PBOOLEAN,
+    PFRAME_POINTERS,
+    PKNONVOLATILE_CONTEXT_POINTERS);
+
+NTSYSAPI
+VOID
+NTAPI
+RtlUnwindEx(FRAME_POINTERS, PVOID, struct _EXCEPTION_RECORD *, PVOID, struct _CONTEXT *, PUNWIND_HISTORY_TABLE);
+#else
+NTSYSAPI
+PRUNTIME_FUNCTION
+NTAPI
+RtlLookupFunctionEntry(
+    _In_ DWORD64 ControlPc,
+    _Out_ PDWORD64 ImageBase,
+    _Inout_opt_ PUNWIND_HISTORY_TABLE HistoryTable);
+
+NTSYSAPI
+PEXCEPTION_ROUTINE
+NTAPI
+RtlVirtualUnwind(
+    _In_ DWORD HandlerType,
+    _In_ DWORD64 ImageBase,
+    _In_ DWORD64 ControlPc,
+    _In_ PRUNTIME_FUNCTION FunctionEntry,
+    _Inout_ struct _CONTEXT *ContextRecord,
+    _Out_ PVOID *HandlerData,
+    _Out_ PDWORD64 EstablisherFrame,
+    _Inout_opt_ PKNONVOLATILE_CONTEXT_POINTERS ContextPointers);
+
+NTSYSAPI
+VOID
+NTAPI
+RtlUnwindEx(
+    _In_opt_ PVOID TargetFrame,
+    _In_opt_ PVOID TargetIp,
+    _In_opt_ struct _EXCEPTION_RECORD *ExceptionRecord,
+    _In_ PVOID ReturnValue,
+    _In_ struct _CONTEXT *ContextRecord,
+    _In_opt_ PUNWIND_HISTORY_TABLE HistoryTable);
+
+#endif /* _IA64_ */
+#endif /* _AMD64_ || _ARM64_ || _IA64_ */
 
 #define CONTEXT_ARM64_UNWOUND_TO_CALL 0x20000000
 #define CONTEXT_ARM64_RET_TO_GUEST    0x04000000
@@ -3833,6 +3836,8 @@ typedef struct _IMAGE_RUNTIME_FUNCTION_ENTRY {
   DWORD UnwindInfoAddress;
 } IMAGE_RUNTIME_FUNCTION_ENTRY, *PIMAGE_RUNTIME_FUNCTION_ENTRY;
 
+typedef IMAGE_RUNTIME_FUNCTION_ENTRY IMAGE_IA64_RUNTIME_FUNCTION_ENTRY, *PIMAGE_IA64_RUNTIME_FUNCTION_ENTRY;
+
 typedef struct _IMAGE_DEBUG_DIRECTORY {
   DWORD Characteristics;
   DWORD TimeDateStamp;
@@ -4703,6 +4708,21 @@ FORCEINLINE PVOID GetCurrentFiber(VOID)
     return (PVOID)__readgsqword(FIELD_OFFSET(NT_TIB, FiberData));
 #endif
 }
+#elif defined (_M_IA64)
+FORCEINLINE struct _TEB *
+NtCurrentTeb(VOID)
+{
+    return (struct _TEB *)_rdteb();
+}
+FORCEINLINE PVOID
+GetCurrentFiber(VOID)
+{
+#ifdef NONAMELESSUNION
+    return ((PNT_TIB)NtCurrentTeb())->DUMMYUNIONNAME.FiberData;
+#else
+    return ((PNT_TIB)NtCurrentTeb())->FiberData;
+#endif
+}
 #elif defined (_M_ARM)
 #define CP15_PMSELR      15, 0,  9, 12, 5
 #define CP15_PMXEVCNTR   15, 0,  9, 13, 2
@@ -4728,8 +4748,11 @@ FORCEINLINE struct _TEB * NtCurrentTeb(VOID)
 }
 FORCEINLINE PVOID GetCurrentFiber(VOID)
 {
-    //UNIMPLEMENTED;
-    return 0;
+#ifdef NONAMELESSUNION
+    return (PVOID)__readx18qword(FIELD_OFFSET(NT_TIB, DUMMYUNIONNAME.FiberData));
+#else
+    return (PVOID)__readx18qword(FIELD_OFFSET(NT_TIB, FiberData));
+#endif
 }
 #elif defined(_M_PPC)
 FORCEINLINE unsigned long _read_teb_dword(const unsigned long Offset)
@@ -4775,7 +4798,7 @@ DbgRaiseAssertionFailure(VOID)
 #define YieldProcessor() __asm__ __volatile__("nop");
 #elif defined(_M_MIPS)
 #define YieldProcessor() __asm__ __volatile__("nop");
-#elif defined(_M_ARM)
+#elif defined(_M_IA64) || defined(_M_ARM)
 #define YieldProcessor __yield
 #elif defined(_M_ARM64)
 #define YieldProcessor __yield

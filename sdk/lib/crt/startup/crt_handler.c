@@ -15,16 +15,11 @@
 #include <windef.h>
 #include <winbase.h>
 
-#if defined (_WIN64) && defined (__ia64__)
-#error FIXME: Unsupported __ImageBase implementation.
-#else
-#ifndef _MSC_VER
-#define __ImageBase __MINGW_LSYMBOL(_image_base__)
-#endif
-/* This symbol is defined by the linker.  */
-extern IMAGE_DOS_HEADER __ImageBase;
-#endif
+extern void __cdecl
+_fpreset(void);
 
+/* Only the AMD64 fallback for images without .pdata uses this format. */
+#if defined(_M_AMD64) && !defined(_MSC_VER)
 #pragma pack(push,1)
 typedef struct _UNWIND_INFO {
   BYTE VersionAndFlags;
@@ -40,9 +35,6 @@ PIMAGE_SECTION_HEADER _FindPESectionExec (size_t);
 PBYTE _GetPEImageBase (void);
 
 int __mingw_init_ehandler (void);
-extern void __cdecl _fpreset (void);
-
-#if defined(_WIN64) && !defined(_MSC_VER)
 EXCEPTION_DISPOSITION __mingw_SEH_error_handler(struct _EXCEPTION_RECORD *, void *, struct _CONTEXT *, void *);
 
 #define MAX_PDATA_ENTRIES 32
@@ -89,8 +81,6 @@ __mingw_init_ehandler (void)
     RtlAddFunctionTable (emu_pdata, e, (DWORD64)_ImageBase);
   return 1;
 }
-
-extern void __cdecl _fpreset (void);
 
 EXCEPTION_DISPOSITION
 __mingw_SEH_error_handler (struct _EXCEPTION_RECORD* ExceptionRecord,

@@ -1,0 +1,5 @@
+add_executable(elfss WIN32 EXCLUDE_FROM_ALL elfss.c ../sbserver.c)
+set_module_type(elfss nativecui)
+target_link_libraries(elfss smlib)
+add_importlibs(elfss ntdll)
+add_dependencies(elfss psdk)

@@ -1,0 +1,8 @@
+NAME segments.dll
+EXPORTS
+    Initialize @2
+    Alias=Initialize @8
+    InitialValue @4 DATA
+    ReadValue @7 NONAME
+    Redirect=sample.Sum @9
+    ByOrdinal=sample.#2 @10

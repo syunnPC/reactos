@@ -85,7 +85,10 @@ NTSTATUS pnp_surprise_removal(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
         if (Vcb->vde)
+        {
             Vcb->vde->mounted_device = NULL;
+            Vcb->vde = NULL;
+        }
 
         Vcb->removing = true;
 
@@ -98,7 +101,9 @@ NTSTATUS pnp_surprise_removal(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS bus_query_capabilities(PIRP Irp) {
+static NTSTATUS
+query_capabilities(PIRP Irp)
+{
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     PDEVICE_CAPABILITIES dc = IrpSp->Parameters.DeviceCapabilities.Capabilities;
 
@@ -202,7 +207,7 @@ static NTSTATUS bus_pnp(bus_device_extension* bde, PIRP Irp) {
             break;
 
         case IRP_MN_QUERY_CAPABILITIES:
-            Status = bus_query_capabilities(Irp);
+            Status = query_capabilities(Irp);
             handled = true;
             break;
 
@@ -236,74 +241,60 @@ static NTSTATUS bus_pnp(bus_device_extension* bde, PIRP Irp) {
     return IoCallDriver(bde->attached_device, Irp);
 }
 
-static NTSTATUS pdo_query_device_id(pdo_device_extension* pdode, PIRP Irp) {
-    WCHAR name[100], *noff, *out;
-    int i;
-
-    static const WCHAR pref[] = L"Btrfs\\";
-
-    RtlCopyMemory(name, pref, sizeof(pref) - sizeof(WCHAR));
-
-    noff = &name[(sizeof(pref) / sizeof(WCHAR)) - 1];
-    for (i = 0; i < 16; i++) {
-        *noff = hex_digit(pdode->uuid.uuid[i] >> 4); noff++;
-        *noff = hex_digit(pdode->uuid.uuid[i] & 0xf); noff++;
-
-        if (i == 3 || i == 5 || i == 7 || i == 9) {
-            *noff = '-';
-            noff++;
-        }
-    }
-    *noff = 0;
-
-    out = ExAllocatePoolWithTag(PagedPool, (wcslen(name) + 1) * sizeof(WCHAR), ALLOC_TAG);
-    if (!out) {
-        ERR("out of memory\n");
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    RtlCopyMemory(out, name, (wcslen(name) + 1) * sizeof(WCHAR));
-
-    Irp->IoStatus.Information = (ULONG_PTR)out;
-
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS pdo_query_hardware_ids(PIRP Irp) {
-    WCHAR* out;
-
-    static const WCHAR ids[] = L"BtrfsVolume\0";
-
-    out = ExAllocatePoolWithTag(PagedPool, sizeof(ids), ALLOC_TAG);
-    if (!out) {
-        ERR("out of memory\n");
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    RtlCopyMemory(out, ids, sizeof(ids));
-
-    Irp->IoStatus.Information = (ULONG_PTR)out;
-
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS pdo_query_id(pdo_device_extension* pdode, PIRP Irp) {
+static NTSTATUS
+pdo_query_id(pdo_device_extension *pdode, PIRP Irp)
+{
+    static const WCHAR device_id[] = L"Btrfs\\Volume";
+    static const WCHAR hardware_ids[] = L"BtrfsVolume\0";
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    WCHAR instance_id[37], *out;
+    const WCHAR *id;
+    size_t size;
 
-    switch (IrpSp->Parameters.QueryId.IdType) {
+    switch (IrpSp->Parameters.QueryId.IdType)
+    {
         case BusQueryDeviceID:
-            TRACE("BusQueryDeviceID\n");
-            return pdo_query_device_id(pdode, Irp);
+            id = device_id;
+            size = sizeof(device_id);
+            break;
 
         case BusQueryHardwareIDs:
-            TRACE("BusQueryHardwareIDs\n");
-            return pdo_query_hardware_ids(Irp);
+            id = hardware_ids;
+            size = sizeof(hardware_ids);
+            break;
+
+        case BusQueryInstanceID:
+        {
+            WCHAR *pos = instance_id;
+            unsigned int i;
+
+            for (i = 0; i < sizeof(pdode->uuid.uuid); i++)
+            {
+                if (i == 4 || i == 6 || i == 8 || i == 10)
+                    *pos++ = '-';
+
+                *pos++ = hex_digit(pdode->uuid.uuid[i] >> 4);
+                *pos++ = hex_digit(pdode->uuid.uuid[i] & 0xf);
+            }
+
+            *pos = 0;
+            id = instance_id;
+            size = sizeof(instance_id);
+            break;
+        }
 
         default:
-            break;
+            return Irp->IoStatus.Status;
     }
 
-    return Irp->IoStatus.Status;
+    out = ExAllocatePoolWithTag(PagedPool, size, ALLOC_TAG);
+    if (!out)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    RtlCopyMemory(out, id, size);
+    Irp->IoStatus.Information = (ULONG_PTR)out;
+
+    return STATUS_SUCCESS;
 }
 
 typedef struct {
@@ -415,10 +406,17 @@ static NTSTATUS pdo_pnp(PDEVICE_OBJECT pdo, PIRP Irp) {
         case IRP_MN_QUERY_ID:
             return pdo_query_id(pdode, Irp);
 
+        case IRP_MN_QUERY_CAPABILITIES:
+            return query_capabilities(Irp);
+
         case IRP_MN_START_DEVICE:
         case IRP_MN_CANCEL_REMOVE_DEVICE:
         case IRP_MN_SURPRISE_REMOVAL:
+            return STATUS_SUCCESS;
+
         case IRP_MN_REMOVE_DEVICE:
+            if (pdode->children_loaded == 0)
+                IoDeleteDevice(pdo);
             return STATUS_SUCCESS;
 
         case IRP_MN_QUERY_REMOVE_DEVICE:
@@ -472,8 +470,17 @@ NTSTATUS __stdcall drv_pnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         goto exit;
     } else if (Vcb && Vcb->type == VCB_TYPE_VOLUME) {
         volume_device_extension* vde = DeviceObject->DeviceExtension;
+        bool remove = IrpSp->MinorFunction == IRP_MN_REMOVE_DEVICE && vde->removing;
+
         IoSkipCurrentIrpStackLocation(Irp);
         Status = IoCallDriver(vde->attached_device, Irp);
+
+        if (remove)
+        {
+            ExAcquireResourceExclusiveLite(&pdo_list_lock, true);
+            free_vol(vde);
+            ExReleaseResourceLite(&pdo_list_lock);
+        }
         goto exit;
     } else if (Vcb && Vcb->type == VCB_TYPE_PDO) {
         Status = pdo_pnp(DeviceObject, Irp);

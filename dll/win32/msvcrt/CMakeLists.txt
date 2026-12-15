@@ -84,6 +84,8 @@ elseif(ARCH STREQUAL "arm64")
     list(APPEND SHARED_SOURCE
         except_arm64.c
     )
+elseif(ARCH STREQUAL "ia64")
+    list(APPEND SHARED_SOURCE except_ia64.c)
 elseif(ARCH STREQUAL "arm64ec")
     list(APPEND SHARED_SOURCE
         except_arm64ec.c
@@ -122,7 +124,13 @@ add_library(msvcrt_shared
 )
 
 target_compile_definitions(msvcrt_shared PRIVATE _MSVCR_VER=0 __UCRTSUPPORT__)
-add_dependencies(msvcrt_shared psdk asm)
+if(ARCH STREQUAL "ia64")
+    target_link_libraries(msvcrt_shared PRIVATE ${PSEH_LIB})
+endif()
+add_dependencies(msvcrt_shared psdk)
+if(TARGET asm)
+    add_dependencies(msvcrt_shared asm)
+endif()
 
 ###############################################################################
 # A static library shared between msvcrt.dll msvcrt20.dll and msvcrt40.dll
@@ -166,7 +174,13 @@ add_library(msvcrt_static
 )
 
 target_compile_definitions(msvcrt_static PRIVATE _MSVCR_VER=0)
-add_dependencies(msvcrt_static psdk asm)
+if(ARCH STREQUAL "ia64")
+    target_link_libraries(msvcrt_static PRIVATE ${PSEH_LIB})
+endif()
+add_dependencies(msvcrt_static psdk)
+if(TARGET asm)
+    add_dependencies(msvcrt_static asm)
+endif()
 
 ###############################################################################
 # MSVCRT.DLL

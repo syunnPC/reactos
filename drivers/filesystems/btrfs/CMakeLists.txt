@@ -68,6 +68,13 @@ endif()
 
 add_library(btrfs MODULE ${SOURCE} ${btrfs_asm} btrfs.rc)
 
+if(ARCH STREQUAL "arm64" AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    # The SDK's arm_neon.h includes the compiler intrinsics after the SDK headers.
+    execute_process(COMMAND ${CMAKE_C_COMPILER} -print-file-name=include
+                    OUTPUT_VARIABLE builtin_headers OUTPUT_STRIP_TRAILING_WHITESPACE)
+    target_compile_options(btrfs PRIVATE "$<$<COMPILE_LANGUAGE:C>:-idirafter${builtin_headers}>")
+endif()
+
 if(MSVC)
     # Disable warning C4267: 'function': conversion from 'size_t' to 'uint16_t', possible loss of data
     target_compile_options(btrfs PRIVATE /wd4267)
@@ -75,7 +82,10 @@ endif()
 
 add_definitions(-D__KERNEL__)
 set_module_type(btrfs kernelmodedriver)
-target_link_libraries(btrfs rtlver zlib_solo chkstk wdmguid ${PSEH_LIB})
+target_link_libraries(btrfs rtlver zlib_solo wdmguid ${PSEH_LIB})
+if(NOT ARCH STREQUAL "ia64")
+    target_link_libraries(btrfs chkstk)
+endif()
 add_importlibs(btrfs ntoskrnl hal)
 
 add_cd_file(TARGET btrfs DESTINATION reactos/system32/drivers NO_CAB FOR all)

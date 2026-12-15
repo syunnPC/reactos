@@ -124,8 +124,14 @@
 
 #else /* __REACTOS__ */
 
+#if defined(_M_IA64) && defined(__GNUC__)
+#define ACPI_INLINE __inline__
+#endif
+
 #ifdef ACPI_APPLICATION
 #define ACPI_FLUSH_CPU_CACHE()
+#elif defined(_M_IA64)
+#define ACPI_FLUSH_CPU_CACHE()  ((void) KeInvalidateAllCaches())
 #else
 #define ACPI_FLUSH_CPU_CACHE()  __wbinvd()
 #endif
@@ -142,7 +148,7 @@
         { \
             compare = *lock; \
             newval = (compare & ~1) | ((compare >> 1) & 1) | 2; \
-            prev = InterlockedCompareExchange(lock, newval, compare); \
+            prev = InterlockedCompareExchange((PLONG) lock, newval, compare); \
         } while (prev != compare); \
         acquired = ((newval & 0xFF) < 3) ? 0xFF : 0x00; \
     } \
@@ -155,7 +161,7 @@
 \
     if ((FacsPtr) != 0) \
     { \
-        pending = InterlockedAnd(&(FacsPtr)->GlobalLock, ~3) & 1; \
+        pending = InterlockedAnd((PLONG) &(FacsPtr)->GlobalLock, ~3) & 1; \
     } \
     (Pnd) = pending; \
 }

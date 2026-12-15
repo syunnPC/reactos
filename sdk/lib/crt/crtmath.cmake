@@ -16,4 +16,7 @@ target_compile_definitions(crtmath PRIVATE
     USE_MSVCRT_PREFIX
     __fma3_lib_init=__acrt_initialize_fma3
 )
-add_dependencies(crtmath psdk asm)
+add_dependencies(crtmath psdk)
+if(TARGET asm)
+    add_dependencies(crtmath asm)
+endif()

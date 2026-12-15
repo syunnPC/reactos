@@ -6,8 +6,19 @@ ForwardIrpAndForget(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_ PIRP Irp)
 {
-    // this part of a structure is identical in both FDO and PDO
-    PDEVICE_OBJECT LowerDevice = ((PFDO_EXTENSION)DeviceObject->DeviceExtension)->LowerDevice;
+    PPARTITION_EXTENSION Extension = DeviceObject->DeviceExtension;
+    PDEVICE_OBJECT LowerDevice = Extension->LowerDevice;
+
+    if (!Extension->IsFDO && !Extension->IsEnumerated)
+    {
+        NTSTATUS Status = IoGetCurrentIrpStackLocation(Irp)->MajorFunction == IRP_MJ_CLOSE
+                              ? STATUS_SUCCESS
+                              : STATUS_DEVICE_DOES_NOT_EXIST;
+        Irp->IoStatus.Status = Status;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return Status;
+    }
 
     ASSERT(LowerDevice);
 

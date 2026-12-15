@@ -41,7 +41,7 @@ SerialReceiveByte(
 	NTSTATUS Status;
 
 	DeviceExtension = (PSERIAL_DEVICE_EXTENSION)pDeviceExtension;
-	ComPortBase = ULongToPtr(DeviceExtension->BaseAddress);
+    ComPortBase = DeviceExtension->BaseAddress;
 
 	KeAcquireSpinLock(&DeviceExtension->InputBufferLock, &Irql);
 	while (READ_PORT_UCHAR(SER_LSR(ComPortBase)) & SR_LSR_DATA_RECEIVED)
@@ -78,7 +78,7 @@ SerialSendByte(
 	NTSTATUS Status;
 
 	DeviceExtension = (PSERIAL_DEVICE_EXTENSION)pDeviceExtension;
-	ComPortBase = ULongToPtr(DeviceExtension->BaseAddress);
+    ComPortBase = DeviceExtension->BaseAddress;
 
 	KeAcquireSpinLock(&DeviceExtension->OutputBufferLock, &Irql);
 	while (!IsCircularBufferEmpty(&DeviceExtension->OutputBuffer)
@@ -127,7 +127,7 @@ SerialInterruptService(
 
 	DeviceObject = (PDEVICE_OBJECT)ServiceContext;
 	DeviceExtension = (PSERIAL_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
-	ComPortBase = ULongToPtr(DeviceExtension->BaseAddress);
+    ComPortBase = DeviceExtension->BaseAddress;
 
 	Iir = READ_PORT_UCHAR(SER_IIR(ComPortBase));
 	if (Iir == 0xff)

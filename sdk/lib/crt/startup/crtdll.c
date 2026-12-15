@@ -160,7 +160,7 @@ DllMainCRTStartup (HANDLE hDllHandle, DWORD dwReason, LPVOID lpreserved)
     if (dwReason == DLL_PROCESS_ATTACH)
     {
         __security_init_cookie ();
-#ifdef _WIN64
+#ifdef _M_AMD64
         __mingw_init_ehandler ();
 #endif
     }
@@ -178,7 +178,9 @@ __DllMainCRTStartup (HANDLE hDllHandle, DWORD dwReason, LPVOID lpreserved)
         retcode = FALSE;
         goto i__leave;
     }
+#ifndef _M_IA64
     _pei386_runtime_relocator ();
+#endif
     if (dwReason == DLL_PROCESS_ATTACH || dwReason == DLL_THREAD_ATTACH)
     {
         retcode = _CRT_INIT (hDllHandle, dwReason, lpreserved);

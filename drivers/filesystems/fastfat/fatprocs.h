@@ -378,6 +378,13 @@ FatMergeAllocation (
 
 _Requires_lock_held_(_Global_critical_region_)
 VOID
+FatAcquireForFatUpdate (
+    IN PIRP_CONTEXT IrpContext,
+    IN PVCB Vcb
+    );
+
+_Requires_lock_held_(_Global_critical_region_)
+VOID
 FatSetFatEntry (
     IN PIRP_CONTEXT IrpContext,
     IN PVCB Vcb,
@@ -414,8 +421,7 @@ FatPrepareWriteVolumeFile (
     IN ULONG ByteCount,
     OUT PBCB *Bcb,
     OUT PVOID *Buffer,
-    IN BOOLEAN Reversible,
-    IN BOOLEAN Zero
+    IN BOOLEAN Reversible
     );
 
 _Requires_lock_held_(_Global_critical_region_)

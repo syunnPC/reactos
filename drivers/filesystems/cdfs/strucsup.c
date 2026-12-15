@@ -2677,8 +2677,8 @@ Return Value:
     FILE_ID Id1, Id2;
     PAGED_CODE();
 
-    Id1 = *((FILE_ID UNALIGNED *) Fid1);
-    Id2 = *((FILE_ID UNALIGNED *) Fid2);
+    RtlCopyMemory(&Id1, Fid1, sizeof(Id1));
+    RtlCopyMemory(&Id2, Fid2, sizeof(Id2));
 
     if (Id1.QuadPart < Id2.QuadPart) {
 

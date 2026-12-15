@@ -1,0 +1,10 @@
+[AddReg]
+HKLM, "SYSTEM\CurrentControlSet\Services\nvme", "Type", 0x00010001, 1
+HKLM, "SYSTEM\CurrentControlSet\Services\nvme", "Start", 0x00010001, 0
+HKLM, "SYSTEM\CurrentControlSet\Services\nvme", "ErrorControl", 0x00010001, 1
+HKLM, "SYSTEM\CurrentControlSet\Services\nvme", "Group", 0, "SCSI Miniport"
+HKLM, "SYSTEM\CurrentControlSet\Services\nvme", "ImagePath", 0x00020000, "system32\drivers\nvme.sys"
+HKLM, "SYSTEM\CurrentControlSet\Services\nvme\Parameters\PnpInterface", "5", 0x00010001, 1
+HKLM, "SYSTEM\CurrentControlSet\Services\nvme\Parameters", "BusType", 0x00010001, 17
+HKLM, "SYSTEM\CurrentControlSet\Control\CriticalDeviceDatabase\pci#cc_010802", "Service", 0, "nvme"
+HKLM, "SYSTEM\CurrentControlSet\Control\CriticalDeviceDatabase\pci#cc_010802", "ClassGUID", 0, "{4D36E97B-E325-11CE-BFC1-08002BE10318}"

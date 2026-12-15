@@ -252,7 +252,9 @@ NTSTATUS
 NTAPI
 ObInitProcess(
     IN PEPROCESS Parent OPTIONAL,
-    IN PEPROCESS Process
+    IN PEPROCESS Process,
+    _In_reads_opt_(HandleCount) PHANDLE HandleList,
+    _In_ SIZE_T HandleCount
 );
 
 PHANDLE_TABLE

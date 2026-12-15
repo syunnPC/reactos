@@ -24,6 +24,10 @@ elseif(ARCH STREQUAL "arm")
         except/arm/_local_unwind2.s
         except/arm/chkstk_asm.s
     )
+elseif(ARCH STREQUAL "arm64")
+    list(APPEND LIBCNTPR_EXCEPT_ASM_SOURCE
+        except/arm64/chkstk_asm.s
+    )
 endif()
 
 if(ARCH STREQUAL "i386")
@@ -34,6 +38,13 @@ elseif(ARCH STREQUAL "arm")
     list(APPEND CHKSTK_ASM_SOURCE except/arm/chkstk_asm.s)
 elseif(ARCH STREQUAL "arm64")
     list(APPEND CHKSTK_ASM_SOURCE except/arm64/chkstk_asm.s)
+endif()
+
+if(ARCH STREQUAL "ia64")
+    # GCC probes both the memory stack and register backing store inline.
+    add_library(chkstk INTERFACE)
+    target_compile_options(chkstk INTERFACE $<$<COMPILE_LANGUAGE:C,CXX>:-fstack-clash-protection>)
+    return()
 endif()
 
 add_asm_files(chkstk_lib_asm ${CHKSTK_ASM_SOURCE})

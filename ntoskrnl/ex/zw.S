@@ -1,7 +1,14 @@
 
 #include <syscalls.inc>
 
-#ifdef _M_ARM
+#if defined(_M_ARM64) || defined(_M_IA64)
+
+    TEXTAREA
+
+#define SVC_(name, argcount) STUB_K name, argcount
+#include <sysfuncs.h>
+
+#elif defined(_M_ARM)
 
     TEXTAREA
 

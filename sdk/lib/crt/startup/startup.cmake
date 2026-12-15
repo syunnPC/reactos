@@ -34,9 +34,11 @@ if(MSVC)
         startup/threadSafeInit.c
     )
 else()
-    list(APPEND CRT_STARTUP_SOURCE
-        startup/gccmain.c
-        startup/pseudo-reloc.c
-        startup/pseudo-reloc-list.c
-    )
+    list(APPEND CRT_STARTUP_SOURCE startup/gccmain.c)
+    if(NOT ARCH STREQUAL "ia64")
+        list(APPEND CRT_STARTUP_SOURCE
+            startup/pseudo-reloc.c
+            startup/pseudo-reloc-list.c
+        )
+    endif()
 endif()

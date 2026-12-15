@@ -280,10 +280,15 @@ InitDesktopImpl(VOID)
                                           DESKTOP_EXECUTE,
                                           DESKTOP_ALL_ACCESS};
 
-    /* Set Desktop Object Attributes */
-    ExDesktopObjectType->TypeInfo.DefaultNonPagedPoolCharge = sizeof(DESKTOP);
-    ExDesktopObjectType->TypeInfo.GenericMapping = IntDesktopMapping;
-    ExDesktopObjectType->TypeInfo.ValidAccessMask = DESKTOP_ALL_ACCESS;
+    /* Only the first session configures the shared object type. */
+    ExEnterCriticalRegionAndAcquireResourceExclusive(&ExDesktopObjectType->Mutex);
+    if (ExDesktopObjectType->TypeInfo.ValidAccessMask != DESKTOP_ALL_ACCESS)
+    {
+        ExDesktopObjectType->TypeInfo.DefaultNonPagedPoolCharge = sizeof(DESKTOP);
+        ExDesktopObjectType->TypeInfo.GenericMapping = IntDesktopMapping;
+        ExDesktopObjectType->TypeInfo.ValidAccessMask = DESKTOP_ALL_ACCESS;
+    }
+    ExReleaseResourceAndLeaveCriticalRegion(&ExDesktopObjectType->Mutex);
 
     /* Allocate memory for the event structure */
     gpDesktopThreadStartedEvent = ExAllocatePoolWithTag(NonPagedPool,

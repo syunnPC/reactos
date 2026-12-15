@@ -764,9 +764,9 @@ EHCI_AlignHwStructure(IN PEHCI_EXTENSION EhciExtension,
     PAddress = *PhysicalAddress;
     VAddress = *VirtualAddress;
 
-    NewPAddress = (ULONG)(ULONG_PTR)PAGE_ALIGN(*PhysicalAddress + Alignment - 1);
+    NewPAddress = ALIGN_DOWN_BY(PAddress + Alignment - 1, USBPORT_DMA_PAGE_SIZE);
 
-    if (NewPAddress != (ULONG)(ULONG_PTR)PAGE_ALIGN(*PhysicalAddress))
+    if (NewPAddress != ALIGN_DOWN_BY(PAddress, USBPORT_DMA_PAGE_SIZE))
     {
         VAddress += NewPAddress - PAddress;
         PAddress = NewPAddress;
@@ -1577,8 +1577,8 @@ EHCI_MapAsyncTransferToTd(IN PEHCI_EXTENSION EhciExtension,
                              SgList->SgElement[SgIdx].SgOffset +
                              TransferedLen;
 
-        LengthThisTD = EHCI_MAX_QTD_BUFFER_PAGES * PAGE_SIZE -
-                       (TD->HwTD.Buffer[0] & (PAGE_SIZE - 1));
+        LengthThisTD =
+            EHCI_MAX_QTD_BUFFER_PAGES * USBPORT_DMA_PAGE_SIZE - (TD->HwTD.Buffer[0] & (USBPORT_DMA_PAGE_SIZE - 1));
 
         for (ix = 1; ix < EHCI_MAX_QTD_BUFFER_PAGES; ix++)
         {
@@ -2127,7 +2127,8 @@ EHCI_BulkTransfer(IN PEHCI_EXTENSION EhciExtension,
                 EhciTransfer);
 
     if (((TransferParameters->TransferBufferLength /
-        ((EHCI_MAX_QTD_BUFFER_PAGES - 1) * PAGE_SIZE)) + 1) > EhciEndpoint->RemainTDs)
+        ((EHCI_MAX_QTD_BUFFER_PAGES - 1) * USBPORT_DMA_PAGE_SIZE)) + 1) >
+        EhciEndpoint->RemainTDs)
     {
         DPRINT1("EHCI_BulkTransfer: return MP_STATUS_FAILURE\n");
         return MP_STATUS_FAILURE;

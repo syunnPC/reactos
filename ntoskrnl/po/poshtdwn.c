@@ -182,8 +182,8 @@ PopShutdownSystem(IN POWER_ACTION SystemAction)
     DPRINT("It's the final countdown...%lx\n", SystemAction);
     DbgUnLoadImageSymbols(NULL, (PVOID)-1, 0);
 
-    /* Run the thread on the boot processor */
-    KeSetSystemAffinityThread(1);
+    /* Drivers flushing DPCs must be able to override and restore this affinity. */
+    KeSetAffinityThread(KeGetCurrentThread(), 1);
 
     /* Now check what the caller wants */
     switch (SystemAction)
@@ -211,12 +211,13 @@ PopShutdownSystem(IN POWER_ACTION SystemAction)
             /* Call shutdown handler */
             //PopInvokeSystemStateHandler(PowerStateShutdownOff, NULL);
 
-            /* ReactOS Hack */
             PopSetSystemPowerState(PowerSystemShutdown, SystemAction);
+#if defined(_M_ARM64) || defined(_M_IA64)
+            /* Request firmware power-off before entering the terminal halt loop. */
+            if (SystemAction == PowerActionShutdownOff)
+                HalReturnToFirmware(HalPowerDownRoutine);
+#endif
             PopShutdownHandler();
-
-            /* If that didn't work, call the HAL */
-            HalReturnToFirmware(HalPowerDownRoutine);
             break;
 
         default:

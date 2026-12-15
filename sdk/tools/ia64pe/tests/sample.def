@@ -1,0 +1,7 @@
+NAME sample.dll
+EXPORTS
+    AliasSum==Sum
+    Sum
+    AliasValue==Value
+    Value DATA
+    Unused

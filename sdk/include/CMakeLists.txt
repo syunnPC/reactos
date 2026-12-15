@@ -1,5 +1,7 @@
 
-add_subdirectory(asm)
+if(NOT ARCH STREQUAL "ia64")
+    add_subdirectory(asm)
+endif()
 add_subdirectory(dxsdk)
 add_subdirectory(ndk/tests)
 add_subdirectory(psdk)

@@ -100,6 +100,11 @@ target_compile_definitions(msvcrtex PRIVATE _DLL _MSVCRTEX_)
 
 # msvcrtex depends on msvcrt and kernel32
 target_link_libraries(msvcrtex INTERFACE libmsvcrt libkernel32)
+if(ARCH STREQUAL "ia64")
+    target_link_libraries(msvcrtex PUBLIC ${PSEH_LIB} libntdll chkstk)
+elseif(ARCH STREQUAL "arm64")
+    target_link_libraries(msvcrtex INTERFACE libntdll chkstk)
+endif()
 
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID STREQUAL "Clang")
     target_compile_options(msvcrtex PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wno-main>)
@@ -116,4 +121,7 @@ if(NOT MSVC)
     target_link_libraries(msvcrtex INTERFACE oldnames)
 endif()
 
-add_dependencies(msvcrtex psdk asm)
+add_dependencies(msvcrtex psdk)
+if(TARGET asm)
+    add_dependencies(msvcrtex asm)
+endif()

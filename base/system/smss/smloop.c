@@ -20,7 +20,10 @@ typedef struct _SMP_CLIENT_CONTEXT
     PSMP_SUBSYSTEM Subsystem;
     HANDLE ProcessHandle;
     HANDLE PortHandle;
-    PVOID Reserved;
+    LIST_ENTRY Entry;
+    PVOID Key;
+    HANDLE ProcessId;
+    LONG References;
 } SMP_CLIENT_CONTEXT, *PSMP_CLIENT_CONTEXT;
 
 typedef
@@ -29,9 +32,6 @@ NTSTATUS
     _In_ PSM_API_MSG SmApiMsg,
     _In_ PSMP_CLIENT_CONTEXT ClientContext,
     _In_ HANDLE SmApiPort);
-
-volatile LONG SmTotalApiThreads;
-HANDLE SmUniqueProcessId;
 
 /* API HANDLERS ***************************************************************/
 
@@ -51,8 +51,7 @@ SmpSessionComplete(IN PSM_API_MSG SmApiMsg,
                    IN PSMP_CLIENT_CONTEXT ClientContext,
                    IN HANDLE SmApiPort)
 {
-    DPRINT1("%s is not yet implemented\n", __FUNCTION__);
-    return STATUS_NOT_IMPLEMENTED;
+    return SmpDeleteSession(SmApiMsg->u.SessionComplete.SessionId, ClientContext->Subsystem);
 }
 
 NTSTATUS
@@ -71,69 +70,70 @@ SmpExecPgm(IN PSM_API_MSG SmApiMsg,
            IN PSMP_CLIENT_CONTEXT ClientContext,
            IN HANDLE SmApiPort)
 {
-    HANDLE ProcessHandle;
+    PSM_EXEC_PGM_MSG Request = &SmApiMsg->u.ExecPgm;
+    RTL_USER_PROCESS_INFORMATION Info = Request->ProcessInformation;
+    PROCESS_BASIC_INFORMATION Process;
+    THREAD_BASIC_INFORMATION Thread;
+    ULONG SessionId, CallerSession;
     NTSTATUS Status;
-    PSM_EXEC_PGM_MSG SmExecPgm;
-    RTL_USER_PROCESS_INFORMATION ProcessInformation;
-    OBJECT_ATTRIBUTES ObjectAttributes;
 
-    /* Open the client process */
-    InitializeObjectAttributes(&ObjectAttributes, NULL, 0, NULL, NULL);
-    Status = NtOpenProcess(&ProcessHandle,
-                           PROCESS_DUP_HANDLE,
-                           &ObjectAttributes,
-                           &SmApiMsg->h.ClientId);
+    Status = NtDuplicateObject(
+        ClientContext->ProcessHandle, Info.ProcessHandle, NtCurrentProcess(), &Info.ProcessHandle, 0, 0,
+        DUPLICATE_SAME_ACCESS);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = NtDuplicateObject(
+        ClientContext->ProcessHandle, Info.ThreadHandle, NtCurrentProcess(), &Info.ThreadHandle, 0, 0,
+        DUPLICATE_SAME_ACCESS);
     if (!NT_SUCCESS(Status))
     {
-        /* Fail */
-        DPRINT1("SmExecPgm: NtOpenProcess Failed %lx\n", Status);
+        NtClose(Info.ProcessHandle);
         return Status;
     }
 
-    /* Copy the process information out of the message */
-    SmExecPgm = &SmApiMsg->u.ExecPgm;
-    ProcessInformation = SmExecPgm->ProcessInformation;
-
-    /* Duplicate the process handle */
-    Status = NtDuplicateObject(ProcessHandle,
-                               SmExecPgm->ProcessInformation.ProcessHandle,
-                               NtCurrentProcess(),
-                               &ProcessInformation.ProcessHandle,
-                               PROCESS_ALL_ACCESS,
-                               0,
-                               0);
+    Status = NtQueryInformationProcess(Info.ProcessHandle, ProcessBasicInformation, &Process, sizeof(Process), NULL);
     if (!NT_SUCCESS(Status))
+        goto Done;
+    Status = NtQueryInformationThread(Info.ThreadHandle, ThreadBasicInformation, &Thread, sizeof(Thread), NULL);
+    if (!NT_SUCCESS(Status))
+        goto Done;
+    if ((HANDLE)Process.UniqueProcessId != Thread.ClientId.UniqueProcess ||
+        Thread.ClientId.UniqueProcess != Info.ClientId.UniqueProcess ||
+        Thread.ClientId.UniqueThread != Info.ClientId.UniqueThread ||
+        (HANDLE)Process.InheritedFromUniqueProcessId != SmApiMsg->h.ClientId.UniqueProcess)
     {
-        /* Close the handle and fail */
-        NtClose(ProcessHandle);
-        DPRINT1("SmExecPgm: NtDuplicateObject (Process) Failed %lx\n", Status);
-        return Status;
+        Status = STATUS_INVALID_CID;
+        goto Done;
     }
 
-    /* Duplicate the thread handle */
-    Status = NtDuplicateObject(ProcessHandle,
-                               SmExecPgm->ProcessInformation.ThreadHandle,
-                               NtCurrentProcess(),
-                               &ProcessInformation.ThreadHandle,
-                               THREAD_ALL_ACCESS,
-                               0,
-                               0);
+    Status = SmpGetProcessMuSessionId(Info.ProcessHandle, &SessionId);
     if (!NT_SUCCESS(Status))
+        goto Done;
+    if (ClientContext->ProcessId != NtCurrentTeb()->ClientId.UniqueProcess)
     {
-        /* Close both handles and fail */
-        NtClose(ProcessInformation.ProcessHandle);
-        NtClose(ProcessHandle);
-        DPRINT1("SmExecPgm: NtDuplicateObject (Thread) Failed %lx\n", Status);
-        return Status;
+        Status = SmpGetProcessMuSessionId(ClientContext->ProcessHandle, &CallerSession);
+        if (!NT_SUCCESS(Status))
+            goto Done;
+        if (SessionId != CallerSession)
+        {
+            Status = STATUS_ACCESS_DENIED;
+            goto Done;
+        }
     }
 
-    /* Close the process handle and call the internal client API */
-    NtClose(ProcessHandle);
-    return SmpSbCreateSession(NULL,
-                              NULL,
-                              &ProcessInformation,
-                              0,
-                              SmExecPgm->DebugFlag ? &SmApiMsg->h.ClientId : NULL);
+    /* Use the image section mapped at process creation for routing. */
+    Status = NtQueryInformationProcess(
+        Info.ProcessHandle, ProcessImageInformation, &Info.ImageInformation, sizeof(Info.ImageInformation), NULL);
+    if (NT_SUCCESS(Status))
+    {
+        Info.Size = sizeof(Info);
+        Status = SmpSbCreateSession(SessionId, &Info, Request->DebugFlag ? &SmApiMsg->h.ClientId : NULL);
+    }
+
+Done:
+    NtClose(Info.ThreadHandle);
+    NtClose(Info.ProcessHandle);
+    return Status;
 }
 
 NTSTATUS
@@ -143,15 +143,13 @@ SmpLoadDeferedSubsystem(
     _In_ PSMP_CLIENT_CONTEXT ClientContext,
     _In_ HANDLE SmApiPort)
 {
-    NTSTATUS Status = STATUS_OBJECT_NAME_NOT_FOUND;
+    NTSTATUS Status;
     PSM_LOAD_DEFERED_SUBSYSTEM_MSG SmLoadDefered = &SmApiMsg->u.LoadDefered;
     UNICODE_STRING DeferedSubsystem;
     ULONG MuSessionId;
-    PLIST_ENTRY NextEntry;
-    PSMP_REGISTRY_VALUE RegEntry;
 
     /* Validate DeferedSubsystem's length */
-    if ((SmLoadDefered->Length <= 0) ||
+    if (!SmLoadDefered->Length || (SmLoadDefered->Length % sizeof(WCHAR)) ||
         (SmLoadDefered->Length > sizeof(SmLoadDefered->Buffer)))
     {
         return STATUS_INVALID_PARAMETER;
@@ -163,40 +161,10 @@ SmpLoadDeferedSubsystem(
     DeferedSubsystem.Buffer = SmLoadDefered->Buffer;
 
     /* Find a subsystem responsible for this session */
-    SmpGetProcessMuSessionId(ClientContext->ProcessHandle, &MuSessionId);
-    if (!SmpCheckDuplicateMuSessionId(MuSessionId))
-    {
-        DPRINT1("SMSS: Deferred subsystem load (%wZ) for MuSessionId %u, status=0x%x\n",
-                &DeferedSubsystem, MuSessionId, Status);
+    Status = SmpGetProcessMuSessionId(ClientContext->ProcessHandle, &MuSessionId);
+    if (!NT_SUCCESS(Status))
         return Status;
-    }
-
-    /* Now process the deferred subsystems list */
-    for (NextEntry = SmpSubSystemsToDefer.Flink;
-         NextEntry != &SmpSubSystemsToDefer;
-         NextEntry = NextEntry->Flink)
-    {
-        /* Get each entry and check if it's the subsystem we are looking for */
-        RegEntry = CONTAINING_RECORD(NextEntry, SMP_REGISTRY_VALUE, Entry);
-        if (RtlEqualUnicodeString(&RegEntry->Name, &DeferedSubsystem, TRUE))
-        {
-            // TODO: One may want to extra-flag the command for
-            // specific POSIX or OS2 processing...
-
-            /* Load the deferred subsystem */
-            Status = SmpExecuteCommand(&RegEntry->Value,
-                                       MuSessionId,
-                                       NULL,
-                                       SMP_SUBSYSTEM_FLAG);
-            if (!NT_SUCCESS(Status))
-                DPRINT1("SMSS: Subsystem execute failed (%wZ)\n", &RegEntry->Value);
-
-            break;
-        }
-    }
-
-    /* Return status */
-    return Status;
+    return SmpLoadDeferredSubsystem(MuSessionId, &DeferedSubsystem, IMAGE_SUBSYSTEM_UNKNOWN);
 }
 
 NTSTATUS
@@ -209,6 +177,12 @@ SmpStartCsr(IN PSM_API_MSG SmApiMsg,
     UNICODE_STRING InitialCommand;
     HANDLE InitialCommandProcess, InitialCommandProcessId, WindowsSubSysProcessId;
     NTSTATUS Status;
+
+    if (SmpMinWin)
+        return STATUS_NOT_SUPPORTED;
+
+    if (SmStartCsr->Length > sizeof(SmStartCsr->Buffer) || SmStartCsr->Length % sizeof(WCHAR))
+        return STATUS_INVALID_PARAMETER;
 
     Status = SmpLoadSubSystemsForMuSession(&SmStartCsr->MuSessionId,
                                            &WindowsSubSysProcessId,
@@ -266,170 +240,259 @@ const PSM_API_HANDLER SmpApiDispatch[SmpMaxApiNumber - SmpCreateForeignSessionAp
     SmpStopCsr
 };
 
-#if DBG
-const PCSTR SmpApiName[SmpMaxApiNumber - SmpCreateForeignSessionApi + 1] =
-{
-    "SmCreateForeignSession",
-    "SmSessionComplete",
-    "SmTerminateForeignSession",
-    "SmExecPgm",
-    "SmLoadDeferedSubsystem",
-    "SmStartCsr",
-    "SmStopCsr",
-    "Unknown Sm Api Number"
-};
-#endif
-
 /* FUNCTIONS ******************************************************************/
 
-NTSTATUS
-NTAPI
-SmpHandleConnectionRequest(IN HANDLE SmApiPort,
-                           IN PSB_API_MSG SbApiMsg)
+static LIST_ENTRY SmpClients = {&SmpClients, &SmpClients};
+static ULONG_PTR SmpNextClientId;
+
+static VOID
+SmpDereferenceClient(PSMP_CLIENT_CONTEXT Client)
 {
-    BOOLEAN Accept = TRUE;
-    HANDLE PortHandle, ProcessHandle;
+    if (InterlockedDecrement(&Client->References))
+        return;
+    if (Client->PortHandle)
+        NtClose(Client->PortHandle);
+    if (Client->ProcessHandle)
+        NtClose(Client->ProcessHandle);
+    if (Client->Subsystem)
+        SmpDereferenceSubsystem(Client->Subsystem);
+    RtlFreeHeap(SmpHeap, 0, Client);
+}
+
+/* A second receiver may already have dequeued the port-close notification. */
+static PSMP_CLIENT_CONTEXT
+SmpReferenceClient(PVOID Key, BOOLEAN Closing)
+{
+    PSMP_CLIENT_CONTEXT Client = NULL;
+    PLIST_ENTRY Entry;
+
+    RtlEnterCriticalSection(&SmpKnownSubSysLock);
+    for (Entry = SmpClients.Flink; Entry != &SmpClients; Entry = Entry->Flink)
+    {
+        Client = CONTAINING_RECORD(Entry, SMP_CLIENT_CONTEXT, Entry);
+        if (Client->Key == Key)
+        {
+            if (Closing)
+                RemoveEntryList(Entry);
+            else
+                InterlockedIncrement(&Client->References);
+            break;
+        }
+        Client = NULL;
+    }
+    RtlLeaveCriticalSection(&SmpKnownSubSysLock);
+    return Client;
+}
+
+static VOID
+SmpCloseClient(PVOID Key)
+{
+    PSMP_CLIENT_CONTEXT Client = SmpReferenceClient(Key, TRUE);
+    if (Client)
+    {
+        if (Client->Subsystem)
+            SmpRemoveSubsystem(Client->Subsystem, STATUS_PORT_DISCONNECTED);
+        SmpDereferenceClient(Client);
+    }
+}
+
+static NTSTATUS
+SmpRegisterSubsystem(PSMP_CLIENT_CONTEXT Client, PCLIENT_ID ClientId, PSB_CONNECTION_INFO Info)
+{
+    PSMP_SUBSYSTEM Server, Owner;
     ULONG SessionId;
-    UNICODE_STRING SubsystemPort;
-    PSMP_CLIENT_CONTEXT ClientContext;
     NTSTATUS Status;
-    OBJECT_ATTRIBUTES ObjectAttributes;
-    REMOTE_PORT_VIEW PortView;
-    SECURITY_QUALITY_OF_SERVICE SecurityQos;
-    PSMP_SUBSYSTEM CidSubsystem, TypeSubsystem;
 
-    /* Initialize QoS data */
-    SecurityQos.ImpersonationLevel = SecurityIdentification;
-    SecurityQos.ContextTrackingMode = SECURITY_DYNAMIC_TRACKING;
-    SecurityQos.EffectiveOnly = TRUE;
+    if ((SmpMinWin && Info->SubsystemType == IMAGE_SUBSYSTEM_NATIVE) || Info->SubsystemType > MAXUSHORT ||
+        !Info->SbApiPortName[0] || Info->SbApiPortName[ARRAYSIZE(Info->SbApiPortName) - 1] != UNICODE_NULL)
+        return STATUS_INVALID_PARAMETER;
 
-    /* Check if this is SM connecting to itself */
-    if (SbApiMsg->h.ClientId.UniqueProcess == SmUniqueProcessId)
-    {
-        /* No need to get any handle -- assume session 0 */
-        ProcessHandle = NULL;
-        SessionId = 0;
-    }
-    else
-    {
-        /* Reference the foreign process */
-        InitializeObjectAttributes(&ObjectAttributes, NULL, 0, NULL, NULL);
-        Status = NtOpenProcess(&ProcessHandle,
-                               PROCESS_QUERY_INFORMATION,
-                               &ObjectAttributes,
-                               &SbApiMsg->h.ClientId);
-        if (!NT_SUCCESS(Status)) Accept = FALSE;
-
-        /* Get its session ID */
-        SmpGetProcessMuSessionId(ProcessHandle, &SessionId);
-    }
-
-    /* See if we already know about the caller's subsystem */
-    CidSubsystem = SmpLocateKnownSubSysByCid(&SbApiMsg->h.ClientId);
-    if ((CidSubsystem) && (Accept))
-    {
-        /* Check if we already have a subsystem for this kind of image */
-        TypeSubsystem = SmpLocateKnownSubSysByType(SessionId,
-                                                   SbApiMsg->ConnectionInfo.SubsystemType);
-        if (TypeSubsystem == CidSubsystem)
-        {
-            /* Someone is trying to take control of an existing subsystem, fail */
-            Accept = FALSE;
-            DPRINT1("SMSS: Connection from SubSystem rejected\n");
-            DPRINT1("SMSS: Image type already being served\n");
-        }
-        else
-        {
-            /* Set this image type as the type for this subsystem */
-            CidSubsystem->ImageType = SbApiMsg->ConnectionInfo.SubsystemType;
-        }
-
-        /* Drop the reference we had acquired */
-        if (TypeSubsystem) SmpDereferenceSubsystem(TypeSubsystem);
-    }
-
-    /* Check if we'll be accepting the connection */
-    if (Accept)
-    {
-        /* We will, so create a client context for it */
-        ClientContext = RtlAllocateHeap(SmpHeap, 0, sizeof(SMP_CLIENT_CONTEXT));
-        if (ClientContext)
-        {
-            ClientContext->ProcessHandle = ProcessHandle;
-            ClientContext->Subsystem = CidSubsystem;
-            ClientContext->Reserved = NULL;
-            ClientContext->PortHandle = NULL;
-        }
-        else
-        {
-            /* Failed to allocate a client context, so reject the connection */
-            DPRINT1("Rejecting connection due to lack of memory\n");
-            Accept = FALSE;
-        }
-    }
-    else
-    {
-        /* Use a bogus context since we're going to reject the message */
-        ClientContext = (PSMP_CLIENT_CONTEXT)SbApiMsg;
-    }
-
-    /* Now send the actual accept reply (which could be a rejection) */
-    PortView.Length = sizeof(PortView);
-    Status = NtAcceptConnectPort(&PortHandle,
-                                 ClientContext,
-                                 &SbApiMsg->h,
-                                 Accept,
-                                 NULL,
-                                 &PortView);
-    if (!(Accept) || !(NT_SUCCESS(Status)))
-    {
-        /* Close the process handle, reference the subsystem, and exit */
-        DPRINT1("Accept failed or rejected: %lx\n", Status);
-        if (ClientContext != (PVOID)SbApiMsg) RtlFreeHeap(SmpHeap, 0, ClientContext);
-        if (ProcessHandle) NtClose(ProcessHandle);
-        if (CidSubsystem) SmpDereferenceSubsystem(CidSubsystem);
+    Status = SmpGetProcessMuSessionId(Client->ProcessHandle, &SessionId);
+    if (!NT_SUCCESS(Status))
         return Status;
-    }
 
-    /* Save the port handle now that we've accepted it */
-    if (ClientContext) ClientContext->PortHandle = PortHandle;
-    if (CidSubsystem) CidSubsystem->PortHandle = PortHandle;
-
-    /* Complete the port connection */
-    Status = NtCompleteConnectPort(PortHandle);
-    if ((NT_SUCCESS(Status)) && (CidSubsystem))
+    /* Reserve the type atomically, but publish the port only after connect. */
+    RtlEnterCriticalSection(&SmpKnownSubSysLock);
+    Server = SmpLocateKnownSubSysByCid(ClientId);
+    Status = STATUS_ACCESS_DENIED;
+    if (Server && Server->MuSessionId == SessionId && !Server->ImageType)
     {
-        /* This was an actual subsystem, so connect back to it */
-        SbApiMsg->ConnectionInfo.SbApiPortName[119] = UNICODE_NULL;
-        RtlCreateUnicodeString(&SubsystemPort,
-                               SbApiMsg->ConnectionInfo.SbApiPortName);
-        Status = NtConnectPort(&CidSubsystem->SbApiPort,
-                               &SubsystemPort,
-                               &SecurityQos,
-                               NULL,
-                               NULL,
-                               NULL,
-                               NULL,
-                               NULL);
-        if (!NT_SUCCESS(Status))
+        Owner = SmpLocateKnownSubSysByType(SessionId, Info->SubsystemType);
+        if (Owner)
         {
-            DPRINT1("SMSS: Connect back to Sb %wZ failed %lx\n", &SubsystemPort, Status);
+            SmpDereferenceSubsystem(Owner);
+            Status = STATUS_OBJECT_NAME_COLLISION;
         }
-        RtlFreeUnicodeString(&SubsystemPort);
-
-        /* Now that we're connected, signal the event handle */
-        NtSetEvent(CidSubsystem->Event, NULL);
+        else
+        {
+            Server->ImageType = Info->SubsystemType;
+            Client->Subsystem = Server;
+            Status = STATUS_SUCCESS;
+        }
     }
-    else if (CidSubsystem)
-    {
-        /* We failed to complete the connection, so clear the port handle */
-        DPRINT1("Completing the connection failed: %lx\n", Status);
-        CidSubsystem->PortHandle = NULL;
-    }
-
-    /* Dereference the subsystem and return the result */
-    if (CidSubsystem) SmpDereferenceSubsystem(CidSubsystem);
+    if (Server && !NT_SUCCESS(Status))
+        SmpDereferenceSubsystem(Server);
+    RtlLeaveCriticalSection(&SmpKnownSubSysLock);
     return Status;
+}
+
+static NTSTATUS
+SmpHandleConnectionRequest(PSB_API_MSG Message)
+{
+    PSB_CONNECTION_INFO Info = &Message->ConnectionInfo;
+    PSMP_CLIENT_CONTEXT Client = NULL;
+    PSMP_SUBSYSTEM Server;
+    HANDLE Port;
+    OBJECT_ATTRIBUTES Attributes;
+    UNICODE_STRING Name;
+    SECURITY_QUALITY_OF_SERVICE Qos = {sizeof(Qos), SecurityIdentification, SECURITY_DYNAMIC_TRACKING, TRUE};
+    SID SystemSid;
+    SID_IDENTIFIER_AUTHORITY Authority = {SECURITY_NT_AUTHORITY};
+    NTSTATUS Status = STATUS_INVALID_PARAMETER;
+
+    if (Message->h.u1.s1.DataLength != sizeof(*Info) && Message->h.u1.s1.DataLength != 0)
+        goto Reject;
+    Client = RtlAllocateHeap(SmpHeap, HEAP_ZERO_MEMORY, sizeof(*Client));
+    if (!Client)
+    {
+        Status = STATUS_NO_MEMORY;
+        goto Reject;
+    }
+    Client->References = 1;
+    Client->ProcessId = Message->h.ClientId.UniqueProcess;
+    InitializeObjectAttributes(&Attributes, NULL, 0, NULL, NULL);
+    Status = NtOpenProcess(
+        &Client->ProcessHandle, PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE, &Attributes, &Message->h.ClientId);
+    if (!NT_SUCCESS(Status))
+        goto Reject;
+
+    if (Message->h.u1.s1.DataLength && Info->SubsystemType)
+    {
+        Status = SmpRegisterSubsystem(Client, &Message->h.ClientId, Info);
+        if (!NT_SUCCESS(Status))
+            goto Reject;
+    }
+
+    RtlEnterCriticalSection(&SmpKnownSubSysLock);
+    if (!++SmpNextClientId)
+        ++SmpNextClientId;
+    Client->Key = (PVOID)SmpNextClientId;
+    RtlLeaveCriticalSection(&SmpKnownSubSysLock);
+    Server = Client->Subsystem;
+    Status = NtAcceptConnectPort(&Client->PortHandle, Client->Key, &Message->h, TRUE, NULL, NULL);
+    if (NT_SUCCESS(Status))
+    {
+        RtlEnterCriticalSection(&SmpKnownSubSysLock);
+        InterlockedIncrement(&Client->References);
+        InsertTailList(&SmpClients, &Client->Entry);
+        RtlLeaveCriticalSection(&SmpKnownSubSysLock);
+        Status = NtCompleteConnectPort(Client->PortHandle);
+        if (!NT_SUCCESS(Status))
+            SmpCloseClient(Client->Key);
+    }
+    if (Server)
+    {
+        if (NT_SUCCESS(Status))
+        {
+            RtlInitUnicodeString(&Name, Info->SbApiPortName);
+            RtlInitializeSid(&SystemSid, &Authority, 1);
+            *RtlSubAuthoritySid(&SystemSid, 0) = SECURITY_LOCAL_SYSTEM_RID;
+            Status = NtSecureConnectPort(
+                &Server->SbApiPort, &Name, &Qos, NULL, SmpMinWin ? &SystemSid : NULL, NULL, NULL, NULL, NULL);
+        }
+        RtlEnterCriticalSection(&SmpKnownSubSysLock);
+        if (!Server->Terminating)
+        {
+            Server->Status = Status;
+            NtSetEvent(Server->Event, NULL);
+        }
+        RtlLeaveCriticalSection(&SmpKnownSubSysLock);
+    }
+    SmpDereferenceClient(Client);
+    return Status;
+
+Reject:
+    NtAcceptConnectPort(&Port, NULL, &Message->h, FALSE, NULL, NULL);
+    if (Client)
+        SmpDereferenceClient(Client);
+    return Status;
+}
+
+typedef struct _SMP_WORK
+{
+    SM_API_MSG Message;
+    HANDLE Port;
+    PSMP_CLIENT_CONTEXT Client;
+} SMP_WORK, *PSMP_WORK;
+
+static VOID NTAPI
+SmpProcessRequest(PVOID Parameter)
+{
+    PSMP_WORK Work = Parameter;
+    PSM_API_MSG Message = &Work->Message;
+
+    Message->ReturnValue = SmpApiDispatch[Message->ApiNumber](Message, Work->Client, Work->Port);
+    NtReplyPort(Work->Port, &Message->h);
+    SmpDereferenceClient(Work->Client);
+    RtlFreeHeap(SmpHeap, 0, Work);
+}
+
+static NTSTATUS
+SmpQueueRequest(PSM_API_MSG Message, PSMP_CLIENT_CONTEXT Client, HANDLE Port)
+{
+    PSMP_WORK Work;
+    NTSTATUS Status;
+
+    Work = RtlAllocateHeap(SmpHeap, 0, sizeof(*Work));
+    if (!Work)
+        return STATUS_NO_MEMORY;
+    Work->Message = *Message;
+    Work->Port = Port;
+    Work->Client = Client;
+    Status = RtlQueueWorkItem(SmpProcessRequest, Work, WT_EXECUTELONGFUNCTION);
+    if (!NT_SUCCESS(Status))
+        RtlFreeHeap(SmpHeap, 0, Work);
+    return Status;
+}
+
+static
+VOID
+SmpHandleHardError(
+    _Inout_ PHARDERROR_MSG Message)
+{
+    UNICODE_STRING Text;
+    WCHAR Buffer[128];
+
+    RtlStringCbPrintfW(
+        Buffer, sizeof(Buffer), L"Hard error 0x%08lx in process %p, thread %p\r\n", Message->Status,
+        Message->h.ClientId.UniqueProcess, Message->h.ClientId.UniqueThread);
+    RtlInitUnicodeString(&Text, Buffer);
+    DbgPrint("SMSS: %wZ", &Text);
+    NtDisplayString(&Text);
+
+    /* Never retry or approve an operation without user interaction. */
+    switch (Message->ValidResponseOptions)
+    {
+        case OptionOk:
+        case OptionOkNoWait:
+            Message->Response = ResponseOk;
+            break;
+        case OptionAbortRetryIgnore:
+            Message->Response = ResponseAbort;
+            break;
+        case OptionYesNo:
+            Message->Response = ResponseNo;
+            break;
+        case OptionOkCancel:
+        case OptionRetryCancel:
+        case OptionYesNoCancel:
+        case OptionCancelTryContinue:
+            Message->Response = ResponseCancel;
+            break;
+        default:
+            Message->Response = ResponseNotHandled;
+            break;
+    }
 }
 
 ULONG
@@ -439,33 +502,21 @@ SmpApiLoop(
 {
     HANDLE SmApiPort = (HANDLE)Parameter;
     NTSTATUS Status;
+    PVOID Key;
     PSMP_CLIENT_CONTEXT ClientContext;
     PSM_API_MSG ReplyMsg = NULL;
     SM_API_MSG RequestMsg;
-    PROCESS_BASIC_INFORMATION ProcessInformation;
     LARGE_INTEGER Timeout;
 
-    /* Increase the number of API threads for throttling code for later */
-    _InterlockedExchangeAdd(&SmTotalApiThreads, 1);
-
-    /* Mark us critical */
     RtlSetThreadIsCritical(TRUE, NULL, TRUE);
-
-    /* Set the PID of the SM process itself for later checking */
-    NtQueryInformationProcess(NtCurrentProcess(),
-                              ProcessBasicInformation,
-                              &ProcessInformation,
-                              sizeof(ProcessInformation),
-                              NULL);
-    SmUniqueProcessId = (HANDLE)ProcessInformation.UniqueProcessId;
 
     /* Now process incoming messages */
     while (TRUE)
     {
         /* Begin waiting on a request */
         Status = NtReplyWaitReceivePort(SmApiPort,
-                                        (PVOID*)&ClientContext,
-                                        &ReplyMsg->h,
+                                        &Key,
+                                        ReplyMsg ? &ReplyMsg->h : NULL,
                                         &RequestMsg.h);
         if (Status == STATUS_NO_MEMORY)
         {
@@ -475,79 +526,94 @@ SmpApiLoop(
             NtDelayExecution(FALSE, &Timeout);
             continue;
         }
+        if (!NT_SUCCESS(Status))
+        {
+            ReplyMsg = NULL;
+            continue;
+        }
 
         /* Check what kind of request we received */
         switch (RequestMsg.h.u2.s2.Type)
         {
+            case LPC_ERROR_EVENT:
+                ReplyMsg = NULL;
+                if (SmpMinWin && RequestMsg.h.u1.s1.TotalLength == sizeof(HARDERROR_MSG))
+                {
+                    SmpHandleHardError((PHARDERROR_MSG)&RequestMsg);
+                    ReplyMsg = &RequestMsg;
+                }
+                break;
+
             /* A new connection */
             case LPC_CONNECTION_REQUEST:
                 /* Create the right structures for it */
-                SmpHandleConnectionRequest(SmApiPort, (PSB_API_MSG)&RequestMsg);
+                SmpHandleConnectionRequest((PSB_API_MSG)&RequestMsg);
                 ReplyMsg = NULL;
                 break;
 
             /* A closed connection */
             case LPC_PORT_CLOSED:
-                /* Destroy any state we had for this client */
-                DPRINT1("Port closed\n");
-                //if (ClientContext) SmpPushDeferredClientContext(ClientContext);
+                SmpCloseClient(Key);
                 ReplyMsg = NULL;
                 break;
 
-            /* An actual API message */
-            default:
+            case LPC_REQUEST:
             {
-                if (!ClientContext)
+                static const USHORT Sizes[SmpMaxApiNumber] =
                 {
-                    ReplyMsg = NULL;
-                    break;
-                }
+                    0,
+                    sizeof(SM_SESSION_COMPLETE_MSG),
+                    0,
+                    sizeof(SM_EXEC_PGM_MSG),
+                    sizeof(SM_LOAD_DEFERED_SUBSYSTEM_MSG),
+                    sizeof(SM_START_CSR_MSG),
+                    sizeof(SM_STOP_CSR_MSG)};
+                const ULONG Header = FIELD_OFFSET(SM_API_MSG, u) - sizeof(PORT_MESSAGE);
 
-#if DBG
-                DPRINT("SMSS: %s Api Request received from %lx.%lx\n",
-                       SmpApiName[min(RequestMsg.ApiNumber, SmpMaxApiNumber)],
-                       RequestMsg.h.ClientId.UniqueProcess,
-                       RequestMsg.h.ClientId.UniqueThread);
-#endif
-
-                RequestMsg.ReturnValue = STATUS_PENDING;
-
-                /* Check if the API is valid */
-                if (RequestMsg.ApiNumber >= SmpMaxApiNumber)
+                ClientContext = SmpReferenceClient(Key, FALSE);
+                if (!ClientContext || ClientContext->ProcessId != RequestMsg.h.ClientId.UniqueProcess)
+                    Status = STATUS_ACCESS_DENIED;
+                else if (RequestMsg.h.u1.s1.DataLength < Header)
                 {
-                    /* It isn't, fail */
-                    DPRINT1("SMSS: Invalid Sm Api Number %lx\n", RequestMsg.ApiNumber);
-                    Status = STATUS_NOT_IMPLEMENTED;
-                }
-                else if ((RequestMsg.ApiNumber <= SmpTerminateForeignSessionApi) &&
-                         !(ClientContext->Subsystem))
-                {
-                    /* It's valid, but doesn't have a subsystem with it */
-                    DPRINT1("SMSS: Invalid session API\n");
+                    RequestMsg.h.u1.s1.DataLength = Header;
+                    RequestMsg.h.u1.s1.TotalLength = FIELD_OFFSET(SM_API_MSG, u);
+                    RequestMsg.ApiNumber = SmpMaxApiNumber;
                     Status = STATUS_INVALID_PARAMETER;
+                }
+                else if ((ULONG)RequestMsg.ApiNumber >= SmpMaxApiNumber)
+                    Status = STATUS_NOT_IMPLEMENTED;
+                else if (RequestMsg.h.u1.s1.DataLength < Header + Sizes[RequestMsg.ApiNumber])
+                    Status = STATUS_INFO_LENGTH_MISMATCH;
+                else if (RequestMsg.ApiNumber <= SmpTerminateForeignSessionApi && !ClientContext->Subsystem)
+                    Status = STATUS_ACCESS_DENIED;
+                else if (
+                    SmpMinWin &&
+                    (RequestMsg.ApiNumber == SmpLoadDeferedSubsystemApi || RequestMsg.ApiNumber == SmpExecPgmApi))
+                {
+                    /* Keep receivers available for registration and session completion. */
+                    Status = SmpQueueRequest(&RequestMsg, ClientContext, SmApiPort);
+                    if (NT_SUCCESS(Status))
+                    {
+                        ReplyMsg = NULL;
+                        break;
+                    }
                 }
                 else
                 {
-                    /* It's totally okay, so call the dispatcher for it */
-                    _SEH2_TRY
-                    {
-                        Status = SmpApiDispatch[RequestMsg.ApiNumber](&RequestMsg,
-                                                                      ClientContext,
-                                                                      SmApiPort);
-                    }
-                    _SEH2_EXCEPT(SmpUnhandledExceptionFilter(_SEH2_GetExceptionInformation()))
-                    {
-                        ReplyMsg = NULL;
-                        _SEH2_YIELD(break);
-                    }
-                    _SEH2_END;
+                    Status = SmpApiDispatch[RequestMsg.ApiNumber](&RequestMsg, ClientContext, SmApiPort);
                 }
+                if (ClientContext)
+                    SmpDereferenceClient(ClientContext);
 
                 /* Write the result value and return the message back */
                 RequestMsg.ReturnValue = Status;
                 ReplyMsg = &RequestMsg;
                 break;
             }
+
+            default:
+                ReplyMsg = NULL;
+                break;
         }
     }
 

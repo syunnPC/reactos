@@ -87,6 +87,8 @@
 
 #if defined(__i386__)
 #include "intrin_x86.h"
+#elif defined(_M_IA64)
+#include "intrin_ia64.h"
 #elif defined(_PPC_)
 #include "intrin_ppc.h"
 #elif defined(_MIPS_)

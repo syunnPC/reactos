@@ -20,6 +20,12 @@ UefiConsGetCh(void);
 EFI_STATUS
 UefiInitializeVideo(VOID);
 
+EFI_STATUS
+UefiInitializeTextConsole(VOID);
+
+VOID
+UefiCloseTextConsole(VOID);
+
 VOID
 UefiVideoClearScreen(UCHAR Attr);
 
@@ -63,6 +69,16 @@ UefiVideoGetPaletteColor(UCHAR Color, UCHAR* Red,
 PDESCRIPTION_HEADER
 UefiFindAcpiTable(
     _In_ ULONG Signature);
+
+#ifdef _M_IA64
+BOOLEAN
+UefiAcpiTableValid(
+    _In_ const DESCRIPTION_HEADER *Header);
+
+VOID
+UefiDetectSerialController(
+    _In_ PCONFIGURATION_COMPONENT_DATA BusKey);
+#endif
 
 VOID
 UefiVideoSync(VOID);
@@ -112,3 +128,21 @@ UefiHwIdle(VOID);
 VOID
 UefiInitializeFileSystemSupport(_In_ EFI_HANDLE ImageHandle,
                                 _In_ EFI_SYSTEM_TABLE *SystemTable);
+
+#if defined(_M_ARM64) || defined(_M_IA64)
+BOOLEAN
+UefiDetectPciBus(
+    PCONFIGURATION_COMPONENT_DATA SystemKey,
+    PULONG BusNumber,
+    PPCI_REGISTRY_INFO BusData);
+
+ULONG
+UefiGetPciRootBridges(_Out_ PEFI_PCI_ROOT_BRIDGE *Bridges);
+
+VOID
+WinLdrSetVirtualAddressMap(
+    EFI_MEMORY_DESCRIPTOR *Map,
+    UINTN MapSize,
+    UINTN DescriptorSize,
+    UINT32 DescriptorVersion);
+#endif
