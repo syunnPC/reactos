@@ -199,7 +199,12 @@ const ENTRY Commands[] = {
     {L"sysinfo", SystemCommand, L""},
     {L"drivers", SystemCommand, L""},
     {L"devices", SystemCommand, L""},
-    {L"pnp", PnpCommand, L"[/v] [/problems] [id-or-service ...]  (match any substring)"},
+    {L"pnp", PnpCommand,
+     L"[/v] [/tree] [/resources] [/problems] [/inactive] [/unbound] [id ...]\r\n"
+     L"    /v: full IDs  /tree: live device tree  /resources: boot and allocated\r\n"
+     L"    /problems: problem or unknown status  /inactive: not started\r\n"
+     L"    /unbound: no service  (filters combine; match any ID or service substring)\r\n"
+     L"    IRQ: - none, ? unavailable, + more interrupts (see /resources)"},
     {L"reg", RegistryCommand,
      L"query key [value] | create key | set key value sz|expand|dword|binary data | delete key [value]"},
     {L"objdir", SystemCommand, L"[object-directory]"},
