@@ -19,7 +19,9 @@ typedef enum _SURFACE_OPERATION
     SurfaceCreate = 1,
     SurfacePresent,
     SurfacePollEvent,
-    SurfaceWaitEvent
+    SurfaceWaitEvent,
+    SurfaceSetWallpaper,
+    SurfaceClearWallpaper
 } SURFACE_OPERATION;
 
 typedef struct _SURFACE_MESSAGE

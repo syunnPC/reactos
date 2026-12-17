@@ -56,6 +56,10 @@ extern "C"
     NTSTATUS NTAPI
     NtSurfacePresent(PNT_SURFACE Surface, const NT_SURFACE_RECT *Damage);
 
+    /* Snapshot the current pixels for the session. NULL restores the desktop. */
+    NTSTATUS NTAPI
+    NtSurfaceSetWallpaper(PNT_SURFACE Surface);
+
     NTSTATUS NTAPI
     NtSurfaceGetEvent(PNT_SURFACE Surface, BOOLEAN Wait, PNT_SURFACE_EVENT Event);
 

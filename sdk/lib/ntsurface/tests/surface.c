@@ -5,6 +5,7 @@
  */
 
 #include <ndk/psfuncs.h>
+#include <ndk/rtlfuncs.h>
 #include <reactos/libs/ntsurface.h>
 
 #define Check(Condition)                                                                                               \
@@ -22,6 +23,25 @@ NtProcessStartup(PPEB Peb)
     NT_SURFACE_RECT Damage = {12, 16, 32, 24};
     ULONG Index;
     NTSTATUS Status;
+    PCWSTR Line = RtlNormalizeProcessParams(Peb->ProcessParameters)->CommandLine.Buffer;
+
+    if (wcsstr(Line, L" /clear"))
+    {
+        Check(NT_SUCCESS(NtSurfaceSetWallpaper(NULL)));
+        NtTerminateProcess(NtCurrentProcess(), STATUS_SUCCESS);
+    }
+    if (wcsstr(Line, L" /wallpaper"))
+    {
+        Check(NT_SUCCESS(NtSurfaceOpen(&First, 2, 2, NULL)));
+        First.Pixels[0] = 0xFF0000;
+        First.Pixels[1] = 0x00FF00;
+        First.Pixels[2] = 0x0000FF;
+        First.Pixels[3] = 0xFFFFFF;
+        Check(NT_SUCCESS(NtSurfaceSetWallpaper(&First)));
+        RtlZeroMemory(First.Pixels, 4 * sizeof(ULONG));
+        NtSurfaceClose(&First);
+        NtTerminateProcess(NtCurrentProcess(), STATUS_SUCCESS);
+    }
 
     Check(NtSurfaceOpen(&First, 0, 32, L"Empty") == STATUS_INVALID_PARAMETER);
     Check(NtSurfaceOpen(&First, MAXULONG, MAXULONG, L"Overflow") == STATUS_INVALID_PARAMETER);

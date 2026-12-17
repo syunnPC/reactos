@@ -36,15 +36,32 @@ NtSurfaceClose(PNT_SURFACE Surface)
     RtlZeroMemory(Surface, sizeof(*Surface));
 }
 
+static NTSTATUS
+SurfaceConnect(PHANDLE Port, PPORT_VIEW View)
+{
+    SECURITY_QUALITY_OF_SERVICE Qos = {sizeof(Qos), SecurityIdentification, SECURITY_STATIC_TRACKING, TRUE};
+    UNICODE_STRING Name;
+    WCHAR Buffer[64];
+    ULONG MaxMessage;
+    NTSTATUS Status;
+
+    SurfacePortName(&Name, Buffer);
+    Status = NtConnectPort(Port, &Name, &Qos, View, NULL, &MaxMessage, NULL, NULL);
+    if (NT_SUCCESS(Status) && MaxMessage != sizeof(SURFACE_MESSAGE))
+    {
+        NtClose(*Port);
+        *Port = NULL;
+        return STATUS_REVISION_MISMATCH;
+    }
+    return Status;
+}
+
 NTSTATUS NTAPI
 NtSurfaceOpen(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title)
 {
-    SECURITY_QUALITY_OF_SERVICE Qos = {sizeof(Qos), SecurityIdentification, SECURITY_STATIC_TRACKING, TRUE};
     SURFACE_MESSAGE Message = {0};
     PORT_VIEW View = {0};
-    UNICODE_STRING Name, Caption;
-    WCHAR Buffer[64];
-    ULONG MaxMessage;
+    UNICODE_STRING Caption;
     LARGE_INTEGER Size;
     NTSTATUS Status;
 
@@ -61,16 +78,10 @@ NtSurfaceOpen(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title)
         &View.SectionHandle, SECTION_MAP_READ | SECTION_MAP_WRITE, NULL, &Size, PAGE_READWRITE, SEC_COMMIT, NULL);
     if (!NT_SUCCESS(Status))
         return Status;
-    SurfacePortName(&Name, Buffer);
-    Status = NtConnectPort(&Surface->Port, &Name, &Qos, &View, NULL, &MaxMessage, NULL, NULL);
+    Status = SurfaceConnect(&Surface->Port, &View);
     NtClose(View.SectionHandle);
     if (!NT_SUCCESS(Status))
         return Status;
-    if (MaxMessage != sizeof(Message))
-    {
-        NtSurfaceClose(Surface);
-        return STATUS_REVISION_MISMATCH;
-    }
 
     Surface->Width = Width;
     Surface->Height = Height;
@@ -104,6 +115,25 @@ NtSurfacePresent(PNT_SURFACE Surface, const NT_SURFACE_RECT *Damage)
         Message.Data.Damage.Height = Surface->Height;
     }
     return SurfaceCall(Surface->Port, &Message, SurfacePresent);
+}
+
+NTSTATUS NTAPI
+NtSurfaceSetWallpaper(PNT_SURFACE Surface)
+{
+    SURFACE_MESSAGE Message = {0};
+    NTSTATUS Status;
+    HANDLE Port;
+
+    if (Surface)
+        return SurfaceCall(Surface->Port, &Message, SurfaceSetWallpaper);
+
+    Status = SurfaceConnect(&Port, NULL);
+    if (NT_SUCCESS(Status))
+    {
+        Status = SurfaceCall(Port, &Message, SurfaceClearWallpaper);
+        NtClose(Port);
+    }
+    return Status;
 }
 
 NTSTATUS NTAPI

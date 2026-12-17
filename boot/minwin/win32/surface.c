@@ -11,6 +11,8 @@
 #include <wingdi.h>
 #include <winuser.h>
 
+#include <undocuser.h>
+
 typedef struct _FRAME
 {
     BITMAPINFO Bitmap;
@@ -31,6 +33,7 @@ typedef struct _CLIENT
 static const WCHAR SurfaceClass[] = L"NativeSurface";
 static HWND Manager;
 static HANDLE Listener;
+static FRAME Wallpaper;
 
 static VOID
 PaintFrame(HWND Window, PFRAME Frame)
@@ -41,12 +44,75 @@ PaintFrame(HWND Window, PFRAME Frame)
 
     if (Frame->Pixels)
     {
+        LONG Width = Frame->Bitmap.bmiHeader.biWidth, Height = -Frame->Bitmap.bmiHeader.biHeight;
+        LONG X = 0, Y = 0;
+
         GetClientRect(Window, &Rect);
+        if (Window == Manager)
+        {
+            FillRect(Dc, &Rect, GetSysColorBrush(COLOR_DESKTOP));
+            if ((LONGLONG)Rect.right * Height > (LONGLONG)Rect.bottom * Width)
+            {
+                LONG Scaled = max(1, MulDiv(Rect.bottom, Width, Height));
+                X = (Rect.right - Scaled) / 2;
+                Rect.right = Scaled;
+            }
+            else
+            {
+                LONG Scaled = max(1, MulDiv(Rect.right, Height, Width));
+                Y = (Rect.bottom - Scaled) / 2;
+                Rect.bottom = Scaled;
+            }
+        }
         StretchDIBits(
-            Dc, 0, 0, Rect.right, Rect.bottom, 0, 0, Frame->Bitmap.bmiHeader.biWidth, -Frame->Bitmap.bmiHeader.biHeight,
-            Frame->Pixels, &Frame->Bitmap, DIB_RGB_COLORS, SRCCOPY);
+            Dc, X, Y, Rect.right, Rect.bottom, 0, 0, Width, Height, Frame->Pixels, &Frame->Bitmap, DIB_RGB_COLORS,
+            SRCCOPY);
     }
     EndPaint(Window, &Paint);
+}
+
+static BOOL
+PositionWallpaper(VOID)
+{
+    return SetWindowPos(
+        Manager, HWND_BOTTOM, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+        GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+static NTSTATUS
+SetWallpaper(PCLIENT Client)
+{
+    PULONG Pixels = NULL;
+    SIZE_T Bytes;
+
+    if (Client)
+    {
+        Bytes =
+            (SIZE_T)Client->Frame.Bitmap.bmiHeader.biWidth * -Client->Frame.Bitmap.bmiHeader.biHeight * sizeof(ULONG);
+        Pixels = HeapAlloc(GetProcessHeap(), 0, Bytes);
+        if (!Pixels)
+            return STATUS_NO_MEMORY;
+        if (!ReadProcessMemory(GetCurrentProcess(), Client->View.ViewBase, Pixels, Bytes, NULL))
+        {
+            HeapFree(GetProcessHeap(), 0, Pixels);
+            return STATUS_ACCESS_VIOLATION;
+        }
+        if ((GetShellWindow() != Manager && !SetShellWindow(Manager)) || !PositionWallpaper())
+        {
+            HeapFree(GetProcessHeap(), 0, Pixels);
+            return STATUS_UNSUCCESSFUL;
+        }
+        Wallpaper.Bitmap = Client->Frame.Bitmap;
+    }
+    else
+        ShowWindow(Manager, SW_HIDE);
+
+    if (Wallpaper.Pixels)
+        HeapFree(GetProcessHeap(), 0, Wallpaper.Pixels);
+    Wallpaper.Pixels = Pixels;
+    if (Pixels)
+        InvalidateRect(Manager, NULL, FALSE);
+    return STATUS_SUCCESS;
 }
 
 static VOID
@@ -252,6 +318,8 @@ Dispatch(PCLIENT Client, PSURFACE_MESSAGE Message)
         return STATUS_INFO_LENGTH_MISMATCH;
     if (Message->Version != SURFACE_PROTOCOL_VERSION)
         return STATUS_REVISION_MISMATCH;
+    if (Message->Operation == SurfaceClearWallpaper)
+        return SetWallpaper(NULL);
     if (Message->Operation == SurfaceCreate)
         return CreateSurface(Client, Message);
     if (!Client->Window)
@@ -260,6 +328,8 @@ Dispatch(PCLIENT Client, PSURFACE_MESSAGE Message)
     {
         case SurfacePresent:
             return Present(Client, &Message->Data.Damage);
+        case SurfaceSetWallpaper:
+            return SetWallpaper(Client);
         case SurfacePollEvent:
         case SurfaceWaitEvent:
             if (Client->Count)
@@ -290,7 +360,7 @@ HandleMessage(PCLIENT Client, PSURFACE_MESSAGE Message)
     {
         Message->Header.u1.s1.DataLength = 0;
         Message->Header.u1.s1.TotalLength = sizeof(PORT_MESSAGE);
-        Client = Message->Header.ClientViewSize ? HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*Client)) : NULL;
+        Client = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*Client));
         if (!Client)
         {
             NtAcceptConnectPort(&Port, NULL, &Message->Header, FALSE, NULL, NULL);
@@ -358,6 +428,15 @@ ManagerProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
 {
     if (Message == WM_CLOSE)
         return 0;
+    if (Message == WM_MOUSEACTIVATE)
+        return MA_NOACTIVATE;
+    if (Message == WM_DISPLAYCHANGE && Wallpaper.Pixels)
+        PositionWallpaper();
+    if (Message == WM_PAINT)
+    {
+        PaintFrame(Window, &Wallpaper);
+        return 0;
+    }
     if (Message == WM_APP)
     {
         REQUEST *Request = InterlockedExchangePointer(&Pending, NULL);
@@ -390,7 +469,9 @@ StartSurfaceManager(VOID)
     Class.lpszClassName = L"NativeSurfaceManager";
     if (!RegisterClassW(&Class))
         return FALSE;
-    Manager = CreateWindowW(Class.lpszClassName, NULL, WS_POPUP, 0, 0, 0, 0, HWND_MESSAGE, NULL, Class.hInstance, NULL);
+    Manager = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, Class.lpszClassName, NULL, WS_POPUP, 0, 0, 0, 0, NULL, NULL,
+        Class.hInstance, NULL);
     if (!Manager)
         return FALSE;
     SurfacePortName(&Name, Buffer);
