@@ -878,8 +878,9 @@ UefiSetupBlockDevices(VOID)
             continue;
         }
 
-        /* Filter out devices with unusually large block sizes (flash devices) */
-        if (BlockIo->Media->BlockSize > MAX_SUPPORTED_BLOCK_SIZE)
+        /* Partition scanning reads whole blocks into DiskReadBuffer. */
+        if (BlockIo->Media->BlockSize > MAX_SUPPORTED_BLOCK_SIZE ||
+            BlockIo->Media->BlockSize > DiskReadBufferSize)
         {
             TRACE("Block size too large (%lu) for handle %lu, skipping\n",
                 BlockIo->Media->BlockSize, i);
@@ -1116,15 +1117,20 @@ UefiInitializeBootDevices(VOID)
     EFI_STATUS Status;
     ULONG ArcDriveIndex;
 
-    DiskReadBufferSize = EFI_PAGE_SIZE;
+    /* Batch sequential reads to reduce the number of firmware calls. */
+    DiskReadBufferSize = 64 * 1024;
     DiskReadBuffer = NULL;
     DiskReadBufferRaw = NULL;
     DiskReadBufferAlignment = 1;
     DiskReadBufferFromPool = FALSE;
     if (!UefiEnsureDiskReadBufferAligned(1))
     {
-        ERR("Failed to allocate disk read buffer\n");
-        return FALSE;
+        DiskReadBufferSize = EFI_PAGE_SIZE;
+        if (!UefiEnsureDiskReadBufferAligned(1))
+        {
+            ERR("Failed to allocate disk read buffer\n");
+            return FALSE;
+        }
     }
 
     UefiSetupBlockDevices();
