@@ -298,7 +298,13 @@ Present(PCLIENT Client, const NT_SURFACE_RECT *Damage)
             return STATUS_ACCESS_VIOLATION;
     }
     if (!IsWindowVisible(Client->Window))
+    {
+        HWND Foreground = GetForegroundWindow();
+
         ShowWindow(Client->Window, SW_SHOW);
+        if (!Foreground || Foreground == Manager || Foreground == GetDesktopWindow())
+            SetForegroundWindow(Client->Window);
+    }
     GetClientRect(Client->Window, &Rect);
     if (Rect.right == (LONG)Width && Rect.bottom == (LONG)Height)
     {
@@ -459,6 +465,8 @@ StartSurfaceManager(VOID)
     UNICODE_STRING Name;
     HANDLE Thread;
 
+    /* A change to either dimension changes the mapping of every pixel. */
+    Class.style = CS_HREDRAW | CS_VREDRAW;
     Class.lpfnWndProc = SurfaceProc;
     Class.hInstance = GetModuleHandleW(NULL);
     Class.hCursor = LoadCursorW(NULL, IDC_ARROW);
