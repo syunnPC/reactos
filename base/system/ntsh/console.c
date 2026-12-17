@@ -133,8 +133,40 @@ CompleteBytes(PUCHAR Bytes, ULONG Length)
     return Length - Index < Need ? Index : Length;
 }
 
-NTSTATUS
-ReadText(PSTREAMS Io, HANDLE File, BOOLEAN Script, ULONG Count, PWSTR *Args)
+static NTSTATUS
+PageText(PCWSTR Text, ULONG Length, ULONG Lines, PULONG Remaining)
+{
+    ULONG Start = 0, Index;
+    NTSTATUS Status;
+    WCHAR Key;
+
+    for (Index = 0; Index < Length; ++Index)
+    {
+        if (!*Remaining)
+        {
+            Status = WriteText(NULL, Text + Start, Index - Start);
+            if (!NT_SUCCESS(Status))
+                return Status;
+            Start = Index;
+            Status = Print(NULL, L"-- More --");
+            if (!NT_SUCCESS(Status))
+                return Status;
+            Status = NtConReadKey(&Key);
+            Print(NULL, L"\r          \r");
+            if (!NT_SUCCESS(Status))
+                return Status;
+            if (Key == L'q' || Key == L'Q' || Key == 3 || Key == 27)
+                return STATUS_CANCELLED;
+            *Remaining = Key == L'\r' || Key == L'\n' ? 1 : Lines;
+        }
+        if (Text[Index] == L'\n')
+            --*Remaining;
+    }
+    return WriteText(NULL, Text + Start, Length - Start);
+}
+
+static NTSTATUS
+ReadStream(PSTREAMS Io, HANDLE File, BOOLEAN Script, ULONG Count, PWSTR *Args, ULONG Lines)
 {
     PTEXT_READER Reader;
     ULONG Read, Length = 0, Used, Index, Size, LineLength = 0;
@@ -142,6 +174,7 @@ ReadText(PSTREAMS Io, HANDLE File, BOOLEAN Script, ULONG Count, PWSTR *Args)
     NTSTATUS Status = STATUS_SUCCESS, Result = STATUS_SUCCESS;
     PUCHAR Bytes;
     WCHAR Character;
+    ULONG Remaining = Lines;
 
     Reader = Alloc(sizeof(*Reader));
     if (!Reader)
@@ -188,7 +221,10 @@ ReadText(PSTREAMS Io, HANDLE File, BOOLEAN Script, ULONG Count, PWSTR *Args)
         RtlMoveMemory(Bytes, Bytes + Used, Length);
         if (!Script)
         {
-            Status = WriteText(Io->Output, Reader->Text, Size);
+            if (Lines)
+                Status = PageText(Reader->Text, Size, Lines, &Remaining);
+            else
+                Status = WriteText(Io->Output, Reader->Text, Size);
             if (!NT_SUCCESS(Status))
                 break;
             continue;
@@ -224,6 +260,28 @@ ReadText(PSTREAMS Io, HANDLE File, BOOLEAN Script, ULONG Count, PWSTR *Args)
 }
 
 NTSTATUS
+MoreCommand(PSTREAMS Io, ULONG Count, PWSTR *Args)
+{
+    ULONG Lines = 20;
+    HANDLE Input, Output;
+
+    if (!Io->Input || Count > 2 || (Count == 2 && (!NT_SUCCESS(Number(Args[1], &Lines)) || !Lines)))
+        return STATUS_INVALID_PARAMETER;
+
+    /* Only prompt when the keyboard is separate from the data stream. */
+    NtConGetHandles(&Input, &Output);
+    if (Io->Input == Input || (Io->Output && Io->Output != Output))
+        Lines = 0;
+    return ReadStream(Io, Io->Input, FALSE, 0, NULL, Lines);
+}
+
+NTSTATUS
+ReadText(PSTREAMS Io, HANDLE File)
+{
+    return ReadStream(Io, File, FALSE, 0, NULL, 0);
+}
+
+NTSTATUS
 RunScript(PSTREAMS Io, HANDLE File, ULONG Count, PWSTR *Args)
 {
     static ULONG Depth;
@@ -232,7 +290,7 @@ RunScript(PSTREAMS Io, HANDLE File, ULONG Count, PWSTR *Args)
     if (Depth >= 32)
         return STATUS_STACK_OVERFLOW;
     ++Depth;
-    Status = ReadText(Io, File, TRUE, Count, Args);
+    Status = ReadStream(Io, File, TRUE, Count, Args, 0);
     --Depth;
     return Status;
 }

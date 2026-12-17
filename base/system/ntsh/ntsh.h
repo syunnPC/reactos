@@ -167,10 +167,7 @@ RunLine(
 NTSTATUS
 ReadText(
     PSTREAMS Io,
-    HANDLE File,
-    BOOLEAN Script,
-    ULONG Count,
-    PWSTR *Args);
+    HANDLE File);
 
 NTSTATUS
 Dispatch(
@@ -242,6 +239,12 @@ VolumeCommand(
 
 NTSTATUS
 SystemCommand(
+    PSTREAMS Io,
+    ULONG Count,
+    PWSTR *Args);
+
+NTSTATUS
+MoreCommand(
     PSTREAMS Io,
     ULONG Count,
     PWSTR *Args);

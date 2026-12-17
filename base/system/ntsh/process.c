@@ -334,6 +334,7 @@ Execute(PSTREAMS Io, PCOMMAND First)
     STREAMS Stage;
     HANDLE Reader = NULL, Input, Output, Error, Previous;
     NTSTATUS Status = STATUS_SUCCESS, Code;
+    BOOLEAN PagerQuit = FALSE;
 
     for (Command = First; Command; Command = Command->Next)
     {
@@ -371,6 +372,11 @@ Execute(PSTREAMS Io, PCOMMAND First)
         {
             /* Run producers concurrently. The last stage can use the shell console. */
             Status = Command->Next ? StartStage(&Stage, Command) : Dispatch(&Stage, Command->Count, Command->Args);
+            if (Status == STATUS_CANCELLED && !Command->Next && Equal(Command->Args[0], L"more"))
+            {
+                PagerQuit = TRUE;
+                Status = STATUS_SUCCESS;
+            }
         }
         if (!NT_SUCCESS(Status))
             Print(Stage.Error ? Stage.Error : Io->Error, L"ntsh: %s (0x%08lx)\r\n", Command->Args[0], Status);
@@ -391,6 +397,9 @@ Execute(PSTREAMS Io, PCOMMAND First)
     {
         Code = WaitProcess(Command->Process);
         NtClose(Command->Process);
+        if (PagerQuit &&
+            (Code == STATUS_PIPE_CLOSING || Code == STATUS_PIPE_BROKEN || Code == STATUS_PIPE_DISCONNECTED))
+            continue;
         if (!NT_SUCCESS(Code) && NT_SUCCESS(Status))
         {
             Status = Code;

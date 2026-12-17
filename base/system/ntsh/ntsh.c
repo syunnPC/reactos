@@ -184,6 +184,7 @@ const ENTRY Commands[] = {
     {L"move", FileCommand, L"source destination"},
     {L"del", FileCommand, L"file..."},
     {L"type", FileCommand, L"[file...]"},
+    {L"more", MoreCommand, L"[lines]  (command | more, Space: page, Enter: line, Q: quit)"},
     {L"ren", FileCommand, L"source new-name"},
     {L"hexdump", FileCommand, L"[file...]"},
     {L"mount", SystemCommand, L"[drive: [device | /d]]"},
@@ -434,6 +435,8 @@ Startup(PSTREAMS Io, PCWSTR Line)
         return RunScript(Io, Io->Input, 0, NULL);
 
 Interactive:
+    /* The interactive terminal owns standard input, even when it is a pipe. */
+    Io->Input = NULL;
     Print(Io->Output, L"ReactOS Native Shell\r\nType help for commands.\r\n");
     while (!Exiting)
     {

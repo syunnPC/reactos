@@ -440,7 +440,7 @@ DisplayFile(PSTREAMS Io, HANDLE File, BOOLEAN Hex)
         return HexDump(File, Io->Output);
     if (Io->Output)
         return Transfer(File, Io->Output);
-    return ReadText(Io, File, FALSE, 0, NULL);
+    return ReadText(Io, File);
 }
 
 NTSTATUS
