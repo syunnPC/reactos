@@ -5,7 +5,7 @@ add_subdirectory(vga)
 #add_subdirectory(vga_new)
 add_subdirectory(vmx_svga)
 
-if(ARCH STREQUAL "arm64")
+if(TARGET uefildr)
     add_subdirectory(gop EXCLUDE_FROM_ALL)
 endif()
 
