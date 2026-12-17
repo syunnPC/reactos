@@ -19,6 +19,8 @@
 
 BOOL
 CreateTerminal(PHANDLE Input, PHANDLE Output);
+BOOL
+StartSurfaceManager(VOID);
 BOOL WINAPI SetWindowStationUser(HWINSTA, PLUID, PSID, DWORD);
 
 static BOOL
@@ -118,7 +120,16 @@ RunShell(VOID)
 VOID WINAPI
 SessionMain(VOID)
 {
-    DWORD Code = InitializeDesktop() ? RunShell() : GetLastError();
+    DWORD Code;
+
+    if (!InitializeDesktop())
+        Code = GetLastError();
+    else
+    {
+        if (!StartSurfaceManager())
+            DbgPrint("mwsess: failed to start the surface manager\n");
+        Code = RunShell();
+    }
     RegisterLogonProcess(GetCurrentProcessId(), FALSE);
     ExitProcess(Code);
 }

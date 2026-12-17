@@ -1,0 +1,408 @@
+/*
+ * PROJECT:     ReactOS MinWin
+ * LICENSE:     GPL-2.0-or-later
+ * PURPOSE:     Win32 presentation and input for native surfaces
+ */
+
+#include <ndk/lpcfuncs.h>
+#include <ndk/obfuncs.h>
+#include <reactos/subsys/surface.h>
+#include <winbase.h>
+#include <wingdi.h>
+#include <winuser.h>
+
+typedef struct _FRAME
+{
+    BITMAPINFO Bitmap;
+    PULONG Pixels;
+} FRAME, *PFRAME;
+
+typedef struct _CLIENT
+{
+    HANDLE Port;
+    REMOTE_PORT_VIEW View;
+    HWND Window;
+    FRAME Frame;
+    SURFACE_MESSAGE Waiter;
+    ULONG Head, Count;
+    NT_SURFACE_EVENT Events[128];
+} CLIENT, *PCLIENT;
+
+static const WCHAR SurfaceClass[] = L"NativeSurface";
+static HWND Manager;
+static HANDLE Listener;
+
+static VOID
+PaintFrame(HWND Window, PFRAME Frame)
+{
+    PAINTSTRUCT Paint;
+    RECT Rect;
+    HDC Dc = BeginPaint(Window, &Paint);
+
+    if (Frame->Pixels)
+    {
+        GetClientRect(Window, &Rect);
+        StretchDIBits(
+            Dc, 0, 0, Rect.right, Rect.bottom, 0, 0, Frame->Bitmap.bmiHeader.biWidth, -Frame->Bitmap.bmiHeader.biHeight,
+            Frame->Pixels, &Frame->Bitmap, DIB_RGB_COLORS, SRCCOPY);
+    }
+    EndPaint(Window, &Paint);
+}
+
+static VOID
+QueueEvent(PCLIENT Client, ULONG Type, LONG X, LONG Y, ULONG Code, LONG Value)
+{
+    NT_SURFACE_EVENT Event = {Type, X, Y, Code, Value};
+    ULONG Tail = (Client->Head + Client->Count) % ARRAYSIZE(Client->Events);
+    ULONG Last = (Tail + ARRAYSIZE(Client->Events) - 1) % ARRAYSIZE(Client->Events);
+
+    if (Client->Waiter.Header.MessageId)
+    {
+        Client->Waiter.Data.Event = Event;
+        Client->Waiter.Status = STATUS_SUCCESS;
+        NtReplyPort(Client->Port, &Client->Waiter.Header);
+        Client->Waiter.Header.MessageId = 0;
+        return;
+    }
+
+    if (Client->Count && (Type == NtSurfaceMotion || Type == NtSurfaceResize) && Client->Events[Last].Type == Type)
+    {
+        Client->Events[Last] = Event;
+        return;
+    }
+    /* A stalled reader must not exhaust the session heap or retain stuck keys. */
+    if (Client->Count == ARRAYSIZE(Client->Events))
+    {
+        Client->Head = 0;
+        Client->Count = Tail = 1;
+        RtlZeroMemory(&Client->Events[0], sizeof(Event));
+        Client->Events[0].Type = NtSurfaceInputLost;
+    }
+    Client->Events[Tail] = Event;
+    ++Client->Count;
+}
+
+static LRESULT CALLBACK
+SurfaceProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
+{
+    PCLIENT Client = (PCLIENT)GetWindowLongPtrW(Window, GWLP_USERDATA);
+    LONG X, Y;
+    RECT Rect;
+    POINT Point;
+    ULONG Button;
+
+    if (Message == WM_NCCREATE)
+    {
+        Client = ((LPCREATESTRUCTW)lParam)->lpCreateParams;
+        SetWindowLongPtrW(Window, GWLP_USERDATA, (LONG_PTR)Client);
+    }
+    if (!Client)
+        return DefWindowProcW(Window, Message, wParam, lParam);
+    switch (Message)
+    {
+        case WM_PAINT:
+            PaintFrame(Window, &Client->Frame);
+            return 0;
+        case WM_CLOSE:
+            QueueEvent(Client, NtSurfaceCloseRequest, 0, 0, 0, 0);
+            return 0;
+        case WM_SIZE:
+            if (wParam != SIZE_MINIMIZED)
+                QueueEvent(Client, NtSurfaceResize, LOWORD(lParam), HIWORD(lParam), 0, 0);
+            return 0;
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+            QueueEvent(Client, NtSurfaceFocus, 0, 0, 0, Message == WM_SETFOCUS);
+            return 0;
+        case WM_KEYDOWN:
+        case WM_KEYUP:
+        case WM_SYSKEYDOWN:
+        case WM_SYSKEYUP:
+            QueueEvent(Client, NtSurfaceKey, 0, 0, HIWORD(lParam) & 0x1ff, !(HIWORD(lParam) & KF_UP));
+            break;
+        case WM_CHAR:
+            QueueEvent(Client, NtSurfaceText, 0, 0, (WCHAR)wParam, 0);
+            return 0;
+        case WM_MOUSEMOVE:
+        case WM_MOUSEWHEEL:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP:
+            Point.x = (SHORT)LOWORD(lParam);
+            Point.y = (SHORT)HIWORD(lParam);
+            if (Message == WM_MOUSEWHEEL)
+                ScreenToClient(Window, &Point);
+            GetClientRect(Window, &Rect);
+            if (!Rect.right || !Rect.bottom)
+                return 0;
+            X = (LONGLONG)Point.x * Client->Frame.Bitmap.bmiHeader.biWidth / Rect.right;
+            Y = (LONGLONG)Point.y * -Client->Frame.Bitmap.bmiHeader.biHeight / Rect.bottom;
+            if (Message == WM_MOUSEMOVE)
+                QueueEvent(Client, NtSurfaceMotion, X, Y, 0, 0);
+            else if (Message == WM_MOUSEWHEEL)
+                QueueEvent(Client, NtSurfaceScroll, X, Y, 0, (SHORT)HIWORD(wParam));
+            else
+            {
+                BOOL Down = Message == WM_LBUTTONDOWN || Message == WM_RBUTTONDOWN || Message == WM_MBUTTONDOWN;
+                Button = Message <= WM_LBUTTONUP ? 1 : Message <= WM_RBUTTONUP ? 3 : 2;
+                if (Down)
+                    SetCapture(Window);
+                else if (!(wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)))
+                    ReleaseCapture();
+                QueueEvent(Client, NtSurfaceButton, X, Y, Button, Down);
+            }
+            return 0;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(Window, GWLP_USERDATA, 0);
+            Client->Window = NULL;
+            break;
+    }
+    return DefWindowProcW(Window, Message, wParam, lParam);
+}
+
+static NTSTATUS
+CreateSurface(PCLIENT Client, PSURFACE_MESSAGE Message)
+{
+    ULONG Width = Message->Data.Create.Width, Height = Message->Data.Create.Height;
+    ULONG Bytes = Message->Data.Create.TitleBytes;
+    PBITMAPINFOHEADER Header = &Client->Frame.Bitmap.bmiHeader;
+    RECT Work, Rect = {0};
+    PWSTR Title;
+
+    if (Client->Window || !SurfaceValidSize(Width, Height) ||
+        (SIZE_T)Width * Height * sizeof(ULONG) > Client->View.ViewSize || Bytes > Client->View.ViewSize ||
+        Bytes > UNICODE_STRING_MAX_BYTES || Bytes % sizeof(WCHAR))
+        return STATUS_INVALID_PARAMETER;
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &Work, 0) || !AdjustWindowRect(&Rect, WS_OVERLAPPEDWINDOW, FALSE))
+        return STATUS_UNSUCCESSFUL;
+
+    Title = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, Bytes + sizeof(WCHAR));
+    if (!Title)
+        return STATUS_NO_MEMORY;
+    if (Bytes && !ReadProcessMemory(GetCurrentProcess(), Client->View.ViewBase, Title, Bytes, NULL))
+    {
+        HeapFree(GetProcessHeap(), 0, Title);
+        return STATUS_ACCESS_VIOLATION;
+    }
+
+    Header->biSize = sizeof(*Header);
+    Header->biWidth = Width;
+    Header->biHeight = -(LONG)Height;
+    Header->biPlanes = 1;
+    Header->biBitCount = 32;
+    Client->Window = CreateWindowW(
+        SurfaceClass, Title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+        min(Width + Rect.right - Rect.left, (ULONG)(Work.right - Work.left)),
+        min(Height + Rect.bottom - Rect.top, (ULONG)(Work.bottom - Work.top)), NULL, NULL, GetModuleHandleW(NULL),
+        Client);
+    HeapFree(GetProcessHeap(), 0, Title);
+    return Client->Window ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+static NTSTATUS
+Present(PCLIENT Client, const NT_SURFACE_RECT *Damage)
+{
+    PFRAME Frame = &Client->Frame;
+    ULONG Width = Frame->Bitmap.bmiHeader.biWidth, Height = -Frame->Bitmap.bmiHeader.biHeight;
+    ULONG Row, Rows;
+    SIZE_T Offset, Bytes;
+    RECT Rect, Dirty;
+
+    if (!SurfaceValidDamage(Width, Height, Damage))
+        return STATUS_INVALID_PARAMETER;
+    if (!Frame->Pixels)
+    {
+        Frame->Pixels = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)Width * Height * sizeof(ULONG));
+        if (!Frame->Pixels)
+            return STATUS_NO_MEMORY;
+    }
+    Offset = (SIZE_T)Damage->Y * Width + Damage->X;
+    Rows = Damage->Width == Width ? 1 : Damage->Height;
+    Bytes = (SIZE_T)Damage->Width * sizeof(ULONG);
+    if (Rows == 1)
+        Bytes *= Damage->Height;
+    /* Copy before acknowledging so subsequent writes cannot affect a repaint. */
+    for (Row = 0; Row < Rows; ++Row, Offset += Width)
+    {
+        if (!ReadProcessMemory(
+                GetCurrentProcess(), (PULONG)Client->View.ViewBase + Offset, Frame->Pixels + Offset, Bytes, NULL))
+            return STATUS_ACCESS_VIOLATION;
+    }
+    if (!IsWindowVisible(Client->Window))
+        ShowWindow(Client->Window, SW_SHOW);
+    GetClientRect(Client->Window, &Rect);
+    if (Rect.right == (LONG)Width && Rect.bottom == (LONG)Height)
+    {
+        SetRect(&Dirty, Damage->X, Damage->Y, Damage->X + Damage->Width, Damage->Y + Damage->Height);
+        InvalidateRect(Client->Window, &Dirty, FALSE);
+    }
+    else
+        InvalidateRect(Client->Window, NULL, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+Dispatch(PCLIENT Client, PSURFACE_MESSAGE Message)
+{
+    if (Message->Header.u1.s1.TotalLength != sizeof(*Message) ||
+        Message->Header.u1.s1.DataLength != sizeof(*Message) - sizeof(PORT_MESSAGE))
+        return STATUS_INFO_LENGTH_MISMATCH;
+    if (Message->Version != SURFACE_PROTOCOL_VERSION)
+        return STATUS_REVISION_MISMATCH;
+    if (Message->Operation == SurfaceCreate)
+        return CreateSurface(Client, Message);
+    if (!Client->Window)
+        return STATUS_INVALID_HANDLE;
+    switch (Message->Operation)
+    {
+        case SurfacePresent:
+            return Present(Client, &Message->Data.Damage);
+        case SurfacePollEvent:
+        case SurfaceWaitEvent:
+            if (Client->Count)
+            {
+                Message->Data.Event = Client->Events[Client->Head];
+                Client->Head = (Client->Head + 1) % ARRAYSIZE(Client->Events);
+                --Client->Count;
+                return STATUS_SUCCESS;
+            }
+            if (Message->Operation == SurfacePollEvent)
+                return STATUS_NO_MORE_ENTRIES;
+            if (Client->Waiter.Header.MessageId)
+                return STATUS_DEVICE_BUSY;
+            Client->Waiter = *Message;
+            return STATUS_PENDING;
+        default:
+            return STATUS_NOT_SUPPORTED;
+    }
+}
+
+static VOID
+HandleMessage(PCLIENT Client, PSURFACE_MESSAGE Message)
+{
+    HANDLE Port;
+    NTSTATUS Status;
+
+    if (Message->Header.u2.s2.Type == LPC_CONNECTION_REQUEST)
+    {
+        Message->Header.u1.s1.DataLength = 0;
+        Message->Header.u1.s1.TotalLength = sizeof(PORT_MESSAGE);
+        Client = Message->Header.ClientViewSize ? HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*Client)) : NULL;
+        if (!Client)
+        {
+            NtAcceptConnectPort(&Port, NULL, &Message->Header, FALSE, NULL, NULL);
+            return;
+        }
+        Client->View.Length = sizeof(Client->View);
+        Status = NtAcceptConnectPort(&Port, Client, &Message->Header, TRUE, NULL, &Client->View);
+        if (NT_SUCCESS(Status))
+        {
+            Client->Port = Port;
+            if (NT_SUCCESS(NtCompleteConnectPort(Port)))
+                return;
+            NtClose(Port);
+        }
+        HeapFree(GetProcessHeap(), 0, Client);
+    }
+    else if (Client && Message->Header.u2.s2.Type == LPC_PORT_CLOSED)
+    {
+        if (Client->Window)
+            DestroyWindow(Client->Window);
+        if (Client->Frame.Pixels)
+            HeapFree(GetProcessHeap(), 0, Client->Frame.Pixels);
+        NtClose(Client->Port);
+        HeapFree(GetProcessHeap(), 0, Client);
+    }
+    else if (Client && Message->Header.u2.s2.Type == LPC_REQUEST)
+    {
+        Message->Status = Dispatch(Client, Message);
+        if (Message->Status != STATUS_PENDING)
+            NtReplyPort(Client->Port, &Message->Header);
+    }
+}
+
+/* SendMessage marshals work to the desktop thread, including during modal move/size loops. */
+typedef struct _REQUEST
+{
+    PVOID Context;
+    union
+    {
+        SURFACE_MESSAGE Message;
+        UCHAR Buffer[LPC_MAX_MESSAGE_LENGTH];
+    } Data;
+} REQUEST;
+
+static PVOID volatile Pending;
+
+static DWORD WINAPI
+ReceiveRequests(PVOID Parameter)
+{
+    REQUEST Request;
+    NTSTATUS Status;
+
+    for (;;)
+    {
+        Status = NtReplyWaitReceivePort(Listener, &Request.Context, NULL, &Request.Data.Message.Header);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        InterlockedExchangePointer(&Pending, &Request);
+        SendMessageW(Manager, WM_APP, 0, 0);
+    }
+}
+
+static LRESULT CALLBACK
+ManagerProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
+{
+    if (Message == WM_CLOSE)
+        return 0;
+    if (Message == WM_APP)
+    {
+        REQUEST *Request = InterlockedExchangePointer(&Pending, NULL);
+        if (Request)
+        {
+            SURFACE_MESSAGE Copy = Request->Data.Message;
+            HandleMessage(Request->Context, &Copy);
+        }
+        return 0;
+    }
+    return DefWindowProcW(Window, Message, wParam, lParam);
+}
+
+BOOL
+StartSurfaceManager(VOID)
+{
+    WNDCLASSW Class = {0};
+    OBJECT_ATTRIBUTES Attributes;
+    WCHAR Buffer[64];
+    UNICODE_STRING Name;
+    HANDLE Thread;
+
+    Class.lpfnWndProc = SurfaceProc;
+    Class.hInstance = GetModuleHandleW(NULL);
+    Class.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    Class.lpszClassName = SurfaceClass;
+    if (!RegisterClassW(&Class))
+        return FALSE;
+    Class.lpfnWndProc = ManagerProc;
+    Class.lpszClassName = L"NativeSurfaceManager";
+    if (!RegisterClassW(&Class))
+        return FALSE;
+    Manager = CreateWindowW(Class.lpszClassName, NULL, WS_POPUP, 0, 0, 0, 0, HWND_MESSAGE, NULL, Class.hInstance, NULL);
+    if (!Manager)
+        return FALSE;
+    SurfacePortName(&Name, Buffer);
+    InitializeObjectAttributes(&Attributes, &Name, 0, NULL, NULL);
+    if (!NT_SUCCESS(NtCreatePort(&Listener, &Attributes, 0, sizeof(SURFACE_MESSAGE), 0)))
+        return FALSE;
+    Thread = CreateThread(NULL, 0, ReceiveRequests, NULL, 0, NULL);
+    if (!Thread)
+    {
+        NtClose(Listener);
+        return FALSE;
+    }
+    CloseHandle(Thread);
+    return TRUE;
+}

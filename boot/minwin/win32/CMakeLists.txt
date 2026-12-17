@@ -1,4 +1,4 @@
-add_executable(mwsess WIN32 EXCLUDE_FROM_ALL session.c terminal.c)
+add_executable(mwsess WIN32 EXCLUDE_FROM_ALL session.c terminal.c surface.c)
 set_module_type(mwsess win32gui UNICODE ENTRYPOINT SessionMain 0)
 target_include_directories(mwsess PRIVATE ${REACTOS_SOURCE_DIR}/drivers/setup/blue)
 target_link_libraries(mwsess ntcon blue_screen)

@@ -5,6 +5,7 @@ add_subdirectory(sdk/lib/pseh)
 add_subdirectory(sdk/lib/nt)
 add_subdirectory(sdk/lib/smlib)
 add_subdirectory(sdk/lib/ntcon)
+add_subdirectory(sdk/lib/ntsurface)
 
 add_subdirectory(sdk/lib/apisets)
 add_subdirectory(sdk/lib/rtl)
