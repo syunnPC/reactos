@@ -1,0 +1,10 @@
+[FREELOADER]
+DefaultOS=MinWin
+TimeOut=10
+
+[Display]
+TitleText=ReactOS MinWin
+MinimalUI=Yes
+
+[Operating Systems]
+@boot_entries@@boot_sections@

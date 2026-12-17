@@ -5,21 +5,44 @@ foreach(option ISO_COMMON_OPTIONS ISO_BOOT_OPTIONS ISO_BOOT_FILES_OPTIONS ISO_LA
 endforeach()
 
 set(boot_dir ${REACTOS_BINARY_DIR}/boot)
-set(freeldr_ini ${CMAKE_CURRENT_SOURCE_DIR}/freeldr.ini)
+set(ramdisk_image liveimg.iso)
+set(debug_options "/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200 /SOS")
 if(ARCH STREQUAL "arm64" OR ARCH STREQUAL "ia64")
-    # Keep the boot volume accessible after UEFI Block I/O is gone.
-    set(ramdisk_image liveimg.iso)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${freeldr_ini})
-    file(READ ${freeldr_ini} menu)
+    set(direct_boot FALSE)
     # The firmware console and serial debugger share one UART.
-    string(REGEX REPLACE "MinWin_Serial=[^\n]*" "MinWin_Serial=\"ReactOS MinWin (Console on COM1)\"" menu "${menu}")
-    string(REGEX REPLACE "Options=[^\n]*/MINWINCONSOLE=COM2"
-        "Options=/NODEBUG /FASTDETECT /DETECTHAL /MININT /MINWINCONSOLE=COM1" menu "${menu}")
-    string(REPLACE "SystemPath=" "SystemPath=ramdisk(0)" menu "${menu}")
-    string(REPLACE "Options=" "Options=/RDPATH=${ramdisk_image} /RDEXPORTASCD " menu "${menu}")
-    set(freeldr_ini ${CMAKE_CURRENT_BINARY_DIR}/freeldr.ini)
-    file(GENERATE OUTPUT ${freeldr_ini} CONTENT "${menu}")
+    set(serial_title "Console on COM1")
+    set(serial_options "/NODEBUG /MINWINCONSOLE=COM1")
+else()
+    set(direct_boot TRUE)
+    set(serial_title "Console on COM2, Debug on COM1 115200")
+    set(serial_options "${debug_options} /MINWINCONSOLE=COM2")
 endif()
+
+set(boot_entries "")
+set(boot_sections "")
+macro(add_minwin_entry id title options)
+    string(APPEND boot_entries "${id}=\"ReactOS MinWin (${title})\"\n")
+    string(APPEND boot_sections "\n[${id}]\nBootType=Windows2003\n"
+        "SystemPath=${boot_device}\\reactos\n"
+        "Options=${boot_options}/FASTDETECT /DETECTHAL /MININT${options}\n")
+endmacro()
+
+function(add_minwin_profiles prefix title boot_device boot_options)
+    add_minwin_entry(${prefix} "${title}" "")
+    add_minwin_entry(${prefix}_Debug "${title}, Debug, COM1 115200" " ${debug_options}")
+    add_minwin_entry(${prefix}_Serial "${title}, ${serial_title}" " ${serial_options}")
+    add_minwin_entry(${prefix}_JIS "${title}, Japanese keyboard" " /MINWINKEYBOARD=JIS")
+
+    set(boot_entries "${boot_entries}" PARENT_SCOPE)
+    set(boot_sections "${boot_sections}" PARENT_SCOPE)
+endfunction()
+
+add_minwin_profiles(MinWin "RAM disk" "ramdisk(0)" "/RDPATH=${ramdisk_image} /RDEXPORTASCD ")
+if(direct_boot)
+    add_minwin_profiles(MinWin_Direct "Direct boot" "" "")
+endif()
+set(freeldr_ini ${CMAKE_CURRENT_BINARY_DIR}/freeldr.ini)
+configure_file(freeldr.ini.in ${freeldr_ini} @ONLY NEWLINE_STYLE UNIX)
 
 set(boot_files
     "${boot_dir}/empty"
@@ -134,23 +157,23 @@ function(add_minwin_image target)
         VERBATIM)
     add_custom_target(${target}_hives DEPENDS ${hives})
 
-    if(ramdisk_image)
-        set(live_image ${CMAKE_CURRENT_BINARY_DIR}/${ramdisk_image})
-        set(live_manifest ${CMAKE_CURRENT_BINARY_DIR}/liveimg.$<CONFIG>.lst)
-        list(JOIN files "\n" live_files)
-        file(GENERATE OUTPUT ${live_manifest} CONTENT "${live_files}\n")
-        set(make_ramdisk
-            BYPRODUCTS ${live_image}
-            COMMAND native-mkisofs -quiet -o ${live_image}
-                ${ISO_COMMON_OPTIONS} ${ISO_LAYOUT_OPTIONS} -path-list ${live_manifest})
-        set(files "${ramdisk_image}=${live_image}")
+    # Keep the system files on the outer ISO only for direct boot.
+    set(live_image ${CMAKE_CURRENT_BINARY_DIR}/${ramdisk_image})
+    set(live_manifest ${CMAKE_CURRENT_BINARY_DIR}/liveimg.$<CONFIG>.lst)
+    list(JOIN files "\n" live_files)
+    file(GENERATE OUTPUT ${live_manifest} CONTENT "${live_files}\n")
+    if(NOT direct_boot)
+        set(files "")
     endif()
+    list(APPEND files "${ramdisk_image}=${live_image}")
     list(PREPEND files ${boot_files})
     list(JOIN files "\n" file_list)
     set(manifest ${CMAKE_CURRENT_BINARY_DIR}/${target}.$<CONFIG>.lst)
     file(GENERATE OUTPUT ${manifest} CONTENT "${file_list}\n")
     add_custom_target(${target}
-        ${make_ramdisk}
+        BYPRODUCTS ${live_image}
+        COMMAND native-mkisofs -quiet -o ${live_image}
+            ${ISO_COMMON_OPTIONS} ${ISO_LAYOUT_OPTIONS} -path-list ${live_manifest}
         COMMAND native-mkisofs -quiet -o ${image}
             ${ISO_COMMON_OPTIONS} ${ISO_BOOT_OPTIONS} ${ISO_BOOT_FILES_OPTIONS} ${ISO_LAYOUT_OPTIONS}
             -path-list ${manifest}
