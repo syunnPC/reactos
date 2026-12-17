@@ -6,8 +6,8 @@
 
 #include "ntsh.h"
 
-static NTSTATUS
-OpenKey(PHANDLE Key, PCWSTR Path, ACCESS_MASK Access, BOOLEAN Create)
+NTSTATUS
+OpenRegistryKey(PHANDLE Key, PCWSTR Path, ACCESS_MASK Access, BOOLEAN Create)
 {
     PWSTR Expanded = NULL;
     UNICODE_STRING Name, User;
@@ -196,7 +196,7 @@ RegistryCommand(PSTREAMS Io, ULONG Count, PWSTR *Args)
         Access = Count == 3 ? DELETE : KEY_SET_VALUE;
     else
         return STATUS_INVALID_PARAMETER;
-    Status = OpenKey(&Key, Args[2], Access, Create);
+    Status = OpenRegistryKey(&Key, Args[2], Access, Create);
     if (!NT_SUCCESS(Status))
         return Status;
     if (Count >= 4)

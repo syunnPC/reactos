@@ -250,6 +250,19 @@ MoreCommand(
     PWSTR *Args);
 
 NTSTATUS
+PnpCommand(
+    PSTREAMS Io,
+    ULONG Count,
+    PWSTR *Args);
+
+NTSTATUS
+OpenRegistryKey(
+    PHANDLE Key,
+    PCWSTR Path,
+    ACCESS_MASK Access,
+    BOOLEAN Create);
+
+NTSTATUS
 RegistryCommand(
     PSTREAMS Io,
     ULONG Count,

@@ -5,6 +5,7 @@ add_executable(ntsh WIN32
     console.c
     file.c
     system.c
+    pnp.c
     registry.c)
 set_module_type(ntsh nativecui)
 target_link_libraries(ntsh ntcon rtl_vista smlib)

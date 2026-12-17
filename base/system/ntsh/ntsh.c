@@ -199,6 +199,7 @@ const ENTRY Commands[] = {
     {L"sysinfo", SystemCommand, L""},
     {L"drivers", SystemCommand, L""},
     {L"devices", SystemCommand, L""},
+    {L"pnp", PnpCommand, L"[/v] [/problems] [id-or-service ...]  (match any substring)"},
     {L"reg", RegistryCommand,
      L"query key [value] | create key | set key value sz|expand|dword|binary data | delete key [value]"},
     {L"objdir", SystemCommand, L"[object-directory]"},
