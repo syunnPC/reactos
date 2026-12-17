@@ -36,7 +36,9 @@ SerialAddDevice(
 
     /* The legacy driver initialization call has no PDO. */
     if (!Pdo)
+    {
         return STATUS_SUCCESS;
+    }
 
 	/* Create new device object */
 	_swprintf(DeviceNameBuffer, L"\\Device\\Serial%lu", IoGetConfigurationInformation()->SerialCount);
