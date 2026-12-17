@@ -1,0 +1,10 @@
+add_executable(ntview WIN32 EXCLUDE_FROM_ALL ntview.c bitmap.c)
+set_module_type(ntview nativecui)
+target_link_libraries(ntview ntsurface ntcon)
+add_importlibs(ntview ntdll)
+add_dependencies(ntview psdk)
+
+add_executable(ntview_test WIN32 EXCLUDE_FROM_ALL tests/bitmap.c bitmap.c)
+set_module_type(ntview_test nativecui)
+add_importlibs(ntview_test ntdll)
+add_dependencies(ntview_test psdk)
