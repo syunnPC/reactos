@@ -15,6 +15,81 @@
             NtTerminateProcess(NtCurrentProcess(), (NTSTATUS)(0xC0000000 | __LINE__));                                 \
     } while (0)
 
+static VOID
+TestRegions(VOID)
+{
+    NT_SURFACE Window;
+    NT_SURFACE_BUFFER Buffer;
+    NT_SURFACE_LAYOUT Layout = {240, 120, 496, NtSurfaceRgb565};
+    NT_SURFACE_RECT Damage[] = {{0, 0, 120, 60}, {120, 60, 120, 60}};
+    NT_SURFACE_EVENT Event;
+    ULONG X, Y;
+
+    Check(NT_SUCCESS(NtSurfaceCreateWindow(&Window, 240, 120, L"Regions")));
+    Check(NT_SUCCESS(NtSurfaceCreateBuffer(&Buffer, &Layout)));
+    Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &Buffer, NULL, 0)));
+    Check(NT_SUCCESS(NtSurfaceWaitBuffer(&Buffer)));
+    for (Y = 0; Y < Layout.Height; ++Y)
+    {
+        PUSHORT Row = (PUSHORT)((PUCHAR)Buffer.Pixels + Y * Layout.Stride);
+        for (X = 0; X < Layout.Width; ++X)
+            Row[X] = Y < 60 ? (X < 120 ? 0xF800 : 0x07E0) : (X < 120 ? 0x001F : 0xFFFF);
+    }
+    Check(NT_SUCCESS(NtSurfaceSetBufferWallpaper(&Buffer)));
+    Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &Buffer, Damage, ARRAYSIZE(Damage))));
+    Check(NT_SUCCESS(NtSurfaceWaitBuffer(&Buffer)));
+    NtSurfaceDestroyBuffer(&Buffer);
+    do
+    {
+        Check(NT_SUCCESS(NtSurfaceGetEvent(&Window, TRUE, &Event)));
+    } while (Event.Type != NtSurfaceCloseRequest);
+    NtSurfaceClose(&Window);
+}
+
+static VOID
+TestBuffers(VOID)
+{
+    NT_SURFACE Window;
+    NT_SURFACE_BUFFER First, Second;
+    NT_SURFACE_LAYOUT Layout = {160, 96, 672, NtSurfaceXrgb8888};
+    NT_SURFACE_RECT Damage[] = {{0, 0, 32, 24}, {128, 72, 32, 24}};
+    ULONG Row;
+
+    Check(NT_SUCCESS(NtSurfaceCreateWindow(&Window, 160, 96, L"Buffers")));
+    Check(!Window.Pixels);
+    Check(NtSurfacePresent(&Window, NULL) == STATUS_INVALID_PARAMETER);
+    Check(NT_SUCCESS(NtSurfaceCreateBuffer(&First, &Layout)));
+    Layout.Stride = 639;
+    Check(NtSurfaceCreateBuffer(&Second, &Layout) == STATUS_INVALID_PARAMETER);
+    Layout.Width = 200;
+    Layout.Height = 120;
+    Layout.Stride = 408;
+    Layout.Format = NtSurfaceRgb565;
+    Check(NT_SUCCESS(NtSurfaceCreateBuffer(&Second, &Layout)));
+    for (Row = 0; Row < First.Layout.Height; ++Row)
+        RtlFillMemory((PUCHAR)First.Pixels + Row * First.Layout.Stride, 160 * 4, 0x7F);
+    Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &First, NULL, 0)));
+    Check(NtSurfaceSubmit(&Window, &First, NULL, 0) == STATUS_DEVICE_BUSY);
+    Check(NtSurfaceSetBufferWallpaper(&First) == STATUS_DEVICE_BUSY);
+    for (Row = 0; Row < Second.Layout.Height; ++Row)
+        RtlFillMemory((PUCHAR)Second.Pixels + Row * Second.Layout.Stride, 200 * 2, 0xFF);
+    Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &Second, NULL, 0)));
+    Check(NT_SUCCESS(NtSurfaceWaitBuffer(&First)));
+    Check(NT_SUCCESS(NtSurfaceWaitBuffer(&Second)));
+    Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &First, Damage, ARRAYSIZE(Damage))));
+    Check(NT_SUCCESS(NtSurfaceWaitBuffer(&First)));
+    Damage[1].Width++;
+    Check(NtSurfaceSubmit(&Window, &First, Damage, ARRAYSIZE(Damage)) == STATUS_INVALID_PARAMETER);
+    Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &First, NULL, 0)));
+    NtSurfaceDestroyBuffer(&First);
+    NtSurfaceClose(&Window);
+    Check(NT_SUCCESS(NtSurfaceCreateWindow(&Window, 200, 120, NULL)));
+    Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &Second, NULL, 0)));
+    Check(NT_SUCCESS(NtSurfaceWaitBuffer(&Second)));
+    NtSurfaceDestroyBuffer(&Second);
+    NtSurfaceClose(&Window);
+}
+
 VOID NTAPI
 NtProcessStartup(PPEB Peb)
 {
@@ -25,6 +100,11 @@ NtProcessStartup(PPEB Peb)
     NTSTATUS Status;
     PCWSTR Line = RtlNormalizeProcessParams(Peb->ProcessParameters)->CommandLine.Buffer;
 
+    if (wcsstr(Line, L" /regions"))
+    {
+        TestRegions();
+        NtTerminateProcess(NtCurrentProcess(), STATUS_SUCCESS);
+    }
     if (wcsstr(Line, L" /clear"))
     {
         Check(NT_SUCCESS(NtSurfaceSetWallpaper(NULL)));
@@ -68,5 +148,6 @@ NtProcessStartup(PPEB Peb)
     } while (Status == STATUS_SUCCESS);
     Check(Status == STATUS_NO_MORE_ENTRIES);
     NtSurfaceClose(&Second);
+    TestBuffers();
     NtTerminateProcess(NtCurrentProcess(), STATUS_SUCCESS);
 }

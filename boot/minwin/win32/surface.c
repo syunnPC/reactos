@@ -23,8 +23,15 @@ typedef struct _CLIENT
 {
     HANDLE Port;
     REMOTE_PORT_VIEW View;
+    HANDLE ProcessId;
+    struct _CLIENT *Next;
+    ULONG WindowId;
     HWND Window;
+    NT_SURFACE_LAYOUT Layout;
     FRAME Frame;
+    NT_SURFACE_RECT *Damage;
+    ULONG DamageCount, Capacity;
+    NTSTATUS Result;
     SURFACE_MESSAGE Waiter;
     ULONG Head, Count;
     NT_SURFACE_EVENT Events[128];
@@ -34,6 +41,23 @@ static const WCHAR SurfaceClass[] = L"NativeSurface";
 static HWND Manager;
 static HANDLE Listener;
 static FRAME Wallpaper;
+static PCLIENT Windows;
+static ULONG LastWindowId;
+
+static NTSTATUS
+CopyRectangle(PCLIENT Source, PULONG Pixels, const NT_SURFACE_RECT *Damage);
+
+static VOID
+SetFrameSize(PFRAME Frame, ULONG Width, ULONG Height)
+{
+    PBITMAPINFOHEADER Header = &Frame->Bitmap.bmiHeader;
+
+    Header->biSize = sizeof(*Header);
+    Header->biWidth = Width;
+    Header->biHeight = -(LONG)Height;
+    Header->biPlanes = 1;
+    Header->biBitCount = 32;
+}
 
 static VOID
 PaintFrame(HWND Window, PFRAME Frame)
@@ -87,22 +111,27 @@ SetWallpaper(PCLIENT Client)
 
     if (Client)
     {
-        Bytes =
-            (SIZE_T)Client->Frame.Bitmap.bmiHeader.biWidth * -Client->Frame.Bitmap.bmiHeader.biHeight * sizeof(ULONG);
+        NT_SURFACE_RECT Full = {0, 0, Client->Layout.Width, Client->Layout.Height};
+        NTSTATUS Status;
+
+        if (!Client->Layout.Width)
+            return STATUS_INVALID_PARAMETER;
+        Bytes = (SIZE_T)Client->Layout.Width * Client->Layout.Height * sizeof(ULONG);
         Pixels = HeapAlloc(GetProcessHeap(), 0, Bytes);
         if (!Pixels)
             return STATUS_NO_MEMORY;
-        if (!ReadProcessMemory(GetCurrentProcess(), Client->View.ViewBase, Pixels, Bytes, NULL))
+        Status = CopyRectangle(Client, Pixels, &Full);
+        if (!NT_SUCCESS(Status))
         {
             HeapFree(GetProcessHeap(), 0, Pixels);
-            return STATUS_ACCESS_VIOLATION;
+            return Status;
         }
         if ((GetShellWindow() != Manager && !SetShellWindow(Manager)) || !PositionWallpaper())
         {
             HeapFree(GetProcessHeap(), 0, Pixels);
             return STATUS_UNSUCCESSFUL;
         }
-        Wallpaper.Bitmap = Client->Frame.Bitmap;
+        SetFrameSize(&Wallpaper, Client->Layout.Width, Client->Layout.Height);
     }
     else
         ShowWindow(Manager, SW_HIDE);
@@ -234,13 +263,13 @@ CreateSurface(PCLIENT Client, PSURFACE_MESSAGE Message)
 {
     ULONG Width = Message->Data.Create.Width, Height = Message->Data.Create.Height;
     ULONG Bytes = Message->Data.Create.TitleBytes;
-    PBITMAPINFOHEADER Header = &Client->Frame.Bitmap.bmiHeader;
     RECT Work, Rect = {0};
     PWSTR Title;
 
-    if (Client->Window || !SurfaceValidSize(Width, Height) ||
-        (SIZE_T)Width * Height * sizeof(ULONG) > Client->View.ViewSize || Bytes > Client->View.ViewSize ||
-        Bytes > UNICODE_STRING_MAX_BYTES || Bytes % sizeof(WCHAR))
+    if (!SurfaceValidSize(Width, Height) ||
+        (Message->Operation == SurfaceCreate &&
+         (Width > MAXULONG / sizeof(ULONG) || (SIZE_T)Width * Height * sizeof(ULONG) > Client->View.ViewSize)) ||
+        Bytes > Client->View.ViewSize || Bytes > UNICODE_STRING_MAX_BYTES || Bytes % sizeof(WCHAR))
         return STATUS_INVALID_PARAMETER;
     if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &Work, 0) || !AdjustWindowRect(&Rect, WS_OVERLAPPEDWINDOW, FALSE))
         return STATUS_UNSUCCESSFUL;
@@ -254,48 +283,112 @@ CreateSurface(PCLIENT Client, PSURFACE_MESSAGE Message)
         return STATUS_ACCESS_VIOLATION;
     }
 
-    Header->biSize = sizeof(*Header);
-    Header->biWidth = Width;
-    Header->biHeight = -(LONG)Height;
-    Header->biPlanes = 1;
-    Header->biBitCount = 32;
+    SetFrameSize(&Client->Frame, Width, Height);
     Client->Window = CreateWindowW(
         SurfaceClass, Title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
         min(Width + Rect.right - Rect.left, (ULONG)(Work.right - Work.left)),
         min(Height + Rect.bottom - Rect.top, (ULONG)(Work.bottom - Work.top)), NULL, NULL, GetModuleHandleW(NULL),
         Client);
     HeapFree(GetProcessHeap(), 0, Title);
-    return Client->Window ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    if (!Client->Window)
+        return STATUS_UNSUCCESSFUL;
+    if (Message->Operation == SurfaceCreate)
+    {
+        Client->Layout.Width = Width;
+        Client->Layout.Height = Height;
+        Client->Layout.Stride = Width * sizeof(ULONG);
+        Client->Layout.Format = NtSurfaceXrgb8888;
+    }
+    Client->WindowId = ++LastWindowId;
+    if (!Client->WindowId)
+        Client->WindowId = ++LastWindowId;
+    Client->Next = Windows;
+    Windows = Client;
+    Message->Data.Submit.ManagerId = GetCurrentProcessId();
+    Message->Data.Submit.WindowId = Client->WindowId;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
-Present(PCLIENT Client, const NT_SURFACE_RECT *Damage)
+CopyRectangle(PCLIENT Source, PULONG Pixels, const NT_SURFACE_RECT *Damage)
+{
+    NT_SURFACE_LAYOUT *Layout = &Source->Layout;
+    ULONG Width = Layout->Width, Stride = Layout->Stride;
+    ULONG PixelSize = Layout->Format == NtSurfaceRgb565 ? 2 : 4;
+    PUCHAR Src = Source->View.ViewBase;
+    ULONG Row, X;
+
+    if (!SurfaceValidDamage(Width, Layout->Height, Damage))
+        return STATUS_INVALID_PARAMETER;
+    Src += (SIZE_T)Damage->Y * Stride + Damage->X * PixelSize;
+    Pixels += (SIZE_T)Damage->Y * Width + Damage->X;
+    if (PixelSize == 4 && Damage->Width == Width && Stride == (SIZE_T)Width * 4)
+        return ReadProcessMemory(GetCurrentProcess(), Src, Pixels, (SIZE_T)Stride * Damage->Height, NULL)
+                   ? STATUS_SUCCESS
+                   : STATUS_ACCESS_VIOLATION;
+
+    for (Row = 0; Row < Damage->Height; ++Row)
+    {
+        PULONG Dest = Pixels + (SIZE_T)Row * Width;
+        if (!ReadProcessMemory(GetCurrentProcess(), Src + (SIZE_T)Row * Stride, Dest, Damage->Width * PixelSize, NULL))
+            return STATUS_ACCESS_VIOLATION;
+        if (PixelSize == 2)
+        {
+            /* Expand from the right so that the source row fits in the destination. */
+            for (X = Damage->Width; X--;)
+            {
+                PUCHAR Pair = (PUCHAR)Dest + X * 2;
+                ULONG Word = Pair[0] | (Pair[1] << 8);
+                ULONG Color = ((Word & 0xF800) << 8) | ((Word & 0x07E0) << 5) | ((Word & 31) << 3);
+                Dest[X] = Color | ((Color >> 5) & 0x070007) | ((Color >> 6) & 0x000300);
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+Present(PCLIENT Client, PCLIENT Source, const NT_SURFACE_RECT *Damage, ULONG Count)
 {
     PFRAME Frame = &Client->Frame;
-    ULONG Width = Frame->Bitmap.bmiHeader.biWidth, Height = -Frame->Bitmap.bmiHeader.biHeight;
-    ULONG Row, Rows;
-    SIZE_T Offset, Bytes;
+    ULONG Width = Source->Layout.Width, Height = Source->Layout.Height;
+    NT_SURFACE_RECT Full = {0, 0, Width, Height};
+    PULONG Pixels = Frame->Pixels;
     RECT Rect, Dirty;
+    NTSTATUS Status;
+    ULONG Index;
 
-    if (!SurfaceValidDamage(Width, Height, Damage))
+    if (!Width)
         return STATUS_INVALID_PARAMETER;
-    if (!Frame->Pixels)
+    if (!Count)
     {
-        Frame->Pixels = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)Width * Height * sizeof(ULONG));
-        if (!Frame->Pixels)
+        Damage = &Full;
+        Count = 1;
+    }
+    if (!Pixels || Frame->Bitmap.bmiHeader.biWidth != (LONG)Width || Frame->Bitmap.bmiHeader.biHeight != -(LONG)Height)
+    {
+        Pixels = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)Width * Height * sizeof(ULONG));
+        if (!Pixels)
             return STATUS_NO_MEMORY;
     }
-    Offset = (SIZE_T)Damage->Y * Width + Damage->X;
-    Rows = Damage->Width == Width ? 1 : Damage->Height;
-    Bytes = (SIZE_T)Damage->Width * sizeof(ULONG);
-    if (Rows == 1)
-        Bytes *= Damage->Height;
-    /* Copy before acknowledging so subsequent writes cannot affect a repaint. */
-    for (Row = 0; Row < Rows; ++Row, Offset += Width)
+    for (Index = 0; Index < Count; ++Index)
     {
-        if (!ReadProcessMemory(
-                GetCurrentProcess(), (PULONG)Client->View.ViewBase + Offset, Frame->Pixels + Offset, Bytes, NULL))
-            return STATUS_ACCESS_VIOLATION;
+        Status = CopyRectangle(Source, Pixels, &Damage[Index]);
+        if (!NT_SUCCESS(Status))
+        {
+            if (Pixels != Frame->Pixels)
+                HeapFree(GetProcessHeap(), 0, Pixels);
+            return Status;
+        }
+    }
+    if (Pixels != Frame->Pixels)
+    {
+        if (Frame->Pixels)
+            HeapFree(GetProcessHeap(), 0, Frame->Pixels);
+        Frame->Pixels = Pixels;
+        SetFrameSize(Frame, Width, Height);
+        Damage = &Full;
+        Count = 1;
     }
     if (!IsWindowVisible(Client->Window))
     {
@@ -308,12 +401,62 @@ Present(PCLIENT Client, const NT_SURFACE_RECT *Damage)
     GetClientRect(Client->Window, &Rect);
     if (Rect.right == (LONG)Width && Rect.bottom == (LONG)Height)
     {
-        SetRect(&Dirty, Damage->X, Damage->Y, Damage->X + Damage->Width, Damage->Y + Damage->Height);
-        InvalidateRect(Client->Window, &Dirty, FALSE);
+        for (Index = 0; Index < Count; ++Index, ++Damage)
+        {
+            SetRect(&Dirty, Damage->X, Damage->Y, Damage->X + Damage->Width, Damage->Y + Damage->Height);
+            InvalidateRect(Client->Window, &Dirty, FALSE);
+        }
     }
     else
         InvalidateRect(Client->Window, NULL, FALSE);
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+QueueDamage(PCLIENT Client, PSURFACE_MESSAGE Message)
+{
+    ULONG Index = Message->Data.Region.Index;
+    NT_SURFACE_RECT *Rect = &Message->Data.Region.Rect;
+
+    if (!Index)
+        Client->DamageCount = 0;
+    if (Index != Client->DamageCount || !SurfaceValidDamage(Client->Layout.Width, Client->Layout.Height, Rect))
+        return STATUS_INVALID_PARAMETER;
+    if (Index == Client->Capacity)
+    {
+        ULONG Capacity = Index ? Index * 2 : 4;
+        SIZE_T Bytes = (SIZE_T)Capacity * sizeof(*Rect);
+        NT_SURFACE_RECT *Damage;
+
+        if (Capacity <= Index || Bytes / sizeof(*Rect) != Capacity)
+            return STATUS_NO_MEMORY;
+        Damage = Client->Damage ? HeapReAlloc(GetProcessHeap(), 0, Client->Damage, Bytes)
+                                : HeapAlloc(GetProcessHeap(), 0, Bytes);
+        if (!Damage)
+            return STATUS_NO_MEMORY;
+        Client->Damage = Damage;
+        Client->Capacity = Capacity;
+    }
+    Client->Damage[Client->DamageCount++] = *Rect;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+SubmitBuffer(PCLIENT Buffer, PSURFACE_MESSAGE Message)
+{
+    PCLIENT Window;
+    ULONG Count = Message->Data.Submit.Count;
+
+    if (Count && Count != Buffer->DamageCount)
+        return NT_SUCCESS(Buffer->Result) ? STATUS_INVALID_PARAMETER : Buffer->Result;
+    if (Message->Data.Submit.ManagerId != GetCurrentProcessId())
+        return STATUS_PORT_DISCONNECTED;
+    for (Window = Windows; Window; Window = Window->Next)
+    {
+        if (Window->WindowId == Message->Data.Submit.WindowId && Window->ProcessId == Buffer->ProcessId)
+            return Present(Window, Buffer, Buffer->Damage, Count);
+    }
+    return STATUS_INVALID_HANDLE;
 }
 
 static NTSTATUS
@@ -326,16 +469,27 @@ Dispatch(PCLIENT Client, PSURFACE_MESSAGE Message)
         return STATUS_REVISION_MISMATCH;
     if (Message->Operation == SurfaceClearWallpaper)
         return SetWallpaper(NULL);
-    if (Message->Operation == SurfaceCreate)
-        return CreateSurface(Client, Message);
+    if (Message->Operation == SurfaceSetWallpaper)
+        return SetWallpaper(Client);
+    if (!Client->Window && !Client->Layout.Width)
+    {
+        if (Message->Operation == SurfaceCreate || Message->Operation == SurfaceCreateWindow)
+            return CreateSurface(Client, Message);
+        if (Message->Operation == SurfaceCreateBuffer)
+        {
+            NT_SURFACE_LAYOUT *Layout = &Message->Data.Layout;
+            if (!SurfaceValidLayout(Layout) || (SIZE_T)Layout->Stride * Layout->Height > Client->View.ViewSize)
+                return STATUS_INVALID_PARAMETER;
+            Client->Layout = *Layout;
+            return STATUS_SUCCESS;
+        }
+    }
     if (!Client->Window)
-        return STATUS_INVALID_HANDLE;
+        return Client->Layout.Width && Message->Operation == SurfaceWaitBuffer ? Client->Result : STATUS_INVALID_HANDLE;
     switch (Message->Operation)
     {
         case SurfacePresent:
-            return Present(Client, &Message->Data.Damage);
-        case SurfaceSetWallpaper:
-            return SetWallpaper(Client);
+            return Present(Client, Client, &Message->Data.Damage, 1);
         case SurfacePollEvent:
         case SurfaceWaitEvent:
             if (Client->Count)
@@ -373,6 +527,7 @@ HandleMessage(PCLIENT Client, PSURFACE_MESSAGE Message)
             return;
         }
         Client->View.Length = sizeof(Client->View);
+        Client->ProcessId = Message->Header.ClientId.UniqueProcess;
         Status = NtAcceptConnectPort(&Port, Client, &Message->Header, TRUE, NULL, &Client->View);
         if (NT_SUCCESS(Status))
         {
@@ -385,12 +540,35 @@ HandleMessage(PCLIENT Client, PSURFACE_MESSAGE Message)
     }
     else if (Client && Message->Header.u2.s2.Type == LPC_PORT_CLOSED)
     {
+        if (Client->WindowId)
+        {
+            PCLIENT *Link = &Windows;
+            while (*Link && *Link != Client)
+                Link = &(*Link)->Next;
+            if (*Link)
+                *Link = Client->Next;
+        }
         if (Client->Window)
             DestroyWindow(Client->Window);
+        if (Client->Damage)
+            HeapFree(GetProcessHeap(), 0, Client->Damage);
         if (Client->Frame.Pixels)
             HeapFree(GetProcessHeap(), 0, Client->Frame.Pixels);
         NtClose(Client->Port);
         HeapFree(GetProcessHeap(), 0, Client);
+    }
+    else if (Client && Message->Header.u2.s2.Type == LPC_DATAGRAM && !Client->WindowId && Client->Layout.Width)
+    {
+        if (Message->Header.u1.s1.DataLength != sizeof(*Message) - sizeof(PORT_MESSAGE) ||
+            Message->Version != SURFACE_PROTOCOL_VERSION)
+            return;
+        if (Message->Operation == SurfaceQueueDamage)
+            Client->Result = QueueDamage(Client, Message);
+        else if (Message->Operation == SurfaceSubmit)
+        {
+            Client->Result = SubmitBuffer(Client, Message);
+            Client->DamageCount = 0;
+        }
     }
     else if (Client && Message->Header.u2.s2.Type == LPC_REQUEST)
     {

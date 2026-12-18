@@ -21,7 +21,12 @@ typedef enum _SURFACE_OPERATION
     SurfacePollEvent,
     SurfaceWaitEvent,
     SurfaceSetWallpaper,
-    SurfaceClearWallpaper
+    SurfaceClearWallpaper,
+    SurfaceCreateWindow,
+    SurfaceCreateBuffer,
+    SurfaceQueueDamage,
+    SurfaceSubmit,
+    SurfaceWaitBuffer
 } SURFACE_OPERATION;
 
 typedef struct _SURFACE_MESSAGE
@@ -37,6 +42,17 @@ typedef struct _SURFACE_MESSAGE
             ULONG Width, Height;
             ULONG TitleBytes; /* The initial view contains the UTF-16 title. */
         } Create;
+        struct
+        {
+            ULONG ManagerId, WindowId;
+            ULONG Count;
+        } Submit;
+        struct
+        {
+            ULONG Index;
+            NT_SURFACE_RECT Rect;
+        } Region;
+        NT_SURFACE_LAYOUT Layout;
         NT_SURFACE_RECT Damage;
         NT_SURFACE_EVENT Event;
     } Data;
@@ -59,6 +75,26 @@ SurfaceValidSize(ULONG Width, ULONG Height)
 {
     return Width && Height && Width <= MAXLONG && Height <= MAXLONG &&
            Width <= (MAXULONG_PTR >> 1) / sizeof(ULONG) / Height;
+}
+
+static __inline BOOLEAN
+SurfaceValidLayout(const NT_SURFACE_LAYOUT *Layout)
+{
+    ULONG Bytes;
+
+    switch (Layout->Format)
+    {
+        case NtSurfaceXrgb8888:
+            Bytes = 4;
+            break;
+        case NtSurfaceRgb565:
+            Bytes = 2;
+            break;
+        default:
+            return FALSE;
+    }
+    return SurfaceValidSize(Layout->Width, Layout->Height) && Layout->Width <= Layout->Stride / Bytes &&
+           Layout->Stride <= (MAXULONG_PTR >> 1) / Layout->Height;
 }
 
 static __inline BOOLEAN

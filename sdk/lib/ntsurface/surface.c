@@ -9,15 +9,21 @@
 #include <ndk/obfuncs.h>
 #include <reactos/subsys/surface.h>
 
+static VOID
+SurfaceHeader(PSURFACE_MESSAGE Message, ULONG Operation)
+{
+    Message->Header.u1.s1.TotalLength = sizeof(*Message);
+    Message->Header.u1.s1.DataLength = sizeof(*Message) - sizeof(PORT_MESSAGE);
+    Message->Version = SURFACE_PROTOCOL_VERSION;
+    Message->Operation = Operation;
+}
+
 static NTSTATUS
 SurfaceCall(HANDLE Port, PSURFACE_MESSAGE Message, ULONG Operation)
 {
     NTSTATUS Status;
 
-    Message->Header.u1.s1.TotalLength = sizeof(*Message);
-    Message->Header.u1.s1.DataLength = sizeof(*Message) - sizeof(PORT_MESSAGE);
-    Message->Version = SURFACE_PROTOCOL_VERSION;
-    Message->Operation = Operation;
+    SurfaceHeader(Message, Operation);
     Status = NtRequestWaitReplyPort(Port, &Message->Header, &Message->Header);
     if (!NT_SUCCESS(Status))
         return Status;
@@ -56,13 +62,37 @@ SurfaceConnect(PHANDLE Port, PPORT_VIEW View)
     return Status;
 }
 
-NTSTATUS NTAPI
-NtSurfaceOpen(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title)
+static NTSTATUS
+SurfaceMap(PHANDLE Port, SIZE_T Bytes, PVOID *Base)
+{
+    PORT_VIEW View = {0};
+    LARGE_INTEGER Size;
+    NTSTATUS Status;
+
+    *Base = NULL;
+    if (!Bytes)
+        return SurfaceConnect(Port, NULL);
+    Size.QuadPart = Bytes;
+    View.Length = sizeof(View);
+    View.ViewSize = Bytes;
+    Status = NtCreateSection(
+        &View.SectionHandle, SECTION_MAP_READ | SECTION_MAP_WRITE, NULL, &Size, PAGE_READWRITE, SEC_COMMIT, NULL);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = SurfaceConnect(Port, &View);
+    NtClose(View.SectionHandle);
+    if (NT_SUCCESS(Status))
+        *Base = View.ViewBase;
+    return Status;
+}
+
+static NTSTATUS
+OpenWindow(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title, BOOLEAN WithPixels)
 {
     SURFACE_MESSAGE Message = {0};
-    PORT_VIEW View = {0};
     UNICODE_STRING Caption;
-    LARGE_INTEGER Size;
+    SIZE_T Bytes;
+    PVOID Base;
     NTSTATUS Status;
 
     RtlZeroMemory(Surface, sizeof(*Surface));
@@ -71,31 +101,42 @@ NtSurfaceOpen(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title)
     Status = RtlInitUnicodeStringEx(&Caption, Title);
     if (!NT_SUCCESS(Status))
         return Status;
-    Size.QuadPart = max((ULONGLONG)Width * Height * sizeof(ULONG), Caption.Length);
-    View.Length = sizeof(View);
-    View.ViewSize = (SIZE_T)Size.QuadPart;
-    Status = NtCreateSection(
-        &View.SectionHandle, SECTION_MAP_READ | SECTION_MAP_WRITE, NULL, &Size, PAGE_READWRITE, SEC_COMMIT, NULL);
-    if (!NT_SUCCESS(Status))
-        return Status;
-    Status = SurfaceConnect(&Surface->Port, &View);
-    NtClose(View.SectionHandle);
+    Bytes = WithPixels ? (SIZE_T)Width * Height * sizeof(ULONG) : 0;
+    Status = SurfaceMap(&Surface->Port, max(Bytes, Caption.Length), &Base);
     if (!NT_SUCCESS(Status))
         return Status;
 
     Surface->Width = Width;
     Surface->Height = Height;
-    Surface->Pixels = View.ViewBase;
+    Surface->Pixels = WithPixels ? Base : NULL;
     Message.Data.Create.Width = Width;
     Message.Data.Create.Height = Height;
     Message.Data.Create.TitleBytes = Caption.Length;
     if (Caption.Length)
-        RtlCopyMemory(View.ViewBase, Caption.Buffer, Caption.Length);
-    Status = SurfaceCall(Surface->Port, &Message, SurfaceCreate);
-    RtlZeroMemory(View.ViewBase, Caption.Length);
+        RtlCopyMemory(Base, Caption.Buffer, Caption.Length);
+    Status = SurfaceCall(Surface->Port, &Message, WithPixels ? SurfaceCreate : SurfaceCreateWindow);
+    if (Caption.Length)
+        RtlZeroMemory(Base, Caption.Length);
     if (!NT_SUCCESS(Status))
         NtSurfaceClose(Surface);
+    else
+    {
+        Surface->ManagerId = Message.Data.Submit.ManagerId;
+        Surface->WindowId = Message.Data.Submit.WindowId;
+    }
     return Status;
+}
+
+NTSTATUS NTAPI
+NtSurfaceOpen(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title)
+{
+    return OpenWindow(Surface, Width, Height, Title, TRUE);
+}
+
+NTSTATUS NTAPI
+NtSurfaceCreateWindow(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title)
+{
+    return OpenWindow(Surface, Width, Height, Title, FALSE);
 }
 
 NTSTATUS NTAPI
@@ -104,10 +145,11 @@ NtSurfaceReconnect(PNT_SURFACE Surface, PCWSTR Title)
     NT_SURFACE Replacement;
     NTSTATUS Status;
 
-    Status = NtSurfaceOpen(&Replacement, Surface->Width, Surface->Height, Title);
+    Status = OpenWindow(&Replacement, Surface->Width, Surface->Height, Title, Surface->Pixels != NULL);
     if (!NT_SUCCESS(Status))
         return Status;
-    RtlCopyMemory(Replacement.Pixels, Surface->Pixels, (SIZE_T)Surface->Width * Surface->Height * sizeof(ULONG));
+    if (Surface->Pixels)
+        RtlCopyMemory(Replacement.Pixels, Surface->Pixels, (SIZE_T)Surface->Width * Surface->Height * sizeof(ULONG));
     NtSurfaceClose(Surface);
     *Surface = Replacement;
     return STATUS_SUCCESS;
@@ -118,6 +160,8 @@ NtSurfacePresent(PNT_SURFACE Surface, const NT_SURFACE_RECT *Damage)
 {
     SURFACE_MESSAGE Message = {0};
 
+    if (!Surface->Pixels)
+        return STATUS_INVALID_PARAMETER;
     if (Damage)
     {
         if (!SurfaceValidDamage(Surface->Width, Surface->Height, Damage))
@@ -130,6 +174,95 @@ NtSurfacePresent(PNT_SURFACE Surface, const NT_SURFACE_RECT *Damage)
         Message.Data.Damage.Height = Surface->Height;
     }
     return SurfaceCall(Surface->Port, &Message, SurfacePresent);
+}
+
+NTSTATUS NTAPI
+NtSurfaceCreateBuffer(PNT_SURFACE_BUFFER Buffer, const NT_SURFACE_LAYOUT *Layout)
+{
+    SURFACE_MESSAGE Message = {0};
+    NTSTATUS Status;
+
+    RtlZeroMemory(Buffer, sizeof(*Buffer));
+    if (!SurfaceValidLayout(Layout))
+        return STATUS_INVALID_PARAMETER;
+    Status = SurfaceMap(&Buffer->Port, (SIZE_T)Layout->Stride * Layout->Height, &Buffer->Pixels);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Message.Data.Layout = *Layout;
+    Status = SurfaceCall(Buffer->Port, &Message, SurfaceCreateBuffer);
+    if (NT_SUCCESS(Status))
+        Buffer->Layout = *Layout;
+    else
+        NtSurfaceDestroyBuffer(Buffer);
+    return Status;
+}
+
+NTSTATUS NTAPI
+NtSurfaceSubmit(PNT_SURFACE Surface, PNT_SURFACE_BUFFER Buffer, const NT_SURFACE_RECT *Damage, ULONG Count)
+{
+    SURFACE_MESSAGE Message = {0};
+    NTSTATUS Status;
+    ULONG Index;
+
+    if (Buffer->Busy)
+        return STATUS_DEVICE_BUSY;
+    if (!Surface->WindowId || !Buffer->Port || (Count && !Damage))
+        return STATUS_INVALID_PARAMETER;
+    for (Index = 0; Index < Count; ++Index)
+    {
+        if (!SurfaceValidDamage(Buffer->Layout.Width, Buffer->Layout.Height, &Damage[Index]))
+            return STATUS_INVALID_PARAMETER;
+    }
+
+    SurfaceHeader(&Message, SurfaceQueueDamage);
+    for (Index = 0; Index < Count; ++Index)
+    {
+        Message.Data.Region.Index = Index;
+        Message.Data.Region.Rect = Damage[Index];
+        Status = NtRequestPort(Buffer->Port, &Message.Header);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    SurfaceHeader(&Message, SurfaceSubmit);
+    Message.Data.Submit.ManagerId = Surface->ManagerId;
+    Message.Data.Submit.WindowId = Surface->WindowId;
+    Message.Data.Submit.Count = Count;
+    Status = NtRequestPort(Buffer->Port, &Message.Header);
+    if (NT_SUCCESS(Status))
+        Buffer->Busy = TRUE;
+    return Status;
+}
+
+NTSTATUS NTAPI
+NtSurfaceWaitBuffer(PNT_SURFACE_BUFFER Buffer)
+{
+    SURFACE_MESSAGE Message = {0};
+    NTSTATUS Status;
+
+    if (!Buffer->Busy)
+        return STATUS_SUCCESS;
+    /* The release request follows the submission on the same FIFO port. */
+    Status = SurfaceCall(Buffer->Port, &Message, SurfaceWaitBuffer);
+    Buffer->Busy = FALSE;
+    return Status;
+}
+
+VOID NTAPI
+NtSurfaceDestroyBuffer(PNT_SURFACE_BUFFER Buffer)
+{
+    if (Buffer->Port)
+        NtClose(Buffer->Port);
+    RtlZeroMemory(Buffer, sizeof(*Buffer));
+}
+
+NTSTATUS NTAPI
+NtSurfaceSetBufferWallpaper(PNT_SURFACE_BUFFER Buffer)
+{
+    SURFACE_MESSAGE Message = {0};
+
+    if (Buffer->Busy)
+        return STATUS_DEVICE_BUSY;
+    return SurfaceCall(Buffer->Port, &Message, SurfaceSetWallpaper);
 }
 
 NTSTATUS NTAPI

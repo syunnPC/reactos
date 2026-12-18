@@ -19,12 +19,34 @@ extern "C"
         ULONG Width, Height;
         /* Top-down XRGB8888, Width pixels per row. */
         PULONG Pixels;
+        ULONG ManagerId, WindowId;
     } NT_SURFACE, *PNT_SURFACE;
 
     typedef struct _NT_SURFACE_RECT
     {
         ULONG X, Y, Width, Height;
     } NT_SURFACE_RECT;
+
+    typedef enum _NT_SURFACE_FORMAT
+    {
+        NtSurfaceXrgb8888 = 1,
+        NtSurfaceRgb565
+    } NT_SURFACE_FORMAT;
+
+    typedef struct _NT_SURFACE_LAYOUT
+    {
+        ULONG Width, Height;
+        ULONG Stride; /* Bytes per row, top down. */
+        ULONG Format;
+    } NT_SURFACE_LAYOUT;
+
+    typedef struct _NT_SURFACE_BUFFER
+    {
+        HANDLE Port;
+        NT_SURFACE_LAYOUT Layout;
+        PVOID Pixels;
+        BOOLEAN Busy;
+    } NT_SURFACE_BUFFER, *PNT_SURFACE_BUFFER;
 
     typedef enum _NT_SURFACE_EVENT_TYPE
     {
@@ -51,6 +73,27 @@ extern "C"
 
     NTSTATUS NTAPI
     NtSurfaceOpen(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title);
+
+    /* Create only the window. Submit independently allocated buffers to display it. */
+    NTSTATUS NTAPI
+    NtSurfaceCreateWindow(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title);
+
+    NTSTATUS NTAPI
+    NtSurfaceCreateBuffer(PNT_SURFACE_BUFFER Buffer, const NT_SURFACE_LAYOUT *Layout);
+
+    /* Zero rectangles updates the entire window. Wait for release before writing again. */
+    NTSTATUS NTAPI
+    NtSurfaceSubmit(PNT_SURFACE Surface, PNT_SURFACE_BUFFER Buffer, const NT_SURFACE_RECT *Damage, ULONG Count);
+
+    /* Returns the result of the queued update, independently of screen refresh. */
+    NTSTATUS NTAPI
+    NtSurfaceWaitBuffer(PNT_SURFACE_BUFFER Buffer);
+
+    VOID NTAPI
+    NtSurfaceDestroyBuffer(PNT_SURFACE_BUFFER Buffer);
+
+    NTSTATUS NTAPI
+    NtSurfaceSetBufferWallpaper(PNT_SURFACE_BUFFER Buffer);
 
     /* Recreate the window and retain its pixels. Refresh cached pixel pointers on success. */
     NTSTATUS NTAPI
