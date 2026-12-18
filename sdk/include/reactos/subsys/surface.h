@@ -32,7 +32,10 @@ typedef enum _SURFACE_OPERATION
     SurfaceMoveResize,
     SurfaceWindowAction,
     SurfaceSetTitle,
-    SurfaceSetIcon
+    SurfaceSetIcon,
+    SurfaceGetOutput,
+    SurfaceGetWindowOutput,
+    SurfaceFullscreenOnOutput
 } SURFACE_OPERATION;
 
 typedef struct _SURFACE_MESSAGE
@@ -61,6 +64,8 @@ typedef struct _SURFACE_MESSAGE
         } Region;
         NT_SURFACE_LAYOUT Layout;
         NT_SURFACE_PLACEMENT Placement;
+        ULONG OutputIndex;
+        NT_SURFACE_OUTPUT Output;
         NT_SURFACE_RECT Damage;
         NT_SURFACE_EVENT Event;
     } Data;

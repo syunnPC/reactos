@@ -63,6 +63,20 @@ SurfaceConnect(PHANDLE Port, PPORT_VIEW View)
 }
 
 static NTSTATUS
+SessionCall(PSURFACE_MESSAGE Message, ULONG Operation)
+{
+    HANDLE Port;
+    NTSTATUS Status = SurfaceConnect(&Port, NULL);
+
+    if (NT_SUCCESS(Status))
+    {
+        Status = SurfaceCall(Port, Message, Operation);
+        NtClose(Port);
+    }
+    return Status;
+}
+
+static NTSTATUS
 SurfaceSection(PHANDLE Section, SIZE_T Bytes)
 {
     LARGE_INTEGER Size;
@@ -161,6 +175,39 @@ NtSurfaceCreatePopup(PNT_SURFACE Popup, PNT_SURFACE Owner, ULONG Width, ULONG He
     if (!Owner || !Owner->WindowId)
         return STATUS_INVALID_HANDLE;
     return OpenWindow(Popup, Width, Height, Title, TRUE, Owner);
+}
+
+NTSTATUS NTAPI
+NtSurfaceGetOutput(ULONG Index, NT_SURFACE_OUTPUT *Output)
+{
+    SURFACE_MESSAGE Message = {0};
+    NTSTATUS Status;
+
+    Message.Data.OutputIndex = Index;
+    Status = SessionCall(&Message, SurfaceGetOutput);
+    if (NT_SUCCESS(Status))
+        *Output = Message.Data.Output;
+    return Status;
+}
+
+NTSTATUS NTAPI
+NtSurfaceGetWindowOutput(PNT_SURFACE Surface, PULONG Index)
+{
+    SURFACE_MESSAGE Message = {0};
+    NTSTATUS Status = SurfaceCall(Surface->Port, &Message, SurfaceGetWindowOutput);
+
+    if (NT_SUCCESS(Status))
+        *Index = Message.Data.OutputIndex;
+    return Status;
+}
+
+NTSTATUS NTAPI
+NtSurfaceFullscreenOnOutput(PNT_SURFACE Surface, ULONG Index)
+{
+    SURFACE_MESSAGE Message = {0};
+
+    Message.Data.OutputIndex = Index;
+    return SurfaceCall(Surface->Port, &Message, SurfaceFullscreenOnOutput);
 }
 
 NTSTATUS NTAPI
@@ -389,19 +436,10 @@ NTSTATUS NTAPI
 NtSurfaceSetWallpaper(PNT_SURFACE Surface)
 {
     SURFACE_MESSAGE Message = {0};
-    NTSTATUS Status;
-    HANDLE Port;
 
     if (Surface)
         return SurfaceCall(Surface->Port, &Message, SurfaceSetWallpaper);
-
-    Status = SurfaceConnect(&Port, NULL);
-    if (NT_SUCCESS(Status))
-    {
-        Status = SurfaceCall(Port, &Message, SurfaceClearWallpaper);
-        NtClose(Port);
-    }
-    return Status;
+    return SessionCall(&Message, SurfaceClearWallpaper);
 }
 
 NTSTATUS NTAPI

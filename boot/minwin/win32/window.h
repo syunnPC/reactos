@@ -14,6 +14,12 @@ typedef struct _WINDOW_STATE
 } WINDOW_STATE, *PWINDOW_STATE;
 
 NTSTATUS
+OutputCommand(HWND Window, PWINDOW_STATE State, PSURFACE_MESSAGE Message);
+
+VOID
+UpdateFullscreen(HWND Window);
+
+NTSTATUS
 WindowCommand(HWND Window, PWINDOW_STATE State, PSURFACE_MESSAGE Message);
 
 NTSTATUS

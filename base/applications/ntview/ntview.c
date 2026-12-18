@@ -132,6 +132,18 @@ View(PNT_SURFACE Surface, PNT_SURFACE_BUFFER Buffer)
                         Surface, Placement.State == NtSurfaceFullscreen ? NtSurfaceRestore : NtSurfaceFullscreen);
                 continue;
             }
+            if (Key == L'N')
+            {
+                ULONG Output;
+                Status = NtSurfaceGetWindowOutput(Surface, &Output);
+                if (NT_SUCCESS(Status))
+                {
+                    Status = NtSurfaceFullscreenOnOutput(Surface, Output + 1);
+                    if (Status == STATUS_NO_MORE_ENTRIES)
+                        Status = NtSurfaceFullscreenOnOutput(Surface, 0);
+                }
+                continue;
+            }
             if (Key == L'W')
             {
                 Status = NtSurfaceSetBufferWallpaper(Buffer);
@@ -235,7 +247,7 @@ NtProcessStartup(PPEB Peb)
     static const WCHAR Usage[] =
         L"ntview [/wallpaper] file.bmp | ntview /clear\r\n"
         L"Uncompressed BMP. H/left click: flip horizontally. V/right click: flip vertically.\r\n"
-        L"F: toggle fullscreen. W: set wallpaper. Esc or Q: close.\r\n";
+        L"F: toggle fullscreen. N: fullscreen on next display. W: set wallpaper. Esc or Q: close.\r\n";
     PWSTR Line = RtlNormalizeProcessParams(Peb->ProcessParameters)->CommandLine.Buffer;
     PWSTR Path;
     BOOLEAN Wallpaper;

@@ -46,14 +46,10 @@ LeaveFullscreen(HWND Window, PWINDOW_STATE State)
 }
 
 static NTSTATUS
-Fullscreen(HWND Window, PWINDOW_STATE State)
+Fullscreen(HWND Window, PWINDOW_STATE State, const RECT *Rect)
 {
-    MONITORINFO Monitor = {sizeof(Monitor)};
-    RECT *Rect = &Monitor.rcMonitor;
     WINDOWPLACEMENT Placement = {sizeof(Placement)};
 
-    if (!GetMonitorInfoW(MonitorFromWindow(Window, MONITOR_DEFAULTTONEAREST), &Monitor))
-        return STATUS_UNSUCCESSFUL;
     if (!State->Saved.length)
     {
         if (!GetWindowPlacement(Window, &Placement))
@@ -70,6 +66,75 @@ Fullscreen(HWND Window, PWINDOW_STATE State)
         return STATUS_SUCCESS;
     LeaveFullscreen(Window, State);
     return STATUS_UNSUCCESSFUL;
+}
+
+VOID
+UpdateFullscreen(HWND Window)
+{
+    MONITORINFO Info = {sizeof(Info)};
+    RECT *Rect = &Info.rcMonitor;
+
+    if (!IsIconic(Window) && GetMonitorInfoW(MonitorFromWindow(Window, MONITOR_DEFAULTTONEAREST), &Info))
+        SetWindowPos(
+            Window, NULL, Rect->left, Rect->top, Rect->right - Rect->left, Rect->bottom - Rect->top,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+typedef struct _OUTPUT_QUERY
+{
+    HMONITOR Target;
+    ULONG Index, Current;
+    HMONITOR Found;
+} OUTPUT_QUERY;
+
+static BOOL CALLBACK
+FindOutput(HMONITOR Monitor, HDC Dc, PRECT Rect, LPARAM Parameter)
+{
+    OUTPUT_QUERY *Query = (OUTPUT_QUERY *)Parameter;
+
+    if (Query->Target ? Monitor == Query->Target : Query->Current == Query->Index)
+    {
+        Query->Found = Monitor;
+        return FALSE;
+    }
+    ++Query->Current;
+    return TRUE;
+}
+
+NTSTATUS
+OutputCommand(HWND Window, PWINDOW_STATE State, PSURFACE_MESSAGE Message)
+{
+    OUTPUT_QUERY Query = {0};
+    MONITORINFO Info = {sizeof(Info)};
+    NT_SURFACE_OUTPUT *Output = &Message->Data.Output;
+
+    if (Message->Operation == SurfaceGetWindowOutput)
+    {
+        Query.Target = MonitorFromWindow(Window, MONITOR_DEFAULTTONEAREST);
+        if (!Query.Target)
+            return STATUS_NO_SUCH_DEVICE;
+    }
+    else
+        Query.Index = Message->Data.OutputIndex;
+    if (EnumDisplayMonitors(NULL, NULL, FindOutput, (LPARAM)&Query))
+        return STATUS_NO_MORE_ENTRIES;
+    if (!Query.Found)
+        return STATUS_UNSUCCESSFUL;
+    if (Message->Operation == SurfaceGetWindowOutput)
+    {
+        Message->Data.OutputIndex = Query.Current;
+        return STATUS_SUCCESS;
+    }
+    if (!GetMonitorInfoW(Query.Found, &Info))
+        return STATUS_NO_SUCH_DEVICE;
+    if (Message->Operation == SurfaceFullscreenOnOutput)
+        return Fullscreen(Window, State, &Info.rcMonitor);
+    Output->X = Info.rcMonitor.left;
+    Output->Y = Info.rcMonitor.top;
+    Output->Width = Info.rcMonitor.right - Info.rcMonitor.left;
+    Output->Height = Info.rcMonitor.bottom - Info.rcMonitor.top;
+    Output->Primary = !!(Info.dwFlags & MONITORINFOF_PRIMARY);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -105,7 +170,12 @@ WindowCommand(HWND Window, PWINDOW_STATE State, PSURFACE_MESSAGE Message)
     switch (Action)
     {
         case NtSurfaceFullscreen:
-            return Fullscreen(Window, State);
+        {
+            MONITORINFO Info = {sizeof(Info)};
+            if (!GetMonitorInfoW(MonitorFromWindow(Window, MONITOR_DEFAULTTONEAREST), &Info))
+                return STATUS_NO_SUCH_DEVICE;
+            return Fullscreen(Window, State, &Info.rcMonitor);
+        }
         case NtSurfaceRestore:
         case NtSurfaceMinimize:
         case NtSurfaceMaximize:

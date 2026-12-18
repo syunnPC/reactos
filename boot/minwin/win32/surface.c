@@ -560,6 +560,8 @@ Dispatch(PCLIENT Client, PSURFACE_MESSAGE Message)
         return STATUS_INFO_LENGTH_MISMATCH;
     if (Message->Version != SURFACE_PROTOCOL_VERSION)
         return STATUS_REVISION_MISMATCH;
+    if (Message->Operation == SurfaceGetOutput)
+        return OutputCommand(NULL, NULL, Message);
     if (Message->Operation == SurfaceClearWallpaper)
         return SetWallpaper(NULL);
     if (Message->Operation == SurfaceSetWallpaper)
@@ -585,6 +587,9 @@ Dispatch(PCLIENT Client, PSURFACE_MESSAGE Message)
         return Client->Layout.Width && Message->Operation == SurfaceWaitBuffer ? Client->Result : STATUS_INVALID_HANDLE;
     switch (Message->Operation)
     {
+        case SurfaceGetWindowOutput:
+        case SurfaceFullscreenOnOutput:
+            return OutputCommand(Client->Window, &Client->State, Message);
         case SurfaceWindowAction:
             if (Message->Data.Placement.State == NtSurfaceFit || Message->Data.Placement.State == NtSurfaceStretch)
             {
@@ -726,8 +731,21 @@ ManagerProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
         return 0;
     if (Message == WM_MOUSEACTIVATE)
         return MA_NOACTIVATE;
-    if (Message == WM_DISPLAYCHANGE && Wallpaper.Image.Pixels)
-        PositionWallpaper();
+    if (Message == WM_DISPLAYCHANGE)
+    {
+        PCLIENT Client;
+        if (Wallpaper.Image.Pixels)
+            PositionWallpaper();
+        for (Client = Windows; Client; Client = Client->Next)
+        {
+            if (!Client->Window)
+                continue;
+            if (Client->State.Saved.length)
+                UpdateFullscreen(Client->Window);
+            QueueEvent(Client, NtSurfaceOutputsChanged, 0, 0, 0, 0);
+        }
+        InvalidateOverlays(NULL, NULL);
+    }
     if (Message == WM_PAINT)
     {
         PaintFrame(Window, &Wallpaper, DesktopColor());

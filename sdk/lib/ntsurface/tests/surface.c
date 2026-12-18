@@ -18,6 +18,42 @@ VOID TestComposition(VOID);
     } while (0)
 
 static VOID
+TestOutputs(VOID)
+{
+    NT_SURFACE_OUTPUT Output;
+    NT_SURFACE Window;
+    NT_SURFACE_PLACEMENT Placement;
+    ULONG Index, Primary = 0, Current;
+    NTSTATUS Status;
+
+    Check(NT_SUCCESS(NtSurfaceOpen(&Window, 240, 120, NULL)));
+    Check(NT_SUCCESS(NtSurfacePresent(&Window, NULL)));
+    for (Index = 0;; ++Index)
+    {
+        Status = NtSurfaceGetOutput(Index, &Output);
+        if (Status == STATUS_NO_MORE_ENTRIES)
+            break;
+        Check(NT_SUCCESS(Status));
+        Check(Output.Width && Output.Height);
+        if (Output.Primary)
+            ++Primary;
+        Check(NT_SUCCESS(NtSurfaceFullscreenOnOutput(&Window, Index)));
+        Check(NT_SUCCESS(NtSurfaceGetPlacement(&Window, &Placement)));
+        Check(Placement.State == NtSurfaceFullscreen);
+        Check(Placement.X == Output.X && Placement.Y == Output.Y);
+        Check(Placement.Width == Output.Width && Placement.Height == Output.Height);
+        Check(NT_SUCCESS(NtSurfaceGetWindowOutput(&Window, &Current)));
+        Check(Current == Index);
+    }
+    Check(Index && Primary == 1);
+    Check(NtSurfaceFullscreenOnOutput(&Window, Index) == STATUS_NO_MORE_ENTRIES);
+    Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceRestore)));
+    Check(NT_SUCCESS(NtSurfaceGetPlacement(&Window, &Placement)));
+    Check(Placement.State == NtSurfaceRestore);
+    NtSurfaceClose(&Window);
+}
+
+static VOID
 TestWindows(VOID)
 {
     NT_SURFACE Window, Popup;
@@ -258,5 +294,6 @@ NtProcessStartup(PPEB Peb)
     NtSurfaceClose(&Second);
     TestBuffers();
     TestWindows();
+    TestOutputs();
     NtTerminateProcess(NtCurrentProcess(), STATUS_SUCCESS);
 }

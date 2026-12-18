@@ -49,6 +49,13 @@ extern "C"
         ULONG State;
     } NT_SURFACE_PLACEMENT;
 
+    typedef struct _NT_SURFACE_OUTPUT
+    {
+        LONG X, Y;
+        ULONG Width, Height;
+        ULONG Primary;
+    } NT_SURFACE_OUTPUT;
+
     typedef enum _NT_SURFACE_FORMAT
     {
         NtSurfaceXrgb8888 = 1,
@@ -81,7 +88,8 @@ extern "C"
         NtSurfaceMotion,
         NtSurfaceButton,
         NtSurfaceScroll,
-        NtSurfaceInputLost
+        NtSurfaceInputLost,
+        NtSurfaceOutputsChanged
     } NT_SURFACE_EVENT_TYPE;
 
     typedef struct _NT_SURFACE_EVENT
@@ -103,6 +111,16 @@ extern "C"
 
     NTSTATUS NTAPI
     NtSurfaceCreatePopup(PNT_SURFACE Popup, PNT_SURFACE Owner, ULONG Width, ULONG Height, PCWSTR Title);
+
+    /* Enumerate from zero to STATUS_NO_MORE_ENTRIES. Refresh indices on NtSurfaceOutputsChanged. */
+    NTSTATUS NTAPI
+    NtSurfaceGetOutput(ULONG Index, NT_SURFACE_OUTPUT *Output);
+
+    NTSTATUS NTAPI
+    NtSurfaceGetWindowOutput(PNT_SURFACE Surface, PULONG Index);
+
+    NTSTATUS NTAPI
+    NtSurfaceFullscreenOnOutput(PNT_SURFACE Surface, ULONG Index);
 
     NTSTATUS NTAPI
     NtSurfaceGetPlacement(PNT_SURFACE Surface, NT_SURFACE_PLACEMENT *Placement);
