@@ -94,7 +94,7 @@ SurfaceMap(PHANDLE Port, SIZE_T Bytes, PVOID *Base)
 }
 
 static NTSTATUS
-OpenWindow(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title, BOOLEAN WithPixels)
+OpenWindow(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title, BOOLEAN WithPixels, PNT_SURFACE Owner)
 {
     SURFACE_MESSAGE Message = {0};
     UNICODE_STRING Caption;
@@ -121,7 +121,16 @@ OpenWindow(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title, BOOLEAN
     Message.Data.Create.TitleBytes = Caption.Length;
     if (Caption.Length)
         RtlCopyMemory(Base, Caption.Buffer, Caption.Length);
-    Status = SurfaceCall(Surface->Port, &Message, WithPixels ? SurfaceCreate : SurfaceCreateWindow);
+    if (Owner)
+    {
+        Message.Data.Create.ManagerId = Owner->ManagerId;
+        Message.Data.Create.OwnerId = Owner->WindowId;
+    }
+    Status = SurfaceCall(
+        Surface->Port, &Message,
+        Owner        ? SurfaceCreatePopup
+        : WithPixels ? SurfaceCreate
+                     : SurfaceCreateWindow);
     if (Caption.Length)
         RtlZeroMemory(Base, Caption.Length);
     if (!NT_SUCCESS(Status))
@@ -137,13 +146,88 @@ OpenWindow(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title, BOOLEAN
 NTSTATUS NTAPI
 NtSurfaceOpen(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title)
 {
-    return OpenWindow(Surface, Width, Height, Title, TRUE);
+    return OpenWindow(Surface, Width, Height, Title, TRUE, NULL);
 }
 
 NTSTATUS NTAPI
 NtSurfaceCreateWindow(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title)
 {
-    return OpenWindow(Surface, Width, Height, Title, FALSE);
+    return OpenWindow(Surface, Width, Height, Title, FALSE, NULL);
+}
+
+NTSTATUS NTAPI
+NtSurfaceCreatePopup(PNT_SURFACE Popup, PNT_SURFACE Owner, ULONG Width, ULONG Height, PCWSTR Title)
+{
+    if (!Owner || !Owner->WindowId)
+        return STATUS_INVALID_HANDLE;
+    return OpenWindow(Popup, Width, Height, Title, TRUE, Owner);
+}
+
+NTSTATUS NTAPI
+NtSurfaceGetPlacement(PNT_SURFACE Surface, NT_SURFACE_PLACEMENT *Placement)
+{
+    SURFACE_MESSAGE Message = {0};
+    NTSTATUS Status = SurfaceCall(Surface->Port, &Message, SurfaceGetPlacement);
+    if (NT_SUCCESS(Status))
+        *Placement = Message.Data.Placement;
+    return Status;
+}
+
+NTSTATUS NTAPI
+NtSurfaceMoveResize(PNT_SURFACE Surface, LONG X, LONG Y, ULONG Width, ULONG Height)
+{
+    SURFACE_MESSAGE Message = {0};
+
+    Message.Data.Placement.X = X;
+    Message.Data.Placement.Y = Y;
+    Message.Data.Placement.Width = Width;
+    Message.Data.Placement.Height = Height;
+    return SurfaceCall(Surface->Port, &Message, SurfaceMoveResize);
+}
+
+NTSTATUS NTAPI
+NtSurfaceWindowAction(PNT_SURFACE Surface, NT_SURFACE_WINDOW_ACTION Action)
+{
+    SURFACE_MESSAGE Message = {0};
+    Message.Data.Placement.State = Action;
+    return SurfaceCall(Surface->Port, &Message, SurfaceWindowAction);
+}
+
+NTSTATUS NTAPI
+NtSurfaceSetTitle(PNT_SURFACE Surface, PCWSTR Title)
+{
+    SURFACE_MESSAGE Message = {0};
+    UNICODE_STRING Text;
+    HANDLE Port;
+    PVOID Base;
+    NTSTATUS Status;
+
+    Status = RtlInitUnicodeStringEx(&Text, Title);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = SurfaceMap(&Port, Text.Length, &Base);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (Text.Length)
+        RtlCopyMemory(Base, Text.Buffer, Text.Length);
+    Message.Data.Submit.ManagerId = Surface->ManagerId;
+    Message.Data.Submit.WindowId = Surface->WindowId;
+    Message.Data.Submit.Count = Text.Length;
+    Status = SurfaceCall(Port, &Message, SurfaceSetTitle);
+    NtClose(Port);
+    return Status;
+}
+
+NTSTATUS NTAPI
+NtSurfaceSetIcon(PNT_SURFACE Surface, PNT_SURFACE_BUFFER Buffer)
+{
+    SURFACE_MESSAGE Message = {0};
+
+    if (Buffer->Busy)
+        return STATUS_DEVICE_BUSY;
+    Message.Data.Submit.ManagerId = Surface->ManagerId;
+    Message.Data.Submit.WindowId = Surface->WindowId;
+    return SurfaceCall(Buffer->Port, &Message, SurfaceSetIcon);
 }
 
 NTSTATUS NTAPI
@@ -152,7 +236,7 @@ NtSurfaceReconnect(PNT_SURFACE Surface, PCWSTR Title)
     NT_SURFACE Replacement;
     NTSTATUS Status;
 
-    Status = OpenWindow(&Replacement, Surface->Width, Surface->Height, Title, Surface->Pixels != NULL);
+    Status = OpenWindow(&Replacement, Surface->Width, Surface->Height, Title, Surface->Pixels != NULL, NULL);
     if (!NT_SUCCESS(Status))
         return Status;
     if (Surface->Pixels)

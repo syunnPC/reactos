@@ -26,7 +26,13 @@ typedef enum _SURFACE_OPERATION
     SurfaceCreateBuffer,
     SurfaceQueueDamage,
     SurfaceSubmit,
-    SurfaceWaitBuffer
+    SurfaceWaitBuffer,
+    SurfaceCreatePopup,
+    SurfaceGetPlacement,
+    SurfaceMoveResize,
+    SurfaceWindowAction,
+    SurfaceSetTitle,
+    SurfaceSetIcon
 } SURFACE_OPERATION;
 
 typedef struct _SURFACE_MESSAGE
@@ -41,6 +47,7 @@ typedef struct _SURFACE_MESSAGE
         {
             ULONG Width, Height;
             ULONG TitleBytes; /* The initial view contains the UTF-16 title. */
+            ULONG ManagerId, OwnerId;
         } Create;
         struct
         {
@@ -53,6 +60,7 @@ typedef struct _SURFACE_MESSAGE
             NT_SURFACE_RECT Rect;
         } Region;
         NT_SURFACE_LAYOUT Layout;
+        NT_SURFACE_PLACEMENT Placement;
         NT_SURFACE_RECT Damage;
         NT_SURFACE_EVENT Event;
     } Data;

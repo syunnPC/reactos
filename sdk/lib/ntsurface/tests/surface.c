@@ -16,6 +16,55 @@
     } while (0)
 
 static VOID
+TestWindows(VOID)
+{
+    NT_SURFACE Window, Popup;
+    NT_SURFACE_PLACEMENT Placement;
+    NT_SURFACE_EVENT Event;
+    NT_SURFACE_BUFFER Icon;
+    NT_SURFACE_LAYOUT Layout = {16, 16, 64, NtSurfaceXrgb8888};
+
+    Check(NT_SUCCESS(NtSurfaceOpen(&Window, 240, 160, L"Window")));
+    Check(NT_SUCCESS(NtSurfacePresent(&Window, NULL)));
+    Check(NT_SUCCESS(NtSurfaceSetTitle(&Window, L"New title")));
+    Check(NT_SUCCESS(NtSurfaceCreateBuffer(&Icon, &Layout)));
+    RtlFillMemory(Icon.Pixels, 16 * 64, 0xFF);
+    Check(NT_SUCCESS(NtSurfaceSetIcon(&Window, &Icon)));
+    NtSurfaceDestroyBuffer(&Icon);
+    Check(NT_SUCCESS(NtSurfaceMoveResize(&Window, 70, 90, 320, 200)));
+    Check(NT_SUCCESS(NtSurfaceGetPlacement(&Window, &Placement)));
+    Check(Placement.X == 70 && Placement.Y == 90 && Placement.Width == 320 && Placement.Height == 200);
+    Check(NtSurfaceMoveResize(&Window, 10, 10, 0, 200) == STATUS_INVALID_PARAMETER);
+    Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceFullscreen)));
+    Check(NT_SUCCESS(NtSurfaceGetPlacement(&Window, &Placement)));
+    Check(Placement.State == NtSurfaceFullscreen);
+    Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceRestore)));
+    Check(NT_SUCCESS(NtSurfaceGetPlacement(&Window, &Placement)));
+    Check(Placement.X == 70 && Placement.Y == 90 && Placement.Width == 320 && Placement.Height == 200);
+    Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceMaximize)));
+    Check(NT_SUCCESS(NtSurfaceGetPlacement(&Window, &Placement)));
+    Check(Placement.State == NtSurfaceMaximize);
+    Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceMinimize)));
+    Check(NT_SUCCESS(NtSurfaceGetPlacement(&Window, &Placement)));
+    Check(Placement.State == NtSurfaceMinimize);
+    Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceRestore)));
+    Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceHideFrame)));
+    Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceShowFrame)));
+    Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceLower)));
+    Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceRaise)));
+    Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceActivate)));
+    Check(NT_SUCCESS(NtSurfaceCreatePopup(&Popup, &Window, 128, 64, L"Popup")));
+    Check(NT_SUCCESS(NtSurfaceMoveResize(&Popup, 90, 110, 128, 64)));
+    Check(NT_SUCCESS(NtSurfacePresent(&Popup, NULL)));
+    NtSurfaceClose(&Window);
+    do
+    {
+        Check(NT_SUCCESS(NtSurfaceGetEvent(&Popup, FALSE, &Event)));
+    } while (Event.Type != NtSurfaceCloseRequest);
+    NtSurfaceClose(&Popup);
+}
+
+static VOID
 TestRegions(VOID)
 {
     NT_SURFACE Window;
@@ -154,5 +203,6 @@ NtProcessStartup(PPEB Peb)
     Check(Status == STATUS_NO_MORE_ENTRIES);
     NtSurfaceClose(&Second);
     TestBuffers();
+    TestWindows();
     NtTerminateProcess(NtCurrentProcess(), STATUS_SUCCESS);
 }

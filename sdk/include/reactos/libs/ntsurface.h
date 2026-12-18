@@ -27,6 +27,26 @@ extern "C"
         ULONG X, Y, Width, Height;
     } NT_SURFACE_RECT;
 
+    typedef enum _NT_SURFACE_WINDOW_ACTION
+    {
+        NtSurfaceRestore = 1,
+        NtSurfaceMinimize,
+        NtSurfaceMaximize,
+        NtSurfaceFullscreen,
+        NtSurfaceActivate,
+        NtSurfaceRaise,
+        NtSurfaceLower,
+        NtSurfaceHideFrame,
+        NtSurfaceShowFrame
+    } NT_SURFACE_WINDOW_ACTION;
+
+    typedef struct _NT_SURFACE_PLACEMENT
+    {
+        LONG X, Y; /* Client origin in desktop coordinates. */
+        ULONG Width, Height;
+        ULONG State;
+    } NT_SURFACE_PLACEMENT;
+
     typedef enum _NT_SURFACE_FORMAT
     {
         NtSurfaceXrgb8888 = 1,
@@ -77,6 +97,24 @@ extern "C"
     /* Create only the window. Submit independently allocated buffers to display it. */
     NTSTATUS NTAPI
     NtSurfaceCreateWindow(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title);
+
+    NTSTATUS NTAPI
+    NtSurfaceCreatePopup(PNT_SURFACE Popup, PNT_SURFACE Owner, ULONG Width, ULONG Height, PCWSTR Title);
+
+    NTSTATUS NTAPI
+    NtSurfaceGetPlacement(PNT_SURFACE Surface, NT_SURFACE_PLACEMENT *Placement);
+
+    NTSTATUS NTAPI
+    NtSurfaceMoveResize(PNT_SURFACE Surface, LONG X, LONG Y, ULONG Width, ULONG Height);
+
+    NTSTATUS NTAPI
+    NtSurfaceWindowAction(PNT_SURFACE Surface, NT_SURFACE_WINDOW_ACTION Action);
+
+    NTSTATUS NTAPI
+    NtSurfaceSetTitle(PNT_SURFACE Surface, PCWSTR Title);
+
+    NTSTATUS NTAPI
+    NtSurfaceSetIcon(PNT_SURFACE Surface, PNT_SURFACE_BUFFER Buffer);
 
     NTSTATUS NTAPI
     NtSurfaceCreateBuffer(PNT_SURFACE_BUFFER Buffer, const NT_SURFACE_LAYOUT *Layout);
