@@ -52,6 +52,10 @@ extern "C"
     NTSTATUS NTAPI
     NtSurfaceOpen(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title);
 
+    /* Recreate the window and retain its pixels. Refresh cached pixel pointers on success. */
+    NTSTATUS NTAPI
+    NtSurfaceReconnect(PNT_SURFACE Surface, PCWSTR Title);
+
     /* On return the client can write to the buffer again. NULL updates the full surface. */
     NTSTATUS NTAPI
     NtSurfacePresent(PNT_SURFACE Surface, const NT_SURFACE_RECT *Damage);

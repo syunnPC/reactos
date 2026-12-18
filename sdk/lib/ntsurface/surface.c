@@ -99,6 +99,21 @@ NtSurfaceOpen(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title)
 }
 
 NTSTATUS NTAPI
+NtSurfaceReconnect(PNT_SURFACE Surface, PCWSTR Title)
+{
+    NT_SURFACE Replacement;
+    NTSTATUS Status;
+
+    Status = NtSurfaceOpen(&Replacement, Surface->Width, Surface->Height, Title);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    RtlCopyMemory(Replacement.Pixels, Surface->Pixels, (SIZE_T)Surface->Width * Surface->Height * sizeof(ULONG));
+    NtSurfaceClose(Surface);
+    *Surface = Replacement;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI
 NtSurfacePresent(PNT_SURFACE Surface, const NT_SURFACE_RECT *Damage)
 {
     SURFACE_MESSAGE Message = {0};

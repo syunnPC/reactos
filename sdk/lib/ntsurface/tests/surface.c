@@ -59,6 +59,9 @@ NtProcessStartup(PPEB Peb)
     for (Index = 0; Index < Second.Width * Second.Height; ++Index)
         Second.Pixels[Index] = 0x128070;
     Check(NT_SUCCESS(NtSurfacePresent(&Second, NULL)));
+    Check(NT_SUCCESS(NtSurfaceReconnect(&Second, L"Reconnected")));
+    Check(Second.Pixels[0] == 0x128070 && Second.Pixels[Second.Width * Second.Height - 1] == 0x128070);
+    Check(NT_SUCCESS(NtSurfacePresent(&Second, NULL)));
     do
     {
         Status = NtSurfaceGetEvent(&Second, FALSE, &Event);

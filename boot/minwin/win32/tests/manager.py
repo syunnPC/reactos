@@ -40,10 +40,14 @@ with socket.socket(socket.AF_UNIX) as console:
     manager, parent = process("mwsurf.exe")
     assert parent == session
     wallpaper()
+    command(r"start ntview ..\reactos.bmp")
+    viewer, _ = process("ntview.exe")
     command("kill " + manager)
     time.sleep(2)
     replacement, parent = process("mwsurf.exe")
     assert parent == session and replacement != manager
+    assert process("ntview.exe")[0] == viewer
+    command("kill " + viewer)
     wallpaper()
     command("ntview /clear")
     assert "\n0\n" in command("echo %ERRORLEVEL%")

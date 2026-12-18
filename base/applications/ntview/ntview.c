@@ -6,6 +6,7 @@
 
 #include "bitmap.h"
 #include <ndk/iofuncs.h>
+#include <ndk/kefuncs.h>
 #include <ndk/obfuncs.h>
 #include <ndk/psfuncs.h>
 #include <ndk/rtlfuncs.h>
@@ -146,8 +147,32 @@ OpenImage(PCWSTR Path, BOOLEAN Wallpaper)
         return Status;
     Status = LoadBitmap(File, Path, &Surface);
     NtClose(File);
-    if (NT_SUCCESS(Status))
-        Status = Wallpaper ? NtSurfaceSetWallpaper(&Surface) : View(&Surface);
+    if (NT_SUCCESS(Status) && Wallpaper)
+        Status = NtSurfaceSetWallpaper(&Surface);
+    else if (NT_SUCCESS(Status))
+    {
+        LARGE_INTEGER Delay;
+        ULONG Attempt;
+
+        Delay.QuadPart = -100 * 10000;
+        for (;;)
+        {
+            Status = View(&Surface);
+            if (Status != STATUS_PORT_DISCONNECTED && Status != STATUS_LPC_REPLY_LOST)
+                break;
+            /* Give the session time to replace the manager without reloading the image. */
+            for (Attempt = 0; Attempt < 100; ++Attempt)
+            {
+                NtDelayExecution(FALSE, &Delay);
+                Status = NtSurfaceReconnect(&Surface, Path);
+                if (Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_PORT_CONNECTION_REFUSED &&
+                    Status != STATUS_PORT_DISCONNECTED && Status != STATUS_LPC_REPLY_LOST)
+                    break;
+            }
+            if (!NT_SUCCESS(Status))
+                break;
+        }
+    }
     NtSurfaceClose(&Surface);
     return Status;
 }
