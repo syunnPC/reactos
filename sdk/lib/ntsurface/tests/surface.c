@@ -70,12 +70,17 @@ TestBuffers(VOID)
         RtlFillMemory((PUCHAR)First.Pixels + Row * First.Layout.Stride, 160 * 4, 0x7F);
     Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &First, NULL, 0)));
     Check(NtSurfaceSubmit(&Window, &First, NULL, 0) == STATUS_DEVICE_BUSY);
+    Check(NtSurfaceReconnectBuffer(&First) == STATUS_DEVICE_BUSY);
     Check(NtSurfaceSetBufferWallpaper(&First) == STATUS_DEVICE_BUSY);
     for (Row = 0; Row < Second.Layout.Height; ++Row)
         RtlFillMemory((PUCHAR)Second.Pixels + Row * Second.Layout.Stride, 200 * 2, 0xFF);
     Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &Second, NULL, 0)));
     Check(NT_SUCCESS(NtSurfaceWaitBuffer(&First)));
     Check(NT_SUCCESS(NtSurfaceWaitBuffer(&Second)));
+    Check(NT_SUCCESS(NtSurfaceReconnectBuffer(&First)));
+    Check(((PULONG)First.Pixels)[0] == 0x7F7F7F7F);
+    Check(((PUCHAR)First.Pixels)[95 * 672 + 639] == 0x7F);
+    Check(((PUCHAR)First.Pixels)[95 * 672 + 640] == 0);
     Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &First, Damage, ARRAYSIZE(Damage))));
     Check(NT_SUCCESS(NtSurfaceWaitBuffer(&First)));
     Damage[1].Width++;

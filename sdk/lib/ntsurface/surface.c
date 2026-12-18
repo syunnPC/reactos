@@ -63,20 +63,27 @@ SurfaceConnect(PHANDLE Port, PPORT_VIEW View)
 }
 
 static NTSTATUS
+SurfaceSection(PHANDLE Section, SIZE_T Bytes)
+{
+    LARGE_INTEGER Size;
+
+    Size.QuadPart = Bytes;
+    return NtCreateSection(
+        Section, SECTION_MAP_READ | SECTION_MAP_WRITE, NULL, &Size, PAGE_READWRITE, SEC_COMMIT, NULL);
+}
+
+static NTSTATUS
 SurfaceMap(PHANDLE Port, SIZE_T Bytes, PVOID *Base)
 {
     PORT_VIEW View = {0};
-    LARGE_INTEGER Size;
     NTSTATUS Status;
 
     *Base = NULL;
     if (!Bytes)
         return SurfaceConnect(Port, NULL);
-    Size.QuadPart = Bytes;
     View.Length = sizeof(View);
     View.ViewSize = Bytes;
-    Status = NtCreateSection(
-        &View.SectionHandle, SECTION_MAP_READ | SECTION_MAP_WRITE, NULL, &Size, PAGE_READWRITE, SEC_COMMIT, NULL);
+    Status = SurfaceSection(&View.SectionHandle, Bytes);
     if (!NT_SUCCESS(Status))
         return Status;
     Status = SurfaceConnect(Port, &View);
@@ -179,22 +186,49 @@ NtSurfacePresent(PNT_SURFACE Surface, const NT_SURFACE_RECT *Damage)
 NTSTATUS NTAPI
 NtSurfaceCreateBuffer(PNT_SURFACE_BUFFER Buffer, const NT_SURFACE_LAYOUT *Layout)
 {
-    SURFACE_MESSAGE Message = {0};
     NTSTATUS Status;
 
     RtlZeroMemory(Buffer, sizeof(*Buffer));
     if (!SurfaceValidLayout(Layout))
         return STATUS_INVALID_PARAMETER;
-    Status = SurfaceMap(&Buffer->Port, (SIZE_T)Layout->Stride * Layout->Height, &Buffer->Pixels);
+    Status = SurfaceSection(&Buffer->Section, (SIZE_T)Layout->Stride * Layout->Height);
     if (!NT_SUCCESS(Status))
         return Status;
-    Message.Data.Layout = *Layout;
-    Status = SurfaceCall(Buffer->Port, &Message, SurfaceCreateBuffer);
-    if (NT_SUCCESS(Status))
-        Buffer->Layout = *Layout;
-    else
+    Buffer->Layout = *Layout;
+    Status = NtSurfaceReconnectBuffer(Buffer);
+    if (!NT_SUCCESS(Status))
         NtSurfaceDestroyBuffer(Buffer);
     return Status;
+}
+
+NTSTATUS NTAPI
+NtSurfaceReconnectBuffer(PNT_SURFACE_BUFFER Buffer)
+{
+    SURFACE_MESSAGE Message = {0};
+    PORT_VIEW View = {0};
+    HANDLE Port;
+    NTSTATUS Status;
+
+    if (Buffer->Busy)
+        return STATUS_DEVICE_BUSY;
+    View.Length = sizeof(View);
+    View.SectionHandle = Buffer->Section;
+    View.ViewSize = (SIZE_T)Buffer->Layout.Stride * Buffer->Layout.Height;
+    Status = SurfaceConnect(&Port, &View);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Message.Data.Layout = Buffer->Layout;
+    Status = SurfaceCall(Port, &Message, SurfaceCreateBuffer);
+    if (!NT_SUCCESS(Status))
+    {
+        NtClose(Port);
+        return Status;
+    }
+    if (Buffer->Port)
+        NtClose(Buffer->Port);
+    Buffer->Port = Port;
+    Buffer->Pixels = View.ViewBase;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI
@@ -252,6 +286,8 @@ NtSurfaceDestroyBuffer(PNT_SURFACE_BUFFER Buffer)
 {
     if (Buffer->Port)
         NtClose(Buffer->Port);
+    if (Buffer->Section)
+        NtClose(Buffer->Section);
     RtlZeroMemory(Buffer, sizeof(*Buffer));
 }
 

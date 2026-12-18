@@ -42,7 +42,7 @@ extern "C"
 
     typedef struct _NT_SURFACE_BUFFER
     {
-        HANDLE Port;
+        HANDLE Port, Section;
         NT_SURFACE_LAYOUT Layout;
         PVOID Pixels;
         BOOLEAN Busy;
@@ -80,6 +80,10 @@ extern "C"
 
     NTSTATUS NTAPI
     NtSurfaceCreateBuffer(PNT_SURFACE_BUFFER Buffer, const NT_SURFACE_LAYOUT *Layout);
+
+    /* Register the same section again. The mapping address may change. */
+    NTSTATUS NTAPI
+    NtSurfaceReconnectBuffer(PNT_SURFACE_BUFFER Buffer);
 
     /* Zero rectangles updates the entire window. Wait for release before writing again. */
     NTSTATUS NTAPI

@@ -29,13 +29,14 @@ ReadBytes(HANDLE File, LONGLONG Offset, PVOID Buffer, ULONG Bytes)
 }
 
 static NTSTATUS
-LoadBitmap(HANDLE File, PCWSTR Title, PNT_SURFACE Surface)
+LoadBitmap(HANDLE File, PNT_SURFACE_BUFFER Buffer)
 {
     BITMAPFILEHEADER Header;
     BITMAPINFOHEADER Info;
     FILE_STANDARD_INFORMATION Standard;
     IO_STATUS_BLOCK Io;
     BMP_LAYOUT Layout;
+    NT_SURFACE_LAYOUT Output;
     PUCHAR Row;
     ULONG Index, Y;
     NTSTATUS Status;
@@ -59,29 +60,33 @@ LoadBitmap(HANDLE File, PCWSTR Title, PNT_SURFACE Surface)
     Row = RtlAllocateHeap(RtlGetProcessHeap(), 0, Layout.Stride);
     if (!Row)
         return STATUS_NO_MEMORY;
-    Status = NtSurfaceOpen(Surface, Layout.Width, Layout.Height, Title);
+    Output.Width = Layout.Width;
+    Output.Height = Layout.Height;
+    Output.Stride = Layout.Width * sizeof(ULONG);
+    Output.Format = NtSurfaceXrgb8888;
+    Status = NtSurfaceCreateBuffer(Buffer, &Output);
     for (Index = 0; NT_SUCCESS(Status) && Index < Layout.Height; ++Index)
     {
         Status = ReadBytes(File, Header.bfOffBits + (LONGLONG)Index * Layout.Stride, Row, Layout.Stride);
         Y = Layout.BottomUp ? Layout.Height - 1 - Index : Index;
         if (NT_SUCCESS(Status))
-            Status = BmpDecodeRow(&Layout, Row, Surface->Pixels + (SIZE_T)Y * Layout.Width);
+            Status = BmpDecodeRow(&Layout, Row, (PULONG)Buffer->Pixels + (SIZE_T)Y * Layout.Width);
     }
     RtlFreeHeap(RtlGetProcessHeap(), 0, Row);
     return Status;
 }
 
 static VOID
-Flip(PNT_SURFACE Surface, BOOLEAN Horizontal)
+Flip(PNT_SURFACE_BUFFER Buffer, BOOLEAN Horizontal)
 {
-    ULONG X, Y, Width = Surface->Width, Height = Surface->Height;
+    ULONG X, Y, Width = Buffer->Layout.Width, Height = Buffer->Layout.Height;
     ULONG Columns = Horizontal ? Width / 2 : Width;
     ULONG Rows = Horizontal ? Height : Height / 2;
 
     for (Y = 0; Y < Rows; ++Y)
     {
-        PULONG Row = Surface->Pixels + (SIZE_T)Y * Width;
-        PULONG Other = Horizontal ? Row : Surface->Pixels + (SIZE_T)(Height - 1 - Y) * Width;
+        PULONG Row = (PULONG)Buffer->Pixels + (SIZE_T)Y * Width;
+        PULONG Other = Horizontal ? Row : (PULONG)Buffer->Pixels + (SIZE_T)(Height - 1 - Y) * Width;
         for (X = 0; X < Columns; ++X)
         {
             ULONG Dest = Horizontal ? Width - 1 - X : X;
@@ -93,10 +98,17 @@ Flip(PNT_SURFACE Surface, BOOLEAN Horizontal)
 }
 
 static NTSTATUS
-View(PNT_SURFACE Surface)
+Display(PNT_SURFACE Surface, PNT_SURFACE_BUFFER Buffer)
+{
+    NTSTATUS Status = NtSurfaceSubmit(Surface, Buffer, NULL, 0);
+    return NT_SUCCESS(Status) ? NtSurfaceWaitBuffer(Buffer) : Status;
+}
+
+static NTSTATUS
+View(PNT_SURFACE Surface, PNT_SURFACE_BUFFER Buffer)
 {
     NT_SURFACE_EVENT Event;
-    NTSTATUS Status = NtSurfacePresent(Surface, NULL);
+    NTSTATUS Status = Display(Surface, Buffer);
 
     while (NT_SUCCESS(Status))
     {
@@ -110,26 +122,57 @@ View(PNT_SURFACE Surface)
                 break;
             if (Key == L'W')
             {
-                Status = NtSurfaceSetWallpaper(Surface);
+                Status = NtSurfaceSetBufferWallpaper(Buffer);
                 continue;
             }
             if (Key != L'H' && Key != L'V')
                 continue;
-            Flip(Surface, Key == L'H');
+            Flip(Buffer, Key == L'H');
         }
         else if (Event.Type == NtSurfaceButton && Event.Value && (Event.Code == 1 || Event.Code == 3))
-            Flip(Surface, Event.Code == 1);
+            Flip(Buffer, Event.Code == 1);
         else
             continue;
-        Status = NtSurfacePresent(Surface, NULL);
+        Status = Display(Surface, Buffer);
     }
+    return Status;
+}
+
+static NTSTATUS
+RunViewer(PCWSTR Path, PNT_SURFACE_BUFFER Buffer)
+{
+    NT_SURFACE Window;
+    LARGE_INTEGER Delay;
+    ULONG Attempt;
+    NTSTATUS Status;
+
+    Delay.QuadPart = -100 * 10000;
+    Status = NtSurfaceCreateWindow(&Window, Buffer->Layout.Width, Buffer->Layout.Height, Path);
+    while (NT_SUCCESS(Status))
+    {
+        Status = View(&Window, Buffer);
+        if (Status != STATUS_PORT_DISCONNECTED && Status != STATUS_LPC_REPLY_LOST)
+            break;
+        /* Reattach the edited section when the session replaces its manager. */
+        for (Attempt = 0; Attempt < 100; ++Attempt)
+        {
+            NtDelayExecution(FALSE, &Delay);
+            Status = NtSurfaceReconnectBuffer(Buffer);
+            if (NT_SUCCESS(Status))
+                Status = NtSurfaceReconnect(&Window, Path);
+            if (Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_PORT_CONNECTION_REFUSED &&
+                Status != STATUS_PORT_DISCONNECTED && Status != STATUS_LPC_REPLY_LOST)
+                break;
+        }
+    }
+    NtSurfaceClose(&Window);
     return Status;
 }
 
 static NTSTATUS
 OpenImage(PCWSTR Path, BOOLEAN Wallpaper)
 {
-    NT_SURFACE Surface = {0};
+    NT_SURFACE_BUFFER Buffer = {0};
     UNICODE_STRING Name;
     OBJECT_ATTRIBUTES Attributes;
     IO_STATUS_BLOCK Io;
@@ -145,35 +188,11 @@ OpenImage(PCWSTR Path, BOOLEAN Wallpaper)
     RtlFreeUnicodeString(&Name);
     if (!NT_SUCCESS(Status))
         return Status;
-    Status = LoadBitmap(File, Path, &Surface);
+    Status = LoadBitmap(File, &Buffer);
     NtClose(File);
-    if (NT_SUCCESS(Status) && Wallpaper)
-        Status = NtSurfaceSetWallpaper(&Surface);
-    else if (NT_SUCCESS(Status))
-    {
-        LARGE_INTEGER Delay;
-        ULONG Attempt;
-
-        Delay.QuadPart = -100 * 10000;
-        for (;;)
-        {
-            Status = View(&Surface);
-            if (Status != STATUS_PORT_DISCONNECTED && Status != STATUS_LPC_REPLY_LOST)
-                break;
-            /* Give the session time to replace the manager without reloading the image. */
-            for (Attempt = 0; Attempt < 100; ++Attempt)
-            {
-                NtDelayExecution(FALSE, &Delay);
-                Status = NtSurfaceReconnect(&Surface, Path);
-                if (Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_PORT_CONNECTION_REFUSED &&
-                    Status != STATUS_PORT_DISCONNECTED && Status != STATUS_LPC_REPLY_LOST)
-                    break;
-            }
-            if (!NT_SUCCESS(Status))
-                break;
-        }
-    }
-    NtSurfaceClose(&Surface);
+    if (NT_SUCCESS(Status))
+        Status = Wallpaper ? NtSurfaceSetBufferWallpaper(&Buffer) : RunViewer(Path, &Buffer);
+    NtSurfaceDestroyBuffer(&Buffer);
     return Status;
 }
 
