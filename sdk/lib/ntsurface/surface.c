@@ -362,8 +362,14 @@ NtSurfaceReconnectBuffer(PNT_SURFACE_BUFFER Buffer)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI
-NtSurfaceSubmit(PNT_SURFACE Surface, PNT_SURFACE_BUFFER Buffer, const NT_SURFACE_RECT *Damage, ULONG Count)
+static NTSTATUS
+SubmitBuffer(
+    PNT_SURFACE Surface,
+    PNT_SURFACE_BUFFER Buffer,
+    const NT_SURFACE_RECT *Damage,
+    ULONG Count,
+    ULONG Operation,
+    ULONG Tag)
 {
     SURFACE_MESSAGE Message = {0};
     NTSTATUS Status;
@@ -388,14 +394,32 @@ NtSurfaceSubmit(PNT_SURFACE Surface, PNT_SURFACE_BUFFER Buffer, const NT_SURFACE
         if (!NT_SUCCESS(Status))
             return Status;
     }
-    SurfaceHeader(&Message, SurfaceSubmit);
+    SurfaceHeader(&Message, Operation);
     Message.Data.Submit.ManagerId = Surface->ManagerId;
     Message.Data.Submit.WindowId = Surface->WindowId;
     Message.Data.Submit.Count = Count;
+    Message.Data.Submit.Tag = Tag;
     Status = NtRequestPort(Buffer->Port, &Message.Header);
     if (NT_SUCCESS(Status))
         Buffer->Busy = TRUE;
     return Status;
+}
+
+NTSTATUS NTAPI
+NtSurfaceSubmit(PNT_SURFACE Surface, PNT_SURFACE_BUFFER Buffer, const NT_SURFACE_RECT *Damage, ULONG Count)
+{
+    return SubmitBuffer(Surface, Buffer, Damage, Count, SurfaceSubmit, 0);
+}
+
+NTSTATUS NTAPI
+NtSurfaceSubmitNotify(
+    PNT_SURFACE Surface,
+    PNT_SURFACE_BUFFER Buffer,
+    const NT_SURFACE_RECT *Damage,
+    ULONG Count,
+    ULONG Tag)
+{
+    return SubmitBuffer(Surface, Buffer, Damage, Count, SurfaceSubmitNotify, Tag);
 }
 
 NTSTATUS NTAPI

@@ -172,6 +172,39 @@ TestRegions(VOID)
 }
 
 static VOID
+TestReleaseEvents(VOID)
+{
+    NT_SURFACE Window;
+    NT_SURFACE_EVENT Event;
+    NT_SURFACE_BUFFER Buffers[2];
+    NT_SURFACE_LAYOUT Layout = {120, 100, 480, NtSurfaceXrgb8888};
+    ULONG Index;
+
+    Check(NT_SUCCESS(NtSurfaceCreateWindow(&Window, 120, 100, NULL)));
+    for (Index = 0; Index < ARRAYSIZE(Buffers); ++Index)
+    {
+        Check(NT_SUCCESS(NtSurfaceCreateBuffer(&Buffers[Index], &Layout)));
+        Check(NT_SUCCESS(NtSurfaceSubmitNotify(&Window, &Buffers[Index], NULL, 0, Index + 42)));
+    }
+    for (Index = 0; Index < ARRAYSIZE(Buffers); ++Index)
+    {
+        do
+        {
+            Check(NT_SUCCESS(NtSurfaceGetEvent(&Window, TRUE, &Event)));
+        } while (Event.Type != NtSurfaceBufferReleased);
+        Check(Event.Code == Index + 42);
+        Check(Event.Value == STATUS_SUCCESS);
+        Check(NT_SUCCESS(NtSurfaceWaitBuffer(&Buffers[Index])));
+        Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &Buffers[Index], NULL, 0)));
+        Check(NT_SUCCESS(NtSurfaceWaitBuffer(&Buffers[Index])));
+        NtSurfaceDestroyBuffer(&Buffers[Index]);
+    }
+    while (NT_SUCCESS(NtSurfaceGetEvent(&Window, FALSE, &Event)))
+        Check(Event.Type != NtSurfaceBufferReleased);
+    NtSurfaceClose(&Window);
+}
+
+static VOID
 TestBuffers(VOID)
 {
     NT_SURFACE Window;
@@ -293,6 +326,7 @@ NtProcessStartup(PPEB Peb)
     Check(Status == STATUS_NO_MORE_ENTRIES);
     NtSurfaceClose(&Second);
     TestBuffers();
+    TestReleaseEvents();
     TestWindows();
     TestOutputs();
     NtTerminateProcess(NtCurrentProcess(), STATUS_SUCCESS);

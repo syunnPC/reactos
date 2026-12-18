@@ -35,7 +35,8 @@ typedef enum _SURFACE_OPERATION
     SurfaceSetIcon,
     SurfaceGetOutput,
     SurfaceGetWindowOutput,
-    SurfaceFullscreenOnOutput
+    SurfaceFullscreenOnOutput,
+    SurfaceSubmitNotify
 } SURFACE_OPERATION;
 
 typedef struct _SURFACE_MESSAGE
@@ -55,7 +56,7 @@ typedef struct _SURFACE_MESSAGE
         struct
         {
             ULONG ManagerId, WindowId;
-            ULONG Count;
+            ULONG Count, Tag;
         } Submit;
         struct
         {

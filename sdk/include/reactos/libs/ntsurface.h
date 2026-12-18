@@ -89,7 +89,8 @@ extern "C"
         NtSurfaceButton,
         NtSurfaceScroll,
         NtSurfaceInputLost,
-        NtSurfaceOutputsChanged
+        NtSurfaceOutputsChanged,
+        NtSurfaceBufferReleased
     } NT_SURFACE_EVENT_TYPE;
 
     typedef struct _NT_SURFACE_EVENT
@@ -147,6 +148,16 @@ extern "C"
     /* Zero rectangles updates the entire window. Wait for release before writing again. */
     NTSTATUS NTAPI
     NtSurfaceSubmit(PNT_SURFACE Surface, PNT_SURFACE_BUFFER Buffer, const NT_SURFACE_RECT *Damage, ULONG Count);
+
+    /* NtSurfaceBufferReleased carries Tag in Code and the update status in Value.
+     * Reclaim with NtSurfaceWaitBuffer, also after an NtSurfaceInputLost event. */
+    NTSTATUS NTAPI
+    NtSurfaceSubmitNotify(
+        PNT_SURFACE Surface,
+        PNT_SURFACE_BUFFER Buffer,
+        const NT_SURFACE_RECT *Damage,
+        ULONG Count,
+        ULONG Tag);
 
     /* Returns the result of the queued update, independently of screen refresh. */
     NTSTATUS NTAPI

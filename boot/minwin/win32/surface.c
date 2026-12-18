@@ -510,13 +510,20 @@ SubmitBuffer(PCLIENT Buffer, PSURFACE_MESSAGE Message)
 {
     PCLIENT Window;
     ULONG Count = Message->Data.Submit.Count;
+    NTSTATUS Status;
 
-    if (Count && Count != Buffer->DamageCount)
-        return NT_SUCCESS(Buffer->Result) ? STATUS_INVALID_PARAMETER : Buffer->Result;
     if (Message->Data.Submit.ManagerId != GetCurrentProcessId())
         return STATUS_PORT_DISCONNECTED;
     Window = FindSurface(Buffer, Message->Data.Submit.ManagerId, Message->Data.Submit.WindowId);
-    return Window ? Present(Window, Buffer, Buffer->Damage, Count) : STATUS_INVALID_HANDLE;
+    if (!Window)
+        return STATUS_INVALID_HANDLE;
+    if (Count && Count != Buffer->DamageCount)
+        Status = NT_SUCCESS(Buffer->Result) ? STATUS_INVALID_PARAMETER : Buffer->Result;
+    else
+        Status = Present(Window, Buffer, Buffer->Damage, Count);
+    if (Message->Operation == SurfaceSubmitNotify)
+        QueueEvent(Window, NtSurfaceBufferReleased, 0, 0, Message->Data.Submit.Tag, Status);
+    return Status;
 }
 
 static NTSTATUS
@@ -681,7 +688,7 @@ HandleMessage(PCLIENT Client, PSURFACE_MESSAGE Message)
             return;
         if (Message->Operation == SurfaceQueueDamage)
             Client->Result = QueueDamage(Client, Message);
-        else if (Message->Operation == SurfaceSubmit)
+        else if (Message->Operation == SurfaceSubmit || Message->Operation == SurfaceSubmitNotify)
         {
             Client->Result = SubmitBuffer(Client, Message);
             Client->DamageCount = 0;
