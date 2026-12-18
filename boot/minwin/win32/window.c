@@ -147,9 +147,11 @@ WindowCommand(HWND Window, PWINDOW_STATE State, PSURFACE_MESSAGE Message)
 }
 
 NTSTATUS
-SetSurfaceIcon(HWND Window, PWINDOW_STATE State, PBITMAPINFO Bitmap, PULONG Pixels)
+SetSurfaceIcon(HWND Window, PWINDOW_STATE State, const NT_SURFACE_LAYOUT *Layout, PULONG Pixels)
 {
-    ULONG Width = Bitmap->bmiHeader.biWidth, Height = -Bitmap->bmiHeader.biHeight;
+    ULONG Width = Layout->Width, Height = Layout->Height;
+    BITMAPINFO Bitmap = {{sizeof(BITMAPINFOHEADER), Width, -(LONG)Height, 1, 32}};
+    ULONG Opaque = Layout->Format == NtSurfaceArgb8888 ? 0 : 0xFF000000;
     ICONINFO Info = {TRUE};
     HICON Icon = NULL;
     HDC Dc;
@@ -159,12 +161,12 @@ SetSurfaceIcon(HWND Window, PWINDOW_STATE State, PBITMAPINFO Bitmap, PULONG Pixe
     Dc = GetDC(Window);
     if (!Dc)
         return STATUS_UNSUCCESSFUL;
-    Info.hbmColor = CreateDIBSection(Dc, Bitmap, DIB_RGB_COLORS, &Bits, NULL, 0);
+    Info.hbmColor = CreateDIBSection(Dc, &Bitmap, DIB_RGB_COLORS, &Bits, NULL, 0);
     ReleaseDC(Window, Dc);
     if (!Info.hbmColor)
         return STATUS_NO_MEMORY;
     for (Index = 0; Index < (SIZE_T)Width * Height; ++Index)
-        ((PULONG)Bits)[Index] = Pixels[Index] | 0xFF000000;
+        ((PULONG)Bits)[Index] = Pixels[Index] | Opaque;
     Mask = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)((Width + 15) / 16) * 2 * Height);
     if (Mask)
     {

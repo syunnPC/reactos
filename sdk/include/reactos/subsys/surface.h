@@ -93,6 +93,7 @@ SurfaceValidLayout(const NT_SURFACE_LAYOUT *Layout)
     switch (Layout->Format)
     {
         case NtSurfaceXrgb8888:
+        case NtSurfaceArgb8888:
             Bytes = 4;
             break;
         case NtSurfaceRgb565:

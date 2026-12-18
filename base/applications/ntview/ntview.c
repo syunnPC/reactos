@@ -108,7 +108,10 @@ static NTSTATUS
 View(PNT_SURFACE Surface, PNT_SURFACE_BUFFER Buffer)
 {
     NT_SURFACE_EVENT Event;
-    NTSTATUS Status = Display(Surface, Buffer);
+    NTSTATUS Status = NtSurfaceWindowAction(Surface, NtSurfaceFit);
+
+    if (NT_SUCCESS(Status))
+        Status = Display(Surface, Buffer);
 
     while (NT_SUCCESS(Status))
     {
@@ -138,7 +141,9 @@ View(PNT_SURFACE Surface, PNT_SURFACE_BUFFER Buffer)
                 continue;
             Flip(Buffer, Key == L'H');
         }
-        else if (Event.Type == NtSurfaceButton && Event.Value && (Event.Code == 1 || Event.Code == 3))
+        else if (
+            Event.Type == NtSurfaceButton && Event.Value && (Event.Code == 1 || Event.Code == 3) &&
+            (ULONG)Event.X < Buffer->Layout.Width && (ULONG)Event.Y < Buffer->Layout.Height)
             Flip(Buffer, Event.Code == 1);
         else
             continue;

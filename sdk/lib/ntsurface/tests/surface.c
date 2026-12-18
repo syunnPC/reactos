@@ -8,8 +8,7 @@
 #include <ndk/rtlfuncs.h>
 #include <reactos/libs/ntsurface.h>
 
-VOID
-TestComposition(VOID);
+VOID TestComposition(VOID);
 
 #define Check(Condition)                                                                                               \
     do                                                                                                                 \
@@ -56,6 +55,8 @@ TestWindows(VOID)
     Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceLower)));
     Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceRaise)));
     Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceActivate)));
+    Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceFit)));
+    Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceStretch)));
     Check(NT_SUCCESS(NtSurfaceCreatePopup(&Popup, &Window, 128, 64, L"Popup")));
     Check(NT_SUCCESS(NtSurfaceMoveResize(&Popup, 90, 110, 128, 64)));
     Check(NT_SUCCESS(NtSurfacePresent(&Popup, NULL)));
@@ -65,6 +66,42 @@ TestWindows(VOID)
         Check(NT_SUCCESS(NtSurfaceGetEvent(&Popup, FALSE, &Event)));
     } while (Event.Type != NtSurfaceCloseRequest);
     NtSurfaceClose(&Popup);
+}
+
+static VOID
+TestLayers(BOOLEAN Overlay)
+{
+    NT_SURFACE Window;
+    NT_SURFACE_EVENT Event;
+    NT_SURFACE_BUFFER Buffer;
+    NT_SURFACE_LAYOUT Layout = {2, 1, 8, Overlay ? NtSurfaceArgb8888 : NtSurfaceXrgb8888};
+    NT_SURFACE_RECT Left = {0, 0, 1, 1};
+    PULONG Pixels;
+
+    Check(NT_SUCCESS(NtSurfaceCreateWindow(&Window, 240, 120, NULL)));
+    Check(NT_SUCCESS(NtSurfaceWindowAction(&Window, NtSurfaceHideFrame)));
+    Check(NT_SUCCESS(NtSurfaceMoveResize(&Window, Overlay ? 140 : 80, 100, 240, 120)));
+    Check(NT_SUCCESS(NtSurfaceCreateBuffer(&Buffer, &Layout)));
+    Pixels = Buffer.Pixels;
+    Pixels[0] = Overlay ? 0x80800000 : 0x00FF00;
+    Pixels[1] = Overlay ? 0 : 0x0000FF;
+    Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &Buffer, NULL, 0)));
+    Check(NT_SUCCESS(NtSurfaceWaitBuffer(&Buffer)));
+    do
+    {
+        Check(NT_SUCCESS(NtSurfaceGetEvent(&Window, TRUE, &Event)));
+        if (Event.Type == NtSurfaceText && Event.Code == L'm')
+            Check(NT_SUCCESS(NtSurfaceMoveResize(&Window, 200, 100, 240, 120)));
+        if (Event.Type == NtSurfaceText && Event.Code == L'd')
+        {
+            Pixels[0] = 0x80008000;
+            Pixels[1] = 0xFFFF0000;
+            Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &Buffer, &Left, 1)));
+            Check(NT_SUCCESS(NtSurfaceWaitBuffer(&Buffer)));
+        }
+    } while (Event.Type != NtSurfaceCloseRequest);
+    NtSurfaceDestroyBuffer(&Buffer);
+    NtSurfaceClose(&Window);
 }
 
 static VOID
@@ -129,6 +166,12 @@ TestBuffers(VOID)
     Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &Second, NULL, 0)));
     Check(NT_SUCCESS(NtSurfaceWaitBuffer(&First)));
     Check(NT_SUCCESS(NtSurfaceWaitBuffer(&Second)));
+    Layout.Format = NtSurfaceArgb8888;
+    Layout.Stride = 800;
+    NtSurfaceDestroyBuffer(&Second);
+    Check(NT_SUCCESS(NtSurfaceCreateBuffer(&Second, &Layout)));
+    Check(NT_SUCCESS(NtSurfaceSubmit(&Window, &Second, NULL, 0)));
+    Check(NT_SUCCESS(NtSurfaceWaitBuffer(&Second)));
     Check(NT_SUCCESS(NtSurfaceReconnectBuffer(&First)));
     Check(((PULONG)First.Pixels)[0] == 0x7F7F7F7F);
     Check(((PUCHAR)First.Pixels)[95 * 672 + 639] == 0x7F);
@@ -160,6 +203,11 @@ NtProcessStartup(PPEB Peb)
     TestComposition();
     if (wcsstr(Line, L" /compose"))
         NtTerminateProcess(NtCurrentProcess(), STATUS_SUCCESS);
+    if (wcsstr(Line, L" /layers"))
+    {
+        TestLayers(wcsstr(Line, L" /overlay") != NULL);
+        NtTerminateProcess(NtCurrentProcess(), STATUS_SUCCESS);
+    }
     if (wcsstr(Line, L" /regions"))
     {
         TestRegions();

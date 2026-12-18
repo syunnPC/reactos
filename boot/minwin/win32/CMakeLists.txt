@@ -5,8 +5,9 @@ target_link_libraries(mwsess ntcon blue_screen smlib)
 add_importlibs(mwsess user32 gdi32 advapi32 kernel32 ntdll)
 add_dependencies(mwsess psdk)
 
-add_executable(mwsurf WIN32 EXCLUDE_FROM_ALL surface.c window.c)
+add_executable(mwsurf WIN32 EXCLUDE_FROM_ALL surface.c window.c output.c)
 set_module_type(mwsurf win32gui UNICODE ENTRYPOINT SurfaceMain 0)
+target_link_libraries(mwsurf ntsurface)
 add_importlibs(mwsurf user32 gdi32 kernel32 ntdll)
 add_dependencies(mwsurf psdk)
 

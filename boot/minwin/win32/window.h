@@ -17,4 +17,4 @@ NTSTATUS
 WindowCommand(HWND Window, PWINDOW_STATE State, PSURFACE_MESSAGE Message);
 
 NTSTATUS
-SetSurfaceIcon(HWND Window, PWINDOW_STATE State, PBITMAPINFO Bitmap, PULONG Pixels);
+SetSurfaceIcon(HWND Window, PWINDOW_STATE State, const NT_SURFACE_LAYOUT *Layout, PULONG Pixels);

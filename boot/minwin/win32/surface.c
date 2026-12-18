@@ -14,12 +14,7 @@
 #include <undocuser.h>
 
 #include "window.h"
-
-typedef struct _FRAME
-{
-    BITMAPINFO Bitmap;
-    PULONG Pixels;
-} FRAME, *PFRAME;
+#include "output.h"
 
 typedef struct _CLIENT
 {
@@ -50,52 +45,45 @@ static ULONG LastWindowId;
 static NTSTATUS
 CopyRectangle(PCLIENT Source, PULONG Pixels, const NT_SURFACE_RECT *Damage);
 
-static VOID
-SetFrameSize(PFRAME Frame, ULONG Width, ULONG Height)
+PFRAME
+FindFrame(HWND Window)
 {
-    PBITMAPINFOHEADER Header = &Frame->Bitmap.bmiHeader;
+    PCLIENT Client;
 
-    Header->biSize = sizeof(*Header);
-    Header->biWidth = Width;
-    Header->biHeight = -(LONG)Height;
-    Header->biPlanes = 1;
-    Header->biBitCount = 32;
+    if (Window == Manager)
+        return &Wallpaper;
+    for (Client = Windows; Client; Client = Client->Next)
+    {
+        if (Client->Window == Window)
+            return &Client->Frame;
+    }
+    return NULL;
+}
+
+static ULONG
+DesktopColor(VOID)
+{
+    COLORREF Color = GetSysColor(COLOR_DESKTOP);
+    return RGB(GetBValue(Color), GetGValue(Color), GetRValue(Color));
 }
 
 static VOID
-PaintFrame(HWND Window, PFRAME Frame)
+InvalidateOverlays(HWND Source, const RECT *Damage)
 {
-    PAINTSTRUCT Paint;
-    RECT Rect;
-    HDC Dc = BeginPaint(Window, &Paint);
+    PCLIENT Client;
 
-    if (Frame->Pixels)
+    for (Client = Windows; Client; Client = Client->Next)
     {
-        LONG Width = Frame->Bitmap.bmiHeader.biWidth, Height = -Frame->Bitmap.bmiHeader.biHeight;
-        LONG X = 0, Y = 0;
-
-        GetClientRect(Window, &Rect);
-        if (Window == Manager)
+        RECT Rect;
+        if (!Client->Window || Client->Window == Source || !Client->Frame.Alpha)
+            continue;
+        if (Damage)
         {
-            FillRect(Dc, &Rect, GetSysColorBrush(COLOR_DESKTOP));
-            if ((LONGLONG)Rect.right * Height > (LONGLONG)Rect.bottom * Width)
-            {
-                LONG Scaled = max(1, MulDiv(Rect.bottom, Width, Height));
-                X = (Rect.right - Scaled) / 2;
-                Rect.right = Scaled;
-            }
-            else
-            {
-                LONG Scaled = max(1, MulDiv(Rect.right, Height, Width));
-                Y = (Rect.bottom - Scaled) / 2;
-                Rect.bottom = Scaled;
-            }
+            Rect = *Damage;
+            MapWindowPoints(Source, Client->Window, (PPOINT)&Rect, 2);
         }
-        StretchDIBits(
-            Dc, X, Y, Rect.right, Rect.bottom, 0, 0, Width, Height, Frame->Pixels, &Frame->Bitmap, DIB_RGB_COLORS,
-            SRCCOPY);
+        InvalidateRect(Client->Window, Damage ? &Rect : NULL, FALSE);
     }
-    EndPaint(Window, &Paint);
 }
 
 static BOOL
@@ -134,16 +122,20 @@ SetWallpaper(PCLIENT Client)
             HeapFree(GetProcessHeap(), 0, Pixels);
             return STATUS_UNSUCCESSFUL;
         }
-        SetFrameSize(&Wallpaper, Client->Layout.Width, Client->Layout.Height);
+        Wallpaper.Image.Width = Wallpaper.Image.Pitch = Client->Layout.Width;
+        Wallpaper.Image.Height = Client->Layout.Height;
+        Wallpaper.Fit = TRUE;
+        Wallpaper.Alpha = Client->Layout.Format == NtSurfaceArgb8888;
     }
     else
         ShowWindow(Manager, SW_HIDE);
 
-    if (Wallpaper.Pixels)
-        HeapFree(GetProcessHeap(), 0, Wallpaper.Pixels);
-    Wallpaper.Pixels = Pixels;
+    if (Wallpaper.Image.Pixels)
+        HeapFree(GetProcessHeap(), 0, Wallpaper.Image.Pixels);
+    Wallpaper.Image.Pixels = Pixels;
     if (Pixels)
         InvalidateRect(Manager, NULL, FALSE);
+    InvalidateOverlays(Manager, NULL);
     return STATUS_SUCCESS;
 }
 
@@ -180,6 +172,14 @@ QueueEvent(PCLIENT Client, ULONG Type, LONG X, LONG Y, ULONG Code, LONG Value)
     ++Client->Count;
 }
 
+static LONG
+ImageCoordinate(LONG Point, LONG Origin, LONG Extent, ULONG Pixels)
+{
+    LONGLONG Offset = ((LONGLONG)Point - Origin) * Pixels;
+    LONGLONG Coordinate = Offset < 0 ? (Offset - Extent + 1) / Extent : Offset / Extent;
+    return (LONG)max((LONG)MINLONG, min(MAXLONG, Coordinate));
+}
+
 static LRESULT CALLBACK
 SurfaceProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
 {
@@ -199,8 +199,11 @@ SurfaceProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
     switch (Message)
     {
         case WM_PAINT:
-            PaintFrame(Window, &Client->Frame);
+            PaintFrame(Window, &Client->Frame, Client->Frame.Alpha ? DesktopColor() : 0);
             return 0;
+        case WM_WINDOWPOSCHANGED:
+            InvalidateOverlays(NULL, NULL);
+            break;
         case WM_CLOSE:
             QueueEvent(Client, NtSurfaceCloseRequest, 0, 0, 0, 0);
             return 0;
@@ -233,11 +236,11 @@ SurfaceProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
             Point.y = (SHORT)HIWORD(lParam);
             if (Message == WM_MOUSEWHEEL)
                 ScreenToClient(Window, &Point);
-            GetClientRect(Window, &Rect);
-            if (!Rect.right || !Rect.bottom)
+            GetFrameRect(Window, &Client->Frame, &Rect);
+            if (IsRectEmpty(&Rect))
                 return 0;
-            X = (LONGLONG)Point.x * Client->Frame.Bitmap.bmiHeader.biWidth / Rect.right;
-            Y = (LONGLONG)Point.y * -Client->Frame.Bitmap.bmiHeader.biHeight / Rect.bottom;
+            X = ImageCoordinate(Point.x, Rect.left, Rect.right - Rect.left, Client->Frame.Image.Width);
+            Y = ImageCoordinate(Point.y, Rect.top, Rect.bottom - Rect.top, Client->Frame.Image.Height);
             if (Message == WM_MOUSEMOVE)
                 QueueEvent(Client, NtSurfaceMotion, X, Y, 0, 0);
             else if (Message == WM_MOUSEWHEEL)
@@ -256,6 +259,7 @@ SurfaceProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
         case WM_NCDESTROY:
             SetWindowLongPtrW(Window, GWLP_USERDATA, 0);
             Client->Window = NULL;
+            InvalidateOverlays(NULL, NULL);
             if (Client->WindowId)
                 QueueEvent(Client, NtSurfaceCloseRequest, 0, 0, 0, 0);
             break;
@@ -324,7 +328,8 @@ CreateSurface(PCLIENT Client, PSURFACE_MESSAGE Message)
     Status = ReadTitle(Client, Message->Data.Create.TitleBytes, &Title);
     if (!NT_SUCCESS(Status))
         return Status;
-    SetFrameSize(&Client->Frame, Width, Height);
+    Client->Frame.Image.Width = Client->Frame.Image.Pitch = Width;
+    Client->Frame.Image.Height = Height;
     Client->Window = CreateWindowW(
         SurfaceClass, Title, Style, CW_USEDEFAULT, CW_USEDEFAULT,
         min(Width + Rect.right - Rect.left, (ULONG)(Work.right - Work.left)),
@@ -388,13 +393,21 @@ CopyRectangle(PCLIENT Source, PULONG Pixels, const NT_SURFACE_RECT *Damage)
     return STATUS_SUCCESS;
 }
 
+/* Invert floor(output * source / extent) at both ends of a half-open interval. */
+static LONG
+DamageEdge(ULONG Pixel, ULONG Source, LONG Origin, LONG End)
+{
+    return Origin + (LONG)(((ULONGLONG)Pixel * (End - Origin) + Source - 1) / Source);
+}
+
 static NTSTATUS
 Present(PCLIENT Client, PCLIENT Source, const NT_SURFACE_RECT *Damage, ULONG Count)
 {
-    PFRAME Frame = &Client->Frame;
+    NT_COMPOSE_IMAGE *Image = &Client->Frame.Image;
     ULONG Width = Source->Layout.Width, Height = Source->Layout.Height;
     NT_SURFACE_RECT Full = {0, 0, Width, Height};
-    PULONG Pixels = Frame->Pixels;
+    PULONG Pixels = Image->Pixels;
+    BOOLEAN Alpha = Source->Layout.Format == NtSurfaceArgb8888;
     RECT Rect, Dirty;
     NTSTATUS Status;
     ULONG Index;
@@ -406,7 +419,7 @@ Present(PCLIENT Client, PCLIENT Source, const NT_SURFACE_RECT *Damage, ULONG Cou
         Damage = &Full;
         Count = 1;
     }
-    if (!Pixels || Frame->Bitmap.bmiHeader.biWidth != (LONG)Width || Frame->Bitmap.bmiHeader.biHeight != -(LONG)Height)
+    if (!Pixels || Image->Width != Width || Image->Height != Height || Client->Frame.Alpha != Alpha)
     {
         Pixels = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)Width * Height * sizeof(ULONG));
         if (!Pixels)
@@ -417,19 +430,21 @@ Present(PCLIENT Client, PCLIENT Source, const NT_SURFACE_RECT *Damage, ULONG Cou
         Status = CopyRectangle(Source, Pixels, &Damage[Index]);
         if (!NT_SUCCESS(Status))
         {
-            if (Pixels != Frame->Pixels)
+            if (Pixels != Image->Pixels)
                 HeapFree(GetProcessHeap(), 0, Pixels);
             return Status;
         }
     }
-    if (Pixels != Frame->Pixels)
+    if (Pixels != Image->Pixels)
     {
-        if (Frame->Pixels)
-            HeapFree(GetProcessHeap(), 0, Frame->Pixels);
-        Frame->Pixels = Pixels;
-        SetFrameSize(Frame, Width, Height);
-        Damage = &Full;
-        Count = 1;
+        if (Image->Pixels)
+            HeapFree(GetProcessHeap(), 0, Image->Pixels);
+        Image->Pixels = Pixels;
+        Image->Width = Image->Pitch = Width;
+        Image->Height = Height;
+        Client->Frame.Alpha = Alpha;
+        /* A new image can also change the extent of the letterbox bars. */
+        Count = 0;
     }
     if (!IsWindowVisible(Client->Window))
     {
@@ -439,17 +454,25 @@ Present(PCLIENT Client, PCLIENT Source, const NT_SURFACE_RECT *Damage, ULONG Cou
         if (!Foreground || Foreground == Manager || Foreground == GetDesktopWindow())
             SetForegroundWindow(Client->Window);
     }
-    GetClientRect(Client->Window, &Rect);
-    if (Rect.right == (LONG)Width && Rect.bottom == (LONG)Height)
+    if (!Count)
     {
-        for (Index = 0; Index < Count; ++Index, ++Damage)
-        {
-            SetRect(&Dirty, Damage->X, Damage->Y, Damage->X + Damage->Width, Damage->Y + Damage->Height);
-            InvalidateRect(Client->Window, &Dirty, FALSE);
-        }
-    }
-    else
+        GetClientRect(Client->Window, &Rect);
         InvalidateRect(Client->Window, NULL, FALSE);
+        InvalidateOverlays(Client->Window, &Rect);
+        return STATUS_SUCCESS;
+    }
+    GetFrameRect(Client->Window, &Client->Frame, &Rect);
+    for (Index = 0; Index < Count; ++Index, ++Damage)
+    {
+        Dirty.left = DamageEdge(Damage->X, Width, Rect.left, Rect.right);
+        Dirty.top = DamageEdge(Damage->Y, Height, Rect.top, Rect.bottom);
+        Dirty.right = DamageEdge(Damage->X + Damage->Width, Width, Rect.left, Rect.right);
+        Dirty.bottom = DamageEdge(Damage->Y + Damage->Height, Height, Rect.top, Rect.bottom);
+        if (IsRectEmpty(&Dirty))
+            continue;
+        InvalidateRect(Client->Window, &Dirty, FALSE);
+        InvalidateOverlays(Client->Window, &Dirty);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -502,7 +525,7 @@ SetWindowMetadata(PCLIENT Source, PSURFACE_MESSAGE Message)
     PCLIENT Window = FindSurface(Source, Message->Data.Submit.ManagerId, Message->Data.Submit.WindowId);
     NTSTATUS Status;
     PWSTR Title;
-    FRAME Icon = {0};
+    PULONG Icon;
     NT_SURFACE_RECT Full = {0, 0, Source->Layout.Width, Source->Layout.Height};
 
     if (!Window)
@@ -519,14 +542,13 @@ SetWindowMetadata(PCLIENT Source, PSURFACE_MESSAGE Message)
     }
     if (!Full.Width)
         return STATUS_INVALID_PARAMETER;
-    SetFrameSize(&Icon, Full.Width, Full.Height);
-    Icon.Pixels = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)Full.Width * Full.Height * sizeof(ULONG));
-    if (!Icon.Pixels)
+    Icon = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)Full.Width * Full.Height * sizeof(ULONG));
+    if (!Icon)
         return STATUS_NO_MEMORY;
-    Status = CopyRectangle(Source, Icon.Pixels, &Full);
+    Status = CopyRectangle(Source, Icon, &Full);
     if (NT_SUCCESS(Status))
-        Status = SetSurfaceIcon(Window->Window, &Window->State, &Icon.Bitmap, Icon.Pixels);
-    HeapFree(GetProcessHeap(), 0, Icon.Pixels);
+        Status = SetSurfaceIcon(Window->Window, &Window->State, &Source->Layout, Icon);
+    HeapFree(GetProcessHeap(), 0, Icon);
     return Status;
 }
 
@@ -563,9 +585,17 @@ Dispatch(PCLIENT Client, PSURFACE_MESSAGE Message)
         return Client->Layout.Width && Message->Operation == SurfaceWaitBuffer ? Client->Result : STATUS_INVALID_HANDLE;
     switch (Message->Operation)
     {
+        case SurfaceWindowAction:
+            if (Message->Data.Placement.State == NtSurfaceFit || Message->Data.Placement.State == NtSurfaceStretch)
+            {
+                Client->Frame.Fit = Message->Data.Placement.State == NtSurfaceFit;
+                InvalidateRect(Client->Window, NULL, FALSE);
+                InvalidateOverlays(Client->Window, NULL);
+                return STATUS_SUCCESS;
+            }
+            /* Fall through */
         case SurfaceGetPlacement:
         case SurfaceMoveResize:
-        case SurfaceWindowAction:
             return WindowCommand(Client->Window, &Client->State, Message);
         case SurfacePresent:
             return Present(Client, Client, &Message->Data.Damage, 1);
@@ -634,8 +664,8 @@ HandleMessage(PCLIENT Client, PSURFACE_MESSAGE Message)
             DestroyIcon(Client->State.Icon);
         if (Client->Damage)
             HeapFree(GetProcessHeap(), 0, Client->Damage);
-        if (Client->Frame.Pixels)
-            HeapFree(GetProcessHeap(), 0, Client->Frame.Pixels);
+        if (Client->Frame.Image.Pixels)
+            HeapFree(GetProcessHeap(), 0, Client->Frame.Image.Pixels);
         NtClose(Client->Port);
         HeapFree(GetProcessHeap(), 0, Client);
     }
@@ -696,11 +726,11 @@ ManagerProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
         return 0;
     if (Message == WM_MOUSEACTIVATE)
         return MA_NOACTIVATE;
-    if (Message == WM_DISPLAYCHANGE && Wallpaper.Pixels)
+    if (Message == WM_DISPLAYCHANGE && Wallpaper.Image.Pixels)
         PositionWallpaper();
     if (Message == WM_PAINT)
     {
-        PaintFrame(Window, &Wallpaper);
+        PaintFrame(Window, &Wallpaper, DesktopColor());
         return 0;
     }
     if (Message == WM_APP)

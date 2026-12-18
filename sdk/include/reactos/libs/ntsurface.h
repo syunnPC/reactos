@@ -37,7 +37,9 @@ extern "C"
         NtSurfaceRaise,
         NtSurfaceLower,
         NtSurfaceHideFrame,
-        NtSurfaceShowFrame
+        NtSurfaceShowFrame,
+        NtSurfaceFit, /* Center the image and preserve its aspect ratio. */
+        NtSurfaceStretch
     } NT_SURFACE_WINDOW_ACTION;
 
     typedef struct _NT_SURFACE_PLACEMENT
@@ -50,7 +52,8 @@ extern "C"
     typedef enum _NT_SURFACE_FORMAT
     {
         NtSurfaceXrgb8888 = 1,
-        NtSurfaceRgb565
+        NtSurfaceRgb565,
+        NtSurfaceArgb8888 /* Premultiplied alpha. */
     } NT_SURFACE_FORMAT;
 
     typedef struct _NT_SURFACE_LAYOUT
