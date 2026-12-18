@@ -34,6 +34,24 @@ def wallpaper():
     assert "\n0\n" in command("echo %ERRORLEVEL%")
 
 
+def test_launch_failure(manager, session):
+    value = r'"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager" MinWinSurfaceManager'
+    original = re.search(r"REG_SZ\s+(.+)", command("reg query " + value))
+    assert original
+    setting = "reg set " + value + " sz "
+    try:
+        command(setting + r"\SystemRoot\System32\missing.exe")
+        command("kill " + manager)
+        time.sleep(1)
+        assert "mwsurf.exe" not in command("ps").lower()
+        assert process("mwsess.exe")[0] == session
+    finally:
+        command(setting + '"' + original[1] + '"')
+    time.sleep(5)
+    assert process("mwsurf.exe")[1] == session
+    wallpaper()
+
+
 def test_layers(monitor):
     def hmp(line=None):
         if line is not None:
@@ -91,7 +109,7 @@ with socket.socket(socket.AF_UNIX) as console:
     assert parent == session and replacement != manager
     assert process("ntview.exe")[0] == viewer
     command("kill " + viewer)
-    wallpaper()
+    test_launch_failure(replacement, session)
     command("ntview /clear")
     assert "\n0\n" in command("echo %ERRORLEVEL%")
     if len(sys.argv) > 2:

@@ -102,18 +102,20 @@ ReadManager(PWSTR Name, ULONG Type, PVOID Data, ULONG Size, PVOID Context, PVOID
     return RtlCreateUnicodeString(Context, Path) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 
-static HANDLE
-StartManager(BOOL Initial)
+static BOOL
+StartManager(BOOL Initial, PHANDLE Process)
 {
     RTL_QUERY_REGISTRY_TABLE Query[] = {{ReadManager, RTL_QUERY_REGISTRY_NOEXPAND, L"MinWinSurfaceManager"}, {NULL}};
     UNICODE_STRING Image = {0}, Command;
     HANDLE Wait[2] = {NULL, NULL};
     NTSTATUS Status;
+    BOOL Enabled;
 
     RtlQueryRegistryValues(RTL_REGISTRY_CONTROL, L"Session Manager", Query, &Image, NULL);
     if (!Image.Buffer)
         RtlCreateUnicodeString(&Image, L"\\SystemRoot\\System32\\mwsurf.exe");
-    if (Image.Length)
+    Enabled = Image.Length != 0;
+    if (Enabled)
     {
         if (Initial)
             Wait[1] = CreateEventW(NULL, TRUE, FALSE, L"ReactOS.Surface.Ready");
@@ -127,7 +129,8 @@ StartManager(BOOL Initial)
             CloseHandle(Wait[1]);
     }
     RtlFreeUnicodeString(&Image);
-    return Wait[0];
+    *Process = Wait[0];
+    return Enabled;
 }
 
 static DWORD
@@ -138,10 +141,13 @@ RunShell(VOID)
     HANDLE Input = NULL, Output = NULL, Wait[2];
     NTSTATUS Status;
     DWORD Code, Result, Count;
+    DWORD Started, Delay = 500;
     UINT_PTR Restart = 0;
+    BOOL Enabled;
     MSG Message;
 
-    Wait[1] = StartManager(TRUE);
+    Enabled = StartManager(TRUE, &Wait[1]);
+    Started = GetTickCount();
     if (!NtConGetSerialPort() && !CreateTerminal(&Input, &Output))
         return GetLastError();
 
@@ -158,6 +164,11 @@ RunShell(VOID)
     /* NTINIT owns the job lifetime. Keep the terminal responsive during restart backoff. */
     for (;;)
     {
+        if (Enabled && !Wait[1] && !Restart)
+        {
+            Restart = SetTimer(NULL, 0, Delay, NULL);
+            Delay = min(Delay * 2, 5000);
+        }
         Count = Wait[1] ? 2 : 1;
         Result = MsgWaitForMultipleObjects(Count, Wait, FALSE, INFINITE, QS_ALLINPUT);
         if (Result == WAIT_OBJECT_0 || Result == WAIT_FAILED)
@@ -166,7 +177,8 @@ RunShell(VOID)
         {
             CloseHandle(Wait[1]);
             Wait[1] = NULL;
-            Restart = SetTimer(NULL, 0, 500, NULL);
+            if (GetTickCount() - Started >= 10000)
+                Delay = 500;
             continue;
         }
         while (PeekMessageW(&Message, NULL, 0, 0, PM_REMOVE))
@@ -177,7 +189,8 @@ RunShell(VOID)
             {
                 KillTimer(NULL, Restart);
                 Restart = 0;
-                Wait[1] = StartManager(FALSE);
+                Enabled = StartManager(FALSE, &Wait[1]);
+                Started = GetTickCount();
                 continue;
             }
             TranslateMessage(&Message);
