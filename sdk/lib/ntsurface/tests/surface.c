@@ -8,6 +8,9 @@
 #include <ndk/rtlfuncs.h>
 #include <reactos/libs/ntsurface.h>
 
+VOID
+TestComposition(VOID);
+
 #define Check(Condition)                                                                                               \
     do                                                                                                                 \
     {                                                                                                                  \
@@ -154,6 +157,9 @@ NtProcessStartup(PPEB Peb)
     NTSTATUS Status;
     PCWSTR Line = RtlNormalizeProcessParams(Peb->ProcessParameters)->CommandLine.Buffer;
 
+    TestComposition();
+    if (wcsstr(Line, L" /compose"))
+        NtTerminateProcess(NtCurrentProcess(), STATUS_SUCCESS);
     if (wcsstr(Line, L" /regions"))
     {
         TestRegions();
