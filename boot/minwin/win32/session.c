@@ -7,20 +7,21 @@
 #define WIN32_NO_STATUS
 #include <windef.h>
 #include <winbase.h>
+#include <winreg.h>
 #include <wingdi.h>
 #include <winuser.h>
 #include <undocuser.h>
 
 #define NTOS_MODE_USER
+#include <ndk/lpctypes.h>
 #include <ndk/obfuncs.h>
 #include <ndk/psfuncs.h>
 #include <ndk/rtlfuncs.h>
 #include <reactos/libs/ntcon.h>
+#include <reactos/subsys/sm/smmsg.h>
 
 BOOL
 CreateTerminal(PHANDLE Input, PHANDLE Output);
-BOOL
-StartSurfaceManager(VOID);
 BOOL WINAPI SetWindowStationUser(HWINSTA, PLUID, PSID, DWORD);
 
 static BOOL
@@ -62,22 +63,15 @@ InitializeDesktop(VOID)
     return UpdatePerUserSystemParameters(0, TRUE);
 }
 
-static DWORD
-RunShell(VOID)
+static NTSTATUS
+StartProgram(PUNICODE_STRING Image, PUNICODE_STRING Command, HANDLE Input, HANDLE Output, PHANDLE Handle)
 {
-    UNICODE_STRING Image = RTL_CONSTANT_STRING(L"\\SystemRoot\\System32\\ntsh.exe");
-    UNICODE_STRING Command = RTL_CONSTANT_STRING(L"ntsh.exe /i");
+    UNICODE_STRING Desktop = RTL_CONSTANT_STRING(L"WinSta0\\Default");
     PRTL_USER_PROCESS_PARAMETERS Parameters;
     RTL_USER_PROCESS_INFORMATION Process;
-    HANDLE Input = NULL, Output = NULL;
     NTSTATUS Status;
-    DWORD Code;
-    MSG Message;
 
-    if (!NtConGetSerialPort() && !CreateTerminal(&Input, &Output))
-        return GetLastError();
-
-    Status = RtlCreateProcessParameters(&Parameters, &Image, NULL, NULL, &Command, NULL, NULL, NULL, NULL, NULL);
+    Status = RtlCreateProcessParameters(&Parameters, Image, NULL, NULL, Command, NULL, NULL, &Desktop, NULL, NULL);
     if (!NT_SUCCESS(Status))
         return Status;
     Parameters->Flags |= RTL_USER_PROCESS_PARAMETERS_NX;
@@ -85,51 +79,122 @@ RunShell(VOID)
     Parameters->StandardOutput = Parameters->StandardError = Output;
     Process.Size = sizeof(Process);
     Status =
-        RtlCreateUserProcess(&Image, OBJ_CASE_INSENSITIVE, Parameters, NULL, NULL, NULL, FALSE, NULL, NULL, &Process);
+        RtlCreateUserProcess(Image, OBJ_CASE_INSENSITIVE, Parameters, NULL, NULL, NULL, FALSE, NULL, NULL, &Process);
     RtlDestroyProcessParameters(Parameters);
     if (!NT_SUCCESS(Status))
         return Status;
+    Status = SmResumeUserProcess(&Process);
+    if (!NT_SUCCESS(Status))
+        NtClose(Process.ProcessHandle);
+    else
+        *Handle = Process.ProcessHandle;
+    return Status;
+}
+
+static NTSTATUS NTAPI
+ReadManager(PWSTR Name, ULONG Type, PVOID Data, ULONG Size, PVOID Context, PVOID EntryContext)
+{
+    PCWSTR Path = Data;
+
+    if (Type != REG_SZ || Size < sizeof(WCHAR) || Size > MAXUSHORT || Size % sizeof(WCHAR) ||
+        Path[Size / sizeof(WCHAR) - 1] || (*Path && *Path != L'\\'))
+        return STATUS_INVALID_PARAMETER;
+    return RtlCreateUnicodeString(Context, Path) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+}
+
+static HANDLE
+StartManager(BOOL Initial)
+{
+    RTL_QUERY_REGISTRY_TABLE Query[] = {{ReadManager, RTL_QUERY_REGISTRY_NOEXPAND, L"MinWinSurfaceManager"}, {NULL}};
+    UNICODE_STRING Image = {0}, Command;
+    HANDLE Wait[2] = {NULL, NULL};
+    NTSTATUS Status;
+
+    RtlQueryRegistryValues(RTL_REGISTRY_CONTROL, L"Session Manager", Query, &Image, NULL);
+    if (!Image.Buffer)
+        RtlCreateUnicodeString(&Image, L"\\SystemRoot\\System32\\mwsurf.exe");
+    if (Image.Length)
+    {
+        if (Initial)
+            Wait[1] = CreateEventW(NULL, TRUE, FALSE, L"ReactOS.Surface.Ready");
+        RtlInitUnicodeString(&Command, wcsrchr(Image.Buffer, L'\\') + 1);
+        Status = StartProgram(&Image, &Command, NULL, NULL, &Wait[0]);
+        if (!NT_SUCCESS(Status))
+            DbgPrint("mwsess: cannot start %wZ (0x%08lx)\n", &Image, Status);
+        else if (Wait[1])
+            WaitForMultipleObjects(2, Wait, FALSE, 10000);
+        if (Wait[1])
+            CloseHandle(Wait[1]);
+    }
+    RtlFreeUnicodeString(&Image);
+    return Wait[0];
+}
+
+static DWORD
+RunShell(VOID)
+{
+    UNICODE_STRING Image = RTL_CONSTANT_STRING(L"\\SystemRoot\\System32\\ntsh.exe");
+    UNICODE_STRING Command = RTL_CONSTANT_STRING(L"ntsh.exe /i");
+    HANDLE Input = NULL, Output = NULL, Wait[2];
+    NTSTATUS Status;
+    DWORD Code, Result, Count;
+    UINT_PTR Restart = 0;
+    MSG Message;
+
+    Wait[1] = StartManager(TRUE);
+    if (!NtConGetSerialPort() && !CreateTerminal(&Input, &Output))
+        return GetLastError();
+
+    Status = StartProgram(&Image, &Command, Input, Output, &Wait[0]);
     if (Input)
     {
         CloseHandle(Input);
         CloseHandle(Output);
     }
 
-    Status = NtResumeThread(Process.ThreadHandle, NULL);
-    NtClose(Process.ThreadHandle);
     if (!NT_SUCCESS(Status))
         return Status;
 
-    while (MsgWaitForMultipleObjects(1, &Process.ProcessHandle, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
+    /* NTINIT owns the job lifetime. Keep the terminal responsive during restart backoff. */
+    for (;;)
     {
+        Count = Wait[1] ? 2 : 1;
+        Result = MsgWaitForMultipleObjects(Count, Wait, FALSE, INFINITE, QS_ALLINPUT);
+        if (Result == WAIT_OBJECT_0 || Result == WAIT_FAILED)
+            break;
+        if (Count == 2 && Result == WAIT_OBJECT_0 + 1)
+        {
+            CloseHandle(Wait[1]);
+            Wait[1] = NULL;
+            Restart = SetTimer(NULL, 0, 500, NULL);
+            continue;
+        }
         while (PeekMessageW(&Message, NULL, 0, 0, PM_REMOVE))
         {
             if (Message.message == WM_QUIT)
                 return Message.wParam;
+            if (Restart && !Message.hwnd && Message.message == WM_TIMER && Message.wParam == Restart)
+            {
+                KillTimer(NULL, Restart);
+                Restart = 0;
+                Wait[1] = StartManager(FALSE);
+                continue;
+            }
             TranslateMessage(&Message);
             DispatchMessageW(&Message);
         }
     }
 
-    if (!GetExitCodeProcess(Process.ProcessHandle, &Code))
+    if (Result == WAIT_FAILED || !GetExitCodeProcess(Wait[0], &Code))
         Code = GetLastError();
-    NtClose(Process.ProcessHandle);
+    NtClose(Wait[0]);
     return Code;
 }
 
 VOID WINAPI
 SessionMain(VOID)
 {
-    DWORD Code;
-
-    if (!InitializeDesktop())
-        Code = GetLastError();
-    else
-    {
-        if (!StartSurfaceManager())
-            DbgPrint("mwsess: failed to start the surface manager\n");
-        Code = RunShell();
-    }
+    DWORD Code = InitializeDesktop() ? RunShell() : GetLastError();
     RegisterLogonProcess(GetCurrentProcessId(), FALSE);
     ExitProcess(Code);
 }

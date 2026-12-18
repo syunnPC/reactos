@@ -456,14 +456,13 @@ ManagerProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
     return DefWindowProcW(Window, Message, wParam, lParam);
 }
 
-BOOL
-StartSurfaceManager(VOID)
+static BOOL
+StartSurfaceManager(PHANDLE Thread)
 {
     WNDCLASSW Class = {0};
     OBJECT_ATTRIBUTES Attributes;
     WCHAR Buffer[64];
     UNICODE_STRING Name;
-    HANDLE Thread;
 
     /* A change to either dimension changes the mapping of every pixel. */
     Class.style = CS_HREDRAW | CS_VREDRAW;
@@ -486,12 +485,41 @@ StartSurfaceManager(VOID)
     InitializeObjectAttributes(&Attributes, &Name, 0, NULL, NULL);
     if (!NT_SUCCESS(NtCreatePort(&Listener, &Attributes, 0, sizeof(SURFACE_MESSAGE), 0)))
         return FALSE;
-    Thread = CreateThread(NULL, 0, ReceiveRequests, NULL, 0, NULL);
-    if (!Thread)
+    *Thread = CreateThread(NULL, 0, ReceiveRequests, NULL, 0, NULL);
+    if (!*Thread)
     {
         NtClose(Listener);
         return FALSE;
     }
-    CloseHandle(Thread);
     return TRUE;
+}
+
+VOID WINAPI
+SurfaceMain(VOID)
+{
+    HANDLE Thread, Ready;
+    DWORD Code;
+    MSG Message;
+
+    if (!StartSurfaceManager(&Thread))
+        ExitProcess(ERROR_SERVICE_NOT_ACTIVE);
+    Ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"ReactOS.Surface.Ready");
+    if (Ready)
+    {
+        SetEvent(Ready);
+        CloseHandle(Ready);
+    }
+    while (MsgWaitForMultipleObjects(1, &Thread, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
+    {
+        while (PeekMessageW(&Message, NULL, 0, 0, PM_REMOVE))
+        {
+            if (Message.message == WM_QUIT)
+                ExitProcess(Message.wParam);
+            TranslateMessage(&Message);
+            DispatchMessageW(&Message);
+        }
+    }
+    if (!GetExitCodeThread(Thread, &Code))
+        Code = GetLastError();
+    ExitProcess(Code);
 }

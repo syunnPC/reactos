@@ -1,12 +1,17 @@
-add_executable(mwsess WIN32 EXCLUDE_FROM_ALL session.c terminal.c surface.c)
+add_executable(mwsess WIN32 EXCLUDE_FROM_ALL session.c terminal.c)
 set_module_type(mwsess win32gui UNICODE ENTRYPOINT SessionMain 0)
 target_include_directories(mwsess PRIVATE ${REACTOS_SOURCE_DIR}/drivers/setup/blue)
-target_link_libraries(mwsess ntcon blue_screen)
+target_link_libraries(mwsess ntcon blue_screen smlib)
 add_importlibs(mwsess user32 gdi32 advapi32 kernel32 ntdll)
 add_dependencies(mwsess psdk)
 
+add_executable(mwsurf WIN32 EXCLUDE_FROM_ALL surface.c)
+set_module_type(mwsurf win32gui UNICODE ENTRYPOINT SurfaceMain 0)
+add_importlibs(mwsurf user32 gdi32 kernel32 ntdll)
+add_dependencies(mwsurf psdk)
+
 set(windows
-    win32k csrss csrsrv basesrv winsrv mwsess ntview
+    win32k csrss csrsrv basesrv winsrv mwsess mwsurf ntview
     kernel32 kernel32_vista ntdll_vista advapi32 advapi32_vista
     msvcrt rpcrt4 ws2_32 user32 gdi32 imm32 lpk usp10 version
     ftfd framebuf)

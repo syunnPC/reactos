@@ -3,6 +3,7 @@ Signature = "$Windows NT$"
 
 [AddReg]
 HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager","MinWinShell",0x00000000,"\SystemRoot\System32\mwsess.exe"
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager","MinWinSurfaceManager",0x00000000,"\SystemRoot\System32\mwsurf.exe"
 HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Required",0x00010000,"Windows"
 HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\FontSubstitutes","Fixedsys",0x00000000,"Fixedsys Excelsior 3.01-L2"
 HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\FontSubstitutes","Helv",0x00000000,"MS Sans Serif"
