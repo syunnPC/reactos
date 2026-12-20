@@ -39,7 +39,9 @@ extern "C"
         NtSurfaceHideFrame,
         NtSurfaceShowFrame,
         NtSurfaceFit, /* Center the image and preserve its aspect ratio. */
-        NtSurfaceStretch
+        NtSurfaceStretch,
+        NtSurfaceGuestCursor, /* The client draws the pointer inside its image. */
+        NtSurfaceHostCursor
     } NT_SURFACE_WINDOW_ACTION;
 
     typedef struct _NT_SURFACE_PLACEMENT

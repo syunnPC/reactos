@@ -243,6 +243,7 @@ PaintDesktop(VOID)
 {
     PLIST_ENTRY Entry;
     ULONG Index, Needed = 2;
+    BOOLEAN GuestCursor = FALSE;
     NT_COMPOSE_IMAGE Pointer = {Arrow, CURSOR_WIDTH, CURSOR_HEIGHT, CURSOR_WIDTH};
     NTSTATUS Status;
 
@@ -274,9 +275,20 @@ PaintDesktop(VOID)
             Decorate(Window);
         if (Window->Fit && !Window->Frame.Alpha)
             Fill(&Black, R.left, R.top, R.right - R.left, R.bottom - R.top);
-        AddImage(&Window->Frame, ImageRect(Window));
+        R = ImageRect(Window);
+        AddImage(&Window->Frame, R);
+        if (Window == Focus && Window->GuestCursor && Window->Frame.Image.Pixels &&
+            Cursor.x >= R.left && Cursor.x < R.right && Cursor.y >= R.top && Cursor.y < R.bottom)
+            GuestCursor = TRUE;
+        else if (GuestCursor)
+        {
+            R = WindowBounds(Window);
+            if (Cursor.x >= R.left && Cursor.x < R.right && Cursor.y >= R.top && Cursor.y < R.bottom)
+                GuestCursor = FALSE;
+        }
     }
-    AddLayer(Pointer, TRUE, Cursor.x, Cursor.y, CURSOR_WIDTH, CURSOR_HEIGHT);
+    if (!GuestCursor)
+        AddLayer(Pointer, TRUE, Cursor.x, Cursor.y, CURSOR_WIDTH, CURSOR_HEIGHT);
     for (Index = 0; Index < DirtyCount; ++Index)
     {
         RECT R = Dirty[Index];

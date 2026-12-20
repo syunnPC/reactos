@@ -8,6 +8,8 @@
 
 #include <reactos/drivers/blue/display.h>
 
+#include <reactos/libs/ntsurface.h>
+
 #define LX_DRM_CARD L"/dev/dri/card0"
 #define LX_DRM_MODES 64
 #define LX_DRM_CONNECTOR 3
@@ -18,10 +20,15 @@ typedef struct
     BOOT_DISPLAY_MODE Modes[LX_DRM_MODES];
     ULONGLONG Master;
     ULONG Magic[128], NextFb, Active, X, Y, Dpms;
-    BOOLEAN ModeValid;
+    ULONG Generation, Presenter;
+    BOOLEAN ModeValid, Hosted, Presenting;
 } LX_DRM_SESSION;
 
 extern LX_DRM_SESSION *LxDrm;
+VOID LxDrmInitialize(VOID);
+VOID LxDrmAfterFork(VOID);
+BOOLEAN LxHostedInput(VOID);
+VOID LxSurfaceInput(NT_SURFACE_EVENT *Event, ULONG Width, ULONG Height);
 LONG LxDrmProbe(VOID);
 ULONG LxDrmConnector(VOID);
 LX_TYPE LxDrmType(PCWSTR Path);

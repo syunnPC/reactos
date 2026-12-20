@@ -6,6 +6,8 @@
 
 #pragma once
 
+#define LX_SEAL_SEAL 1
+
 NTSTATUS NTAPI
 RtlUnicodeToUTF8N(PCHAR Destination, ULONG Capacity, PULONG Written, PCWSTR Source, ULONG Length);
 

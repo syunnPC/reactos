@@ -9,11 +9,11 @@
 #include "lx.h"
 #include "fileabi.h"
 #include "file.h"
+#include "tmpfs.h"
 #include <ndk/kefuncs.h>
 
 #define LX_SECOND 10000000LL
 #define LX_EPOCH 116444736000000000LL
-#define LX_SEAL_SEAL 1
 #define LX_SEAL_SHRINK 2
 #define LX_SEAL_GROW 4
 #define LX_SEAL_WRITE 8
@@ -182,6 +182,16 @@ MemWriters(ULONGLONG Id, PHANDLE Writer, BOOLEAN Create)
     return NtOpenEvent(Writer, SYNCHRONIZE, &Attributes);
 }
 
+BOOLEAN
+LxMemMapped(ULONGLONG Id)
+{
+    HANDLE Writer;
+    if (!NT_SUCCESS(MemWriters(Id, &Writer, FALSE)))
+        return FALSE;
+    NtClose(Writer);
+    return TRUE;
+}
+
 NTSTATUS
 LxMemMapping(LX_FILE *File, PHANDLE Writer, BOOLEAN Writable)
 {
@@ -190,7 +200,9 @@ LxMemMapping(LX_FILE *File, PHANDLE Writer, BOOLEAN Writable)
     if ((File->State->DmaBuf && !(File->Flags & LX_O_RDWR)) ||
         (File->State->Seals & (LX_SEAL_WRITE | LX_SEAL_FUTURE_WRITE)))
         return Writable ? STATUS_PRIVILEGE_NOT_HELD : STATUS_SUCCESS;
-    return MemWriters(File->Id, Writer, TRUE);
+    if (LX_TMP_FILE(File) && Writable && !(File->Flags & LX_O_RDWR))
+        return STATUS_ACCESS_DENIED;
+    return MemWriters(LX_TMP_FILE(File) ? LX_FILE_NODE(File)->Id : File->Id, Writer, TRUE);
 }
 
 LONG
@@ -251,6 +263,20 @@ MemCopy(LX_FILE *File, PVOID Buffer, ULONG Length, BOOLEAN Write, LONGLONG Offse
     return Result;
 }
 
+/* Limit transient mappings in fragmented 32-bit address spaces. */
+static LONG
+ZeroRange(LX_FILE *File, LONGLONG Start, LONGLONG End)
+{
+    LONG Result = 0;
+    while (!Result && End > Start)
+    {
+        ULONG Bytes = min(End - Start, 1024 * 1024);
+        Result = MemCopy(File, NULL, Bytes, TRUE, Start);
+        Start += Bytes;
+    }
+    return Result;
+}
+
 LONG
 LxMemTruncate(LX_FILE *File, LONGLONG Size)
 {
@@ -260,32 +286,24 @@ LxMemTruncate(LX_FILE *File, LONGLONG Size)
     LxIpcLock();
     if (Size < 0)
         Result = -22;
-    else if (Size > LX_MEM_LIMIT)
+    else if (Size > (LX_TMP_FILE(File) ? LX_TMP_LIMIT : LX_MEM_LIMIT))
         Result = -27;
     else if (
-        (Size < State->Size && (State->Seals & LX_SEAL_SHRINK)) ||
-        (Size > State->Size && (State->Seals & LX_SEAL_GROW)))
+        (Size < LX_FILE_SIZE(File) && (State->Seals & LX_SEAL_SHRINK)) ||
+        (Size > LX_FILE_SIZE(File) && (State->Seals & LX_SEAL_GROW)))
         Result = -1;
-    else if (Size < State->Size)
-    {
-        /* Keep the section shared by existing mappings. Bound the temporary
-         * view so a large shrink also works in a fragmented 32-bit process. */
-        LONGLONG End = State->Size;
-        while (!Result && End > Size)
-        {
-            ULONG Bytes = min(End - Size, 1024 * 1024);
-            End -= Bytes;
-            Result = MemCopy(File, NULL, Bytes, TRUE, End);
-        }
-    }
-    else if (Size > State->Size && (State->Size & (PAGE_SIZE - 1)))
+    else if (Size < LX_FILE_SIZE(File))
+        Result = ZeroRange(File, Size, LX_FILE_SIZE(File));
+    else if (LX_TMP_FILE(File))
+        Result = ZeroRange(File, LX_FILE_SIZE(File), Size);
+    else if (Size > LX_FILE_SIZE(File) && (LX_FILE_SIZE(File) & (PAGE_SIZE - 1)))
     {
         /* A shared writer can dirty the last page beyond the logical EOF. */
-        LONGLONG End = min(Size, (State->Size + PAGE_SIZE - 1) & ~(LONGLONG)(PAGE_SIZE - 1));
-        Result = MemCopy(File, NULL, End - State->Size, TRUE, State->Size);
+        LONGLONG End = min(Size, (LX_FILE_SIZE(File) + PAGE_SIZE - 1) & ~(LONGLONG)(PAGE_SIZE - 1));
+        Result = MemCopy(File, NULL, End - LX_FILE_SIZE(File), TRUE, LX_FILE_SIZE(File));
     }
     if (!Result)
-        State->Size = Size;
+        LX_FILE_SIZE(File) = Size;
     LxIpcUnlock();
     return Result;
 }
@@ -297,7 +315,7 @@ LxMemSeek(LX_FILE *File, LONGLONG Offset, ULONG Whence, PLONGLONG Result)
     LONG_PTR Value;
 
     LxIpcLock();
-    Base = Whence == 2 ? File->State->Size : Whence == 1 ? File->State->Offset : 0;
+    Base = Whence == 2 ? LX_FILE_SIZE(File) : Whence == 1 ? File->State->Offset : 0;
     if (Whence > 2 || Offset < -Base || Offset > MAXLONGLONG - Base)
         Value = -22;
     else if (!Result && Base + Offset > MAXLONG_PTR)
@@ -324,8 +342,8 @@ MemIo(LX_FILE *File, LX_IOVEC *Vector, ULONG Count, BOOLEAN Write, BOOLEAN Posit
     if (!Positioned)
         Offset = State->Offset;
     if (Write && (State->Flags & LX_O_APPEND))
-        Offset = State->Size;
-    Limit = Write ? LX_MEM_LIMIT : State->Size;
+        Offset = LX_FILE_SIZE(File);
+    Limit = Write ? (LX_TMP_FILE(File) ? LX_TMP_LIMIT : LX_MEM_LIMIT) : LX_FILE_SIZE(File);
     for (i = 0; i < Count; ++i)
     {
         if (!FileCopyIn(&Io, Vector + i, sizeof(Io)))
@@ -342,10 +360,16 @@ MemIo(LX_FILE *File, LX_IOVEC *Vector, ULONG Count, BOOLEAN Write, BOOLEAN Posit
         }
         Length = min(Io.Length, (SIZE_T)(Limit - Offset));
         if (Write && ((State->Seals & (LX_SEAL_WRITE | LX_SEAL_FUTURE_WRITE)) ||
-                      ((State->Seals & LX_SEAL_GROW) && Offset + Length > State->Size)))
+                      ((State->Seals & LX_SEAL_GROW) && Offset + Length > LX_FILE_SIZE(File))))
         {
             Result = -1;
             break;
+        }
+        if (Write && LX_TMP_FILE(File) && Offset > LX_FILE_SIZE(File))
+        {
+            Result = ZeroRange(File, LX_FILE_SIZE(File), Offset);
+            if (Result)
+                break;
         }
         Result = Io.Base ? MemCopy(File, Io.Base, Length, Write, Offset) : -14;
         if (Result)
@@ -353,7 +377,7 @@ MemIo(LX_FILE *File, LX_IOVEC *Vector, ULONG Count, BOOLEAN Write, BOOLEAN Posit
         Offset += Length;
         Total += Length;
         if (Write)
-            State->Size = max(State->Size, Offset);
+            LX_FILE_SIZE(File) = max(LX_FILE_SIZE(File), Offset);
     }
     if (!Positioned && Total)
         State->Offset = Offset;

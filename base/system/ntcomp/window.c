@@ -286,6 +286,11 @@ WindowAction(PCLIENT Window, ULONG Action)
         case NtSurfaceLower:
             Stack(Window, Action == NtSurfaceRaise);
             break;
+        case NtSurfaceGuestCursor:
+        case NtSurfaceHostCursor:
+            Window->GuestCursor = Action == NtSurfaceGuestCursor;
+            Invalidate(Window->Rect);
+            break;
         case NtSurfaceFit:
         case NtSurfaceStretch:
             Window->Fit = Action == NtSurfaceFit;

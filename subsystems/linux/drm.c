@@ -23,7 +23,8 @@
 typedef struct
 {
     ULONGLONG NextOffset;
-    ULONG Clients, Magic, Head, Count, Next;
+    ULONG Clients, Magic, Head, Count, Next, Generation;
+    BOOLEAN Flipping;
     DRM_EVENT Events[128];
 } DRM_CLIENT;
 
@@ -71,7 +72,7 @@ Inspect(HANDLE Screen)
     ULONG i;
     NTSTATUS Status = Control(Screen, IOCTL_BOOT_DISPLAY_QUERY_MODE, NULL, 0, &State, sizeof(State));
 
-    if (Status == STATUS_DEVICE_BUSY || Status == STATUS_ACCESS_DENIED)
+    if (Status == STATUS_DEVICE_BUSY || Status == STATUS_ACCESS_DENIED || Status == STATUS_SHARING_VIOLATION)
         return -16;
     if (!NT_SUCCESS(Status) || !State.ModeCount || State.ModeCount > LX_DRM_MODES)
         return -19;
@@ -88,20 +89,113 @@ Inspect(HANDLE Screen)
     return 0;
 }
 
+typedef struct
+{
+    NT_SURFACE Window;
+    NT_SURFACE_BUFFER Buffer[2];
+    ULONG Next, Generation;
+    LONG References;
+} DRM_PRESENTER;
+
+static DRM_PRESENTER *Presenter;
+static enum { BackendAuto, BackendDirect, BackendHosted } Backend;
+static NT_SURFACE_OUTPUT Output;
+
+VOID
+LxDrmAfterFork(VOID)
+{
+    Presenter = NULL;
+}
+
+BOOLEAN
+LxHostedInput(VOID)
+{
+    return Backend == BackendHosted || LxDrm->Hosted;
+}
+
+static LONG
+HostedMode(VOID)
+{
+    BOOT_DISPLAY_MODE Mode = {640, 480, 32, 60, BOOT_MODE_NATIVE, 0};
+
+    if (!Output.Width || Backend == BackendDirect)
+        return -16;
+    if (Output.Width >= 1366 && Output.Height >= 720)
+    {
+        Mode.Width = 960;
+        Mode.Height = 640;
+    }
+    else if (Output.Width >= 1024 && Output.Height >= 700)
+    {
+        Mode.Width = 800;
+        Mode.Height = 600;
+    }
+    RtlZeroMemory(&LxDrm->Display, sizeof(LxDrm->Display));
+    LxDrm->Display.Mode = LxDrm->Modes[0] = Mode;
+    LxDrm->Display.ModeCount = 1;
+    LxDrm->Display.Connector = BOOT_CONNECTOR_VGA;
+    LxDrm->Display.Stride = Mode.Width * 4;
+    LxDrm->Hosted = LxDrm->ModeValid = TRUE;
+    return 0;
+}
+
+VOID
+LxDrmInitialize(VOID)
+{
+    UNICODE_STRING Name = RTL_CONSTANT_STRING(L"LX_DRM_BACKEND");
+    UNICODE_STRING Hosted = RTL_CONSTANT_STRING(L"hosted"), Direct = RTL_CONSTANT_STRING(L"direct");
+    WCHAR Text[16];
+    UNICODE_STRING Value;
+    NT_SURFACE_OUTPUT Current;
+    ULONG Index;
+
+    RtlInitEmptyUnicodeString(&Value, Text, sizeof(Text));
+    if (NT_SUCCESS(RtlQueryEnvironmentVariable_U(NULL, &Name, &Value)))
+    {
+        if (RtlEqualUnicodeString(&Value, &Hosted, TRUE))
+            Backend = BackendHosted;
+        else if (RtlEqualUnicodeString(&Value, &Direct, TRUE))
+            Backend = BackendDirect;
+    }
+    if (Backend != BackendDirect)
+    {
+        for (Index = 0; NT_SUCCESS(NtSurfaceGetOutput(Index, &Current)); ++Index)
+        {
+            if (!Index || Current.Primary)
+                Output = Current;
+            if (Current.Primary)
+                break;
+        }
+    }
+    if (Backend == BackendHosted || Output.Width)
+        LxDrmProbe();
+}
+
 LONG
 LxDrmProbe(VOID)
 {
     HANDLE Screen;
     LONG Result = 0;
     LxIpcLock();
-    if (!LxDrm->Display.ModeCount)
+    if (LxDrm->Master)
+    {
+        if ((Backend == BackendHosted && !LxDrm->Hosted) || (Backend == BackendDirect && LxDrm->Hosted))
+            Result = -16;
+    }
+    else if (Backend == BackendHosted)
+        Result = HostedMode();
+    else if (!LxDrm->Display.ModeCount || (Backend == BackendDirect && LxDrm->Hosted))
     {
         Result = OpenScreen(&Screen);
         if (!Result)
         {
             Result = Inspect(Screen);
             NtClose(Screen);
+            if (!Result)
+                LxDrm->Hosted = FALSE;
         }
+        if (Result == -16)
+            Result = HostedMode();
     }
     LxIpcUnlock();
     return Result;
@@ -129,18 +223,41 @@ Acquire(LX_FILE *File, BOOLEAN Opening)
     LONG Result;
     NTSTATUS Status;
 
-    if (File->Handle)
-        return 0;
-    Result = OpenScreen(&Screen);
-    if (Result)
-        return Opening && Result == -16 && LxDrm->Master ? 0 : Result;
-    Status = Control(Screen, IOCTL_BOOT_DISPLAY_ACQUIRE, NULL, 0, &Info, sizeof(Info));
-    Result = NT_SUCCESS(Status) ? Inspect(Screen) : -16;
-    if (Result)
+    if (LxDrm->Master)
     {
-        NtClose(Screen);
-        return Result;
+        if (LxDrm->Master == File->Id && Client(File)->Generation == LxDrm->Generation)
+            return 0;
+        return Opening ? 0 : -16;
     }
+    if (File->Handle)
+    {
+        NtClose(File->Handle);
+        File->Handle = NULL;
+    }
+    if (Backend != BackendHosted && !LxDrm->Hosted)
+    {
+        Result = OpenScreen(&Screen);
+        if (!Result)
+        {
+            Status = Control(Screen, IOCTL_BOOT_DISPLAY_ACQUIRE, NULL, 0, &Info, sizeof(Info));
+            Result = NT_SUCCESS(Status) ? Inspect(Screen) : -16;
+            if (Result)
+                NtClose(Screen);
+        }
+        if (Result && (Result != -16 || HostedMode()))
+            return Result;
+    }
+    if (LxHostedInput())
+    {
+        OBJECT_ATTRIBUTES Attributes;
+        if (HostedMode())
+            return -16;
+        InitializeObjectAttributes(&Attributes, NULL, OBJ_INHERIT, NULL, NULL);
+        Status = NtCreateEvent(&Screen, SYNCHRONIZE, &Attributes, NotificationEvent, FALSE);
+        if (!NT_SUCCESS(Status))
+            return LxError(Status);
+    }
+    Client(File)->Generation = ++LxDrm->Generation;
     File->Handle = Screen;
     LxDrm->Master = File->Id;
     LxDrm->Active = LxDrm->X = LxDrm->Y = LxDrm->Dpms = 0;
@@ -174,12 +291,19 @@ Drop(LX_FILE *File, BOOLEAN Closing)
     OBJECT_BASIC_INFORMATION Info;
     if (!File->Handle)
         return -22;
-    if (!Closing || (NT_SUCCESS(NtQueryObject(File->Handle, ObjectBasicInformation, &Info, sizeof(Info), NULL)) &&
-                     Info.HandleCount == 1))
+    if (File->Id == LxDrm->Master && Client(File)->Generation == LxDrm->Generation &&
+        (!Closing || (NT_SUCCESS(NtQueryObject(File->Handle, ObjectBasicInformation, &Info, sizeof(Info), NULL)) &&
+                      Info.HandleCount == 1)))
     {
-        if (LxDrm->Active && !LxDrm->Dpms)
-            BlankDisplay(File->Handle, &LxDrm->Display.Mode);
-        Control(File->Handle, IOCTL_BOOT_DISPLAY_RESET_MODE, NULL, 0, NULL, 0);
+        if (!LxDrm->Hosted)
+        {
+            if (LxDrm->Active && !LxDrm->Dpms)
+                BlankDisplay(File->Handle, &LxDrm->Display.Mode);
+            Control(File->Handle, IOCTL_BOOT_DISPLAY_RESET_MODE, NULL, 0, NULL, 0);
+        }
+        ++LxDrm->Generation;
+        LxDrm->Presenter = 0;
+        LxDrm->Presenting = FALSE;
         LxDrm->Master = LxDrm->Active = LxDrm->Dpms = 0;
         LxDrm->Display.ModeCount = 0;
         RtlZeroMemory(LxDrm->Magic, sizeof(LxDrm->Magic));
@@ -667,6 +791,161 @@ PlaneInfo(DRM_PLANE *Plane)
     return Ids(Plane->Formats, &Plane->Count, Formats, COUNT(Formats));
 }
 
+static VOID
+ReleasePresenter(DRM_PRESENTER *Host)
+{
+    ULONG i;
+    if (InterlockedDecrement(&Host->References))
+        return;
+    for (i = 0; i < COUNT(Host->Buffer); ++i)
+    {
+        NtSurfaceWaitBuffer(&Host->Buffer[i]);
+        NtSurfaceDestroyBuffer(&Host->Buffer[i]);
+    }
+    NtSurfaceClose(&Host->Window);
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Host);
+}
+
+static ULONG NTAPI
+ReadSurface(PVOID Parameter)
+{
+    DRM_PRESENTER *Host = Parameter;
+    NT_SURFACE_EVENT Event;
+    LARGE_INTEGER Delay;
+    NTSTATUS Status;
+    BOOLEAN Closing = FALSE;
+
+    Delay.QuadPart = -80000;
+    for (;;)
+    {
+        Status = NtSurfaceGetEvent(&Host->Window, FALSE, &Event);
+        LxIpcLock();
+        if (LxDrm->Generation != Host->Generation || Presenter != Host)
+            break;
+        if (Status == STATUS_NO_MORE_ENTRIES)
+        {
+            LxIpcUnlock();
+            NtDelayExecution(FALSE, &Delay);
+            continue;
+        }
+        if (!NT_SUCCESS(Status) || Event.Type == NtSurfaceCloseRequest)
+        {
+            Event.Type = NtSurfaceInputLost;
+            if (!Closing)
+                LxKill(LxDrm->Presenter, 15);
+            Closing = TRUE;
+        }
+        LxSurfaceInput(&Event, Host->Window.Width, Host->Window.Height);
+        if (!NT_SUCCESS(Status))
+            break;
+        LxIpcUnlock();
+    }
+    if (Presenter == Host)
+    {
+        Presenter = NULL;
+        Event.Type = NtSurfaceInputLost;
+        LxSurfaceInput(&Event, Host->Window.Width, Host->Window.Height);
+    }
+    LxIpcUnlock();
+    ReleasePresenter(Host);
+    RtlExitUserThread(STATUS_SUCCESS);
+    return 0;
+}
+
+static NTSTATUS
+CreatePresenter(DRM_PRESENTER *Host, BOOT_DISPLAY_UPDATE *Update)
+{
+    NT_SURFACE_LAYOUT Layout = {Update->Width, Update->Height, Update->Width * 4, NtSurfaceXrgb8888};
+    ULONG i;
+    NTSTATUS Status;
+
+    Status = NtSurfaceCreateWindow(&Host->Window, Layout.Width, Layout.Height, L"Linux Desktop (DRM)");
+    if (NT_SUCCESS(Status))
+        Status = NtSurfaceWindowAction(&Host->Window, NtSurfaceFit);
+    if (NT_SUCCESS(Status))
+        Status = NtSurfaceWindowAction(&Host->Window, NtSurfaceGuestCursor);
+    if (NT_SUCCESS(Status))
+        Status = NtSurfaceMoveResize(&Host->Window, Output.X + 16, Output.Y + 48, Layout.Width, Layout.Height);
+    for (i = 0; NT_SUCCESS(Status) && i < COUNT(Host->Buffer); ++i)
+        Status = NtSurfaceCreateBuffer(&Host->Buffer[i], &Layout);
+    return Status;
+}
+
+/* A seat broker can open the card and pass it to the KMS client. Only
+ * the process submitting frames owns the window and its port views. */
+static LONG
+PresentHosted(LX_FILE *File, DRM_OBJECT *Object, BOOT_DISPLAY_UPDATE *Update, ULONG X, ULONG Y, BOOLEAN Blank)
+{
+    ULONG Generation = LxDrm->Generation, Pid = LxGetPid(), Row;
+    ULONG Offset = Object->Fb.Offsets[0] + Y * Update->Stride + X * 4;
+    LX_FILE *Source = Object->Buffer;
+    SIZE_T Size = Source->State->Size;
+    DRM_PRESENTER *Host = Presenter;
+    NT_SURFACE_BUFFER *Buffer;
+    NTSTATUS Status = STATUS_SUCCESS;
+    PVOID View = NULL;
+    BOOLEAN Create = !Host || Host->Generation != Generation;
+
+    if (LxDrm->Presenting || (LxDrm->Presenter && LxDrm->Presenter != Pid))
+        return -16;
+    if (Create)
+    {
+        Host = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*Host));
+        if (!Host)
+            return -12;
+        Host->Generation = Generation;
+    }
+    InterlockedIncrement(&Host->References);
+    InterlockedIncrement(&Source->References);
+    LxDrm->Presenting = TRUE;
+    LxIpcUnlock();
+
+    if (Create)
+        Status = CreatePresenter(Host, Update);
+    Buffer = &Host->Buffer[Host->Next];
+    if (NT_SUCCESS(Status))
+        Status = NtSurfaceWaitBuffer(Buffer);
+    if (NT_SUCCESS(Status) && !Blank)
+        Status = NtMapViewOfSection(Source->Handle, NtCurrentProcess(), &View, 0, 0, NULL,
+                                    &Size, ViewUnmap, 0, PAGE_READONLY);
+    if (NT_SUCCESS(Status))
+    {
+        if (Blank)
+            RtlZeroMemory(Buffer->Pixels, Buffer->Layout.Stride * Update->Height);
+        else
+        {
+            for (Row = 0; Row < Update->Height; ++Row)
+                RtlCopyMemory((PUCHAR)Buffer->Pixels + Row * Buffer->Layout.Stride,
+                              (PUCHAR)View + Offset + Row * Update->Stride, Update->Width * 4);
+            NtUnmapViewOfSection(NtCurrentProcess(), View);
+        }
+        Status = NtSurfaceSubmit(&Host->Window, Buffer, NULL, 0);
+        Host->Next ^= 1;
+    }
+    LxRelease(Source);
+    LxIpcLock();
+    if (Generation == LxDrm->Generation && File->Id == LxDrm->Master)
+    {
+        LxDrm->Presenting = FALSE;
+        if (Create && NT_SUCCESS(Status))
+        {
+            Presenter = Host;
+            LxDrm->Presenter = Pid;
+            Status = RtlCreateUserThread(NtCurrentProcess(), NULL, FALSE, 0, 0, 0, ReadSurface, Host, NULL, NULL);
+            if (NT_SUCCESS(Status))
+                return 0;
+            Presenter = NULL;
+            LxDrm->Presenter = 0;
+        }
+    }
+    else
+        Status = STATUS_ACCESS_DENIED;
+    LxIpcUnlock();
+    ReleasePresenter(Host);
+    LxIpcLock();
+    return Generation == LxDrm->Generation ? LxError(Status) : -13;
+}
+
 static LONG
 Present(LX_FILE *File, ULONG Id, ULONG X, ULONG Y, BOOT_DISPLAY_MODE *Mode, BOOLEAN Blank)
 {
@@ -690,6 +969,13 @@ Present(LX_FILE *File, ULONG Id, ULONG X, ULONG Y, BOOT_DISPLAY_MODE *Mode, BOOL
     Update.Width = Mode->Width;
     Update.Height = Mode->Height;
     Update.Stride = Object->Fb.Pitches[0];
+    if (LxDrm->Hosted)
+    {
+        LONG Result = PresentHosted(File, Object, &Update, X, Y, Blank);
+        if (Result)
+            return Result;
+        goto Displayed;
+    }
     Length = (Update.Height - 1) * Update.Stride + Update.Width * 4;
     Size = Object->Buffer->State->Size;
     Status = NtMapViewOfSection(Object->Buffer->Handle, NtCurrentProcess(), &View, 0, 0, NULL,
@@ -712,6 +998,7 @@ Present(LX_FILE *File, ULONG Id, ULONG X, ULONG Y, BOOT_DISPLAY_MODE *Mode, BOOL
         Status = Control(File->Handle, IOCTL_BOOT_DISPLAY_CONFIRM_MODE, NULL, 0, NULL, 0);
     if (!NT_SUCCESS(Status))
         return LxError(Status);
+Displayed:
     LxDrm->Display.Mode = *Mode;
     LxDrm->ModeValid = TRUE;
     LxDrm->Active = Id;
@@ -781,7 +1068,7 @@ static LONG
 Sample(LX_FILE *File, PLONGLONG Time, PULONG Sequence)
 {
     BOOT_DISPLAY_STATE State;
-    if (File->Handle)
+    if (File->Handle && !LxDrm->Hosted)
     {
         NTSTATUS Status = Control(File->Handle, IOCTL_BOOT_DISPLAY_QUERY_MODE, NULL, 0, &State, sizeof(State));
         if (!NT_SUCCESS(Status))
@@ -845,7 +1132,23 @@ Flip(LX_FILE *File, DRM_FLIP *Request)
         return -22;
     if ((Request->Flags & 1) && State->Count == COUNT(State->Events))
         return -16;
+    if (State->Flipping)
+        return -16;
+    State->Flipping = TRUE;
     Result = Present(File, Request->Fb, LxDrm->X, LxDrm->Y, &LxDrm->Display.Mode, !!LxDrm->Dpms);
+    if (!Result && LxDrm->Hosted)
+    {
+        ULONG Generation = LxDrm->Generation;
+        LARGE_INTEGER Delay;
+        Time = LxMonotonicTime();
+        Delay.QuadPart = Time - ((Time * 60 / SECOND + 1) * SECOND + 59) / 60;
+        LxIpcUnlock();
+        NtDelayExecution(FALSE, &Delay);
+        LxIpcLock();
+        if (Generation != LxDrm->Generation)
+            Result = -13;
+    }
+    State->Flipping = FALSE;
     if (Result || !(Request->Flags & 1))
         return Result;
     Result = Sample(File, &Time, &Sequence);

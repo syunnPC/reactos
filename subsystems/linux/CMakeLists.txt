@@ -12,6 +12,7 @@ add_library(lxabi MODULE
     drmfs.c
     file.c
     ipc.c
+    tmpfs.c
     inotify.c
     input.c
     inputfs.c
@@ -29,7 +30,7 @@ add_library(lxabi MODULE
     ${lxabi_asm}
     ${CMAKE_CURRENT_BINARY_DIR}/lxabi.def)
 set_module_type(lxabi nativedll ENTRYPOINT 0)
-target_link_libraries(lxabi smlib ntcon rtl_vista libcntpr ${PSEH_LIB})
+target_link_libraries(lxabi ntsurface smlib ntcon rtl_vista libcntpr ${PSEH_LIB})
 add_importlibs(lxabi ntdll)
 add_dependencies(lxabi psdk)
 if(NOT ARCH STREQUAL "ia64")

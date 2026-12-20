@@ -244,7 +244,7 @@ LxInputLink(PCWSTR Path, PWSTR Target, BOOLEAN Absolute)
 static PCSTR
 InputKind(ULONG Index)
 {
-    return !(Index & 1) ? "KEYBOARD" : LxInput->Device[Index].Absolute ? "TABLET" : "MOUSE";
+    return !(Index & 1) ? "KEYBOARD" : !LxInput->Hosted && LxInput->Device[Index].Absolute ? "TABLET" : "MOUSE";
 }
 
 static LONG

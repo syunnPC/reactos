@@ -11,6 +11,7 @@
 #include "fileabi.h"
 #include "file.h"
 #include "input.h"
+#include "drm.h"
 #include <ndk/kefuncs.h>
 #include <ntddkbd.h>
 #include <ntddmou.h>
@@ -143,6 +144,43 @@ LxScanInput(VOID)
     NTSTATUS Status;
 
     LxIpcLock();
+    if (LxHostedInput())
+    {
+        if (!LxInput->Hosted)
+        {
+            LxInput->Hosted = TRUE;
+            for (i = 0; i < LX_INPUT_COUNT; ++i)
+            {
+                ULONG Generation;
+                Device = &LxInput->Device[i];
+                Generation = Device->Generation + 1;
+                if (Device->Present)
+                    LxInputNotify(i, "remove");
+                RtlZeroMemory(Device, sizeof(*Device));
+                Device->Generation = Generation;
+                if (i < 2)
+                {
+                    Device->Present = TRUE;
+                    Device->Absolute = i == 1;
+                    Device->Added = Now / 10;
+                    LxInputNotify(i, "add");
+                }
+            }
+            LxNotify();
+        }
+        LxIpcUnlock();
+        return;
+    }
+    if (LxInput->Hosted)
+    {
+        LxInput->Hosted = FALSE;
+        LxInput->NextScan = 0;
+        for (i = 0; i < 2; ++i)
+        {
+            LxInput->Device[i].Present = FALSE;
+            LxInputNotify(i, "remove");
+        }
+    }
     if (Now >= LxInput->NextScan)
     {
         LxInput->NextScan = Now + LX_INPUT_INTERVAL;
@@ -268,6 +306,70 @@ Pointer(ULONG Index, LX_INPUT_DEVICE *Device, LX_INPUT_RECORD *Record, PMOUSE_IN
     }
 }
 
+static LONG
+AbsoluteAxis(LONG Position, ULONG Extent)
+{
+    ULONG Pixel = min((ULONG)max(Position, 0), Extent - 1);
+    return ((2ULL * Pixel + 1) * 65536) / (2 * Extent);
+}
+
+VOID
+LxSurfaceInput(NT_SURFACE_EVENT *Event, ULONG Width, ULONG Height)
+{
+    LX_INPUT_RECORD Record = {0};
+    LARGE_INTEGER Wall;
+    ULONG Index, Code;
+    BOOLEAN Reset = Event->Type == NtSurfaceInputLost || (Event->Type == NtSurfaceFocus && !Event->Value);
+
+    Record.Time = LxMonotonicTime();
+    NtQuerySystemTime(&Wall);
+    Record.Wall = Wall.QuadPart - 116444736000000000LL;
+    for (Index = 0; Index < 2; ++Index)
+    {
+        LX_INPUT_DEVICE *Device = &LxInput->Device[Index];
+        ULONGLONG Before = Device->Head;
+        Record.Grab = Device->Grab;
+        if (Reset)
+        {
+            for (Code = 0; Code < LX_INPUT_KEYS * 8; ++Code)
+                if (Device->Keys[Code / 8] & (1 << (Code % 8)))
+                    Key(Device, &Record, Code, FALSE);
+            Device->Wheel[0] = 0;
+        }
+        else if (!Index && Event->Type == NtSurfaceKey)
+        {
+            KEYBOARD_INPUT_DATA Data = {0};
+            Data.MakeCode = Event->Code & 255;
+            Data.Flags = (Event->Code & 256 ? KEY_E0 : 0) | (Event->Value ? 0 : KEY_BREAK);
+            Keyboard(Device, &Record, &Data);
+        }
+        else if (Index && (Event->Type == NtSurfaceMotion || Event->Type == NtSurfaceButton ||
+                           Event->Type == NtSurfaceScroll))
+        {
+            MOUSE_INPUT_DATA Data = {0};
+            Data.Flags = MOUSE_MOVE_ABSOLUTE;
+            Data.LastX = AbsoluteAxis(Event->X, Width);
+            Data.LastY = AbsoluteAxis(Event->Y, Height);
+            if (Event->Type == NtSurfaceScroll)
+            {
+                Data.ButtonFlags = MOUSE_WHEEL;
+                Data.ButtonData = Event->Value;
+            }
+            else if (Event->Type == NtSurfaceButton && Event->Code && Event->Code <= 3)
+            {
+                static const UCHAR Buttons[] = {0, 0, 2, 1};
+                Data.ButtonFlags = (Event->Value ? 1 : 2) << (2 * Buttons[Event->Code]);
+            }
+            Pointer(Index, Device, &Record, &Data);
+        }
+        if (Before != Device->Head)
+        {
+            Emit(Device, &Record, EvSyn, SynReport, 0);
+            LxNotify();
+        }
+    }
+}
+
 /* The class driver accepts a single pending IRP. An uninherited owner
  * handle elects its reader. Client handles survive fork and SCM_RIGHTS. */
 static NTSTATUS
@@ -367,7 +469,11 @@ StartReader(ULONG Index)
 {
     LX_READER *Reader;
     HANDLE Owner;
-    NTSTATUS Status = ReaderEvent(Index, TRUE, TRUE, &Owner);
+    NTSTATUS Status;
+
+    if (LxHostedInput())
+        return Index < 2 ? 0 : -19;
+    Status = ReaderEvent(Index, TRUE, TRUE, &Owner);
 
     LxInput->Device[Index].NextReaderCheck = LxMonotonicTime() + LX_INPUT_INTERVAL;
     if (Status == STATUS_OBJECT_NAME_COLLISION)

@@ -27,6 +27,7 @@ typedef struct _CLIENT
     WINDOW_STATE State;
     NT_SURFACE_LAYOUT Layout;
     FRAME Frame;
+    BOOL GuestCursor, Captured;
     NT_SURFACE_RECT *Damage;
     ULONG DamageCount, Capacity;
     NTSTATUS Result;
@@ -211,8 +212,30 @@ SurfaceProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
             if (wParam != SIZE_MINIMIZED)
                 QueueEvent(Client, NtSurfaceResize, LOWORD(lParam), HIWORD(lParam), 0, 0);
             return 0;
+        case WM_SETCURSOR:
+            if (Client->GuestCursor && LOWORD(lParam) == HTCLIENT && GetFocus() == Window &&
+                GetCursorPos(&Point) && ScreenToClient(Window, &Point))
+            {
+                GetFrameRect(Window, &Client->Frame, &Rect);
+                if (PtInRect(&Rect, Point))
+                {
+                    SetCursor(NULL);
+                    return TRUE;
+                }
+            }
+            break;
+        case WM_CANCELMODE:
+        case WM_CAPTURECHANGED:
+            if (Client->Captured)
+            {
+                Client->Captured = FALSE;
+                QueueEvent(Client, NtSurfaceInputLost, 0, 0, 0, 0);
+            }
+            break;
         case WM_SETFOCUS:
         case WM_KILLFOCUS:
+            if (Message == WM_KILLFOCUS && Client->GuestCursor)
+                SetCursor(LoadCursorW(NULL, IDC_ARROW));
             QueueEvent(Client, NtSurfaceFocus, 0, 0, 0, Message == WM_SETFOCUS);
             return 0;
         case WM_KEYDOWN:
@@ -250,9 +273,15 @@ SurfaceProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
                 BOOL Down = Message == WM_LBUTTONDOWN || Message == WM_RBUTTONDOWN || Message == WM_MBUTTONDOWN;
                 Button = Message <= WM_LBUTTONUP ? 1 : Message <= WM_RBUTTONUP ? 3 : 2;
                 if (Down)
+                {
                     SetCapture(Window);
+                    Client->Captured = TRUE;
+                }
                 else if (!(wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)))
+                {
+                    Client->Captured = FALSE;
                     ReleaseCapture();
+                }
                 QueueEvent(Client, NtSurfaceButton, X, Y, Button, Down);
             }
             return 0;
@@ -598,6 +627,12 @@ Dispatch(PCLIENT Client, PSURFACE_MESSAGE Message)
         case SurfaceFullscreenOnOutput:
             return OutputCommand(Client->Window, &Client->State, Message);
         case SurfaceWindowAction:
+            if (Message->Data.Placement.State == NtSurfaceGuestCursor ||
+                Message->Data.Placement.State == NtSurfaceHostCursor)
+            {
+                Client->GuestCursor = Message->Data.Placement.State == NtSurfaceGuestCursor;
+                return STATUS_SUCCESS;
+            }
             if (Message->Data.Placement.State == NtSurfaceFit || Message->Data.Placement.State == NtSurfaceStretch)
             {
                 Client->Frame.Fit = Message->Data.Placement.State == NtSurfaceFit;

@@ -735,6 +735,16 @@ GetAffinity(ULONG_PTR Pid, SIZE_T Size, PULONG_PTR Mask)
     return sizeof(*Mask);
 }
 
+static LONG
+SetIds(ULONG Current, ULONG Real, ULONG Effective, ULONG Saved)
+{
+    if ((Real != MAXULONG && Real != Current) ||
+        (Effective != MAXULONG && Effective != Current) ||
+        (Saved != MAXULONG && Saved != Current))
+        return -1;
+    return 0;
+}
+
 static LONG_PTR
 SystemCall(PULONG_PTR Frame)
 {
@@ -768,6 +778,18 @@ SystemCall(PULONG_PTR Frame)
             /* fall through */
         case LX_NR(224, 186, 178, 1105):
             return CurrentThread()->Tid;
+        case LX_NR(213, 105, 146, 1045): /* setuid */
+            return (ULONG)A == LxUserId ? 0 : -1;
+        case LX_NR(214, 106, 144, 1061): /* setgid */
+            return (ULONG)A == LxGroupId ? 0 : -1;
+        case LX_NR(203, 113, 145, 1071): /* setreuid */
+            return SetIds(LxUserId, A, B, MAXULONG);
+        case LX_NR(204, 114, 143, 1072): /* setregid */
+            return SetIds(LxGroupId, A, B, MAXULONG);
+        case LX_NR(208, 117, 147, 1074): /* setresuid */
+            return SetIds(LxUserId, A, B, C);
+        case LX_NR(210, 119, 149, 1076): /* setresgid */
+            return SetIds(LxGroupId, A, B, C);
         case LX_NR(199, 102, 174, 1046):
         case LX_NR(201, 107, 175, 1047):
             return LxUserId;
@@ -827,6 +849,18 @@ SystemCall(PULONG_PTR Frame)
             return Pair[0];
         }
 #elif defined(_M_IX86)
+        case 23:
+            return (USHORT)A == LxUserId ? 0 : -1;
+        case 46:
+            return (USHORT)A == LxGroupId ? 0 : -1;
+        case 70:
+        case 71:
+        case 164:
+        case 170:
+            return SetIds(Number == 70 || Number == 164 ? LxUserId : LxGroupId,
+                          (USHORT)A == MAXUSHORT ? MAXULONG : (USHORT)A,
+                          (USHORT)B == MAXUSHORT ? MAXULONG : (USHORT)B,
+                          Number < 164 || (USHORT)C == MAXUSHORT ? MAXULONG : (USHORT)C);
         case 24:
         case 49:
             return LxUserId > MAXUSHORT ? RTL_UNIX_UNMAPPED_ID : LxUserId;

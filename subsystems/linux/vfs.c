@@ -10,6 +10,7 @@
 #include "lx.h"
 #include "fileabi.h"
 #include "file.h"
+#include "tmpfs.h"
 #include "input.h"
 #include "drm.h"
 
@@ -30,7 +31,7 @@ static const struct
     {L"/sys/class", 4}, {L"/sys/class/input", 4}, {L"/sys/class/drm", 4},
     {L"/sys/bus", 4}, {L"/sys/dev", 4}, {L"/sys/dev/char", 4},
     {L"/sys/devices/ntinput", 4}, {L"/dev/input", 4},
-    {L"/run", 4}, {L"/run/udev", 4}, {L"/run/udev/data", 4},
+    {L"/run/user", 4}, {L"/run", 4}, {L"/run/udev", 4}, {L"/run/udev/data", 4},
     {L"/dev", 4}, {L"/dev/null", 2}, {L"/dev/zero", 2}, {L"/dev/full", 2},
     {L"/dev/random", 2}, {L"/dev/urandom", 2}, {L"/dev/tty", 2}, {L"/dev/ptmx", 2},
     {L"/dev/pts", 4}, {L"/dev/shm", 4}, {L"/dev/fd", 10}, {L"/dev/stdin", 10},
@@ -60,7 +61,7 @@ LxVirtualFs(PCWSTR Path)
         return 0x9fa0;
     if (!wcsncmp(Path, L"/sys", 4) && (!Path[4] || Path[4] == '/'))
         return 0x62656572;
-    if (!wcscmp(Path, L"/run") || (!wcsncmp(Path, L"/run/udev", 9) && (!Path[9] || Path[9] == '/')))
+    if (LxTmpMount(Path) || !wcscmp(Path, L"/run") || (!wcsncmp(Path, L"/run/udev", 9) && (!Path[9] || Path[9] == '/')))
         return 0x01021994;
     if (!wcsncmp(Path, L"/dev", 4) && (!Path[4] || Path[4] == '/'))
         return 0x01021994;
@@ -349,9 +350,13 @@ Generate(PCWSTR Path, LX_TEXT *Text)
                      "1 5 0:1 / /sys ro - sysfs sysfs ro\n"
                      "2 5 0:2 / /proc ro - proc proc ro\n"
                      "3 5 0:3 / /run rw - tmpfs tmpfs rw\n"
+                     "6 5 0:6 / /tmp rw - tmpfs tmpfs rw\n"
+                     "7 3 0:7 / /run/user rw - tmpfs tmpfs rw\n"
+                     "8 4 0:8 / /dev/shm rw - tmpfs tmpfs rw\n"
                      "4 5 0:4 / /dev rw - devtmpfs devtmpfs rw\n");
     else if (!wcscmp(Path, L"/proc/self/mounts"))
         strcpy(Line, "rootfs / rootfs rw 0 0\nproc /proc proc ro 0 0\nsysfs /sys sysfs ro 0 0\n"
+                     "tmpfs /tmp tmpfs rw 0 0\ntmpfs /run/user tmpfs rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n"
                      "tmpfs /run tmpfs rw 0 0\ndev /dev devtmpfs rw 0 0\n");
     else if (!wcscmp(Path, L"/proc/filesystems"))
         strcpy(Line, "nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevtmpfs\n");

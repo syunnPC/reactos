@@ -272,6 +272,11 @@ TestDrm(void)
     Check(Event.tv_sec != Before[0] || Event.tv_usec >= Before[1] / 1000);
     Check(Event.tv_sec != After[0] || Event.tv_usec <= After[1] / 1000);
     Check(!Kms(Card, WAIT_VBLANK, &Vblank) && (int)(Vblank.reply.sequence - Event.sequence) >= 0);
+    /* Legacy KMS clients can request completion for the active framebuffer. */
+    ++Flip.user_data;
+    Check(!Kms(Card, MODE_PAGE_FLIP, &Flip));
+    Check(Sys(read, Card, &Event, sizeof(Event), 0, 0, 0) == sizeof(Event));
+    Check(Event.base.type == DRM_EVENT_FLIP_COMPLETE && Event.user_data == Flip.user_data);
     Check(!Sys(epoll_pwait, Ep, &Ready, 1, 0, 0, 8));
     Close(Ep);
     for (unsigned i = 0; i < 2; ++i)

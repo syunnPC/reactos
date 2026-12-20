@@ -32,7 +32,7 @@ typedef struct _CLIENT
     struct _CLIENT *Owner;
     RECT Rect, Normal;
     ULONG State, BeforeFullscreen;
-    BOOLEAN Framed, Fit, Minimized;
+    BOOLEAN Framed, Fit, Minimized, GuestCursor;
     NT_COMPOSE_LAYER Frame, Icon;
     NT_COMPOSE_IMAGE Title;
 

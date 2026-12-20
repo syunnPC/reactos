@@ -10,6 +10,7 @@
 #include "lx.h"
 #include "fileabi.h"
 #include "file.h"
+#include "tmpfs.h"
 #include "input.h"
 #include "drm.h"
 #include <ndk/kefuncs.h>
@@ -96,6 +97,7 @@ typedef struct
     LX_SESSION_FILES Files;
     LX_INPUT_SESSION Input;
     LX_DRM_SESSION Drm;
+    LX_TMP_FS Tmp;
 } LX_TRANSPORT;
 
 static LX_TRANSPORT *Transport;
@@ -121,7 +123,8 @@ static VOID
 ObjectName(PUNICODE_STRING Name, PWSTR Buffer, ULONG Kind, ULONG Generation)
 {
     _snwprintf(
-        Buffer, 80, L"\\RPC Control\\LxIo-%08lx%08lx-%lu-%08lx", LxLogon.HighPart, LxLogon.LowPart, Kind, Generation);
+        Buffer, 80, L"\\RPC Control\\LxIo-%lu-%08lx%08lx-%lu-%08lx",
+        NtCurrentPeb()->SessionId, LxLogon.HighPart, LxLogon.LowPart, Kind, Generation);
     RtlInitUnicodeString(Name, Buffer);
 }
 
@@ -169,6 +172,8 @@ LxInitializeIpc(VOID)
         LxSessionFiles = &Transport->Files;
         LxInput = &Transport->Input;
         LxDrm = &Transport->Drm;
+        LxTmp = &Transport->Tmp;
+        Status = LxTmpInitialize();
     }
     LxIpcUnlock();
     return Status;
@@ -693,7 +698,9 @@ AddressLookup(LX_ADDRESS *Address, LX_ENDPOINT **Result, BOOLEAN Bind)
     }
     RtlCopyMemory(Path, Address->Path, sizeof(Address->Path));
     Path[108] = 0;
-    Error = LxResolvePath(LX_AT_FDCWD, Path, &Name);
+    Error = LxSocketPath(Path, &Name, Bind, &Marker[1], Bind ? (*Result)->Id : 0);
+    if (!Error && !Name.Buffer)
+        goto Lookup;
     if (Error)
         return Error;
     InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
@@ -714,6 +721,7 @@ AddressLookup(LX_ADDRESS *Address, LX_ENDPOINT **Result, BOOLEAN Bind)
     NtClose(Handle);
     if (!NT_SUCCESS(Status) || Io.Information != sizeof(Marker) || Marker[0] != 0x4c58534f434b4554ULL)
         return Bind ? -5 : -111;
+Lookup:
     if (Bind)
         return 0;
     for (i = 1; i < RTL_NUMBER_OF(Transport->Sockets); ++i)

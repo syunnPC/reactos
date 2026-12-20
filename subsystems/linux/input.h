@@ -34,6 +34,7 @@ typedef struct
 
 typedef struct
 {
+    BOOLEAN Hosted;
     LONGLONG NextScan;
     ULONGLONG Sequence;
     LX_INPUT_DEVICE Device[LX_INPUT_COUNT];

@@ -82,6 +82,7 @@ Call(word Number, word A, word B, word C, word D, word E, word F)
 static char Buffer[8192], Alt[262144], Stack[65536] __attribute__((aligned(16)));
 #include "input.h"
 #include "seat.h"
+#include "hosted.h"
 #if defined(LX_TEST_DRM) || __has_include(<libdrm/drm.h>)
 #include "drm.h"
 #endif
@@ -503,6 +504,8 @@ Runtime(word *StackBase)
         Exit(77);
 #endif
     }
+    if (Test == 'a') TestTmpfs();
+    if (Test == 'h') TestHostedSeat();
     if (Test == 'c') TestConsole();
     if (Test == 'n') TestInotify();
     if (Test == 'd') TestInput();
