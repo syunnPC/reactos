@@ -13,8 +13,10 @@ add_library(hal MODULE
     ../common/pci/pcires.c
     ../common/pci/pnp.c
     port.c
+    processor.c
     resource.c
     sapic.c
+    startup.S
     timer.c
     hal.rc
     ${CMAKE_CURRENT_BINARY_DIR}/hal.def)

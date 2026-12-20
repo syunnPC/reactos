@@ -75,6 +75,7 @@ KiIa64DispatchTrap(
     else
     {
         ULONG_PTR FaultPc = KeGetTrapFramePc(Trap);
+        BOOLEAN Retry = FALSE;
 
         if (KeGetTrapFrameInterruptState(Trap))
             _enable();
@@ -108,9 +109,15 @@ KiIa64DispatchTrap(
             }
         }
         else
+        {
+#ifdef KDBG
+            Retry = KdbpIa64DispatchException(Vector, Trap, Exception);
+#else
             KiIa64Exception(Vector, Trap, Exception);
+#endif
+        }
 
-        if (Vector == 0x2C00 && FaultPc == KeGetTrapFramePc(Trap))
+        if (Vector == 0x2C00 && !Retry && FaultPc == KeGetTrapFramePc(Trap))
             KiIa64AdvanceBreak(Trap);
     }
 

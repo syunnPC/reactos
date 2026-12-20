@@ -17,7 +17,12 @@
 
 /* DEFINES *******************************************************************/
 
-#ifdef _M_ARM64
+#ifdef _M_IA64
+#define KDB_STACK_SIZE                  (KERNEL_STACK_SIZE + KERNEL_BSTORE_SIZE)
+#define KDB_STACK_ALIGN                 512
+#define KDB_STACK_RESERVE               0
+#define KDB_MAXIMUM_HW_BREAKPOINT_COUNT 8
+#elif defined(_M_ARM64)
 #define KDB_STACK_SIZE                  KERNEL_STACK_SIZE
 #define KDB_STACK_ALIGN                 16
 #define KDB_STACK_RESERVE               0
@@ -136,7 +141,9 @@ KdbpKdbTrapFrameFromKernelStack(
 #endif
 
     RtlZeroMemory(KdbTrapFrame, sizeof(KDB_KTRAP_FRAME));
-#ifdef _M_ARM64
+#ifdef _M_IA64
+    KdbpIa64SwitchContext(KernelStack, KdbTrapFrame);
+#elif defined(_M_ARM64)
     if (!NT_SUCCESS(KdbpSafeReadMemory(&Frame, KernelStack, sizeof(Frame))))
         return;
 
@@ -190,10 +197,17 @@ KdbpOverwriteInstruction(
 
     /* MmDbgCopyMemory maps read-only code through the debugger mapping. */
     Status = STATUS_SUCCESS;
+#ifdef _M_IA64
+    if (OldInst)
+        Status = KdpCopyBreakpoint(Address, OldInst, FALSE);
+    if (NT_SUCCESS(Status))
+        Status = KdpCopyBreakpoint(Address, &NewInst, TRUE);
+#else
     if (OldInst)
         Status = KdbpSafeReadMemory(OldInst, (PVOID)Address, sizeof(*OldInst));
     if (NT_SUCCESS(Status))
         Status = KdbpSafeWriteMemory((PVOID)Address, &NewInst, sizeof(NewInst));
+#endif
 
     if (Attach)
         KeUnstackDetachProcess(&ApcState);
@@ -201,7 +215,7 @@ KdbpOverwriteInstruction(
     return Status;
 }
 
-#ifndef _M_ARM64
+#if !defined(_M_ARM64) && !defined(_M_IA64)
 /*!\brief Checks whether the given instruction can be single stepped or has to be
  *        stepped over using a temporary breakpoint.
  *
@@ -267,7 +281,7 @@ KdbpStepOverInstruction(
     return TRUE;
 }
 
-#ifndef _M_ARM64
+#if !defined(_M_ARM64) && !defined(_M_IA64)
 /*!\brief Steps into an instruction (interrupts)
  *
  * If the given instruction should be stepped into, this function inserts a
@@ -359,9 +373,9 @@ static BOOLEAN
 KdbpSetStepBreakPoint(
     _In_ PCONTEXT Context)
 {
-#ifdef _M_ARM64
+#if defined(_M_ARM64) || defined(_M_IA64)
     /* Only stepping over a call needs a temporary breakpoint. */
-    return KdbSingleStepOver && KdbpStepOverInstruction(Context->Pc);
+    return KdbSingleStepOver && KdbpStepOverInstruction(KeGetContextPc(Context));
 #else
     return KdbSingleStepOver ? KdbpStepOverInstruction(KeGetContextPc(Context))
                              : KdbpStepIntoInstruction(KeGetContextPc(Context));
@@ -488,7 +502,11 @@ KdbpInsertBreakPoint(
 
     ASSERT(Type != KdbBreakPointNone);
 
+#ifdef _M_IA64
+    if (Type != KdbBreakPointHardware && (Address & 15) > 2)
+#else
     if ((Type != KdbBreakPointHardware || AccessType == KdbAccessExec) && (Address & (KD_BREAKPOINT_SIZE - 1)))
+#endif
     {
         KdbPrintf("Instruction address 0x%p is not aligned.\n", Address);
         return STATUS_DATATYPE_MISALIGNMENT;
@@ -662,7 +680,7 @@ KdbpIsBreakPointOurs(
     if (ExceptionCode == STATUS_BREAKPOINT) /* Software interrupt */
     {
         ULONG_PTR BpPc = KeGetContextPc(Context);
-#ifndef _M_ARM64
+#if !defined(_M_ARM64) && !defined(_M_IA64)
         BpPc--; /* INT3 saves the address following the breakpoint. */
 #endif
         for (i = 0; i < KdbSwBreakPointCount; i++)
@@ -683,7 +701,9 @@ KdbpIsBreakPointOurs(
         {
             ASSERT(KdbHwBreakPoints[i]->Type == KdbBreakPointHardware &&
                    KdbHwBreakPoints[i]->Enabled);
-#ifdef _M_ARM64
+#ifdef _M_IA64
+            if (KdbpIa64BreakPointHit(KdbHwBreakPoints[i], Context))
+#elif defined(_M_ARM64)
             if (KdbpArm64BreakPointHit(KdbHwBreakPoints[i], Context))
 #else
             if (Context->Dr6 & ((ULONG_PTR)1 << KdbHwBreakPoints[i]->Data.Hw.DebugReg))
@@ -713,7 +733,7 @@ KdbpEnableBreakPoint(
     IN OUT PKDB_BREAKPOINT BreakPoint  OPTIONAL)
 {
     NTSTATUS Status;
-#ifndef _M_ARM64
+#if !defined(_M_ARM64) && !defined(_M_IA64)
     INT i;
     ULONG ul;
 #endif
@@ -783,7 +803,10 @@ KdbpEnableBreakPoint(
             return FALSE;
         }
 
-#ifdef _M_ARM64
+#ifdef _M_IA64
+        if (!KdbpIa64EnableBreakPoint(BreakPoint, &KdbTrapFrame))
+            return FALSE;
+#elif defined(_M_ARM64)
         if (!KdbpArm64EnableBreakPoint(BreakPoint, &KdbTrapFrame))
             return FALSE;
 #else
@@ -948,7 +971,12 @@ KdbpDisableBreakPoint(
         ASSERT(BreakPoint->Type == KdbBreakPointHardware);
 
         /* Clear the breakpoint. */
-#ifdef _M_ARM64
+#ifdef _M_IA64
+        if (BreakPoint->Data.Hw.AccessType == KdbAccessExec)
+            (&KdbTrapFrame.DbI0)[BreakPoint->Data.Hw.DebugReg + 1] = 0;
+        else
+            (&KdbTrapFrame.DbD0)[BreakPoint->Data.Hw.DebugReg + 1] = 0;
+#elif defined(_M_ARM64)
         if (BreakPoint->Data.Hw.AccessType == KdbAccessExec)
             KdbTrapFrame.Bcr[BreakPoint->Data.Hw.DebugReg] = 0;
         else
@@ -1212,12 +1240,19 @@ KdbpInternalEnter(
     SavedKernelStack = Thread->Tcb.KernelStack;
     Thread->Tcb.InitialStack = Thread->Tcb.StackBase = (char*)KdbStack + KDB_STACK_SIZE;
     Thread->Tcb.StackLimit = (ULONG_PTR)KdbStack;
+#ifdef _M_IA64
+    Thread->Tcb.StackLimit += KERNEL_BSTORE_SIZE;
+#endif
     Thread->Tcb.KernelStack = (char*)KdbStack + KDB_STACK_SIZE;
 
     // KdbPrintf("Switching to KDB stack 0x%08x-0x%08x (Current Stack is 0x%08x)\n",
     //           Thread->Tcb.StackLimit, Thread->Tcb.StackBase, Esp);
 
+#ifdef _M_IA64
+    KdbpStackSwitchAndCall(KdbStack + KDB_STACK_SIZE, Procedure, KdbStack);
+#else
     KdbpStackSwitchAndCall(KdbStack + KDB_STACK_SIZE - KDB_STACK_RESERVE, Procedure);
+#endif
 
     Thread->Tcb.InitialStack = SavedInitialStack;
     Thread->Tcb.StackBase = SavedStackBase;
@@ -1313,7 +1348,9 @@ KdbEnterDebuggerException(
     BOOLEAN Resume = FALSE;
     BOOLEAN EnterConditionMet = TRUE;
     BOOLEAN InterruptsEnabled;
-#ifdef _M_ARM64
+#ifdef _M_IA64
+    BOOLEAN SingleStep = !!(Context->StIPSR & IA64_PSR_SS);
+#elif defined(_M_ARM64)
     ULONG ExceptionClass = KeGetCurrentPrcb()->ProcessorState.ArchState.Esr_El1 >> ESR_EC_SHIFT;
     BOOLEAN SingleStep = ExceptionClass == ESR_EC_STEP_LOWER || ExceptionClass == ESR_EC_STEP_CURRENT;
 #else
@@ -1365,7 +1402,7 @@ KdbEnterDebuggerException(
                 KeBugCheck(0); // FIXME: Proper bugcode!
             }
 
-#ifndef _M_ARM64
+#if !defined(_M_ARM64) && !defined(_M_IA64)
             /* INT3 saves the return address after the instruction. */
             KeSetContextPc(Context, KeGetContextPc(Context) - 1);
 #endif
@@ -1444,8 +1481,8 @@ KdbEnterDebuggerException(
 
         if (BreakPoint->Type == KdbBreakPointSoftware)
         {
-#ifdef _M_ARM64
-            KdbPrintf("\nEntered debugger on breakpoint #%d: EXEC 0x%p\n", KdbLastBreakPointNr, Context->Pc);
+#if defined(_M_ARM64) || defined(_M_IA64)
+            KdbPrintf("\nEntered debugger on breakpoint #%d: EXEC 0x%p\n", KdbLastBreakPointNr, KeGetContextPc(Context));
 #else
             KdbPrintf("\nEntered debugger on breakpoint #%d: EXEC 0x%04x:0x%p\n",
                       KdbLastBreakPointNr, Context->SegCs & 0xffff, KeGetContextPc(Context));
@@ -1537,7 +1574,9 @@ KdbEnterDebuggerException(
             return kdHandleException;
         }
 
-#ifdef _M_ARM64
+#ifdef _M_IA64
+        KdbPrintf("\nEntered debugger on embedded break at 0x%p.\n", KeGetContextPc(Context));
+#elif defined(_M_ARM64)
         KdbPrintf("\nEntered debugger on embedded BRK at 0x%p.\n", Context->Pc);
 #else
         KdbPrintf("\nEntered debugger on embedded INT3 at 0x%04x:0x%p.\n",
@@ -1632,7 +1671,9 @@ EnterKdbg:;
     }
 
 continue_execution:
-#ifdef _M_ARM64
+#ifdef _M_IA64
+    KdbpIa64Resume(Context, ExceptionCode == STATUS_BREAKPOINT && KdbLastBreakPointNr >= 0, Resume);
+#elif defined(_M_ARM64)
     /* BRK leaves ELR pointing at the instruction itself. Only skip embedded BRKs. */
     if (ExceptionCode == STATUS_BREAKPOINT && KdbLastBreakPointNr < 0)
         Context->Pc += KD_BREAKPOINT_SIZE;

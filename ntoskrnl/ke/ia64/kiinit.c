@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS Kernel
  * LICENSE:     GPL-2.0-or-later
- * PURPOSE:     IA-64 boot processor and executive initialization
+ * PURPOSE:     IA-64 processor and executive initialization
  */
 
 #include <ntoskrnl.h>
@@ -38,11 +38,16 @@ KiIa64StartProcessor(
     PKTHREAD Thread = Prcb->IdleThread;
     PKPROCESS Process = (PKPROCESS)LoaderBlock->Process;
     ULONG_PTR Directory[2] = {Root, 0};
+    ULONG Number = Prcb->Number;
 
-    KeLoaderBlock = LoaderBlock;
-    KiBootStack = (PVOID)LoaderBlock->KernelStack;
+    if (!Number)
+    {
+        KeLoaderBlock = LoaderBlock;
+        KiBootStack = (PVOID)LoaderBlock->KernelStack;
+        Prcb->DpcStack = KiDpcStack + sizeof(KiDpcStack);
+    }
     Thread->ApcState.Process = Process;
-    Thread->InitialStack = Thread->StackBase = KiBootStack;
+    Thread->InitialStack = Thread->StackBase = (PVOID)LoaderBlock->KernelStack;
     Thread->StackLimit = LoaderBlock->KernelStack - KERNEL_STACK_SIZE;
 
     Prcb->MajorVersion = PRCB_MAJOR_VERSION;
@@ -53,43 +58,49 @@ KiIa64StartProcessor(
 #if DBG
     Prcb->BuildType |= PRCB_BUILD_DEBUG;
 #endif
-    Prcb->Number = 0;
-    Prcb->SetMember = Prcb->MultiThreadProcessorSet = 1;
+    Prcb->SetMember = Prcb->MultiThreadProcessorSet = (KAFFINITY)1 << Number;
     Prcb->MultiThreadSetMaster = Prcb;
     Prcb->ParentNode = KeNodeBlock[0];
-    Prcb->ParentNode->ProcessorMask = Prcb->SetMember;
-    Prcb->DpcStack = KiDpcStack + sizeof(KiDpcStack);
+    Prcb->ParentNode->ProcessorMask |= Prcb->SetMember;
     Prcb->BootCycles = Prcb->StartCycles = KxQueryProcessorCycleTime();
-    KiProcessorBlock[0] = Prcb;
-    KeNumberProcessors = 1;
+    KiProcessorBlock[Number] = Prcb;
+    KeNumberProcessors++;
     KiInitMachineDependent();
     KiSaveProcessorControlState(&Prcb->ProcessorState);
-    KiInitSpinLocks(Prcb, 0);
+    KiInitSpinLocks(Prcb, Number);
     PoInitializePrcb(Prcb);
     ExInitPoolLookasidePointers();
-    KiInitializeModuleList(LoaderBlock);
+    if (!Number)
+        KiInitializeModuleList(LoaderBlock);
 
-    HalInitializeProcessor(0, LoaderBlock);
-    KeActiveProcessors = Prcb->SetMember;
-    KdInitSystem(0, LoaderBlock);
-    if (KdPollBreakIn())
-        DbgBreakPointWithStatus(DBG_STATUS_CONTROL_C);
+    HalInitializeProcessor(Number, LoaderBlock);
+    InterlockedOr64((PLONG64)&KeActiveProcessors, Prcb->SetMember);
+    if (!Number)
+    {
+        KdInitSystem(0, LoaderBlock);
+        if (KdPollBreakIn())
+            DbgBreakPointWithStatus(DBG_STATUS_CONTROL_C);
+    }
 
     KfRaiseIrql(APC_LEVEL);
-    KiInitSystem();
-    InitializeListHead(&KiProcessListHead);
-    KeInitializeProcess(Process, 0, MAXULONG_PTR, Directory, FALSE);
-    Process->QuantumReset = MAXCHAR;
-    KeInitializeThread(Process, Thread, NULL, NULL, NULL, NULL, NULL, KiBootStack);
-    Thread->NextProcessor = Thread->IdealProcessor = 0;
+    if (!Number)
+    {
+        KiInitSystem();
+        InitializeListHead(&KiProcessListHead);
+        KeInitializeProcess(Process, 0, MAXULONG_PTR, Directory, FALSE);
+        Process->QuantumReset = MAXCHAR;
+    }
+    KeInitializeThread(Process, Thread, NULL, NULL, NULL, NULL, NULL, Thread->InitialStack);
+    Thread->NextProcessor = Thread->IdealProcessor = (UCHAR)Number;
     Thread->Priority = HIGH_PRIORITY;
     Thread->State = Running;
     Thread->Affinity = Prcb->SetMember;
     Thread->WaitIrql = DISPATCH_LEVEL;
-    Process->ActiveProcessors = Prcb->SetMember;
+    InterlockedOr64((PLONG64)&Process->ActiveProcessors, Prcb->SetMember);
 
-    ExpInitializeExecutive(0, LoaderBlock);
-    KiTimeIncrementReciprocal = KiComputeReciprocal(KeMaximumIncrement, &KiTimeIncrementShiftCount);
+    ExpInitializeExecutive(Number, LoaderBlock);
+    if (!Number)
+        KiTimeIncrementReciprocal = KiComputeReciprocal(KeMaximumIncrement, &KiTimeIncrementShiftCount);
     Prcb->MaximumDpcQueueDepth = KiMaximumDpcQueueDepth;
     Prcb->MinimumDpcRate = KiMinimumDpcRate;
     Prcb->AdjustDpcThreshold = KiAdjustDpcThreshold;
@@ -104,3 +115,88 @@ KiIa64StartProcessor(
     _enable();
     KiIdleLoop();
 }
+
+#ifdef CONFIG_SMP
+extern VOID KiIa64ApStartup(VOID);
+extern UCHAR KiIa64VectorTable[];
+
+CODE_SEG("INIT")
+VOID
+NTAPI
+KeStartAllProcessors(VOID)
+{
+    typedef struct _KAP_BOOT_DATA
+    {
+        KIPCR Pcr;
+        ETHREAD Thread;
+        UCHAR Scratch[2 * PAGE_SIZE - 1];
+    } KAP_BOOT_DATA, *PKAP_BOOT_DATA;
+
+    PLOADER_PARAMETER_BLOCK Loader = KeLoaderBlock;
+    PPLABEL_DESCRIPTOR Entry = (PPLABEL_DESCRIPTOR)KiIa64ApStartup;
+    ULONG_PTR OldBStore = Loader->u.IA64.BStore;
+    ULONG_PTR OldStack = Loader->KernelStack;
+    ULONG_PTR OldThread = Loader->Thread;
+    ULONG_PTR OldProcess = Loader->Process;
+    ULONG Maximum = KeMaximumProcessors;
+    PKAP_BOOT_DATA Data;
+    PKPRCB Prcb;
+    PKPROCESSOR_STATE State;
+    PVOID Stack;
+
+    if (KeNumprocSpecified)
+        Maximum = min(Maximum, KeNumprocSpecified);
+    if (KeBootprocSpecified)
+        Maximum = min(Maximum, KeBootprocSpecified);
+
+    while ((ULONG)KeNumberProcessors < Maximum)
+    {
+        Data = ExAllocatePoolZero(NonPagedPool, sizeof(*Data), TAG_KERNEL);
+        if (!Data)
+            break;
+
+        Prcb = &Data->Pcr.Prcb;
+        Stack = MmCreateKernelStack(FALSE, 0);
+        Prcb->DpcStack = MmCreateKernelStack(FALSE, 0);
+        if (Stack && Prcb->DpcStack)
+        {
+            State = &Prcb->ProcessorState;
+            KiSaveProcessorControlState(State);
+            State->SpecialRegisters.Kr[6] = KiInitialProcess.Pcb.DirectoryTableBase[0];
+            State->ContextFrame.StIIP = Entry->EntryPoint;
+            State->ContextFrame.IntGp = Entry->GlobalPointer;
+            State->ContextFrame.StIPSR = IA64_PSR_BN | IA64_PSR_IT | IA64_PSR_RT | IA64_PSR_DT | IA64_PSR_IC;
+            State->ContextFrame.IntSp = (ULONG_PTR)Stack - 16;
+            State->ContextFrame.RsBSPSTORE = (ULONG_PTR)Stack - KERNEL_STACK_SIZE - KERNEL_BSTORE_SIZE;
+            /* Supply the two pinned mappings to the physical rendezvous. */
+            State->ContextFrame.IntT5 = (ULONG_PTR)KiIa64VectorTable;
+            State->ContextFrame.IntT6 = ALIGN_UP_BY((ULONG_PTR)Data->Scratch, PAGE_SIZE);
+            Loader->KernelStack = (ULONG_PTR)Stack;
+            Loader->u.IA64.BStore = State->ContextFrame.RsBSPSTORE;
+            Loader->Process = (ULONG_PTR)&KiInitialProcess.Pcb;
+            Loader->Thread = (ULONG_PTR)&Data->Thread.Tcb;
+            Loader->Prcb = (ULONG_PTR)Prcb;
+            KeMemoryBarrier();
+            if (HalStartNextProcessor(Loader, State))
+            {
+                /* The AP releases the loader block after its idle thread is ready. */
+                while (*(volatile ULONG_PTR *)&Loader->Prcb)
+                    YieldProcessor();
+                KeMemoryBarrier();
+                continue;
+            }
+            Loader->Prcb = 0;
+        }
+        if (Prcb->DpcStack)
+            MmDeleteKernelStack(Prcb->DpcStack, FALSE);
+        if (Stack)
+            MmDeleteKernelStack(Stack, FALSE);
+        ExFreePoolWithTag(Data, TAG_KERNEL);
+        break;
+    }
+    Loader->u.IA64.BStore = OldBStore;
+    Loader->KernelStack = OldStack;
+    Loader->Thread = OldThread;
+    Loader->Process = OldProcess;
+}
+#endif

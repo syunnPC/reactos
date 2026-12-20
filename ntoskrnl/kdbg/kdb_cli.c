@@ -56,7 +56,9 @@
 
 static BOOLEAN KdbpCmdEvalExpression(ULONG Argc, PCHAR Argv[]);
 static BOOLEAN KdbpCmdDisassembleX(ULONG Argc, PCHAR Argv[]);
-#ifdef _M_ARM64
+#ifdef _M_IA64
+#define KdbpCmdRegs KdbpIa64Regs
+#elif defined(_M_ARM64)
 #define KdbpCmdRegs KdbpArm64Regs
 #else
 static BOOLEAN KdbpCmdRegs(ULONG Argc, PCHAR Argv[]);
@@ -353,10 +355,14 @@ static const struct
     /* Data */
     { NULL, NULL, "Data", NULL },
     { "?", "? expression", "Evaluate expression.", KdbpCmdEvalExpression },
-#if defined(_M_IX86) || defined(_M_ARM64)
+#if defined(_M_IX86) || defined(_M_ARM64) || defined(_M_IA64)
     { "disasm", "disasm [address] [L count]", "Disassemble count instructions at address.", KdbpCmdDisassembleX },
 #endif
     { "x", "x [address] [L count]", "Display count dwords, starting at address.", KdbpCmdDisassembleX },
+#ifdef _M_IA64
+    { "r", "r [register [value]]", "Display or set a register.", KdbpCmdRegs },
+    { "creg", "creg [register [value]]", "Display or set control state.", KdbpCmdRegs },
+#endif
     { "regs", "regs", "Display general purpose registers.", KdbpCmdRegs },
     { "cregs", "cregs", "Display control registers.", KdbpCmdRegs },
     { "sregs", "sregs", "Display status registers.", KdbpCmdRegs },
@@ -385,7 +391,9 @@ static const struct
     /* System information */
     { NULL, NULL, "System info", NULL },
     { "mod", "mod [address]", "List all modules or the one containing address.", KdbpCmdMod },
-#ifdef _M_ARM64
+#ifdef _M_IA64
+    { "vectors", "vectors", "Display the interruption vector table.", KdbpIa64Vectors },
+#elif defined(_M_ARM64)
     { "vectors", "vectors", "Display the exception vector table.", KdbpArm64Vectors },
 #else
     { "gdt", "gdt", "Display the global descriptor table.", KdbpCmdGdtLdtIdt },
@@ -925,7 +933,7 @@ KdbpCmdDisassembleX(
     return TRUE;
 }
 
-#ifndef _M_ARM64
+#if !defined(_M_ARM64) && !defined(_M_IA64)
 /*!\brief Displays CPU registers.
  */
 static BOOLEAN
@@ -1232,8 +1240,11 @@ KdbpContextFromPrevTss(
 }
 #endif // _M_IX86
 
-#if defined(_M_AMD64) || defined(_M_ARM64)
+#if defined(_M_AMD64) || defined(_M_ARM64) || defined(_M_IA64)
 
+#ifdef _M_IA64
+#define GetNextFrame KdbpIa64NextFrame
+#else
 static
 BOOLEAN
 GetNextFrame(
@@ -1286,6 +1297,8 @@ GetNextFrame(
 
     return TRUE;
 }
+
+#endif
 
 static BOOLEAN
 KdbpCmdBackTrace(
@@ -1606,11 +1619,16 @@ KdbpCmdBreakPointList(
         }
         else if (Type == KdbBreakPointHardware)
         {
+            PCSTR SizeName = Size == 1 ? "byte" : (Size == 2 ? "word" : "dword");
+#ifdef _M_IA64
+            if (AccessType == KdbAccessExec)
+                SizeName = "bundle";
+#endif
             if (!Enabled)
             {
                 KdbpPrint(" %s%03d  BPM  0x%p  %-5s %-5s  disabled%s%s%s%s\n", str1, l, Address,
                           KDB_ACCESS_TYPE_TO_STRING(AccessType),
-                          Size == 1 ? "byte" : (Size == 2 ? "word" : "dword"),
+                          SizeName,
                           GlobalOrLocal,
                           ConditionExpr ? "  IF " : "",
                           ConditionExpr ? ConditionExpr : "",
@@ -1620,8 +1638,10 @@ KdbpCmdBreakPointList(
             {
                 KdbpPrint(" %s%03d  BPM  0x%p  %-5s %-5s  %s%d%s%s%s%s\n", str1, l, Address,
                           KDB_ACCESS_TYPE_TO_STRING(AccessType),
-                          Size == 1 ? "byte" : (Size == 2 ? "word" : "dword"),
-#ifdef _M_ARM64
+                          SizeName,
+#ifdef _M_IA64
+                          AccessType == KdbAccessExec ? "IBR" : "DBR",
+#elif defined(_M_ARM64)
                           AccessType == KdbAccessExec ? "BVR" : "WVR",
 #else
                           "DR",
@@ -1894,18 +1914,22 @@ KdbpCmdThread(
             }
             else
             {
-#ifdef _M_ARM64
+#if defined(_M_ARM64) || defined(_M_IA64)
                 KSWITCH_FRAME Switch;
                 Frame = NULL;
                 Pc = 0;
                 if (Thread == KdbCurrentThread)
                 {
-                    Frame = (PULONG_PTR)KdbCurrentTrapFrame->Fp;
-                    Pc = KdbCurrentTrapFrame->Pc;
+                    Frame = (PULONG_PTR)KeGetContextFrameRegister(KdbCurrentTrapFrame);
+                    Pc = KeGetContextPc(KdbCurrentTrapFrame);
                 }
                 else if (NT_SUCCESS(KdbpSafeReadMemory(&Switch, Thread->Tcb.KernelStack, sizeof(Switch))))
                 {
+#ifdef _M_IA64
+                    Frame = (PULONG_PTR)Switch.BspStore;
+#else
                     Frame = (PULONG_PTR)Switch.Fp;
+#endif
                     Pc = Switch.Return;
                 }
 #else
@@ -2211,7 +2235,7 @@ KdbpCmdMod(
     return TRUE;
 }
 
-#ifndef _M_ARM64
+#if !defined(_M_ARM64) && !defined(_M_IA64)
 /*!\brief Displays GDT, LDT or IDT.
  */
 static BOOLEAN
@@ -2486,6 +2510,11 @@ KdbpCmdPcr(
               , Pcr->VdmAlert
               , Pcr->SecondLevelCacheSize
               , Pcr->InterruptMode);
+#elif defined(_M_IA64)
+    KdbpPrint("  Self: 0x%p  PRCB: 0x%p  CurrentThread: 0x%p\n"
+              "  Number: %u  IRQL: %u  DpcStack: 0x%p  IVA: 0x%p\n",
+              Pcr->Self, &Pcr->Prcb, Pcr->Prcb.CurrentThread, Pcr->Prcb.Number, Pcr->CurrentIrql,
+              Pcr->Prcb.DpcStack, Pcr->Prcb.ProcessorState.SpecialRegisters.Iva);
 #elif defined(_M_ARM64)
     KdbpPrint(
         "  Self:          0x%p\n  PRCB:          0x%p\n  CurrentThread: 0x%p\n"
@@ -2699,7 +2728,7 @@ KdbpCmdSet(
 
     static const PCHAR ExceptionNames[] =
     {
-#ifdef _M_ARM64
+#if defined(_M_ARM64) || defined(_M_IA64)
         "ZERODIVIDE", "DEBUGTRAP", NULL,        "BRK",   "OVERFLOW", "BOUND",
         "INVALIDOP",  "FPINVALID", NULL,        NULL,    NULL,       NULL,
         "STACKFAULT", NULL,        "PAGEFAULT", NULL,    NULL,       "ALIGNMENTCHECK",
@@ -2715,13 +2744,13 @@ KdbpCmdSet(
     if (Argc == 1)
     {
         KdbpPrint("Available settings:\n");
-#ifndef _M_ARM64
+#if !defined(_M_ARM64) && !defined(_M_IA64)
         KdbpPrint("  syntax [intel|at&t]\n");
 #endif
         KdbpPrint("  condition [exception|*] [first|last] [never|always|kmode|umode]\n");
         KdbpPrint("  break_on_module_load [true|false]\n");
     }
-#ifndef _M_ARM64
+#if !defined(_M_ARM64) && !defined(_M_IA64)
     else if (strcmp(Argv[1], "syntax") == 0)
     {
         if (Argc == 2)
@@ -3704,8 +3733,8 @@ KdbInitialize(
 
     if (BootPhase == 0)
     {
-#ifdef _M_ARM64
-        /* The firmware UART is the polled input device on ARM64. */
+#if defined(_M_ARM64) || defined(_M_IA64)
+        /* Use the polled firmware UART. */
         if (KdpDebugMode.Serial)
             KdbDebugState |= KD_DEBUG_KDSERIAL;
 #endif

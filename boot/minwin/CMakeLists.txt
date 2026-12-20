@@ -73,7 +73,7 @@ set(system_files
     ntoskrnl hal kdcom lfbbvid
     ntdll smss autochk ntinit ntsh ntview elfss psxss)
 foreach(module lxabi ntkrnlmp halacpi halaacpi halapic halmacpi halmp)
-    if(TARGET ${module} AND NOT (ARCH STREQUAL "ia64" AND module STREQUAL "ntkrnlmp"))
+    if(TARGET ${module})
         list(APPEND system_files ${module})
     endif()
 endforeach()

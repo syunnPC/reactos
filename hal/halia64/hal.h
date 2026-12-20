@@ -32,6 +32,8 @@
 #define PAL_HALT_LIGHT 29
 #define PAL_CACHE_TYPE_INSTRUCTION_DATA 3
 #define PAL_CACHE_FLUSH_INVALIDATE 1
+#define SAL_SET_VECTORS 0x01000000
+#define SAL_VECTOR_OS_BOOT_RENDEZ 2
 #define SAL_PCI_CONFIG_READ 0x01000010
 #define SAL_PCI_CONFIG_WRITE 0x01000011
 #define SAL_FREQ_BASE 0x01000012
@@ -62,6 +64,8 @@ typedef struct _HALP_PROCESSOR_DATA
 extern ULONG64 HalpPalEntry;
 extern ULONG64 HalpIoBase;
 extern ULONG64 HalpInterruptBlock;
+extern ULONG HalpProcessorCount;
+extern ULONG HalpWakeVector;
 extern ULONG HalpLocalId[MAXIMUM_PROCESSORS];
 
 FORCEINLINE

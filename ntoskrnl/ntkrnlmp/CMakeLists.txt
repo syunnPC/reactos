@@ -1,5 +1,8 @@
 
-include(../ntos.cmake)
+# IA-64 inherits the kernel source lists and definitions from its parent.
+if(NOT ARCH STREQUAL "ia64")
+    include(../ntos.cmake)
+endif()
 
 include_directories(${REACTOS_SOURCE_DIR}/ntoskrnl)
 spec2def(ntkrnlmp.exe ../ntoskrnl.spec)

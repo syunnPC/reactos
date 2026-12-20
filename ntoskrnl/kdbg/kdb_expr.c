@@ -113,7 +113,44 @@ static const struct
 }
 RegisterToTrapFrame[] =
 {
-#ifdef _M_ARM64
+#ifdef _M_IA64
+#define KDB_REGISTER(Name, Field) { Name, FIELD_OFFSET(CONTEXT, Field), sizeof(ULONG64) }
+#define KDB_GR(Index) { "r" #Index, FIELD_OFFSET(CONTEXT, IntGp) + ((Index) - 1) * sizeof(ULONG64), sizeof(ULONG64) }
+    KDB_GR(1), KDB_GR(2), KDB_GR(3), KDB_GR(4), KDB_GR(5), KDB_GR(6), KDB_GR(7),
+    KDB_GR(8), KDB_GR(9), KDB_GR(10), KDB_GR(11), KDB_GR(12), KDB_GR(13), KDB_GR(14), KDB_GR(15),
+    KDB_GR(16), KDB_GR(17), KDB_GR(18), KDB_GR(19), KDB_GR(20), KDB_GR(21), KDB_GR(22), KDB_GR(23),
+    KDB_GR(24), KDB_GR(25), KDB_GR(26), KDB_GR(27), KDB_GR(28), KDB_GR(29), KDB_GR(30), KDB_GR(31),
+    KDB_REGISTER("gp", IntGp), KDB_REGISTER("sp", IntSp), KDB_REGISTER("rp", BrRp),
+    KDB_REGISTER("b0", BrRp), KDB_REGISTER("b1", BrS0), KDB_REGISTER("b2", BrS1), KDB_REGISTER("b3", BrS2),
+    KDB_REGISTER("b4", BrS3), KDB_REGISTER("b5", BrS4), KDB_REGISTER("b6", BrT0), KDB_REGISTER("b7", BrT1),
+    KDB_REGISTER("bsp", RsBSP), KDB_REGISTER("bspstore", RsBSPSTORE), KDB_REGISTER("rsc", RsRSC),
+    KDB_REGISTER("rnat", RsRNAT), KDB_REGISTER("pfs", RsPFS), KDB_REGISTER("ifs", StIFS),
+    KDB_REGISTER("psr", StIPSR), KDB_REGISTER("ipsr", StIPSR), KDB_REGISTER("iip", StIIP),
+    KDB_REGISTER("fpsr", StFPSR), KDB_REGISTER("pr", Preds), KDB_REGISTER("unat", ApUNAT),
+    KDB_REGISTER("lc", ApLC), KDB_REGISTER("ec", ApEC), KDB_REGISTER("ccv", ApCCV),
+    { "pc", 0, 0 }, { "r0", 0, 0 },
+    /* Stacked registers use the architectural number instead of a CONTEXT offset. */
+#define KDB_STACKED(Index) { "r" #Index, Index, 0 }
+    KDB_STACKED(32), KDB_STACKED(33), KDB_STACKED(34), KDB_STACKED(35), KDB_STACKED(36), KDB_STACKED(37),
+    KDB_STACKED(38), KDB_STACKED(39), KDB_STACKED(40), KDB_STACKED(41), KDB_STACKED(42), KDB_STACKED(43),
+    KDB_STACKED(44), KDB_STACKED(45), KDB_STACKED(46), KDB_STACKED(47), KDB_STACKED(48), KDB_STACKED(49),
+    KDB_STACKED(50), KDB_STACKED(51), KDB_STACKED(52), KDB_STACKED(53), KDB_STACKED(54), KDB_STACKED(55),
+    KDB_STACKED(56), KDB_STACKED(57), KDB_STACKED(58), KDB_STACKED(59), KDB_STACKED(60), KDB_STACKED(61),
+    KDB_STACKED(62), KDB_STACKED(63), KDB_STACKED(64), KDB_STACKED(65), KDB_STACKED(66), KDB_STACKED(67),
+    KDB_STACKED(68), KDB_STACKED(69), KDB_STACKED(70), KDB_STACKED(71), KDB_STACKED(72), KDB_STACKED(73),
+    KDB_STACKED(74), KDB_STACKED(75), KDB_STACKED(76), KDB_STACKED(77), KDB_STACKED(78), KDB_STACKED(79),
+    KDB_STACKED(80), KDB_STACKED(81), KDB_STACKED(82), KDB_STACKED(83), KDB_STACKED(84), KDB_STACKED(85),
+    KDB_STACKED(86), KDB_STACKED(87), KDB_STACKED(88), KDB_STACKED(89), KDB_STACKED(90), KDB_STACKED(91),
+    KDB_STACKED(92), KDB_STACKED(93), KDB_STACKED(94), KDB_STACKED(95), KDB_STACKED(96), KDB_STACKED(97),
+    KDB_STACKED(98), KDB_STACKED(99), KDB_STACKED(100), KDB_STACKED(101), KDB_STACKED(102), KDB_STACKED(103),
+    KDB_STACKED(104), KDB_STACKED(105), KDB_STACKED(106), KDB_STACKED(107), KDB_STACKED(108), KDB_STACKED(109),
+    KDB_STACKED(110), KDB_STACKED(111), KDB_STACKED(112), KDB_STACKED(113), KDB_STACKED(114), KDB_STACKED(115),
+    KDB_STACKED(116), KDB_STACKED(117), KDB_STACKED(118), KDB_STACKED(119), KDB_STACKED(120), KDB_STACKED(121),
+    KDB_STACKED(122), KDB_STACKED(123), KDB_STACKED(124), KDB_STACKED(125), KDB_STACKED(126), KDB_STACKED(127),
+#undef KDB_STACKED
+#undef KDB_GR
+#undef KDB_REGISTER
+#elif defined(_M_ARM64)
 #define KDB_REGISTER(Name, Field) { Name, FIELD_OFFSET(CONTEXT, Field), RTL_FIELD_SIZE(CONTEXT, Field) }
 #define KDB_X_REGISTER(Index) KDB_REGISTER("x" #Index, X[Index])
     KDB_X_REGISTER(0),          KDB_X_REGISTER(1),         KDB_X_REGISTER(2),      KDB_X_REGISTER(3),
@@ -169,6 +206,45 @@ RegisterToTrapFrame[] =
 #endif
 };
 static const INT RegisterToTrapFrameCount = sizeof (RegisterToTrapFrame) / sizeof (RegisterToTrapFrame[0]);
+
+#ifdef _M_IA64
+static
+PULONG64
+KdbpIa64StackedRegister(PCONTEXT Context, ULONG Number)
+{
+    ULONG Slot = Number - 32;
+    ULONG Rotating = ((Context->StIFS >> 14) & 15) * 8;
+
+    if (Slot >= (Context->StIFS & 127))
+        return NULL;
+
+    /* The trap prologue flushes the covered frame to the backing store.
+     * Apply the rotating register base before skipping RNAT collections. */
+    if (Slot < Rotating)
+        Slot = (Slot + ((Context->StIFS >> 18) & 127)) % Rotating;
+    return (PULONG64)KiIa64AdvanceBsp(Context->RsBSP, Slot);
+}
+
+PULONG64
+KdbpIa64Register(PCONTEXT Context, PCSTR Name, PBOOLEAN Stacked)
+{
+    INT Index;
+
+    for (Index = 0; Index < RegisterToTrapFrameCount; Index++)
+    {
+        if (!_stricmp(Name, RegisterToTrapFrame[Index].Name))
+        {
+            if (RegisterToTrapFrame[Index].Size)
+                return (PULONG64)((PUCHAR)Context + RegisterToTrapFrame[Index].Offset);
+            if (!RegisterToTrapFrame[Index].Offset)
+                return NULL;
+            *Stacked = TRUE;
+            return KdbpIa64StackedRegister(Context, RegisterToTrapFrame[Index].Offset);
+        }
+    }
+    return NULL;
+}
+#endif
 
 /* FUNCTIONS *****************************************************************/
 
@@ -978,6 +1054,23 @@ RpnpEvaluateStack(
 
                 switch (RegisterToTrapFrame[ul].Size)
                 {
+#ifdef _M_IA64
+                    case 0:
+                        if (!RegisterToTrapFrame[ul].Offset)
+                        {
+                            ull = RegisterToTrapFrame[ul].Name[0] == 'p' ? KeGetContextPc(TrapFrame) : 0;
+                            break;
+                        }
+                        p = KdbpIa64StackedRegister(TrapFrame, RegisterToTrapFrame[ul].Offset);
+                        if (!p || !NT_SUCCESS(KdbpSafeReadMemory(&ull, p, sizeof(ull))))
+                        {
+                            CONST_STRCPY(ErrMsg, "Stacked register unavailable");
+                            if (ErrOffset)
+                                *ErrOffset = Op->CharacterOffset;
+                            return FALSE;
+                        }
+                        break;
+#endif
                     case 1: ull = (ULONGLONG)(*(PUCHAR)p); break;
                     case 2: ull = (ULONGLONG)(*(PUSHORT)p); break;
                     case 4: ull = (ULONGLONG)(*(PULONG)p); break;

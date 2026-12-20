@@ -8,6 +8,7 @@
 #include <drivers/acpi/acpi.h>
 
 ULONG64 HalpPciDsdt;
+ULONG HalpProcessorCount;
 
 #include <pshpack1.h>
 typedef struct _HALP_MADT
@@ -58,6 +59,8 @@ HalpReadMadt(PHALP_MADT Madt)
     if (Madt->Header.Length < sizeof(*Madt))
         return FALSE;
 
+    /* The boot processor need not be the first Local SAPIC in the MADT. */
+    HalpProcessorCount = 1;
     HalpInterruptBlock = Madt->LocalAddress;
     while (Cursor < End)
     {
@@ -82,6 +85,18 @@ HalpReadMadt(PHALP_MADT Madt)
                 if (Entry->Length < sizeof(*Entry) || !HalpAddIoSapic(Entry->Id, Entry->Address, Entry->Base))
                     return FALSE;
                 break;
+            case 7: /* Processor Local SAPIC */
+            {
+                ULONG LocalId;
+                if (Entry->Length < 12)
+                    return FALSE;
+
+                /* CR.LID and the high RTE word hold ID:EID in bits 31:16. */
+                LocalId = ((ULONG)Cursor[3] << 24) | ((ULONG)Cursor[4] << 16);
+                if ((Cursor[8] & 1) && LocalId != HalpLocalId[0] && HalpProcessorCount < MAXIMUM_PROCESSORS)
+                    HalpLocalId[HalpProcessorCount++] = LocalId;
+                break;
+            }
         }
         Cursor += Entry->Length;
     }

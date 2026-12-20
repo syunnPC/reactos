@@ -37,7 +37,7 @@ typedef struct _KDB_BREAKPOINT
       /* KdbBreakPointHardware */
       struct {
          UCHAR            DebugReg : 3;
-         UCHAR            Size : 3;
+         UCHAR            Size : 5;
          KDB_ACCESS_TYPE  AccessType;
       } Hw;
    } Data;
@@ -73,7 +73,22 @@ extern PKDB_KTRAP_FRAME KdbCurrentTrapFrame;
 
 /* FUNCTIONS *****************************************************************/
 
-#ifdef _M_ARM64
+#ifdef _M_IA64
+#define KDB_SINGLE_STEP IA64_PSR_SS
+#define KDB_FLAGS(Context) ((Context)->StIPSR)
+
+BOOLEAN KdbpShouldStepOverInstruction(ULONG_PTR Address);
+PULONG64 KdbpIa64Register(PCONTEXT Context, PCSTR Name, PBOOLEAN Stacked);
+BOOLEAN KdbpIa64Regs(ULONG Argc, PCHAR Argv[]);
+BOOLEAN KdbpIa64Vectors(ULONG Argc, PCHAR Argv[]);
+VOID KdbpIa64SwitchContext(PVOID Stack, PCONTEXT Context);
+BOOLEAN KdbpIa64NextFrame(PCONTEXT Context);
+BOOLEAN KdbpIa64EnableBreakPoint(PKDB_BREAKPOINT BreakPoint, PCONTEXT Context);
+BOOLEAN KdbpIa64BreakPointHit(PKDB_BREAKPOINT BreakPoint, PCONTEXT Context);
+VOID KdbpIa64ReadDebugRegisters(PCONTEXT Context);
+VOID KdbpIa64Resume(PCONTEXT Context, BOOLEAN RetryBreak, BOOLEAN Resume);
+VOID KdbpIa64AdvancePc(PCONTEXT Context);
+#elif defined(_M_ARM64)
 #define KDB_SINGLE_STEP ARM64_PSR_SS
 #define KDB_FLAGS(Context) ((Context)->Cpsr)
 
@@ -109,10 +124,15 @@ KdbpGetInstLength(
 
 /* from kdb_help.S */
 
+#ifdef _M_IA64
+VOID NTAPI
+KdbpStackSwitchAndCall(PVOID NewStack, VOID (*Function)(VOID), PVOID BStore);
+#else
 VOID NTAPI
 KdbpStackSwitchAndCall(
    IN PVOID NewStack,
    IN VOID (*Function)(VOID));
+#endif
 
 /* from kdb_cli.c */
 

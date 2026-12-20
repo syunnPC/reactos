@@ -12,6 +12,7 @@
 #define IA64_PSR_RT (1ULL << 27)
 #define IA64_PSR_CPL (3ULL << 32)
 #define IA64_PSR_IT (1ULL << 36)
+#define IA64_PSR_SS (1ULL << 40)
 #define IA64_PSR_RI (3ULL << 41)
 #define IA64_PSR_BN (1ULL << 44)
 
@@ -44,14 +45,25 @@ KxQueryProcessorCycleTime(VOID)
     return Counter;
 }
 
+#ifdef __cplusplus
+extern "C"
+#endif
+VOID
+NTAPI
+KeFlushSingleTb(_In_ PVOID Address, _In_ BOOLEAN AllProcessors);
+
 FORCEINLINE
 VOID
 KeInvalidateTlbEntry(_In_ PVOID Address)
 {
+#ifdef CONFIG_SMP
+    KeFlushSingleTb(Address, TRUE);
+#else
     ULONG_PTR Size = PAGE_SHIFT << 2;
 
     __asm__ __volatile__("ptc.l %0, %1;; srlz.i;;"
                          :: "r" (Address), "r" (Size) : "memory");
+#endif
 }
 
 FORCEINLINE

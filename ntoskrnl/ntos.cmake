@@ -387,6 +387,7 @@ elseif(ARCH STREQUAL "amd64")
         ${REACTOS_SOURCE_DIR}/ntoskrnl/ke/x86x64/cacheinfo.c
         ${REACTOS_SOURCE_DIR}/ntoskrnl/ke/x86x64/cpuinfo.c)
 elseif(ARCH STREQUAL "ia64")
+    list(REMOVE_ITEM SOURCE ${REACTOS_SOURCE_DIR}/ntoskrnl/ke/ipi.c)
     include_directories(${REACTOS_SOURCE_DIR}/sdk/include/reactos/edk2)
     list(APPEND ASM_SOURCE
         ${REACTOS_SOURCE_DIR}/ntoskrnl/ke/ia64/boot.S
@@ -402,6 +403,7 @@ elseif(ARCH STREQUAL "ia64")
         ${REACTOS_SOURCE_DIR}/ntoskrnl/ke/ia64/cpu.c
         ${REACTOS_SOURCE_DIR}/ntoskrnl/ke/ia64/except.c
         ${REACTOS_SOURCE_DIR}/ntoskrnl/ke/ia64/interrupt.c
+        ${REACTOS_SOURCE_DIR}/ntoskrnl/ke/ia64/ipi.c
         ${REACTOS_SOURCE_DIR}/ntoskrnl/ke/ia64/kiinit.c
         ${REACTOS_SOURCE_DIR}/ntoskrnl/ke/ia64/service.c
         ${REACTOS_SOURCE_DIR}/ntoskrnl/ke/ia64/thrdini.c
@@ -463,7 +465,7 @@ elseif(ARCH STREQUAL "arm")
         ${REACTOS_SOURCE_DIR}/ntoskrnl/rtl/arm/rtlexcpt.c)
 endif()
 
-if(NOT _WINKD_)
+if(NOT _WINKD_ OR (ARCH STREQUAL "ia64" AND KDBG))
     if(KDBG)
         add_definitions(-DKDBG)
     endif()
@@ -482,6 +484,12 @@ if(NOT _WINKD_)
         endif()
     elseif(ARCH STREQUAL "ia64")
         list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntoskrnl/kd/arm64/kdserial.c)
+        if(KDBG)
+            list(APPEND ASM_SOURCE ${REACTOS_SOURCE_DIR}/ntoskrnl/kdbg/ia64/kdb_help.S)
+            list(APPEND SOURCE
+                ${REACTOS_SOURCE_DIR}/ntoskrnl/kdbg/ia64/kdb_ia64.c
+                ${REACTOS_SOURCE_DIR}/ntoskrnl/kdbg/ia64/disasm.c)
+        endif()
     elseif(ARCH STREQUAL "arm64")
         list(APPEND SOURCE ${REACTOS_SOURCE_DIR}/ntoskrnl/kd/arm64/kdserial.c)
         if(KDBG)

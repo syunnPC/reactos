@@ -36,6 +36,7 @@ static const EFI_GUID HalpHcdpGuid = {0xf951938d, 0x620b, 0x42ef, {0x82, 0x79, 0
 static EFI_GUID HalpArcGuid = {0xccbacbb2, 0x32b7, 0x4430, {0x92, 0xcc, 0x51, 0x99, 0xbb, 0x1c, 0x82, 0xd6}};
 
 ULONG64 HalpPalEntry;
+ULONG HalpWakeVector;
 static PLABEL_DESCRIPTOR HalpSalDescriptor;
 static EFI_RUNTIME_SERVICES *HalpRuntime;
 static KSPIN_LOCK HalpFirmwareLock;
@@ -68,7 +69,11 @@ HalpFindTable(EFI_SYSTEM_TABLE *System, const EFI_GUID *Guid)
 static BOOLEAN
 HalpReadSal(PHALP_SAL_TABLE Table)
 {
+    static const UCHAR Sizes[] = {48, 32, 16, 32, 16, 16};
     PHALP_SAL_DESCRIPTOR Entry;
+    PUCHAR Cursor, End;
+    ULONG Index, Type;
+    ULONG64 Vector;
 
     /* The entry point descriptor must be first in the SAL system table. */
     if (!Table || Table->Signature != '_TSS' || !Table->Count || Table->Length < sizeof(*Table) + sizeof(*Entry) ||
@@ -78,6 +83,23 @@ HalpReadSal(PHALP_SAL_TABLE Table)
     Entry = (PHALP_SAL_DESCRIPTOR)(Table + 1);
     if (Entry->Type != 0 || !Entry->Pal || !Entry->Sal.EntryPoint)
         return FALSE;
+
+    Cursor = (PUCHAR)(Entry + 1);
+    End = (PUCHAR)Table + Table->Length;
+    for (Index = 1; Index < Table->Count && Cursor < End; Index++)
+    {
+        Type = Cursor[0];
+        if (Type >= RTL_NUMBER_OF(Sizes) || End - Cursor < Sizes[Type])
+            break;
+        if (Type == 5 && Cursor[1] == 0) /* AP wake-up by external interrupt */
+        {
+            RtlCopyMemory(&Vector, Cursor + 8, sizeof(Vector));
+            if (Vector >= 0x10 && Vector <= 0xFF)
+                HalpWakeVector = (ULONG)Vector;
+            break;
+        }
+        Cursor += Sizes[Type];
+    }
 
     HalpPalEntry = Entry->Pal;
     HalpSalDescriptor = Entry->Sal;

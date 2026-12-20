@@ -109,7 +109,13 @@ KdSendPacket(
         if (ManipulateState->ApiNumber == DbgKdGetContextApi)
         {
             KD_CONTINUE_TYPE Result;
-#ifdef _M_ARM64
+#ifdef _M_IA64
+            KPROCESSOR_MODE Mode = (KdbgContext.StIPSR & IA64_PSR_CPL) ? UserMode : KernelMode;
+
+            KdbpIa64ReadDebugRegisters(&KdbgContext);
+            if (KdbgExceptionRecord.ExceptionCode == STATUS_ASSERTION_FAILURE)
+                KdbpIa64AdvancePc(&KdbgContext);
+#elif defined(_M_ARM64)
             KPROCESSOR_MODE Mode =
                 (KdbgContext.Cpsr & ARM64_PSR_MODE_MASK) == ARM64_PSR_MODE_EL0T ? UserMode : KernelMode;
 
@@ -166,7 +172,7 @@ KdReceivePacket(
 {
     if (PacketType == PACKET_TYPE_KD_POLL_BREAKIN)
     {
-#ifdef _M_ARM64
+#if defined(_M_ARM64) || defined(_M_IA64)
         UCHAR Key;
 
         if (KdpDebugMode.Serial && KdPortGetByteEx(&SerialPortInfo, &Key) && Key == 3)

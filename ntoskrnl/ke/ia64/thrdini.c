@@ -80,7 +80,8 @@ KiSwapProcess(_In_ PKPROCESS NewProcess, _In_ PKPROCESS OldProcess)
     InterlockedOr64((PLONG64)&NewProcess->ActiveProcessors, Mask);
     __asm__ __volatile__("mov ar.k6 = %0;; srlz.d;;"
                          :: "r" (NewProcess->DirectoryTableBase[0]) : "memory");
-    KeFlushProcessTb();
+    /* Only this processor changed its root. Interrupts are still masked. */
+    KeFlushCurrentTb();
     InterlockedAnd64((PLONG64)&OldProcess->ActiveProcessors, ~Mask);
     KeRestoreInterrupts(Enabled);
 }

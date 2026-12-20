@@ -10,6 +10,7 @@
 
 #define KD_BREAKPOINT_TYPE unsigned __int128
 #define KD_BREAKPOINT_VALUE 0
+#define KD_BREAKPOINT_SIZE 16
 
 NTSTATUS
 KdpCopyBreakpoint(
@@ -135,7 +136,19 @@ VOID
 NTAPI
 HalpFlushEntireTb(VOID);
 
+#ifdef CONFIG_SMP
+#define KeFlushProcessTb() KeFlushEntireTb(TRUE, TRUE)
+#else
 #define KeFlushProcessTb() HalpFlushEntireTb()
+#endif
+
+BOOLEAN
+KiProcessorFreezeHandler(PKTRAP_FRAME TrapFrame, PKEXCEPTION_FRAME ExceptionFrame);
+
+#ifdef KDBG
+BOOLEAN
+KdbpIa64DispatchException(ULONG Vector, PKTRAP_FRAME Trap, PKEXCEPTION_FRAME Exception);
+#endif
 
 FORCEINLINE
 VOID

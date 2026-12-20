@@ -133,3 +133,16 @@ KiSystemStartup:
     /* There is no virtual stack on which to dispatch a bug check. */
     break.i 0x100029
     .endp KiSystemStartup
+
+    /* The HAL has installed the AP's translations and register backing store.
+     * As on the BSP, r8 holds the physical root and r9 the virtual loader. */
+    .align 16
+    .global KiIa64ApStartup
+    .proc KiIa64ApStartup
+KiIa64ApStartup:
+    movl r15 = 0x0009804c0270033f
+    mov r13 = r0
+    ;;
+    mov ar.fpsr = r15
+    br.sptk.many .Lvirtual
+    .endp KiIa64ApStartup

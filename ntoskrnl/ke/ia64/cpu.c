@@ -22,14 +22,23 @@ KiIa64PrepareProcessor(
     PKIPCR Pcr = &KiInitialPcr;
     PPLABEL_DESCRIPTOR Dispatch = (PPLABEL_DESCRIPTOR)KiIa64DispatchTrap;
 
+    if (KeNumberProcessors)
+    {
+        Pcr = CONTAINING_RECORD((PKPRCB)LoaderBlock->Prcb, KIPCR, Prcb);
+    }
+    else
+    {
+        LoaderBlock->Prcb = (ULONG_PTR)&Pcr->Prcb;
+        LoaderBlock->Thread = (ULONG_PTR)&KiInitialThread.Tcb;
+        LoaderBlock->Process = (ULONG_PTR)&KiInitialProcess.Pcb;
+    }
+
     Pcr->Self = Pcr;
     Pcr->MajorVersion = PCR_MAJOR_VERSION;
     Pcr->MinorVersion = PCR_MINOR_VERSION;
     Pcr->LockArray = Pcr->Prcb.LockQueue;
-    Pcr->Prcb.CurrentThread = Pcr->Prcb.IdleThread = &KiInitialThread.Tcb;
-    LoaderBlock->Prcb = (ULONG_PTR)&Pcr->Prcb;
-    LoaderBlock->Thread = (ULONG_PTR)&KiInitialThread.Tcb;
-    LoaderBlock->Process = (ULONG_PTR)&KiInitialProcess.Pcb;
+    Pcr->Prcb.CurrentThread = Pcr->Prcb.IdleThread = (PKTHREAD)LoaderBlock->Thread;
+    Pcr->Prcb.LegacyNumber = Pcr->Prcb.Number = KeNumberProcessors;
 
     __asm__ __volatile__("mov ar.k7 = %0;; mov ar.k5 = %1;; mov ar.k4 = %2;;"
                          "mov ar.k3 = %3;; mov ar.k2 = %4;;"
@@ -167,6 +176,32 @@ NTAPI
 KeFlushCurrentTb(VOID)
 {
     HalpFlushEntireTb();
+}
+
+VOID
+NTAPI
+KeFlushSingleTb(PVOID Address, BOOLEAN AllProcessors)
+{
+    ULONG_PTR Size = PAGE_SHIFT << 2;
+
+#ifdef CONFIG_SMP
+    if (AllProcessors && KeNumberProcessors > 1)
+    {
+        static KSPIN_LOCK PurgeLock;
+        BOOLEAN Enabled = KeDisableInterrupts();
+
+        /* All CPUs use the same RIDs. Serialize global purges, including
+         * completion, without waiting on a remote interrupt handler. */
+        while (__atomic_exchange_n(&PurgeLock, 1, __ATOMIC_ACQUIRE))
+            YieldProcessor();
+        __asm__ volatile("mf;; ptc.ga %0, %1;; srlz.i;;"
+                         :: "r"(Address), "r"(Size) : "memory");
+        __atomic_store_n(&PurgeLock, 0, __ATOMIC_RELEASE);
+        KeRestoreInterrupts(Enabled);
+        return;
+    }
+#endif
+    __asm__ volatile("ptc.l %0, %1;; srlz.i;;" :: "r"(Address), "r"(Size) : "memory");
 }
 
 static
