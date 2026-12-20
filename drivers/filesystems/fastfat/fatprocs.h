@@ -2138,7 +2138,7 @@ typedef union _UCHAR4 {
 //
 
 #define CopyUchar1(Dst,Src) {                               \
-    *((UCHAR1 *)(Dst)) = *((UNALIGNED UCHAR1 *)(Src));      \
+    RtlCopyMemory((Dst), (Src), 1);                         \
     }
 
 //
@@ -2146,7 +2146,7 @@ typedef union _UCHAR4 {
 //
 
 #define CopyUchar2(Dst,Src) {                               \
-    *((UCHAR2 *)(Dst)) = *((UNALIGNED UCHAR2 *)(Src));      \
+    RtlCopyMemory((Dst), (Src), 2);                         \
     }
 
 //
@@ -2154,11 +2154,11 @@ typedef union _UCHAR4 {
 //
 
 #define CopyUchar4(Dst,Src) {                               \
-    *((UCHAR4 *)(Dst)) = *((UNALIGNED UCHAR4 *)(Src));      \
+    RtlCopyMemory((Dst), (Src), 4);                         \
     }
 
 #define CopyU4char(Dst,Src) {                               \
-    *((UNALIGNED UCHAR4 *)(Dst)) = *((UCHAR4 *)(Src));      \
+    RtlCopyMemory((Dst), (Src), 4);                         \
     }
 
 //

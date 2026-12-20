@@ -50,7 +50,6 @@ static PUCHAR HalpDistributor;
 static PUCHAR HalpCpuInterface;
 static ULONG HalpInterruptCount;
 static ULONG64 HalpTargets[MAXIMUM_PROCESSORS];
-static ULONG64 HalpBootAffinity;
 static UCHAR HalpVectors[GIC_MAX_INTID + 1];
 static USHORT HalpIds[256];
 static UCHAR HalpVectorLock;
@@ -143,7 +142,6 @@ HalpInitializeGic(ULONG Processor)
 
     if (Processor == 0)
     {
-        HalpBootAffinity = HalpAffinity();
         Size = V3 ? 0x10000 : 0x1000;
         Dist = HalpMapPhysical(HalpPlatform.Distributor, Size, TRUE);
         if (!Dist)
@@ -232,21 +230,28 @@ HalpEnableId(ULONG Id, KIRQL Irql, BOOLEAN Edge)
 {
     PUCHAR Base = Id < FIRST_DEVICE_ID ? KeGetPcr()->HalReserved[0] : HalpDistributor;
     ULONG Offset = GICD_ICFGR + (Id / 16) * 4;
-    ULONG Value = HalpRead32(Base, Offset);
+    ULONG Value;
     ULONG Bit = 2UL << ((Id % 16) * 2);
 
+    /* Several SPIs share a configuration register. */
+    while (__atomic_test_and_set(&HalpVectorLock, __ATOMIC_ACQUIRE))
+        __asm__ volatile("yield");
+    Value = HalpRead32(Base, Offset);
     HalpWrite32(Base, Offset, Edge ? Value | Bit : Value & ~Bit);
     *(volatile UCHAR *)(Base + GICD_IPRIORITYR + Id) = GIC_PRIORITY(Irql);
     if (Id >= FIRST_DEVICE_ID)
     {
+        /* KeConnectInterrupt installs the handler on the calling processor. */
+        ULONG Processor = PtrToUlong(KeGetPcr()->HalReserved[2]);
         if (HalpCpuInterface)
-            *(volatile UCHAR *)(Base + GICD_ITARGETSR + Id) = HalpTargets[0];
+            *(volatile UCHAR *)(Base + GICD_ITARGETSR + Id) = HalpTargets[Processor];
         else
-            *(volatile ULONG64 *)(Base + GICD_IROUTER + Id * 8) = HalpBootAffinity;
+            *(volatile ULONG64 *)(Base + GICD_IROUTER + Id * 8) = HalpTargets[Processor];
     }
     __asm__ volatile("dsb sy" ::: "memory");
     HalpWrite32(Base, GICD_ISENABLER + (Id / 32) * 4, 1UL << (Id % 32));
     __asm__ volatile("dsb sy" ::: "memory");
+    __atomic_clear(&HalpVectorLock, __ATOMIC_RELEASE);
 }
 
 VOID

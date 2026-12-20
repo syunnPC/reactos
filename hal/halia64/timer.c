@@ -83,7 +83,9 @@ HalpAdvanceClock(PHALP_PROCESSOR_DATA Clock)
 {
     ULONG64 Ticks;
 
-    Clock->Increment = __atomic_load_n(&HalpRequestedIncrement, __ATOMIC_ACQUIRE);
+    /* KeUpdateRunTime charges a full tick. Only the BSP accumulates partial ticks. */
+    Clock->Increment = !KeGetCurrentProcessorNumber() ?
+                       __atomic_load_n(&HalpRequestedIncrement, __ATOMIC_ACQUIRE) : MAX_INCREMENT;
     Ticks = Clock->Frequency * Clock->Increment + Clock->Fraction;
     Clock->Deadline += Ticks / TIME_UNITS_PER_SECOND;
     Clock->Fraction = Ticks % TIME_UNITS_PER_SECOND;

@@ -98,8 +98,16 @@ NTAPI
 KiSaveProcessorState(PKTRAP_FRAME Trap, PKEXCEPTION_FRAME Exception)
 {
     PKPROCESSOR_STATE State = &KeGetCurrentPrcb()->ProcessorState;
-    State->ContextFrame.ContextFlags = CONTEXT_FULL | CONTEXT_X18;
-    KeTrapFrameToContext(Trap, Exception, &State->ContextFrame);
+    if (Trap)
+    {
+        State->ContextFrame.ContextFlags = CONTEXT_FULL | CONTEXT_X18;
+        KeTrapFrameToContext(Trap, Exception, &State->ContextFrame);
+    }
+    else
+    {
+        /* A processor polling for freeze has no interrupt frame. */
+        RtlCaptureContext(&State->ContextFrame);
+    }
     KiSaveProcessorControlState(State);
 }
 
@@ -109,6 +117,9 @@ KiRestoreProcessorState(PKTRAP_FRAME Trap, PKEXCEPTION_FRAME Exception)
 {
     PKPROCESSOR_STATE State = &KeGetCurrentPrcb()->ProcessorState;
     KiRestoreProcessorControlState(State);
-    KeContextToTrapFrame(
-        &State->ContextFrame, Exception, Trap, State->ContextFrame.ContextFlags, KiGetPreviousMode(Trap));
+    if (Trap)
+    {
+        KeContextToTrapFrame(
+            &State->ContextFrame, Exception, Trap, State->ContextFrame.ContextFlags, KiGetPreviousMode(Trap));
+    }
 }

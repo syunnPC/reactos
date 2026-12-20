@@ -66,8 +66,11 @@ HalpProgramTimer(PHALP_CLOCK Clock)
 {
     ULONG64 Delta;
 
+    /* KeUpdateRunTime charges a full tick. Only the BSP accumulates partial ticks. */
+    Clock->Increment = Clock->BootProcessor ?
+                       __atomic_load_n(&HalpRequestedIncrement, __ATOMIC_ACQUIRE) : MAX_INCREMENT;
+
     /* Carry fractional cycles forward and keep deadlines independent of ISR latency. */
-    Clock->Increment = __atomic_load_n(&HalpRequestedIncrement, __ATOMIC_ACQUIRE);
     Delta = HALP_READ_SYSREG(cntfrq_el0) * Clock->Increment + Clock->Remainder;
     Clock->Remainder = Delta % TIME_UNITS_PER_SECOND;
     Clock->Deadline += Delta / TIME_UNITS_PER_SECOND;

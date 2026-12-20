@@ -88,6 +88,22 @@ KiSwapProcess(_In_ PKPROCESS NewProcess, _In_ PKPROCESS OldProcess)
 
 static
 BOOLEAN
+KiCompleteThreadSwitch(_In_ PKTHREAD OldThread, _In_ PKTHREAD Thread, _In_ KIRQL WaitIrql)
+{
+    __atomic_store_n(&OldThread->SwapBusy, FALSE, __ATOMIC_RELEASE);
+
+    if (Thread->ApcState.KernelApcPending)
+    {
+        if (!Thread->SpecialApcDisable && WaitIrql == PASSIVE_LEVEL)
+            return TRUE;
+
+        HalRequestSoftwareInterrupt(APC_LEVEL);
+    }
+    return FALSE;
+}
+
+static
+BOOLEAN
 KiResumeThread(_In_ PKTHREAD OldThread, _In_ KIRQL WaitIrql)
 {
     PKPRCB Prcb = KeGetCurrentPrcb();
@@ -106,17 +122,7 @@ KiResumeThread(_In_ PKTHREAD OldThread, _In_ KIRQL WaitIrql)
     Prcb->StartCycles = Now;
     Prcb->KeContextSwitches++;
     Thread->ContextSwitches++;
-    KeMemoryBarrier();
-    OldThread->SwapBusy = FALSE;
-
-    if (Thread->ApcState.KernelApcPending)
-    {
-        if (!Thread->SpecialApcDisable && WaitIrql == PASSIVE_LEVEL)
-            return TRUE;
-
-        HalRequestSoftwareInterrupt(APC_LEVEL);
-    }
-    return FALSE;
+    return KiCompleteThreadSwitch(OldThread, Thread, WaitIrql);
 }
 
 DECLSPEC_NORETURN
@@ -149,9 +155,13 @@ KiSwapContext(
             0);
 
 #ifdef CONFIG_SMP
-    while (*(volatile BOOLEAN *)&NewThread->SwapBusy)
+    /* A wait may complete after the dispatcher lock is dropped but before
+     * the switch. The outgoing thread owns its own SwapBusy flag. */
+    if (NewThread == OldThread)
+        return KiCompleteThreadSwitch(OldThread, NewThread, WaitIrql);
+
+    while (__atomic_load_n(&NewThread->SwapBusy, __ATOMIC_ACQUIRE))
         YieldProcessor();
-    KeMemoryBarrier();
 #endif
     Enable = KeDisableInterrupts();
     OldThread = KiIa64SwitchStack(&OldThread->KernelStack, &NewThread->KernelStack, OldThread);

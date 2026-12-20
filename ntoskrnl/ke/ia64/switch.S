@@ -118,6 +118,9 @@ KiIa64SwitchStack:
 (p6) br.cond.spnt .Lcontinuation
     ;;
 .LloadStack:
+    /* Advanced loads belong to the outgoing thread, even within one process. */
+    invala
+    ;;
     mov sp = r9
     mov r15 = r9
     ;;

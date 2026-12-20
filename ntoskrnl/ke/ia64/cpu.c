@@ -121,24 +121,35 @@ KiRestoreProcessorControlState(_In_ PKPROCESSOR_STATE State)
 
 VOID
 NTAPI
-KiSaveProcessorState(_In_ PKTRAP_FRAME Trap, _In_ PKEXCEPTION_FRAME Exception)
+KiSaveProcessorState(_In_opt_ PKTRAP_FRAME Trap, _In_opt_ PKEXCEPTION_FRAME Exception)
 {
     PKPROCESSOR_STATE State = &KeGetCurrentPrcb()->ProcessorState;
 
-    State->ContextFrame.ContextFlags =
-        CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_EXCEPTION_ACTIVE;
-    KeTrapFrameToContext(Trap, Exception, &State->ContextFrame);
+    if (Trap)
+    {
+        State->ContextFrame.ContextFlags =
+            CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_EXCEPTION_ACTIVE;
+        KeTrapFrameToContext(Trap, Exception, &State->ContextFrame);
+    }
+    else
+    {
+        /* A processor polling for freeze has no interrupt frame. */
+        RtlCaptureContext(&State->ContextFrame);
+    }
     KiSaveProcessorControlState(State);
 }
 
 VOID
 NTAPI
-KiRestoreProcessorState(_Out_ PKTRAP_FRAME Trap, _Out_ PKEXCEPTION_FRAME Exception)
+KiRestoreProcessorState(_Out_opt_ PKTRAP_FRAME Trap, _Out_opt_ PKEXCEPTION_FRAME Exception)
 {
     PKPROCESSOR_STATE State = &KeGetCurrentPrcb()->ProcessorState;
 
-    KeContextToTrapFrame(
-        &State->ContextFrame, Exception, Trap, State->ContextFrame.ContextFlags, KiGetPreviousMode(Trap));
+    if (Trap)
+    {
+        KeContextToTrapFrame(
+            &State->ContextFrame, Exception, Trap, State->ContextFrame.ContextFlags, KiGetPreviousMode(Trap));
+    }
     KiRestoreProcessorControlState(State);
 }
 
@@ -194,7 +205,7 @@ KeFlushSingleTb(PVOID Address, BOOLEAN AllProcessors)
          * completion, without waiting on a remote interrupt handler. */
         while (__atomic_exchange_n(&PurgeLock, 1, __ATOMIC_ACQUIRE))
             YieldProcessor();
-        __asm__ volatile("mf;; ptc.ga %0, %1;; srlz.i;;"
+        __asm__ volatile("mf;; ptc.ga %0, %1;; srlz.d;; srlz.i;;"
                          :: "r"(Address), "r"(Size) : "memory");
         __atomic_store_n(&PurgeLock, 0, __ATOMIC_RELEASE);
         KeRestoreInterrupts(Enabled);

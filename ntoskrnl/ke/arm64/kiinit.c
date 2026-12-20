@@ -73,10 +73,21 @@ KiInitializePcr(
     Prcb->MultiThreadProcessorSet = Prcb->SetMember;
     Prcb->MultiThreadSetMaster = Prcb;
     Prcb->ParentNode = KeNodeBlock[0];
-    Prcb->ParentNode->ProcessorMask |= Prcb->SetMember;
     Prcb->CurrentThread = Prcb->IdleThread = Thread;
     Prcb->DpcStack = DpcStack;
-    KiProcessorBlock[Number] = Prcb;
+}
+
+static
+CODE_SEG("INIT")
+VOID
+KiPublishProcessor(_In_ PKPRCB Prcb)
+{
+    /* Startup is serialized by the loader block handoff. Publish the
+     * initialized PRCB before making the processor a scheduling target. */
+    KiProcessorBlock[Prcb->Number] = Prcb;
+    __atomic_store_n(&KeNumberProcessors, Prcb->Number + 1, __ATOMIC_RELEASE);
+    InterlockedOr64((PLONG64)&Prcb->ParentNode->ProcessorMask, Prcb->SetMember);
+    InterlockedOr64((PLONG64)&KeActiveProcessors, Prcb->SetMember);
 }
 
 CODE_SEG("INIT")
@@ -117,7 +128,6 @@ KiArm64StartProcessor(
     KiArm64InitializeCpu();
     KiSaveProcessorControlState(&Prcb->ProcessorState);
 
-    KeNumberProcessors++;
     KiInitSpinLocks(Prcb, Number);
     PoInitializePrcb(Prcb);
     ExInitPoolLookasidePointers();
@@ -126,10 +136,12 @@ KiArm64StartProcessor(
 
     HalInitializeProcessor(Number, LoaderBlock);
     if (Number != 0)
-        KiInitMachineDependent();
-    InterlockedOr64((PLONG64)&KeActiveProcessors, Prcb->SetMember);
-    if (Number == 0)
     {
+        KiInitMachineDependent();
+    }
+    else
+    {
+        KiPublishProcessor(Prcb);
         KdInitSystem(0, LoaderBlock);
         if (KdPollBreakIn())
             DbgBreakPointWithStatus(DBG_STATUS_CONTROL_C);
@@ -165,6 +177,8 @@ KiArm64StartProcessor(
     Prcb->AdjustDpcThreshold = KiAdjustDpcThreshold;
 
     KfRaiseIrql(DISPATCH_LEVEL);
+    if (Number)
+        KiPublishProcessor(Prcb);
     KeSetPriorityThread(Thread, LOW_PRIORITY);
     KiAcquirePrcbLock(Prcb);
     if (!Prcb->NextThread)
@@ -196,6 +210,7 @@ KeStartAllProcessors(VOID)
     PKPRCB Prcb;
     PKPROCESSOR_STATE State;
     PVOID Stack;
+    LARGE_INTEGER Frequency, Start;
 
     if (KeNumprocSpecified)
         Maximum = min(Maximum, KeNumprocSpecified);
@@ -226,10 +241,15 @@ KeStartAllProcessors(VOID)
             KeMemoryBarrier();
             if (HalStartNextProcessor(Loader, State))
             {
-                /* The AP releases the loader block after its idle thread is ready. */
-                while (*(volatile ULONG_PTR *)&Loader->Prcb)
+                /* Once firmware accepts the request, a late AP can still use
+                 * the loader block and stacks. They cannot be reclaimed. */
+                Start = KeQueryPerformanceCounter(&Frequency);
+                while (__atomic_load_n(&Loader->Prcb, __ATOMIC_ACQUIRE))
+                {
+                    if (KeQueryPerformanceCounter(NULL).QuadPart - Start.QuadPart >= 10 * Frequency.QuadPart)
+                        KeBugCheckEx(PHASE1_INITIALIZATION_FAILED, STATUS_IO_TIMEOUT, (ULONG_PTR)Prcb, 0, 0);
                     YieldProcessor();
-                KeMemoryBarrier();
+                }
                 continue;
             }
             Loader->Prcb = 0;

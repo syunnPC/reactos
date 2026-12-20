@@ -61,6 +61,24 @@ KiIpiServiceRoutine(PKTRAP_FRAME Trap, PKEXCEPTION_FRAME Exception)
 }
 
 #ifdef CONFIG_SMP
+static
+VOID
+KiIpiWait(_In_ PKPRCB Prcb)
+{
+    const ULONG64 Freeze = 1ULL << IPI_FREEZE;
+
+    /* A freeze IPI cannot preempt another IPI. Consume only its request
+     * bit so the interrupt handler can still process queued work. */
+    if (Prcb->RequestSummary & Freeze)
+    {
+        BOOLEAN Enabled = KeDisableInterrupts();
+        if (InterlockedAnd64((PLONG64)&Prcb->RequestSummary, ~Freeze) & Freeze)
+            KiProcessorFreezeHandler(NULL, NULL);
+        KeRestoreInterrupts(Enabled);
+    }
+    YieldProcessor();
+}
+
 VOID
 NTAPI
 KiIpiSendPacket(
@@ -84,7 +102,7 @@ KiIpiSendPacket(
         {
             PKPRCB Target = KiProcessorBlock[Cpu];
             while (InterlockedCompareExchangePointer((PVOID *)&Target->SignalDone, Sender, NULL))
-                YieldProcessor();
+                KiIpiWait(Sender);
         }
     }
     KiIpiSend(Targets, IPI_PACKET_READY);
@@ -106,9 +124,11 @@ VOID
 NTAPI
 KiIpiGenericCallTarget(PKIPI_CONTEXT Packet, PVOID Function, PVOID Argument, PVOID Barrier)
 {
+    PKPRCB Prcb = KeGetCurrentPrcb();
+
     InterlockedDecrement((PLONG)Barrier);
     while (*(volatile ULONG *)Barrier)
-        YieldProcessor();
+        KiIpiWait(Prcb);
     KeMemoryBarrier();
     ((PKIPI_BROADCAST_WORKER)Function)((ULONG_PTR)Argument);
     KiIpiSignalPacketDone(Packet);
@@ -138,7 +158,7 @@ KeIpiGenericCall(PKIPI_BROADCAST_WORKER Function, ULONG_PTR Argument)
     {
         KiIpiSendPacket(Targets, KiIpiGenericCallTarget, Function, Argument, (PULONG)&Count);
         while (Count != 1)
-            YieldProcessor();
+            KiIpiWait(Prcb);
     }
 #endif
     KfRaiseIrql(IPI_LEVEL);
@@ -147,7 +167,9 @@ KeIpiGenericCall(PKIPI_BROADCAST_WORKER Function, ULONG_PTR Argument)
 #endif
     Result = Function(Argument);
 #ifdef CONFIG_SMP
-    KiIpiStallOnPacketTargets(Prcb);
+    while (Prcb->TargetSet)
+        KiIpiWait(Prcb);
+    KeMemoryBarrier();
 #endif
     KeReleaseSpinLockFromDpcLevel(&KiReverseStallIpiLock);
     KeLowerIrql(Irql);
