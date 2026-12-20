@@ -16,6 +16,17 @@ if(NOT ARCH STREQUAL "ia64")
     set(KERNEL_ASM_DEPENDENCY asm)
 endif()
 
+# Keep the outlines resident, including on targets without PE resources.
+if(NOT DEFINED BOOTSPIN_FONT)
+    set(BOOTSPIN_FONT "${REACTOS_SOURCE_DIR}/ntoskrnl/inbv/resources/bootspin.ttf")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BOOTSPIN_FONT}")
+    file(READ "${BOOTSPIN_FONT}" font_data HEX)
+    string(REGEX REPLACE "(..)" "0x\\1,\n" font_data "${font_data}")
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/include/bootspin.h"
+        CONTENT "static const UCHAR BootSpinFont[] = {\n${font_data}};\n")
+    unset(font_data)
+endif()
+
 # Keep the boot renderer free of compiler-generated SIMD register use.
 if(NOT MSVC AND ARCH MATCHES "^(amd64|i386|arm64)$")
     set_source_files_properties(${REACTOS_SOURCE_DIR}/ntoskrnl/inbv/uefiboot.c

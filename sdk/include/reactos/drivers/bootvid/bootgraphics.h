@@ -15,6 +15,7 @@ typedef struct _LOADER_BOOT_GRAPHICS
     CM_FRAMEBUF_DEVICE_DATA Display;
     PUCHAR FrameBuffer;
     ULONG Left, Top, Width, Height;
+    ULONG UseFallbackEmblem;
     UCHAR Pixels[ANYSIZE_ARRAY];
 } LOADER_BOOT_GRAPHICS, *PLOADER_BOOT_GRAPHICS;
 

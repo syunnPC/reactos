@@ -8,71 +8,254 @@
 #include "inbv/logo.h"
 #include <drivers/bootvid/bootgraphics.h>
 
-typedef struct _BOOT_SPINNER
+#include "bootfont.h"
+#include <bootspin.h>
+
+#define BOOT_EMBLEM 0xe000
+#define BOOT_FIRST_FRAME 0xe052
+#define BOOT_FRAME_COUNT 120
+#define BOOT_FRAME_TIME 250000 /* 25 ms in 100 ns units */
+#define BOOT_MAX_SIZE 1024
+
+typedef struct _BOOT_EDGE
 {
-    ULONG Left, Top, Size;
-    ULONG Radius, DotRadius;
-    ULONG Bytes, Pitch, Stride, BufferSize;
-    ULONG Gray[256];
-    PUCHAR Buffer;
-} BOOT_SPINNER;
+    SHORT X0, Y0, X1, Y1;
+} BOOT_EDGE;
 
-/* Only the animation thread touches Buffer. The display lock protects
- * FrameBuffer, which is borrowed from lfbbvid until display handoff. */
-static BOOT_SPINNER Spinner;
-static PUCHAR FrameBuffer;
-static ULONG LogoOffset, LogoStride, LogoHeight, SpinnerOffset;
-
-/* Quarter-wave samples in Q14, with 65536 units per turn. */
-static LONG
-BootSine(ULONG Angle)
+typedef struct _BOOT_RASTER
 {
-    static const USHORT Sine[] =
-    {
-        0, 402, 804, 1205, 1606, 2006, 2404, 2801,
-        3196, 3590, 3981, 4370, 4756, 5139, 5520, 5897,
-        6270, 6639, 7005, 7366, 7723, 8076, 8423, 8765,
-        9102, 9434, 9760, 10080, 10394, 10702, 11003, 11297,
-        11585, 11866, 12140, 12406, 12665, 12916, 13160, 13395,
-        13623, 13842, 14053, 14256, 14449, 14635, 14811, 14978,
-        15137, 15286, 15426, 15557, 15679, 15791, 15893, 15986,
-        16069, 16143, 16207, 16261, 16305, 16340, 16364, 16379,
-        16384
-    };
-    ULONG Phase = Angle & 0x3fff;
-    ULONG Index, Fraction;
-    LONG Value;
+    BOOT_OUTLINE Outline;
+    BOOT_EDGE Edges[16 * BOOT_MAX_POINTS];
+    ULONG EdgeCount, LayerEnds[2];
+    SHORT Crossings[4 * BOOT_MAX_SIZE + 1][4];
+    UCHAR Coverage[BOOT_MAX_SIZE][4];
+} BOOT_RASTER;
 
-    if (Angle & 0x4000)
-        Phase = 0x4000 - Phase;
+/* Coordinates use sixteenths of a pixel. Horizontal edges never cross
+ * a scanline. The other edges retain their direction for winding. */
+static VOID
+BootLine(BOOT_RASTER *Raster, LONG X0, LONG Y0, LONG X1, LONG Y1)
+{
+    BOOT_EDGE *Edge;
 
-    Index = Phase >> 8;
-    Fraction = Phase & 255;
-    Value = Sine[Index];
-    if (Fraction)
-        Value += BootProduct(Sine[Index + 1] - Value, Fraction) / 256;
-    return (Angle & 0x8000) ? -Value : Value;
+    if (Y0 == Y1)
+        return;
+
+    Edge = &Raster->Edges[Raster->EdgeCount++];
+    Edge->X0 = (SHORT)X0;
+    Edge->Y0 = (SHORT)Y0;
+    Edge->X1 = (SHORT)X1;
+    Edge->Y1 = (SHORT)Y1;
 }
 
-static ULONG
-BootSqrt(ULONG Square)
+static VOID
+BootCurve(BOOT_RASTER *Raster, LONG X0, LONG Y0, LONG Cx, LONG Cy, LONG X1, LONG Y1)
 {
-    ULONG Root = 0;
+    LONG X = X0, Y = Y0, Step = 16;
+    LONG Ax = X1 - 2 * Cx + X0, Ay = Y1 - 2 * Cy + Y0;
+    LONG Error = max(abs(Ax), abs(Ay));
 
-    for (ULONG Bit = 1 << 24; Bit; Bit >>= 2)
+    /* Subdivision quarters the maximum deviation from the chord.
+     * At most 16 edges per point, including the closing segment. */
+    while (Step > 1 && Error > 4)
     {
-        if (Square >= Root + Bit)
+        Step >>= 1;
+        Error >>= 2;
+    }
+    for (LONG t = Step; t < 16; t += Step)
+    {
+        LONG Square = FontMultiply(t, t);
+        LONG NextX = X0 + ((FontMultiply(Cx - X0, 32 * t) + FontMultiply(Ax, Square) + 128) >> 8);
+        LONG NextY = Y0 + ((FontMultiply(Cy - Y0, 32 * t) + FontMultiply(Ay, Square) + 128) >> 8);
+        BootLine(Raster, X, Y, NextX, NextY);
+        X = NextX;
+        Y = NextY;
+    }
+    BootLine(Raster, X, Y, X1, Y1);
+}
+
+static VOID
+BootContour(BOOT_RASTER *Raster, ULONG First, ULONG Last)
+{
+    BOOT_OUTLINE *Shape = &Raster->Outline;
+    LONG StartX, StartY, X, Y, Cx = 0, Cy = 0;
+    BOOLEAN Pending = FALSE;
+
+    if (Shape->Flags[First] & FONT_ON_CURVE)
+    {
+        StartX = Shape->X[First];
+        StartY = Shape->Y[First];
+        ++First;
+    }
+    else if (Shape->Flags[Last] & FONT_ON_CURVE)
+    {
+        StartX = Shape->X[Last];
+        StartY = Shape->Y[Last];
+        --Last;
+    }
+    else
+    {
+        StartX = (Shape->X[First] + Shape->X[Last]) / 2;
+        StartY = (Shape->Y[First] + Shape->Y[Last]) / 2;
+    }
+
+    X = StartX;
+    Y = StartY;
+    for (ULONG i = First; i <= Last + 1; ++i)
+    {
+        LONG Nx = i > Last ? StartX : Shape->X[i];
+        LONG Ny = i > Last ? StartY : Shape->Y[i];
+        if (i <= Last && !(Shape->Flags[i] & FONT_ON_CURVE))
         {
-            Square -= Root + Bit;
-            Root = (Root >> 1) + Bit;
+            if (Pending)
+            {
+                LONG Mx = (Cx + Nx) / 2, My = (Cy + Ny) / 2;
+                BootCurve(Raster, X, Y, Cx, Cy, Mx, My);
+                X = Mx;
+                Y = My;
+            }
+            Cx = Nx;
+            Cy = Ny;
+            Pending = TRUE;
         }
         else
         {
-            Root >>= 1;
+            if (Pending)
+                BootCurve(Raster, X, Y, Cx, Cy, Nx, Ny);
+            else
+                BootLine(Raster, X, Y, Nx, Ny);
+            X = Nx;
+            Y = Ny;
+            Pending = FALSE;
         }
     }
-    return Root;
 }
+
+static VOID
+BootScanLine(BOOT_RASTER *Raster, LONG Y, ULONG Size, ULONG Layers)
+{
+    LONG Left = 4 * Size, Right = 0;
+    LONG W0 = 0, W1 = 0, W2 = 0;
+    ULONG Layer = 0;
+
+    for (ULONG i = 0; i < Raster->EdgeCount; ++i)
+    {
+        const BOOT_EDGE *Edge = &Raster->Edges[i];
+        LONG X, Dx, Dy, Numerator;
+
+        if ((Edge->Y0 > Y) == (Edge->Y1 > Y))
+            continue;
+        while (Layer + 1 < Layers && i >= Raster->LayerEnds[Layer])
+            ++Layer;
+
+        Dx = Edge->X1 - Edge->X0;
+        Dy = Edge->Y1 - Edge->Y0;
+        /* Intersect at Y, rounding up to the first sample at or to the
+         * right of the crossing. Sample centres are at 4n + 2. */
+        Numerator = FontMultiply(Edge->X0 - 2, Dy) + FontMultiply(Y - Edge->Y0, Dx);
+        if (Dy < 0)
+            Numerator = -Numerator;
+        X = BootQuotient((ULONG)(Numerator + 4 * abs(Dy) - 1), (ULONG)(4 * abs(Dy)));
+        Raster->Crossings[X][Layer] += Dy > 0 ? 1 : -1;
+        Left = min(Left, X);
+        Right = max(Right, X);
+    }
+
+    for (LONG X = Left; X <= Right; ++X)
+    {
+        SHORT *Delta = Raster->Crossings[X];
+        W0 += Delta[0];
+        W1 += Delta[1];
+        W2 += Delta[2];
+        Delta[0] = Delta[1] = Delta[2] = 0;
+        if (X < Right && (W0 || W1 || W2))
+            ++Raster->Coverage[X / 4][W2 ? 2 : W1 ? 1 : 0];
+    }
+}
+
+static BOOLEAN
+RenderGlyph(BOOT_RASTER *Raster, FONT_BYTES Data, ULONG Length, USHORT Code,
+            ULONG Size, const CM_FRAMEBUF_DEVICE_DATA *Display, PUCHAR Buffer)
+{
+    BOOT_OUTLINE *Shape = &Raster->Outline;
+    BOOT_FONT Font;
+    ULONG Index = FontOpen(&Font, Data, Length, Code);
+    ULONG First = 0, Layers = 1, Bytes = Display->BitsPerPixel / 8, Stride;
+
+    Shape->Points = Shape->Contours = Shape->Components = 0;
+    if (!Index || !Size || Size > BOOT_MAX_SIZE || Bytes < 2 || Bytes > 4 ||
+        !FontGlyph(&Font, Shape, Index, 0))
+    {
+        return FALSE;
+    }
+
+    /* Boot icons occupy a square em with no bearings outside the cell. */
+    for (ULONG i = 0; i < Shape->Points; ++i)
+    {
+        ULONG X = Shape->X[i], Y = Shape->Y[i];
+        if (X > Font.Em || Y > Font.Em)
+            return FALSE;
+        Shape->X[i] = BootQuotient(BootProduct(X, Size * 16) + Font.Em / 2, Font.Em);
+        Shape->Y[i] = BootQuotient(BootProduct(Font.Em - Y, Size * 16) + Font.Em / 2, Font.Em);
+    }
+
+    Raster->EdgeCount = 0;
+    for (ULONG i = 0; i < Shape->Contours; ++i)
+    {
+        BootContour(Raster, First, Shape->Ends[i]);
+        First = Shape->Ends[i] + 1;
+        /* Paint the two annuli and the core separately, each with
+         * non-zero winding. The last layer covers the earlier ones. */
+        if (Code == BOOT_EMBLEM && Shape->Contours == 5 && (i == 1 || i == 3))
+        {
+            Raster->LayerEnds[Layers - 1] = Raster->EdgeCount;
+            ++Layers;
+        }
+    }
+
+    Stride = BootProduct(Size, Bytes);
+    RtlZeroMemory(Raster->Crossings, (4 * Size + 1) * sizeof(Raster->Crossings[0]));
+    for (ULONG Row = 0; Row < Size; ++Row, Buffer += Stride)
+    {
+        PUCHAR Pixel = Buffer;
+
+        RtlZeroMemory(Raster->Coverage, Size * sizeof(Raster->Coverage[0]));
+        for (ULONG Sample = 2; Sample < 16; Sample += 4)
+            BootScanLine(Raster, Row * 16 + Sample, Size, Layers);
+
+        for (ULONG Column = 0; Column < Size; ++Column, Pixel += Bytes)
+        {
+            UCHAR *Hits = Raster->Coverage[Column];
+            ULONG Color = 0;
+            if (Layers == 3)
+            {
+                ULONG Red = BootProduct(Hits[0], 38) + BootProduct(Hits[1], 51) + BootProduct(Hits[2], 219);
+                ULONG Green = BootProduct(Hits[0], 115) + BootProduct(Hits[1], 205) + BootProduct(Hits[2], 250);
+                ULONG Blue = BootProduct(Hits[0], 235) + BootProduct(Hits[1] + Hits[2], 255);
+                Color = BootPackRgb(Display, Red / 16, Green / 16, Blue / 16);
+            }
+            else if (Hits[0])
+            {
+                UCHAR Gray = (UCHAR)(BootProduct(Hits[0], 255) / 16);
+                Color = BootPackRgb(Display, Gray, Gray, Gray);
+            }
+            BootStorePixel(Pixel, Bytes, Color);
+        }
+    }
+    return TRUE;
+}
+
+typedef struct _BOOT_SPINNER
+{
+    ULONG Left, Top, Size;
+    ULONG Bytes, Pitch, Stride, BufferSize;
+    CM_FRAMEBUF_DEVICE_DATA Display;
+} BOOT_SPINNER;
+
+/* The display lock protects the mapping borrowed from lfbbvid. */
+static BOOT_SPINNER Spinner;
+static PUCHAR FrameBuffer;
+static ULONG LogoOffset, LogoStride, LogoHeight, SpinnerOffset;
 
 static BOOLEAN
 SetupSpinner(BOOT_SPINNER *Ring, const CM_FRAMEBUF_DEVICE_DATA *Display, ULONG LogoBottom)
@@ -91,10 +274,8 @@ SetupSpinner(BOOT_SPINNER *Ring, const CM_FRAMEBUF_DEVICE_DATA *Display, ULONG L
     if (Radius < 8)
         return FALSE;
 
-    /* Q8 subpixel coordinates, with a one-pixel antialiasing fringe. */
-    Ring->Radius = Radius * 256;
-    Ring->DotRadius = max(320, Radius * 19);
-    Ring->Size = 2 * (Radius + (Ring->DotRadius + 255) / 256 + 1);
+    /* The orbit occupies about nine tenths of the em square. */
+    Ring->Size = 2 * BootQuotient(BootProduct(Radius, 10) + 8, 9);
     Ring->Left = (Width - Ring->Size) / 2;
     Center = BootQuotient(BootProduct(Height, 78), 100);
     Ring->Top = max(Center - Ring->Size / 2, LogoBottom + Radius / 2);
@@ -102,61 +283,8 @@ SetupSpinner(BOOT_SPINNER *Ring, const CM_FRAMEBUF_DEVICE_DATA *Display, ULONG L
 
     Ring->Stride = BootProduct(Ring->Size, Ring->Bytes);
     Ring->BufferSize = BootProduct(Ring->Size, Ring->Stride);
-    for (ULONG i = 0; i < 256; ++i)
-        Ring->Gray[i] = BootPackRgb(Display, (UCHAR)i, (UCHAR)i, (UCHAR)i);
-
+    RtlCopyMemory(&Ring->Display, Display, sizeof(*Display));
     return TRUE;
-}
-
-static VOID
-DrawDot(BOOT_SPINNER *Ring, LONG CenterX, LONG CenterY, ULONG Opacity)
-{
-    LONG Radius = Ring->DotRadius + 128;
-    LONG X, Y;
-
-    for (Y = (CenterY - Radius) / 256; Y <= (CenterY + Radius) / 256; ++Y)
-    {
-        LONG Dy = Y * 256 + 128 - CenterY;
-        ULONG YSquare = BootProduct(abs(Dy), abs(Dy));
-        LONG Left = (CenterX - Radius) / 256;
-        PUCHAR Pixel = Ring->Buffer + BootProduct(Y, Ring->Stride) + BootProduct(Left, Ring->Bytes);
-
-        for (X = Left; X <= (CenterX + Radius) / 256; ++X, Pixel += Ring->Bytes)
-        {
-            LONG Dx = X * 256 + 128 - CenterX;
-            LONG Distance = BootSqrt(BootProduct(abs(Dx), abs(Dx)) + YSquare);
-            if (Distance < Radius)
-            {
-                ULONG Coverage = min(256, Radius - Distance);
-                ULONG Color = Ring->Gray[BootProduct(Coverage, Opacity) >> 8];
-                BootStorePixel(Pixel, Ring->Bytes, Color);
-            }
-        }
-    }
-}
-
-static VOID
-RenderSpinner(BOOT_SPINNER *Ring, ULONG Milliseconds)
-{
-    LONG Center = Ring->Size * 128;
-    ULONG Time = Milliseconds - BootProduct(BootQuotient(Milliseconds, 3000), 3000);
-
-    RtlZeroMemory(Ring->Buffer, Ring->BufferSize);
-    for (ULONG i = 0; i < 5; ++i)
-    {
-        ULONG Angle = BootQuotient(Time << 16, 3000);
-        ULONG Fade = min(Time, 3000 - Time);
-        ULONG Opacity = BootQuotient(min(180, Fade) * 255, 180);
-        LONG X, Y;
-
-        /* Start at six o'clock. The sine term slows the train at the top
-         * without a discontinuity in speed when the phase wraps. */
-        Angle += BootSine(Angle) / 4;
-        X = Center - (LONG)BootProduct(BootSine(Angle), Ring->Radius) / 16384;
-        Y = Center + (LONG)BootProduct(BootSine(Angle + 16384), Ring->Radius) / 16384;
-        DrawDot(Ring, X, Y, Opacity);
-        Time = (Time < 145 ? Time + 3000 : Time) - 145;
-    }
 }
 
 CODE_SEG("INIT")
@@ -176,6 +304,18 @@ InbvInitializeBootGraphics(PLOADER_BOOT_GRAPHICS Graphics)
     }
 
     SetupSpinner(&Spinner, &Graphics->Display, Graphics->Top + Graphics->Height);
+    if (Graphics->UseFallbackEmblem && Graphics->Width == Graphics->Height)
+    {
+        BOOT_RASTER *Raster = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Raster), 'vbnI');
+        if (Raster)
+        {
+            /* Leave the loader image intact if the glyph cannot be decoded. */
+            RenderGlyph(Raster, BootSpinFont, sizeof(BootSpinFont), BOOT_EMBLEM,
+                        Graphics->Width, &Graphics->Display, Graphics->Pixels);
+            ExFreePoolWithTag(Raster, 'vbnI');
+        }
+    }
+
     InbvAcquireLock();
     if (InbvGetDisplayState() == INBV_DISPLAY_STATE_OWNED)
     {
@@ -230,14 +370,16 @@ VOID
 InbvAnimateBootGraphics(VOID)
 {
     LARGE_INTEGER Delay;
-    ULONGLONG Start = KeQueryInterruptTime();
+    ULONGLONG Deadline, Now;
+    ULONG Frame = 0;
+    BOOT_RASTER *Raster;
     PUCHAR Source, Destination;
 
     if (!Spinner.Size)
         return;
 
-    Spinner.Buffer = ExAllocatePoolWithTag(NonPagedPool, Spinner.BufferSize, 'vbnI');
-    if (!Spinner.Buffer)
+    Raster = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Raster) + Spinner.BufferSize, 'vbnI');
+    if (!Raster)
         return;
 
 #ifdef CONFIG_SMP
@@ -245,11 +387,15 @@ InbvAnimateBootGraphics(VOID)
     KeSetSystemAffinityThread(KeActiveProcessors);
 #endif
 
-    Delay.QuadPart = -200000; /* 20 ms */
+    Deadline = KeQueryInterruptTime();
     for (;;)
     {
-        ULONG Time = BootQuotient(KeQueryInterruptTime() - Start, 10000);
-        RenderSpinner(&Spinner, Time + 900);
+        Source = (PUCHAR)(Raster + 1);
+        if (!RenderGlyph(Raster, BootSpinFont, sizeof(BootSpinFont), BOOT_FIRST_FRAME + Frame,
+                         Spinner.Size, &Spinner.Display, Source))
+        {
+            break;
+        }
 
         InbvAcquireLock();
         if (!FrameBuffer || InbvGetDisplayState() != INBV_DISPLAY_STATE_OWNED)
@@ -258,7 +404,6 @@ InbvAnimateBootGraphics(VOID)
             break;
         }
 
-        Source = Spinner.Buffer;
         Destination = FrameBuffer + SpinnerOffset;
         for (ULONG Row = 0; Row < Spinner.Size; ++Row)
         {
@@ -267,11 +412,21 @@ InbvAnimateBootGraphics(VOID)
             Destination += Spinner.Pitch;
         }
         InbvReleaseLock();
+
+        if (++Frame == BOOT_FRAME_COUNT)
+            Frame = 0;
+
+        /* Account for drawing time without skipping glyphs or issuing
+         * a burst of updates after the boot thread was descheduled. */
+        Deadline += BOOT_FRAME_TIME;
+        Now = KeQueryInterruptTime();
+        if (Deadline <= Now)
+            Deadline = Now + BOOT_FRAME_TIME;
+        Delay.QuadPart = -(LONGLONG)(Deadline - Now);
         KeDelayExecutionThread(KernelMode, FALSE, &Delay);
     }
 #ifdef CONFIG_SMP
     KeRevertToUserAffinityThread();
 #endif
-    ExFreePoolWithTag(Spinner.Buffer, 'vbnI');
-    Spinner.Buffer = NULL;
+    ExFreePoolWithTag(Raster, 'vbnI');
 }

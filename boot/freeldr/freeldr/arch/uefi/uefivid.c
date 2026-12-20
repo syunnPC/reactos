@@ -604,6 +604,7 @@ UefiPrepareBootGraphics(VOID)
 
     Graphics->Display = *FrameBufferData;
     Graphics->FrameBuffer = NULL;
+    Graphics->UseFallbackEmblem = !UefiBgrtLogo.Valid;
     Graphics->Width = Width;
     Graphics->Height = Height;
     if (UefiBgrtLogo.Valid)
