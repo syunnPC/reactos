@@ -29,6 +29,11 @@ Author:
 //
 #define SECURITY_INTERNETSITE_AUTHORITY     {0,0,0,0,0,7}
 
+#ifndef LUA_TOKEN
+#define LUA_TOKEN             0x4
+#define WRITE_RESTRICTED      0x8
+#endif
+
 #ifdef NTOS_MODE_USER
 //
 // Privilege constants
@@ -113,10 +118,6 @@ typedef struct _TOKEN_ACCESS_INFORMATION
 //
 #define DISABLE_MAX_PRIVILEGE 0x1
 #define SANDBOX_INERT         0x2
-#if (NTDDI_VERSION >= NTDDI_LONGHORN)
-#define LUA_TOKEN             0x4
-#define WRITE_RESTRICTED      0x8
-#endif
 
 //
 // Proxy Class enumeration

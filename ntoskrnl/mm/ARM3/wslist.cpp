@@ -369,6 +369,7 @@ NTAPI
 MiInitializeWorkingSetList(_Inout_ PMMSUPPORT WorkingSet)
 {
     PMMWSL WsList = WorkingSet->VmWorkingSetList;
+    KIRQL OldIrql;
 
     /* Initialize some fields */
     WsList->FirstFree = ULONG_MAX;
@@ -402,8 +403,11 @@ MiInitializeWorkingSetList(_Inout_ PMMSUPPORT WorkingSet)
     /* From now on, every added page can be trimmed at any time */
     WsList->FirstDynamic = WsList->LastEntry;
 
-    /* We can add this to our list */
-    ExInterlockedInsertTailList(&MmWorkingSetExpansionHead, &WorkingSet->WorkingSetExpansionLinks, &MmExpansionLock);
+    /* Session teardown can issue a TLB shootdown while holding the expansion
+     * lock. Keep IPIs enabled while waiting to publish this working set. */
+    OldIrql = MiAcquireExpansionLock();
+    InsertTailList(&MmWorkingSetExpansionHead, &WorkingSet->WorkingSetExpansionLinks);
+    MiReleaseExpansionLock(OldIrql);
 }
 
 VOID

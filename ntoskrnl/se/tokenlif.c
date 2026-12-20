@@ -18,7 +18,7 @@
 
 /* The debug fields can leave VariablePart only ULONG-aligned on 64-bit machines. */
 #define SEP_TOKEN_VARIABLE_OFFSET \
-    ALIGN_UP_BY(FIELD_OFFSET(TOKEN, VariablePart), TYPE_ALIGNMENT(SID_AND_ATTRIBUTES))
+    ALIGN_UP_BY(sizeof(SEP_TOKEN_BODY), TYPE_ALIGNMENT(SID_AND_ATTRIBUTES))
 
 /* PRIVATE FUNCTIONS *********************************************************/
 
@@ -122,6 +122,8 @@ SepCreateToken(
     NTSTATUS Status;
     PTOKEN AccessToken;
     ULONG TokenFlags = 0;
+    ULONG Integrity = 0;
+    BOOLEAN HasIntegrity = FALSE;
     ULONG PrimaryGroupIndex, DefaultOwnerIndex;
     LUID TokenId;
     LUID ModifiedId;
@@ -138,6 +140,16 @@ SepCreateToken(
     /* Loop all groups */
     for (i = 0; i < GroupCount; i++)
     {
+        if (Groups[i].Attributes & SE_GROUP_INTEGRITY)
+        {
+            if (HasIntegrity || !SepIsIntegritySid(Groups[i].Sid))
+                return STATUS_INVALID_PARAMETER;
+            HasIntegrity = TRUE;
+            Integrity = *RtlSubAuthoritySid(Groups[i].Sid, 0);
+            Groups[i].Attributes = SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED;
+            continue;
+        }
+
         /* Check for mandatory groups */
         if (Groups[i].Attributes & SE_GROUP_MANDATORY)
         {
@@ -146,7 +158,7 @@ SepCreateToken(
         }
 
         /* Check of the group is an admin group */
-        if (RtlEqualSid(SeAliasAdminsSid, Groups[i].Sid))
+        if ((Groups[i].Attributes & SE_GROUP_ENABLED) && RtlEqualSid(SeAliasAdminsSid, Groups[i].Sid))
         {
             /* Remember this so we can optimize queries later */
             TokenFlags |= TOKEN_HAS_ADMIN_GROUP;
@@ -216,6 +228,7 @@ SepCreateToken(
 
     /* Zero out the buffer and initialize the token */
     RtlZeroMemory(AccessToken, TotalSize);
+    AccessToken->TokenFlags = TOKEN_SESSION_NOT_REFERENCED;
 
     AccessToken->TokenId = TokenId;
     AccessToken->TokenType = TokenType;
@@ -236,6 +249,18 @@ SepCreateToken(
     AccessToken->DynamicCharged = TokenPagedCharges - TotalSize;
 
     AccessToken->TokenFlags = TokenFlags & ~TOKEN_SESSION_NOT_REFERENCED;
+    if (!HasIntegrity)
+    {
+        if (RtlEqualSid(User->Sid, SeLocalSystemSid))
+            Integrity = SECURITY_MANDATORY_SYSTEM_RID;
+        else if (RtlEqualSid(User->Sid, SeAnonymousLogonSid))
+            Integrity = SECURITY_MANDATORY_UNTRUSTED_RID;
+        else
+            Integrity = (TokenFlags & TOKEN_HAS_ADMIN_GROUP) ? SECURITY_MANDATORY_HIGH_RID :
+                                                               SECURITY_MANDATORY_MEDIUM_RID;
+    }
+    SepTokenPolicy(AccessToken)->IntegrityLevel = Integrity;
+    SepTokenPolicy(AccessToken)->MandatoryPolicy = TOKEN_MANDATORY_POLICY_NO_WRITE_UP;
 
     /* Copy and reference the logon session */
     AccessToken->AuthenticationId = *AuthenticationId;
@@ -441,46 +466,17 @@ Quit:
     return Status;
 }
 
-/**
- * @brief
- * Duplicates an access token, from an existing valid token.
- *
- * @param[in] Token
- * Access token to duplicate.
- *
- * @param[in] ObjectAttributes
- * Object attributes for the new token.
- *
- * @param[in] EffectiveOnly
- * If set to TRUE, the function removes all the disabled privileges and groups of the token
- * to duplicate.
- *
- * @param[in] TokenType
- * Type of token.
- *
- * @param[in] Level
- * Security impersonation level of a token.
- *
- * @param[in] PreviousMode
- * The processor request level mode.
- *
- * @param[out] NewAccessToken
- * The duplicated token.
- *
- * @return
- * Returns STATUS_SUCCESS if the token has been duplicated. STATUS_INSUFFICIENT_RESOURCES is returned
- * if memory pool allocation of the dynamic part of the token for duplication has failed due to the lack
- * of memory resources. A failure NTSTATUS code is returned otherwise.
- */
-NTSTATUS
-NTAPI
-SepDuplicateToken(
+/* Both duplication and filtering require a private copy of every SID. */
+static NTSTATUS
+SepCopyToken(
     _In_ PTOKEN Token,
     _In_opt_ POBJECT_ATTRIBUTES ObjectAttributes,
     _In_ BOOLEAN EffectiveOnly,
     _In_ TOKEN_TYPE TokenType,
     _In_ SECURITY_IMPERSONATION_LEVEL Level,
     _In_ KPROCESSOR_MODE PreviousMode,
+    _In_reads_opt_(RestrictionCount) PSID_AND_ATTRIBUTES Restrictions,
+    _In_ ULONG RestrictionCount,
     _Out_ PTOKEN* NewAccessToken)
 {
     NTSTATUS Status;
@@ -493,17 +489,23 @@ SepDuplicateToken(
 
     PAGED_CODE();
 
-    /* Compute how much size we need to allocate for the token */
     VariableLength = Token->VariableLength;
+    if (RestrictionCount && !SeTokenIsRestricted(Token))
+    {
+        SIZE_T Size = (SIZE_T)RestrictionCount * sizeof(SID_AND_ATTRIBUTES);
+        for (GroupsIndex = 0; GroupsIndex < RestrictionCount; GroupsIndex++)
+            Size += RtlLengthSid(Restrictions[GroupsIndex].Sid);
+        Size = ALIGN_UP_BY(Size, sizeof(PVOID));
+        if (Size > MAXULONG - SEP_TOKEN_VARIABLE_OFFSET - VariableLength)
+            return STATUS_INTEGER_OVERFLOW;
+        VariableLength += (ULONG)Size;
+    }
+    else
+    {
+        Restrictions = Token->RestrictedSids;
+        RestrictionCount = Token->RestrictedSidCount;
+    }
     TotalSize = SEP_TOKEN_VARIABLE_OFFSET + VariableLength;
-
-    /*
-     * Compute how much size we need to allocate
-     * the dynamic part of the newly duplicated
-     * token.
-     */
-    DynamicPartSize = Token->DefaultDacl ? Token->DefaultDacl->AclSize : 0;
-    DynamicPartSize += RtlLengthSid(Token->PrimaryGroup);
 
     Status = ObCreateObject(PreviousMode,
                             SeTokenObjectType,
@@ -522,6 +524,7 @@ SepDuplicateToken(
 
     /* Zero out the buffer and initialize the token */
     RtlZeroMemory(AccessToken, TotalSize);
+    AccessToken->TokenFlags = TOKEN_SESSION_NOT_REFERENCED;
 
     ExAllocateLocallyUniqueId(&AccessToken->TokenId);
 
@@ -551,6 +554,11 @@ SepDuplicateToken(
     /* Lock the source token and copy the mutable fields */
     SepAcquireTokenLockShared(Token);
 
+    DynamicPartSize = Token->DefaultDacl ? Token->DefaultDacl->AclSize : 0;
+    DynamicPartSize += RtlLengthSid(Token->PrimaryGroup);
+    *SepTokenPolicy(AccessToken) = *SepTokenPolicy(Token);
+    if (SepTokenPolicy(AccessToken)->Link)
+        InterlockedIncrement(&SepTokenPolicy(AccessToken)->Link->References);
     AccessToken->SessionId = Token->SessionId;
     AccessToken->ModifiedId = Token->ModifiedId;
 
@@ -650,16 +658,16 @@ SepDuplicateToken(
     /* Copy the restricted SIDs */
     AccessToken->RestrictedSidCount = 0;
     AccessToken->RestrictedSids = NULL;
-    if (Token->RestrictedSids && (Token->RestrictedSidCount > 0))
+    if (RestrictionCount)
     {
-        AccessToken->RestrictedSidCount = Token->RestrictedSidCount;
+        AccessToken->RestrictedSidCount = RestrictionCount;
         AccessToken->RestrictedSids = ALIGN_UP_POINTER_BY(EndMem, TYPE_ALIGNMENT(SID_AND_ATTRIBUTES));
         VariableLength -= (ULONG)((ULONG_PTR)AccessToken->RestrictedSids - (ULONG_PTR)EndMem);
         EndMem = &AccessToken->RestrictedSids[AccessToken->RestrictedSidCount];
         VariableLength -= ((ULONG_PTR)EndMem - (ULONG_PTR)AccessToken->RestrictedSids);
 
         Status = RtlCopySidAndAttributesArray(AccessToken->RestrictedSidCount,
-                                              Token->RestrictedSids,
+                                              Restrictions,
                                               VariableLength,
                                               AccessToken->RestrictedSids,
                                               EndMem,
@@ -734,8 +742,8 @@ SepDuplicateToken(
              * group (that is, the group has SE_GROUP_MANDATORY attribute)
              * by standards it's always enabled and no one can disable it.
              */
-            if (AccessToken->UserAndGroups[GroupsIndex].Attributes == 0 ||
-                (AccessToken->UserAndGroups[GroupsIndex].Attributes & SE_GROUP_ENABLED) == 0)
+            if (!(AccessToken->UserAndGroups[GroupsIndex].Attributes &
+                  (SE_GROUP_ENABLED | SE_GROUP_USE_FOR_DENY_ONLY | SE_GROUP_INTEGRITY)))
             {
                 /*
                  * If this group is an administrators group
@@ -746,7 +754,7 @@ SepDuplicateToken(
                  * this group.
                  */
                 if (RtlEqualSid(SeAliasAdminsSid,
-                                &AccessToken->UserAndGroups[GroupsIndex].Sid))
+                                AccessToken->UserAndGroups[GroupsIndex].Sid))
                 {
                     AccessToken->TokenFlags &= ~TOKEN_HAS_ADMIN_GROUP;
                 }
@@ -756,6 +764,10 @@ SepDuplicateToken(
                  * from the token and update the groups index
                  * accordingly and continue with the next group.
                  */
+                if (AccessToken->DefaultOwnerIndex == GroupsIndex)
+                    AccessToken->DefaultOwnerIndex = 0;
+                else if (AccessToken->DefaultOwnerIndex > GroupsIndex)
+                    AccessToken->DefaultOwnerIndex--;
                 SepRemoveUserGroupToken(AccessToken, GroupsIndex);
                 GroupsIndex--;
             }
@@ -802,6 +814,60 @@ Quit:
     SepReleaseTokenLock(Token);
 
     return Status;
+}
+
+/**
+ * @brief
+ * Duplicates an access token, from an existing valid token.
+ *
+ * @param[in] Token
+ * Access token to duplicate.
+ *
+ * @param[in] ObjectAttributes
+ * Object attributes for the new token.
+ *
+ * @param[in] EffectiveOnly
+ * If set to TRUE, the function removes all the disabled privileges and groups of the token
+ * to duplicate.
+ *
+ * @param[in] TokenType
+ * Type of token.
+ *
+ * @param[in] Level
+ * Security impersonation level of a token.
+ *
+ * @param[in] PreviousMode
+ * The processor request level mode.
+ *
+ * @param[out] NewAccessToken
+ * The duplicated token.
+ *
+ * @return
+ * Returns STATUS_SUCCESS if the token has been duplicated. STATUS_INSUFFICIENT_RESOURCES is returned
+ * if memory pool allocation of the dynamic part of the token for duplication has failed due to the lack
+ * of memory resources. A failure NTSTATUS code is returned otherwise.
+ */
+NTSTATUS
+NTAPI
+SepDuplicateToken(
+    _In_ PTOKEN Token,
+    _In_opt_ POBJECT_ATTRIBUTES ObjectAttributes,
+    _In_ BOOLEAN EffectiveOnly,
+    _In_ TOKEN_TYPE TokenType,
+    _In_ SECURITY_IMPERSONATION_LEVEL Level,
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _Out_ PTOKEN* NewAccessToken)
+{
+    return SepCopyToken(Token, ObjectAttributes, EffectiveOnly, TokenType, Level, PreviousMode,
+                        NULL, 0, NewAccessToken);
+}
+
+static BOOLEAN
+SepIsAdministrativeGroup(PSID Sid)
+{
+    return RtlEqualSid(Sid, SeAliasAdminsSid) || RtlEqualSid(Sid, SeAliasPowerUsersSid) ||
+           RtlEqualSid(Sid, SeAliasAccountOpsSid) || RtlEqualSid(Sid, SeAliasSystemOpsSid) ||
+           RtlEqualSid(Sid, SeAliasPrintOpsSid) || RtlEqualSid(Sid, SeAliasBackupOpsSid);
 }
 
 /**
@@ -877,535 +943,106 @@ SepPerformTokenFiltering(
 {
     NTSTATUS Status;
     PTOKEN AccessToken;
-    PVOID EndMem;
-    ULONG DynamicPartSize;
-    ULONG RestrictedSidsLength;
-    ULONG PrivilegesLength;
-    ULONG PrimaryGroupIndex;
-    ULONG RestrictedSidsInList;
-    ULONG RestrictedSidsInToken;
-    ULONG VariableLength, TotalSize;
-    ULONG PrivsInToken, PrivsInList;
-    ULONG GroupsInToken, GroupsInList;
-    BOOLEAN WantPrivilegesDisabled;
-    BOOLEAN FoundPrivilege;
-    BOOLEAN FoundGroup;
+    ULONG Index, Other, Kept;
+    BOOLEAN Remove, Lua = BooleanFlagOn(PrivilegeFlags, LUA_TOKEN);
+    PSEP_TOKEN_POLICY Policy;
 
     PAGED_CODE();
 
-    /* Ensure that the source token is valid, and lock it */
-    ASSERT(Token);
-    SepAcquireTokenLockShared(Token);
+    if (PrivilegeFlags & ~(DISABLE_MAX_PRIVILEGE | SANDBOX_INERT | LUA_TOKEN | WRITE_RESTRICTED))
+        return STATUS_INVALID_PARAMETER;
+    for (Index = 0; Index < RestrictedSidsCount; Index++)
+        if (RestrictedSidsIntoToken[Index].Attributes)
+            return STATUS_INVALID_PARAMETER;
 
-    /* Assume the caller doesn't want privileges disabled */
-    WantPrivilegesDisabled = FALSE;
-
-    /* Assume we haven't found anything */
-    FoundPrivilege = FALSE;
-    FoundGroup = FALSE;
-
-    /*
-     * Take the size that we need for filtered token
-     * allocation based upon the existing access token
-     * we've been given.
-     */
-    VariableLength = Token->VariableLength;
-
-    if (RestrictedSidsIntoToken != NULL)
-    {
-        /*
-         * If the caller provided a list of restricted SIDs
-         * to be added onto the filtered access token then
-         * we must compute the size which is the total space
-         * of the current token and the length of the restricted
-         * SIDs for the filtered token.
-         */
-        RestrictedSidsLength = RestrictedSidsCount * sizeof(SID_AND_ATTRIBUTES);
-        RestrictedSidsLength += RtlLengthSidAndAttributes(RestrictedSidsCount, RestrictedSidsIntoToken);
-        RestrictedSidsLength = ALIGN_UP_BY(RestrictedSidsLength, sizeof(PVOID));
-
-        /*
-         * The variable length of the token is not just
-         * the actual space length of the existing token
-         * but also the sum of the restricted SIDs length.
-         */
-        VariableLength += RestrictedSidsLength;
-        TotalSize = SEP_TOKEN_VARIABLE_OFFSET + VariableLength + RestrictedSidsLength;
-    }
-    else
-    {
-        /* Otherwise the size is of the actual current token */
-        TotalSize = SEP_TOKEN_VARIABLE_OFFSET + VariableLength;
-    }
-
-    /*
-     * Compute how much size we need to allocate
-     * the dynamic part of the newly duplicated
-     * token.
-     */
-    DynamicPartSize = Token->DefaultDacl ? Token->DefaultDacl->AclSize : 0;
-    DynamicPartSize += RtlLengthSid(Token->PrimaryGroup);
-
-    /* Set up a filtered token object */
-    Status = ObCreateObject(PreviousMode,
-                            SeTokenObjectType,
-                            NULL,
-                            PreviousMode,
-                            NULL,
-                            TotalSize,
-                            Token->DynamicCharged,
-                            TotalSize,
-                            (PVOID*)&AccessToken);
+    Status = SepCopyToken(Token, NULL, FALSE, Token->TokenType, Token->ImpersonationLevel,
+                          PreviousMode, RestrictedSidsIntoToken, RestrictedSidsCount, &AccessToken);
     if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("SepPerformTokenFiltering(): Failed to create the filtered token object (Status 0x%lx)\n", Status);
-
-        /* Unlock the source token and bail out */
-        SepReleaseTokenLock(Token);
         return Status;
-    }
 
-    /* Initialize the token and begin filling stuff to it */
-    RtlZeroMemory(AccessToken, TotalSize);
-
-    /* Set up a lock for the new token */
-    Status = SepCreateTokenLock(AccessToken);
-    if (!NT_SUCCESS(Status))
-        goto Quit;
-
-    /* Allocate new IDs for the token */
-    ExAllocateLocallyUniqueId(&AccessToken->TokenId);
-    ExAllocateLocallyUniqueId(&AccessToken->ModifiedId);
-
-    /* Copy the type and impersonation level from the token */
-    AccessToken->TokenType = Token->TokenType;
-    AccessToken->ImpersonationLevel = Token->ImpersonationLevel;
-
-    /* Copy the immutable fields */
-    AccessToken->TokenSource.SourceIdentifier = Token->TokenSource.SourceIdentifier;
-    RtlCopyMemory(AccessToken->TokenSource.SourceName,
-                  Token->TokenSource.SourceName,
-                  sizeof(Token->TokenSource.SourceName));
-
-    AccessToken->AuthenticationId = Token->AuthenticationId;
+    Policy = SepTokenPolicy(AccessToken);
+    Policy->Filtered = TRUE;
     AccessToken->ParentTokenId = Token->TokenId;
-    AccessToken->OriginatingLogonSession = Token->OriginatingLogonSession;
-    AccessToken->DynamicCharged = Token->DynamicCharged;
-
-    AccessToken->ExpirationTime = Token->ExpirationTime;
-
-    /* Copy the mutable fields */
-    AccessToken->SessionId = Token->SessionId;
-    AccessToken->TokenFlags = Token->TokenFlags & ~TOKEN_SESSION_NOT_REFERENCED;
-
-    /* Reference the logon session */
-    Status = SepRmReferenceLogonSession(&AccessToken->AuthenticationId);
-    if (!NT_SUCCESS(Status))
-    {
-        /* We failed, bail out*/
-        DPRINT1("SepPerformTokenFiltering(): Failed to reference the logon session (Status 0x%lx)\n", Status);
-        AccessToken->TokenFlags |= TOKEN_SESSION_NOT_REFERENCED;
-        goto Quit;
-    }
-
-    /* Insert the referenced logon session into the token */
-    Status = SepRmInsertLogonSessionIntoToken(AccessToken);
-    if (!NT_SUCCESS(Status))
-    {
-        /* Failed to insert the logon session into the token, bail out */
-        DPRINT1("SepPerformTokenFiltering(): Failed to insert the logon session into token (Status 0x%lx)\n", Status);
-        goto Quit;
-    }
-
-    /* Fill in token debug information */
+    ExAllocateLocallyUniqueId(&AccessToken->ModifiedId);
 #if DBG
-    RtlCopyMemory(AccessToken->ImageFileName,
-                  PsGetCurrentProcess()->ImageFileName,
-                  min(sizeof(AccessToken->ImageFileName), sizeof(PsGetCurrentProcess()->ImageFileName)));
-
-    AccessToken->ProcessCid = PsGetCurrentProcessId();
-    AccessToken->ThreadCid = PsGetCurrentThreadId();
     AccessToken->CreateMethod = TOKEN_FILTER_METHOD;
 #endif
+    if (PrivilegeFlags & SANDBOX_INERT)
+        AccessToken->TokenFlags |= TOKEN_SANDBOX_INERT;
 
-    /* Assign the data that reside in the token's variable information area */
-    AccessToken->VariableLength = VariableLength;
-    EndMem = Add2Ptr(AccessToken, SEP_TOKEN_VARIABLE_OFFSET);
-
-    /* Copy the privileges from the existing token */
-    AccessToken->PrivilegeCount = 0;
-    AccessToken->Privileges = NULL;
-    if (Token->Privileges && (Token->PrivilegeCount > 0))
+    if (RestrictedSidsCount)
     {
-        PrivilegesLength = Token->PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES);
-        PrivilegesLength = ALIGN_UP_BY(PrivilegesLength, sizeof(PVOID));
-
-        /*
-         * Ensure that the token can actually hold all
-         * the privileges from the existing token.
-         * Otherwise something's seriously wrong and
-         * we've to guard ourselves.
-         */
-        ASSERT(VariableLength >= PrivilegesLength);
-
-        AccessToken->PrivilegeCount = Token->PrivilegeCount;
-        AccessToken->Privileges = EndMem;
-        EndMem = (PVOID)((ULONG_PTR)EndMem + PrivilegesLength);
-        VariableLength -= PrivilegesLength;
-
-        RtlCopyMemory(AccessToken->Privileges,
-                      Token->Privileges,
-                      AccessToken->PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES));
-    }
-
-    /* Copy the user and groups */
-    AccessToken->UserAndGroupCount = 0;
-    AccessToken->UserAndGroups = NULL;
-    if (Token->UserAndGroups && (Token->UserAndGroupCount > 0))
-    {
-        AccessToken->UserAndGroupCount = Token->UserAndGroupCount;
-        AccessToken->UserAndGroups = EndMem;
-        EndMem = &AccessToken->UserAndGroups[AccessToken->UserAndGroupCount];
-        VariableLength -= ((ULONG_PTR)EndMem - (ULONG_PTR)AccessToken->UserAndGroups);
-
-        Status = RtlCopySidAndAttributesArray(AccessToken->UserAndGroupCount,
-                                              Token->UserAndGroups,
-                                              VariableLength,
-                                              AccessToken->UserAndGroups,
-                                              EndMem,
-                                              &EndMem,
-                                              &VariableLength);
-        if (!NT_SUCCESS(Status))
+        /* Further filtering intersects the two lists. An empty intersection
+         * stays restricted, and a full restriction cannot become write-only. */
+        Kept = 0;
+        for (Index = 0; Index < AccessToken->RestrictedSidCount; Index++)
         {
-            DPRINT1("SepPerformTokenFiltering(): Failed to copy the groups into token (Status 0x%lx)\n", Status);
-            goto Quit;
-        }
-    }
-
-    /* Copy the restricted SIDs */
-    AccessToken->RestrictedSidCount = 0;
-    AccessToken->RestrictedSids = NULL;
-    if (Token->RestrictedSids && (Token->RestrictedSidCount > 0))
-    {
-        AccessToken->RestrictedSidCount = Token->RestrictedSidCount;
-        AccessToken->RestrictedSids = ALIGN_UP_POINTER_BY(EndMem, TYPE_ALIGNMENT(SID_AND_ATTRIBUTES));
-        VariableLength -= (ULONG)((ULONG_PTR)AccessToken->RestrictedSids - (ULONG_PTR)EndMem);
-        EndMem = &AccessToken->RestrictedSids[AccessToken->RestrictedSidCount];
-        VariableLength -= ((ULONG_PTR)EndMem - (ULONG_PTR)AccessToken->RestrictedSids);
-
-        Status = RtlCopySidAndAttributesArray(AccessToken->RestrictedSidCount,
-                                              Token->RestrictedSids,
-                                              VariableLength,
-                                              AccessToken->RestrictedSids,
-                                              EndMem,
-                                              &EndMem,
-                                              &VariableLength);
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("SepPerformTokenFiltering(): Failed to copy the restricted SIDs into token (Status 0x%lx)\n", Status);
-            goto Quit;
-        }
-    }
-
-    /*
-     * Insert the restricted SIDs into the token on
-     * the request by the caller.
-     */
-    if (RestrictedSidsIntoToken != NULL)
-    {
-        for (RestrictedSidsInList = 0; RestrictedSidsInList < RestrictedSidsCount; RestrictedSidsInList++)
-        {
-            /* Did the caller assign attributes to the restricted SIDs? */
-            if (RestrictedSidsIntoToken[RestrictedSidsInList].Attributes != 0)
+            PSID_AND_ATTRIBUTES Entry = &AccessToken->RestrictedSids[Index];
+            if (SeTokenIsRestricted(Token))
             {
-                /* There mustn't be any attributes, bail out */
-                DPRINT1("SepPerformTokenFiltering(): There mustn't be any attributes to restricted SIDs!\n");
-                Status = STATUS_INVALID_PARAMETER;
-                goto Quit;
+                for (Other = 0; Other < RestrictedSidsCount; Other++)
+                    if (RtlEqualSid(Entry->Sid, RestrictedSidsIntoToken[Other].Sid))
+                        break;
+                if (Other == RestrictedSidsCount)
+                    continue;
             }
+            Entry->Attributes = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_MANDATORY;
+            AccessToken->RestrictedSids[Kept++] = *Entry;
         }
-
-        /*
-         * Ensure that the token can hold the restricted SIDs
-         * (the variable length is calculated at the beginning
-         * of the routine call).
-         */
-        ASSERT(VariableLength >= RestrictedSidsLength);
-
-        /*
-         * Now let's begin inserting the restricted SIDs into the filtered
-         * access token from the list the caller gave us.
-         */
-        AccessToken->RestrictedSidCount = RestrictedSidsCount;
-        AccessToken->RestrictedSids = ALIGN_UP_POINTER_BY(EndMem, TYPE_ALIGNMENT(SID_AND_ATTRIBUTES));
-        VariableLength -= (ULONG)((ULONG_PTR)AccessToken->RestrictedSids - (ULONG_PTR)EndMem);
-        EndMem = AccessToken->RestrictedSids;
-        EndMem = (PVOID)((ULONG_PTR)EndMem + RestrictedSidsLength);
-        VariableLength -= RestrictedSidsLength;
-
-        RtlCopyMemory(AccessToken->RestrictedSids,
-                      RestrictedSidsIntoToken,
-                      AccessToken->RestrictedSidCount * sizeof(SID_AND_ATTRIBUTES));
-
-        /*
-         * As we've copied the restricted SIDs into
-         * the token, we must assign them the following
-         * combination of attributes SE_GROUP_ENABLED,
-         * SE_GROUP_ENABLED_BY_DEFAULT and SE_GROUP_MANDATORY.
-         * With such attributes we estabilish that restricting
-         * SIDs into the token are enabled for access checks.
-         */
-        for (RestrictedSidsInToken = 0; RestrictedSidsInToken < AccessToken->RestrictedSidCount; RestrictedSidsInToken++)
-        {
-            AccessToken->RestrictedSids[RestrictedSidsInToken].Attributes |= (SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_MANDATORY);
-        }
-
-        /*
-         * As we added restricted SIDs into the token, mark
-         * it as restricted.
-         */
+        AccessToken->RestrictedSidCount = Kept;
+        Policy->WriteRestricted = (PrivilegeFlags & WRITE_RESTRICTED) &&
+                                  (!SeTokenIsRestricted(Token) || Policy->WriteRestricted);
         AccessToken->TokenFlags |= TOKEN_IS_RESTRICTED;
     }
 
-    /* Search for the primary group */
-    Status = SepFindPrimaryGroupAndDefaultOwner(AccessToken,
-                                                Token->PrimaryGroup,
-                                                NULL,
-                                                &PrimaryGroupIndex,
-                                                NULL);
-    if (!NT_SUCCESS(Status))
+    for (Index = AccessToken->PrivilegeCount; Index != 0; )
     {
-        DPRINT1("SepPerformTokenFiltering(): Failed searching for the primary group (Status 0x%lx)\n", Status);
-        goto Quit;
-    }
-
-    /* Now allocate the token's dynamic information area and set the data */
-    AccessToken->DynamicPart = ExAllocatePoolWithTag(PagedPool,
-                                                     DynamicPartSize,
-                                                     TAG_TOKEN_DYNAMIC);
-    if (AccessToken->DynamicPart == NULL)
-    {
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        goto Quit;
-    }
-
-    /* Unused memory in the dynamic area */
-    AccessToken->DynamicAvailable = 0;
-
-    /*
-     * Assign the primary group to the token
-     * and put it in the dynamic part as well.
-     */
-    EndMem = (PVOID)AccessToken->DynamicPart;
-    AccessToken->PrimaryGroup = EndMem;
-    RtlCopySid(RtlLengthSid(AccessToken->UserAndGroups[PrimaryGroupIndex].Sid),
-                            EndMem,
-                            AccessToken->UserAndGroups[PrimaryGroupIndex].Sid);
-    AccessToken->DefaultOwnerIndex = Token->DefaultOwnerIndex;
-    EndMem = (PVOID)((ULONG_PTR)EndMem + RtlLengthSid(AccessToken->UserAndGroups[PrimaryGroupIndex].Sid));
-
-    /*
-     * The existing token has a default DACL only
-     * if it has an allocated dynamic part.
-     */
-    if (Token->DynamicPart && Token->DefaultDacl)
-    {
-        AccessToken->DefaultDacl = EndMem;
-
-        RtlCopyMemory(EndMem,
-                      Token->DefaultDacl,
-                      Token->DefaultDacl->AclSize);
-    }
-
-    /*
-     * Now figure out what does the caller
-     * want with the privileges.
-     */
-    if (PrivilegeFlags & DISABLE_MAX_PRIVILEGE)
-    {
-        /*
-         * The caller wants them disabled, cache this request
-         * for later operations.
-         */
-        WantPrivilegesDisabled = TRUE;
-    }
-
-    if (PrivilegeFlags & SANDBOX_INERT)
-    {
-        /* The caller wants an inert token, store the TOKEN_SANDBOX_INERT flag now */
-        AccessToken->TokenFlags |= TOKEN_SANDBOX_INERT;
-    }
-
-    /*
-     * Now it's time to filter the token's privileges.
-     * Loop all the privileges in the token.
-     */
-    for (PrivsInToken = 0; PrivsInToken < AccessToken->PrivilegeCount; PrivsInToken++)
-    {
-        if (WantPrivilegesDisabled)
+        PLUID_AND_ATTRIBUTES Privilege = &AccessToken->Privileges[--Index];
+        Remove = (PrivilegeFlags & DISABLE_MAX_PRIVILEGE) &&
+                 !RtlEqualLuid(&Privilege->Luid, &SeChangeNotifyPrivilege);
+        if (!(PrivilegeFlags & DISABLE_MAX_PRIVILEGE))
         {
-            /*
-             * We got the acknowledgement that the caller wants
-             * to disable all the privileges so let's just do it.
-             * However, as per the general documentation is stated
-             * that only SE_CHANGE_NOTIFY_PRIVILEGE must be kept
-             * therefore in that case we must skip this privilege.
-             */
-            if (AccessToken->Privileges[PrivsInToken].Luid.LowPart == SE_CHANGE_NOTIFY_PRIVILEGE)
-            {
-                continue;
-            }
-            else
-            {
-                /*
-                 * The act of disabling privileges actually means
-                 * "deleting" them from the access token entirely.
-                 * First we must disable them so that we can update
-                 * token flags accordingly.
-                 */
-                AccessToken->Privileges[PrivsInToken].Attributes &= ~SE_PRIVILEGE_ENABLED;
-                SepUpdateSinglePrivilegeFlagToken(AccessToken, PrivsInToken);
-
-                /* Remove the privileges now */
-                SepRemovePrivilegeToken(AccessToken, PrivsInToken);
-                PrivsInToken--;
-            }
+            if (Lua && Privilege->Luid.LowPart != SE_CHANGE_NOTIFY_PRIVILEGE &&
+                Privilege->Luid.LowPart != SE_SHUTDOWN_PRIVILEGE &&
+                Privilege->Luid.LowPart != SE_UNDOCK_PRIVILEGE &&
+                Privilege->Luid.LowPart != SE_INC_WORKING_SET_PRIVILEGE &&
+                Privilege->Luid.LowPart != SE_TIME_ZONE_PRIVILEGE)
+                Remove = TRUE;
+            for (Other = 0; Other < PrivilegesCount; Other++)
+                if (RtlEqualLuid(&Privilege->Luid, &PrivilegesToBeDeleted[Other].Luid))
+                    Remove = TRUE;
         }
-        else
+        if (Remove)
         {
-            if (PrivilegesToBeDeleted != NULL)
-            {
-                /* Loop the privileges we've got to delete */
-                for (PrivsInList = 0; PrivsInList < PrivilegesCount; PrivsInList++)
-                {
-                    /* Does this privilege exist in the token? */
-                    if (RtlEqualLuid(&AccessToken->Privileges[PrivsInToken].Luid,
-                                     &PrivilegesToBeDeleted[PrivsInList].Luid))
-                    {
-                        /* Mark that we found it */
-                        FoundPrivilege = TRUE;
-                        break;
-                    }
-                }
-
-                /* Did we find the privilege? */
-                if (PrivsInList == PrivilegesCount)
-                {
-                    /* We didn't, continue with next one */
-                    continue;
-                }
-            }
+            Privilege->Attributes &= ~SE_PRIVILEGE_ENABLED;
+            SepUpdateSinglePrivilegeFlagToken(AccessToken, Index);
+            SepRemovePrivilegeToken(AccessToken, Index);
         }
+    }
 
-        /*
-         * If we have found the target privilege in the token
-         * based on the privileges list given by the caller
-         * then begin deleting it.
-         */
-        if (FoundPrivilege)
-        {
-            /* Disable the privilege and update the flags */
-            AccessToken->Privileges[PrivsInToken].Attributes &= ~SE_PRIVILEGE_ENABLED;
-            SepUpdateSinglePrivilegeFlagToken(AccessToken, PrivsInToken);
-
-            /* Delete the privilege */
-            SepRemovePrivilegeToken(AccessToken, PrivsInToken);
-
-            /*
-             * Adjust the index and reset the FoundPrivilege indicator
-             * so that we can continue with the next privilege to delete.
-             */
-            PrivsInToken--;
-            FoundPrivilege = FALSE;
+    if (Lua)
+        SepSetIntegrityLevel(AccessToken, min(Policy->IntegrityLevel, SECURITY_MANDATORY_MEDIUM_RID));
+    for (Index = 0; Index < AccessToken->UserAndGroupCount; Index++)
+    {
+        PSID_AND_ATTRIBUTES Group = &AccessToken->UserAndGroups[Index];
+        if (Group->Attributes & SE_GROUP_INTEGRITY)
             continue;
-        }
+        Remove = Lua && SepIsAdministrativeGroup(Group->Sid);
+        for (Other = 0; Other < RegularGroupsSidCount; Other++)
+            if (RtlEqualSid(Group->Sid, SidsToBeDisabled[Other].Sid))
+                Remove = TRUE;
+        if (!Remove)
+            continue;
+        if (RtlEqualSid(SeAliasAdminsSid, Group->Sid))
+            AccessToken->TokenFlags &= ~TOKEN_HAS_ADMIN_GROUP;
+        if (AccessToken->DefaultOwnerIndex == Index)
+            AccessToken->DefaultOwnerIndex = 0;
+        Group->Attributes &= ~(SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_OWNER);
+        Group->Attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
     }
 
-    /*
-     * Loop the group SIDs that we want to disable as
-     * per on the request by the caller.
-     */
-    if (SidsToBeDisabled != NULL)
-    {
-        for (GroupsInToken = 0; GroupsInToken < AccessToken->UserAndGroupCount; GroupsInToken++)
-        {
-            for (GroupsInList = 0; GroupsInList < RegularGroupsSidCount; GroupsInList++)
-            {
-                /* Does this group SID exist in the token? */
-                if (RtlEqualSid(&AccessToken->UserAndGroups[GroupsInToken].Sid,
-                                &SidsToBeDisabled[GroupsInList].Sid))
-                {
-                    /* Mark that we found it */
-                    FoundGroup = TRUE;
-                    break;
-                }
-            }
-
-            /* Did we find the group? */
-            if (GroupsInList == RegularGroupsSidCount)
-            {
-                /* We didn't, continue with next one */
-                continue;
-            }
-
-            /* If we have found the group, disable it */
-            if (FoundGroup)
-            {
-                /*
-                 * If the acess token belongs to the administrators
-                 * group and this is the target group, we must take
-                 * away TOKEN_HAS_ADMIN_GROUP flag from the token.
-                 */
-                if (RtlEqualSid(SeAliasAdminsSid,
-                                &AccessToken->UserAndGroups[GroupsInToken].Sid))
-                {
-                    AccessToken->TokenFlags &= ~TOKEN_HAS_ADMIN_GROUP;
-                }
-
-                /*
-                 * If the target group that we have found it is the
-                 * owner then from now on it no longer is but the user.
-                 * Therefore assign the default owner index as the user.
-                 */
-                if (AccessToken->DefaultOwnerIndex == GroupsInToken)
-                {
-                    AccessToken->DefaultOwnerIndex = 0;
-                }
-
-                /*
-                 * The principle of disabling a group SID is by
-                 * taking away SE_GROUP_ENABLED_BY_DEFAULT and
-                 * SE_GROUP_ENABLED attributes and assign
-                 * SE_GROUP_USE_FOR_DENY_ONLY. This renders
-                 * SID a "Deny only" SID.
-                 */
-                AccessToken->UserAndGroups[GroupsInToken].Attributes &= ~(SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT);
-                AccessToken->UserAndGroups[GroupsInToken].Attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
-
-                /* Adjust the index and continue with the next group */
-                GroupsInToken--;
-                FoundGroup = FALSE;
-                continue;
-            }
-        }
-    }
-
-    /* We've finally filtered the token, return it to the caller */
     *FilteredToken = AccessToken;
-    Status = STATUS_SUCCESS;
-    DPRINT("SepPerformTokenFiltering(): The token has been filtered!\n");
-
-Quit:
-    if (!NT_SUCCESS(Status))
-    {
-        /* Dereference the created token */
-        ObDereferenceObject(AccessToken);
-    }
-
-    /* Unlock the source token */
-    SepReleaseTokenLock(Token);
-
-    return Status;
+    return STATUS_SUCCESS;
 }
 
 /* PUBLIC FUNCTIONS ***********************************************************/
@@ -1479,9 +1116,9 @@ SeFilterToken(
 
     /* Call the internal API */
     Status = SepPerformTokenFiltering(ExistingToken,
-                                      PrivilegesToDelete->Privileges,
-                                      SidsToDisable->Groups,
-                                      RestrictedSids->Groups,
+                                      PrivilegesToDelete ? PrivilegesToDelete->Privileges : NULL,
+                                      SidsToDisable ? SidsToDisable->Groups : NULL,
+                                      RestrictedSids ? RestrictedSids->Groups : NULL,
                                       PrivilegesCount,
                                       SidsCount,
                                       RestrictedSidsCount,
@@ -2063,9 +1700,7 @@ NtDuplicateToken(
  * in an access token are filtered. This parameter can take these supported
  * values (these can be combined):
  *
- * 0 -- Filter the token's privileges in the usual way. The function expects
- *      that the caller MUST PROVIDE a valid array list of privileges to be
- *      deleted (that is, PrivilegesToDelete MUSTN'T BE NULL).
+ * 0 -- Apply only the supplied privilege and SID lists.
  *
  * DISABLE_MAX_PRIVILEGE -- Disables (deletes) all the privileges except SeChangeNotifyPrivilege
  *                          in the new access token. Bear in mind if this flag is specified
@@ -2073,12 +1708,9 @@ NtDuplicateToken(
  *
  * SANDBOX_INERT -- Stores the TOKEN_SANDBOX_INERT token flag within the access token.
  *
- * LUA_TOKEN -- The newly filtered access token is a LUA token. This flag is not
- *              supported in Windows Server 2003.
+ * LUA_TOKEN -- Disable administrative groups and remove elevated privileges.
  *
- * WRITE_RESTRICTED -- The newly filtered token has the restricted SIDs that are
- *                     considered only when evaluating write access onto the token.
- *                     This value is not supported in Windows Server 2003.
+ * WRITE_RESTRICTED -- Apply the restricting SID list only to writes.
  */
 NTSTATUS
 NTAPI
@@ -2264,6 +1896,7 @@ NtFilterToken(
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
     {
+        ObCloseHandle(FilteredTokenHandle, PreviousMode);
         Status = _SEH2_GetExceptionCode();
         _SEH2_YIELD(goto Quit);
     }

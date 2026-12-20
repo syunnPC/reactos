@@ -55,7 +55,280 @@ static const INFORMATION_CLASS_INFO SeTokenInformationClass[] = {
     IQS_SAME(TOKEN_AUDIT_POLICY_INFORMATION, ULONG, ICIF_SET | ICIF_SET_SIZE_VARIABLE),
     /* TokenOrigin */
     IQS_SAME(TOKEN_ORIGIN, ULONG, ICIF_QUERY | ICIF_SET),
+    /* TokenElevationType */
+    IQS_SAME(ULONG, ULONG, ICIF_QUERY | ICIF_QUERY_SIZE_VARIABLE),
+    /* TokenLinkedToken */
+    IQS_SAME(TOKEN_LINKED_TOKEN, ULONG, ICIF_QUERY | ICIF_SET | ICIF_QUERY_SIZE_VARIABLE),
+    /* TokenElevation */
+    IQS_SAME(TOKEN_ELEVATION, ULONG, ICIF_QUERY | ICIF_QUERY_SIZE_VARIABLE),
+    /* TokenHasRestrictions */
+    IQS_SAME(ULONG, ULONG, ICIF_QUERY | ICIF_QUERY_SIZE_VARIABLE),
+    IQS_NONE, /* TokenAccessInformation */
+    IQS_NONE, /* TokenVirtualizationAllowed */
+    IQS_NONE, /* TokenVirtualizationEnabled */
+    /* TokenIntegrityLevel */
+    IQS_SAME(TOKEN_MANDATORY_LABEL, ULONG, ICIF_QUERY | ICIF_SET | ICIF_SIZE_VARIABLE),
+    IQS_NONE, /* TokenUIAccess */
+    /* TokenMandatoryPolicy */
+    IQS_SAME(TOKEN_MANDATORY_POLICY, ULONG, ICIF_QUERY | ICIF_SET | ICIF_QUERY_SIZE_VARIABLE),
 };
+
+/* TOKEN_ELEVATION_TYPE is only declared by the user-mode SDK. */
+enum
+{
+    SepElevationDefault = 1,
+    SepElevationFull,
+    SepElevationLimited
+};
+
+static BOOLEAN
+SepTokenElevated(PTOKEN Token)
+{
+    ULONG Index;
+
+    if (SepTokenPolicy(Token)->IntegrityLevel < SECURITY_MANDATORY_HIGH_RID)
+        return FALSE;
+    if (SeTokenIsAdmin(Token))
+        return TRUE;
+
+    for (Index = 0; Index < Token->PrivilegeCount; Index++)
+    {
+        PLUID_AND_ATTRIBUTES Privilege = &Token->Privileges[Index];
+        if ((Privilege->Attributes & SE_PRIVILEGE_ENABLED) &&
+            (RtlEqualLuid(&Privilege->Luid, &SeTcbPrivilege) ||
+             RtlEqualLuid(&Privilege->Luid, &SeDebugPrivilege) ||
+             RtlEqualLuid(&Privilege->Luid, &SeCreateTokenPrivilege)))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+VOID
+SepDereferenceTokenLink(_In_ PSEP_TOKEN_LINK Link)
+{
+    if (InterlockedDecrement(&Link->References) == 0)
+    {
+        if (Link->Full)
+            ObDereferenceObject(Link->Full);
+        if (Link->Limited)
+            ObDereferenceObject(Link->Limited);
+        ExFreePoolWithTag(Link, TAG_SE);
+    }
+}
+
+static NTSTATUS
+SepSnapshotToken(PTOKEN Token, PTOKEN *Snapshot)
+{
+    PTOKEN Copy;
+    NTSTATUS Status;
+
+    Status = SepDuplicateToken(Token, NULL, FALSE, TokenImpersonation,
+                               SecurityIdentification, KernelMode, &Copy);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = ObInsertObject(Copy, NULL, 0, 0, NULL, NULL);
+    if (NT_SUCCESS(Status))
+        *Snapshot = Copy;
+    return Status;
+}
+
+/* Only the trusted logon authority may establish a split token pair. The
+ * returned identification tokens cannot be installed as primary tokens. */
+static NTSTATUS
+SepLinkTokens(PTOKEN Token, PTOKEN Other)
+{
+    NTSTATUS Status;
+    PSEP_TOKEN_LINK Link;
+    PTOKEN Swap;
+
+    if (Token == Other || Token->TokenType != TokenPrimary || Other->TokenType != TokenPrimary ||
+        !RtlEqualSid(Token->UserAndGroups[0].Sid, Other->UserAndGroups[0].Sid))
+        return STATUS_INVALID_PARAMETER;
+
+    Link = ExAllocatePoolWithTag(PagedPool, sizeof(*Link), TAG_SE);
+    if (!Link)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Link->References = 1;
+    Link->Full = Link->Limited = NULL;
+    Status = SepSnapshotToken(Token, &Link->Full);
+    if (NT_SUCCESS(Status))
+        Status = SepSnapshotToken(Other, &Link->Limited);
+    if (!NT_SUCCESS(Status))
+        goto Exit;
+
+    /* Other token operations may already hold the locks in either order.
+     * Never wait for the second resource while holding the first. */
+    SepAcquireTokenLockExclusive(Token);
+    if (!ExAcquireResourceExclusiveLite(Other->TokenLock, FALSE))
+    {
+        SepReleaseTokenLock(Token);
+        Status = STATUS_RETRY;
+        goto Exit;
+    }
+
+    if (SepTokenPolicy(Token)->Link || SepTokenPolicy(Other)->Link ||
+        Token->SessionId != Other->SessionId || SepTokenElevated(Token) == SepTokenElevated(Other))
+        Status = STATUS_INVALID_PARAMETER;
+    else if (!RtlEqualLuid(&Link->Full->ModifiedId, &Token->ModifiedId) ||
+             !RtlEqualLuid(&Link->Limited->ModifiedId, &Other->ModifiedId))
+        Status = STATUS_RETRY;
+    else
+    {
+        if (!SepTokenElevated(Token))
+        {
+            Swap = Link->Full;
+            Link->Full = Link->Limited;
+            Link->Limited = Swap;
+        }
+        Link->References = 2;
+        SepTokenPolicy(Token)->Limited = !SepTokenElevated(Token);
+        SepTokenPolicy(Other)->Limited = !SepTokenPolicy(Token)->Limited;
+        SepTokenPolicy(Token)->Link = SepTokenPolicy(Other)->Link = Link;
+        ExAllocateLocallyUniqueId(&Token->ModifiedId);
+        ExAllocateLocallyUniqueId(&Other->ModifiedId);
+    }
+    ExReleaseResourceLite(Other->TokenLock);
+    SepReleaseTokenLock(Token);
+Exit:
+    if (!NT_SUCCESS(Status))
+        SepDereferenceTokenLink(Link);
+    return Status;
+}
+
+static NTSTATUS
+SepQueryLinkedToken(PTOKEN Token, KPROCESSOR_MODE Mode, PHANDLE Handle)
+{
+    PTOKEN Copy;
+    NTSTATUS Status;
+    BOOLEAN Limited;
+    PSEP_TOKEN_LINK Link;
+
+    SepAcquireTokenLockShared(Token);
+    Link = SepTokenPolicy(Token)->Link;
+    Limited = SepTokenPolicy(Token)->Limited;
+    SepReleaseTokenLock(Token);
+
+    /* The queried token pins its immutable link until dereference. */
+    *Handle = NULL;
+    if (!Link)
+        return STATUS_SUCCESS;
+    Status = SepDuplicateToken(Limited ? Link->Full : Link->Limited, NULL, FALSE,
+                               TokenImpersonation, SecurityIdentification, Mode, &Copy);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    InterlockedIncrement(&Link->References);
+    SepTokenPolicy(Copy)->Link = Link;
+    SepTokenPolicy(Copy)->Limited = !Limited;
+    return ObInsertObject(Copy, NULL, TOKEN_QUERY, 0, NULL, Handle);
+}
+
+static ULONG
+SepPolicyInformationSize(TOKEN_INFORMATION_CLASS Class)
+{
+    return Class == TokenIntegrityLevel ? sizeof(TOKEN_MANDATORY_LABEL) + sizeof(SID) : sizeof(ULONG);
+}
+
+static VOID
+SepQueryTokenPolicy(PTOKEN Token, TOKEN_INFORMATION_CLASS Class, PVOID Buffer)
+{
+    PSEP_TOKEN_POLICY Policy = SepTokenPolicy(Token);
+
+    switch (Class)
+    {
+        case TokenIntegrityLevel:
+        {
+            PTOKEN_MANDATORY_LABEL Label = Buffer;
+            SID Sid = {SID_REVISION, 1, {SECURITY_MANDATORY_LABEL_AUTHORITY}, {0}};
+            Sid.SubAuthority[0] = Policy->IntegrityLevel;
+            RtlCopyMemory(Label + 1, &Sid, sizeof(Sid));
+            Label->Label.Sid = Label + 1;
+            Label->Label.Attributes = SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED;
+            break;
+        }
+        case TokenMandatoryPolicy:
+            *(PULONG)Buffer = Policy->MandatoryPolicy;
+            break;
+        case TokenHasRestrictions:
+            *(PULONG)Buffer = Policy->Filtered;
+            break;
+        case TokenElevationType:
+            *(PULONG)Buffer = !Policy->Link ? SepElevationDefault :
+                              Policy->Limited ? SepElevationLimited : SepElevationFull;
+            break;
+        case TokenElevation:
+            *(PULONG)Buffer = SepTokenElevated(Token);
+            break;
+        default:
+            ASSERT(FALSE);
+    }
+}
+
+static NTSTATUS
+SepSetTokenPolicy(PTOKEN Token, TOKEN_INFORMATION_CLASS Class, PVOID Buffer,
+                  ULONG Length, KPROCESSOR_MODE Mode)
+{
+    ULONG Value = 0;
+    TOKEN_MANDATORY_LABEL Label = {0};
+    PSID Captured;
+    NTSTATUS Status = STATUS_SUCCESS;
+    PSEP_TOKEN_POLICY Policy = SepTokenPolicy(Token);
+    BOOLEAN Privileged;
+
+    _SEH2_TRY
+    {
+        if (Class == TokenIntegrityLevel)
+        {
+            if (Length < sizeof(Label))
+                _SEH2_YIELD(return STATUS_INFO_LENGTH_MISMATCH);
+            Label = *(PTOKEN_MANDATORY_LABEL)Buffer;
+        }
+        else
+            Value = *(PULONG)Buffer;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        _SEH2_YIELD(return _SEH2_GetExceptionCode());
+    }
+    _SEH2_END;
+
+    if (Class == TokenIntegrityLevel)
+    {
+        if (!Label.Label.Sid || !(Label.Label.Attributes & SE_GROUP_INTEGRITY) ||
+            (Label.Label.Attributes & ~(SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED)))
+            return STATUS_INVALID_PARAMETER;
+        Status = SepCaptureSid(Label.Label.Sid, Mode, PagedPool, TRUE, &Captured);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        if (SepIsIntegritySid(Captured))
+            Value = *RtlSubAuthoritySid(Captured, 0);
+        else
+            Status = STATUS_INVALID_SID;
+        SepReleaseSid(Captured, Mode, TRUE);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    else if (Value & ~TOKEN_MANDATORY_POLICY_VALID_MASK)
+        return STATUS_INVALID_PARAMETER;
+
+    /* Privilege checks may lock this very token as the effective subject. */
+    Privileged = SeSinglePrivilegeCheck(SeTcbPrivilege, Mode);
+    SepAcquireTokenLockExclusive(Token);
+    if (Class == TokenIntegrityLevel)
+    {
+        if (!Privileged && Value > Policy->IntegrityLevel)
+            Status = STATUS_PRIVILEGE_NOT_HELD;
+        else
+            SepSetIntegrityLevel(Token, Value);
+    }
+    else if (!Privileged && (Policy->MandatoryPolicy & ~Value))
+        Status = STATUS_PRIVILEGE_NOT_HELD;
+    else
+        Policy->MandatoryPolicy = Value;
+    if (NT_SUCCESS(Status))
+        ExAllocateLocallyUniqueId(&Token->ModifiedId);
+    SepReleaseTokenLock(Token);
+    return Status;
+}
 
 /* PUBLIC FUNCTIONS *****************************************************************/
 
@@ -113,6 +386,22 @@ SeQueryInformationToken(
 
     switch (TokenInformationClass)
     {
+        case TokenElevationType:
+        case TokenElevation:
+        case TokenHasRestrictions:
+        case TokenMandatoryPolicy:
+        case TokenIntegrityLevel:
+            RequiredLength = SepPolicyInformationSize(TokenInformationClass);
+            *TokenInformation = ExAllocatePoolWithTag(PagedPool, RequiredLength, TAG_SE);
+            if (!*TokenInformation)
+            {
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+                break;
+            }
+            SepQueryTokenPolicy(Token, TokenInformationClass, *TokenInformation);
+            Status = STATUS_SUCCESS;
+            break;
+
         case TokenUser:
         {
             PTOKEN_USER tu;
@@ -150,10 +439,10 @@ SeQueryInformationToken(
             PSID Sid;
 
             DPRINT("SeQueryInformationToken(TokenGroups)\n");
-            RequiredLength = sizeof(tg->GroupCount) +
+            RequiredLength = FIELD_OFFSET(TOKEN_GROUPS, Groups) +
                 RtlLengthSidAndAttributes(Token->UserAndGroupCount - 1, &Token->UserAndGroups[1]);
 
-            SidLen = RequiredLength - sizeof(tg->GroupCount) -
+            SidLen = RequiredLength - FIELD_OFFSET(TOKEN_GROUPS, Groups) -
                 ((Token->UserAndGroupCount - 1) * sizeof(SID_AND_ATTRIBUTES));
 
             /* Allocate the output buffer */
@@ -164,7 +453,7 @@ SeQueryInformationToken(
                 break;
             }
 
-            Sid = (PSID)((ULONG_PTR)tg + sizeof(tg->GroupCount) +
+            Sid = (PSID)((ULONG_PTR)tg + FIELD_OFFSET(TOKEN_GROUPS, Groups) +
                          ((Token->UserAndGroupCount - 1) * sizeof(SID_AND_ATTRIBUTES)));
 
             tg->GroupCount = Token->UserAndGroupCount - 1;
@@ -516,11 +805,57 @@ NtQueryInformationToken(
                                        NULL);
     if (NT_SUCCESS(Status))
     {
+        if (TokenInformationClass == TokenLinkedToken)
+        {
+            HANDLE Linked = NULL;
+            if (TokenInformationLength < sizeof(TOKEN_LINKED_TOKEN))
+                Status = STATUS_BUFFER_TOO_SMALL;
+            else
+                Status = SepQueryLinkedToken(Token, PreviousMode, &Linked);
+
+            _SEH2_TRY
+            {
+                *ReturnLength = sizeof(TOKEN_LINKED_TOKEN);
+                if (NT_SUCCESS(Status))
+                    ((PTOKEN_LINKED_TOKEN)TokenInformation)->LinkedToken = Linked;
+            }
+            _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+            {
+                Status = _SEH2_GetExceptionCode();
+            }
+            _SEH2_END;
+            if (!NT_SUCCESS(Status) && Linked)
+                ObCloseHandle(Linked, PreviousMode);
+            ObDereferenceObject(Token);
+            return Status;
+        }
+
         /* Lock the token */
         SepAcquireTokenLockShared(Token);
 
         switch (TokenInformationClass)
         {
+            case TokenElevationType:
+            case TokenElevation:
+            case TokenHasRestrictions:
+            case TokenMandatoryPolicy:
+            case TokenIntegrityLevel:
+                RequiredLength = SepPolicyInformationSize(TokenInformationClass);
+                _SEH2_TRY
+                {
+                    *ReturnLength = RequiredLength;
+                    if (TokenInformationLength < RequiredLength)
+                        Status = STATUS_BUFFER_TOO_SMALL;
+                    else
+                        SepQueryTokenPolicy(Token, TokenInformationClass, TokenInformation);
+                }
+                _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+                {
+                    Status = _SEH2_GetExceptionCode();
+                }
+                _SEH2_END;
+                break;
+
             case TokenUser:
             {
                 PTOKEN_USER tu = (PTOKEN_USER)TokenInformation;
@@ -562,16 +897,16 @@ NtQueryInformationToken(
                 PTOKEN_GROUPS tg = (PTOKEN_GROUPS)TokenInformation;
 
                 DPRINT("NtQueryInformationToken(TokenGroups)\n");
-                RequiredLength = sizeof(tg->GroupCount) +
+                RequiredLength = FIELD_OFFSET(TOKEN_GROUPS, Groups) +
                     RtlLengthSidAndAttributes(Token->UserAndGroupCount - 1, &Token->UserAndGroups[1]);
 
                 _SEH2_TRY
                 {
                     if (TokenInformationLength >= RequiredLength)
                     {
-                        ULONG SidLen = RequiredLength - sizeof(tg->GroupCount) -
+                        ULONG SidLen = RequiredLength - FIELD_OFFSET(TOKEN_GROUPS, Groups) -
                             ((Token->UserAndGroupCount - 1) * sizeof(SID_AND_ATTRIBUTES));
-                        PSID Sid = (PSID_AND_ATTRIBUTES)((ULONG_PTR)tg + sizeof(tg->GroupCount) +
+                        PSID Sid = (PSID_AND_ATTRIBUTES)((ULONG_PTR)tg + FIELD_OFFSET(TOKEN_GROUPS, Groups) +
                                                          ((Token->UserAndGroupCount - 1) * sizeof(SID_AND_ATTRIBUTES)));
 
                         tg->GroupCount = Token->UserAndGroupCount - 1;
@@ -988,16 +1323,16 @@ NtQueryInformationToken(
                 PTOKEN_GROUPS tg = (PTOKEN_GROUPS)TokenInformation;
 
                 DPRINT("NtQueryInformationToken(TokenRestrictedSids)\n");
-                RequiredLength = sizeof(tg->GroupCount) +
+                RequiredLength = FIELD_OFFSET(TOKEN_GROUPS, Groups) +
                 RtlLengthSidAndAttributes(Token->RestrictedSidCount, Token->RestrictedSids);
 
                 _SEH2_TRY
                 {
                     if (TokenInformationLength >= RequiredLength)
                     {
-                        ULONG SidLen = RequiredLength - sizeof(tg->GroupCount) -
+                        ULONG SidLen = RequiredLength - FIELD_OFFSET(TOKEN_GROUPS, Groups) -
                             (Token->RestrictedSidCount * sizeof(SID_AND_ATTRIBUTES));
-                        PSID Sid = (PSID)((ULONG_PTR)tg + sizeof(tg->GroupCount) +
+                        PSID Sid = (PSID)((ULONG_PTR)tg + FIELD_OFFSET(TOKEN_GROUPS, Groups) +
                                           (Token->RestrictedSidCount * sizeof(SID_AND_ATTRIBUTES)));
 
                         tg->GroupCount = Token->RestrictedSidCount;
@@ -1155,6 +1490,13 @@ NtSetInformationToken(
         NeededAccess |= TOKEN_ADJUST_SESSIONID;
     }
 
+    if (TokenInformationClass == TokenLinkedToken)
+    {
+        if (!SeSinglePrivilegeCheck(SeTcbPrivilege, PreviousMode))
+            return STATUS_PRIVILEGE_NOT_HELD;
+        NeededAccess |= TOKEN_QUERY | TOKEN_DUPLICATE;
+    }
+
     Status = ObReferenceObjectByHandle(TokenHandle,
                                        NeededAccess,
                                        SeTokenObjectType,
@@ -1165,6 +1507,37 @@ NtSetInformationToken(
     {
         switch (TokenInformationClass)
         {
+            case TokenLinkedToken:
+            {
+                HANDLE Handle;
+                PTOKEN Other;
+
+                _SEH2_TRY
+                {
+                    Handle = ((PTOKEN_LINKED_TOKEN)TokenInformation)->LinkedToken;
+                }
+                _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+                {
+                    Status = _SEH2_GetExceptionCode();
+                    _SEH2_YIELD(goto Cleanup);
+                }
+                _SEH2_END;
+                Status = ObReferenceObjectByHandle(Handle, NeededAccess, SeTokenObjectType,
+                                                   PreviousMode, (PVOID *)&Other, NULL);
+                if (NT_SUCCESS(Status))
+                {
+                    Status = SepLinkTokens(Token, Other);
+                    ObDereferenceObject(Other);
+                }
+                break;
+            }
+
+            case TokenIntegrityLevel:
+            case TokenMandatoryPolicy:
+                Status = SepSetTokenPolicy(Token, TokenInformationClass, TokenInformation,
+                                           TokenInformationLength, PreviousMode);
+                break;
+
             case TokenOwner:
             {
                 if (TokenInformationLength >= sizeof(TOKEN_OWNER))

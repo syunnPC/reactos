@@ -23,8 +23,6 @@ typedef struct _PSP_CREATE_DATA
     UNICODE_STRING ImageName;
     PS_MEMORY_RESERVE Reserve;
     PS_STD_HANDLE_INFO StdHandles;
-    PEJOB *Jobs;
-    ULONG JobCount;
     RTL_USER_PROCESS_PARAMETERS Parameters;
     GROUP_AFFINITY Affinity;
     PROCESSOR_NUMBER IdealProcessor;
@@ -57,21 +55,20 @@ PspCaptureJobList(
         ProbeForRead(Attribute->ValuePtr, Size, TYPE_ALIGNMENT(HANDLE));
 
     /* Replace each captured handle with its reference as it is validated. */
-    Data->Jobs = ExAllocatePoolWithTag(PagedPool, Size, TAG_USER_PROCESS);
-    if (!Data->Jobs)
+    Data->Context.Jobs = ExAllocatePoolWithTag(PagedPool, Size, TAG_USER_PROCESS);
+    if (!Data->Context.Jobs)
         return STATUS_INSUFFICIENT_RESOURCES;
-    RtlCopyMemory(Data->Jobs, Attribute->ValuePtr, Size);
-    while (Data->JobCount < Count)
+    RtlCopyMemory(Data->Context.Jobs, Attribute->ValuePtr, Size);
+    while (Data->Context.JobCount < Count)
     {
-        PEJOB *Job = &Data->Jobs[Data->JobCount];
+        PEJOB *Job = &Data->Context.Jobs[Data->Context.JobCount];
         Status = ObReferenceObjectByHandle(*Job, JOB_OBJECT_ASSIGN_PROCESS, PsJobType, Mode, (PVOID *)Job, NULL);
         if (!NT_SUCCESS(Status))
             return Status;
-        Data->JobCount++;
+        Data->Context.JobCount++;
     }
 
-    /* EPROCESS has one job link. Reject nesting before publishing membership. */
-    return Count == 1 ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -908,19 +905,6 @@ NtCreateUserProcess(
     if (!NT_SUCCESS(Status))
         goto ReturnInfo;
 
-    if (Data->JobCount)
-    {
-        PEJOB Job = Data->Jobs[0];
-        if (Job->SessionId != PsGetProcessSessionId(Data->Context.Process))
-        {
-            Status = STATUS_ACCESS_DENIED;
-            goto ReturnInfo;
-        }
-        Status = PspAssignProcessToJob(Data->Context.Process, Job);
-        if (!NT_SUCCESS(Status))
-            goto ReturnInfo;
-    }
-
     if (Attributes[PsAttributeErrorMode].Size)
     {
         ULONG ErrorMode = (ULONG)Attributes[PsAttributeErrorMode].Value;
@@ -1050,14 +1034,14 @@ Cleanup:
     if (File)
         ZwClose(File);
     RtlpFreeImageEmulator(&Data->Emulator);
-    if (Data->Jobs)
+    if (Data->Context.Jobs)
     {
-        while (Data->JobCount)
+        while (Data->Context.JobCount)
         {
-            Data->JobCount--;
-            ObDereferenceObject(Data->Jobs[Data->JobCount]);
+            Data->Context.JobCount--;
+            ObDereferenceObject(Data->Context.Jobs[Data->Context.JobCount]);
         }
-        ExFreePoolWithTag(Data->Jobs, TAG_USER_PROCESS);
+        ExFreePoolWithTag(Data->Context.Jobs, TAG_USER_PROCESS);
     }
     if (Data->Context.HandleList)
         ExFreePoolWithTag(Data->Context.HandleList, TAG_USER_PROCESS);

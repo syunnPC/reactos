@@ -170,6 +170,47 @@ SepGetSaclFromDescriptor(
 
 #ifndef RTL_H
 
+/* A split logon retains two unlinked identification snapshots. Keeping
+ * references to the live primary tokens here would create a reference cycle. */
+typedef struct _SEP_TOKEN_LINK
+{
+    volatile LONG References;
+    PTOKEN Full;
+    PTOKEN Limited;
+} SEP_TOKEN_LINK, *PSEP_TOKEN_LINK;
+
+VOID
+SepDereferenceTokenLink(_In_ PSEP_TOKEN_LINK Link);
+
+/* The security policy precedes the variable arrays in each token body.
+ * It is protected by TokenLock and copied by value when cloning a token. */
+typedef struct _SEP_TOKEN_POLICY
+{
+    ULONG IntegrityLevel;
+    ULONG MandatoryPolicy;
+    BOOLEAN WriteRestricted;
+    BOOLEAN Filtered;
+    BOOLEAN Limited;
+    PSEP_TOKEN_LINK Link;
+} SEP_TOKEN_POLICY, *PSEP_TOKEN_POLICY;
+
+typedef struct _SEP_TOKEN_BODY
+{
+    TOKEN Token;
+    SEP_TOKEN_POLICY Policy;
+} SEP_TOKEN_BODY, *PSEP_TOKEN_BODY;
+
+#define SepTokenPolicy(Token) (&((PSEP_TOKEN_BODY)(Token))->Policy)
+
+BOOLEAN
+SepIsIntegritySid(_In_ PSID Sid);
+
+VOID
+SepSetIntegrityLevel(_Inout_ PTOKEN Token, _In_ ULONG Level);
+
+NTSTATUS
+SepApplyImageIntegrity(_Inout_ PEPROCESS Process, _In_ PSECTION Section);
+
 //
 // SID Authorities
 //

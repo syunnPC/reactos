@@ -110,6 +110,7 @@
 //
 #define PSP_JOB_NOT_REALLY_ACTIVE   0x00000001
 #define PSP_JOB_ACCOUNTING_FOLDED   0x00000002
+#define PSP_JOB_KILLED              0x00000004
 
 //
 // Job Flags
@@ -222,6 +223,8 @@ PspCreateUserThread(
 //
 typedef struct _PSP_USER_PROCESS_CONTEXT
 {
+    PEJOB *Jobs;
+    ULONG JobCount;
     PHANDLE HandleList;
     SIZE_T HandleCount;
     HANDLE Token;
@@ -476,9 +479,12 @@ PspEnumerateProcessesInJob(
 
 NTSTATUS
 NTAPI
-PspAssignProcessToJob(
+PspAssignProcessToJobs(
     _In_ PEPROCESS Process,
-    _In_ PEJOB Job
+    _In_opt_ PEPROCESS Parent,
+    _In_ ULONG Flags,
+    _In_reads_opt_(Count) PEJOB *Jobs,
+    _In_ ULONG Count
 );
 
 VOID

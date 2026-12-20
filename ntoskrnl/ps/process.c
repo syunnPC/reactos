@@ -386,6 +386,7 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
     PSECURITY_DESCRIPTOR SecurityDescriptor;
     SECURITY_SUBJECT_CONTEXT SubjectContext;
     INITIAL_PEB InitialPeb;
+    PACCESS_TOKEN CapturedToken = NULL;
 
     PAGED_CODE();
 
@@ -423,6 +424,21 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
         /* We have no parent */
         Parent = NULL;
         Affinity = KeActiveProcessors;
+    }
+
+    /* Validate and pin the supplied primary token before charging any job.
+     * Do not look up the caller's handle again after creating the process. */
+    if (UserContext && UserContext->Token)
+    {
+        Status = ObReferenceObjectByHandle(UserContext->Token, TOKEN_ASSIGN_PRIMARY,
+                                           SeTokenObjectType, PreviousMode, &CapturedToken, NULL);
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
+        if (SeTokenType(CapturedToken) != TokenPrimary)
+        {
+            Status = STATUS_BAD_TOKEN_TYPE;
+            goto Cleanup;
+        }
     }
 
     /* Save working set data */
@@ -721,43 +737,21 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
     /* Check if we need to audit */
     if (SeDetailedAuditingWithToken(NULL)) SeAuditProcessCreate(Process);
 
-    /*
-     * Attach the process to parent's job if:
-     *  a) parent exists,
-     *  b) parent has a job,
-     *  c) parent's job does NOT allow silent breakaway.
-     */
-    if (Parent && Parent->Job &&
-        !FlagOn(Parent->Job->LimitFlags, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK))
-    {
-        PEJOB ParentJob = Parent->Job;
-
-        /* If caller explicitly requested breakaway from the job */
-        if (FlagOn(Flags, PROCESS_CREATE_FLAGS_BREAKAWAY))
-        {
-            /* Deny if the job forbids breakaway */
-            if (!FlagOn(ParentJob->LimitFlags, JOB_OBJECT_LIMIT_BREAKAWAY_OK))
-            {
-                Status = STATUS_ACCESS_DENIED;
-                goto CleanupWithRef;
-            }
-        }
-        else
-        {
-            /* Under normal conditions, child should join a parent's job */
-            Status = PspAssignProcessToJob(Process, ParentJob);
-            if (!NT_SUCCESS(Status))
-            {
-                goto CleanupWithRef;
-            }
-        }
-    }
-
     if (SectionHandle)
     {
         RtlZeroMemory(&InitialPeb, sizeof(INITIAL_PEB));
         InitialPeb.Mutant = (HANDLE)-1;
         Status = MmCreatePeb(Process, &InitialPeb, &Process->Peb);
+        if (!NT_SUCCESS(Status))
+            goto CleanupWithRef;
+    }
+
+    /* Validate inherited and explicit jobs as a single assignment. */
+    if (Parent || (UserContext && UserContext->JobCount))
+    {
+        Status = PspAssignProcessToJobs(Process, Parent, Flags,
+                                        UserContext ? UserContext->Jobs : NULL,
+                                        UserContext ? UserContext->JobCount : 0);
         if (!NT_SUCCESS(Status))
             goto CleanupWithRef;
     }
@@ -859,9 +853,19 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
         Process->GrantedAccess = PROCESS_ALL_ACCESS;
     }
 
-    if (UserContext && UserContext->Token)
+    if (CapturedToken)
     {
-        Status = PspSetPrimaryToken(Process, UserContext->Token, NULL);
+        Status = PspSetPrimaryToken(Process, NULL, CapturedToken);
+        if (!NT_SUCCESS(Status))
+        {
+            ObCloseHandle(hProcess, PreviousMode);
+            goto CleanupWithRef;
+        }
+    }
+
+    if (SectionHandle)
+    {
+        Status = SepApplyImageIntegrity(Process, SectionObject);
         if (!NT_SUCCESS(Status))
         {
             ObCloseHandle(hProcess, PreviousMode);
@@ -919,6 +923,8 @@ CleanupWithRef:
     ObDereferenceObject(Process);
 
 Cleanup:
+    if (CapturedToken) ObDereferenceObject(CapturedToken);
+
     /* Dereference the parent */
     if (Parent) ObDereferenceObject(Parent);
 

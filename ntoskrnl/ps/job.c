@@ -24,6 +24,31 @@ POBJECT_TYPE PsJobType = NULL;
 
 LIST_ENTRY PsJobListHead;
 static FAST_MUTEX PsJobListLock;
+static ERESOURCE PspJobHierarchyLock;
+
+/* Keep the public EJOB prefix and its debugger offsets unchanged. */
+typedef struct _PSP_JOB
+{
+    EJOB Job;
+    PEJOB Parent;
+    volatile LONG Children;
+    BOOLEAN Planned;
+} PSP_JOB, *PPSP_JOB;
+
+typedef struct _PSP_JOB_MEMBER
+{
+    LIST_ENTRY ProcessLink;
+    LIST_ENTRY JobLink;
+    PEJOB Job;
+    PEPROCESS Process;
+} PSP_JOB_MEMBER, *PPSP_JOB_MEMBER;
+
+#define TAG_JOB_MEMBER 'mJsP'
+#define PspJobData(Job) ((PPSP_JOB)(Job))
+#define JobMember(Entry) CONTAINING_RECORD(Entry, PSP_JOB_MEMBER, ProcessLink)
+#define PspJobUnavailable(Job) \
+    (((Job)->JobFlags & PSP_JOB_TERMINATING) || \
+     (((Job)->LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) && ((Job)->JobFlags & PSP_JOB_CLOSE_DONE)))
 
 BOOLEAN PspUseJobSchedulingClasses;
 
@@ -86,22 +111,6 @@ ULONG PspJobInfoAlign[] =
 /* DATA TYPE DEFINITIONS *****************************************************/
 
 /*!
- * Context structure used to pass the job object and exit status to
- * the process termination callback.
- *
- * @param[in] Job
- *     A pointer to the job object.
- *
- * @param[in] ExitStatus
- *     The exit status to be used for all terminated processes.
- */
-typedef struct PSP_TERMINATE_PROCESS_CONTEXT
-{
-    PEJOB Job;
-    NTSTATUS ExitStatus;
-} PSP_TERMINATE_PROCESS_CONTEXT, *PPSP_TERMINATE_PROCESS_CONTEXT;
-
-/*!
  * Context structure used to collect process IDs for a job object.
  *
  * @param[in, out] ProcessIdList
@@ -129,138 +138,33 @@ PspInitializeJobStructures(VOID)
 {
     InitializeListHead(&PsJobListHead);
     ExInitializeFastMutex(&PsJobListLock);
+    ExInitializeResourceLite(&PspJobHierarchyLock);
 }
 
-/*!
- * Returns the next process directly assigned to a job while the job lock is
- * held.
- *
- * @param[in] Job
- *     A pointer to the job object being enumerated.
- *
- * @param[in, optional] PreviousProcess
- *     A pointer to the process after which enumeration should
- *     continue, or NULL to return the first process.
- *
- * @return
- *     A pointer to the next assigned process, or NULL if enumeration has completed.
- *
- * @remarks
- *     The caller must hold the job lock shared or exclusive.
- *
- *     Neither PreviousProcess nor the returned process is referenced by this
- *     function. The caller must ensure that PreviousProcess remains linked to
- *     the job and that direct job membership isn't modified during the
- *     enumeration.
- */
-static
-PEPROCESS
-PspGetNextProcessInJobLocked(
-    _In_ PEJOB Job,
-    _In_opt_ PEPROCESS PreviousProcess
-)
+/* A process reference keeps its membership linked until the next iteration.
+ * Drop it outside the job lock because the final release removes the link. */
+static PPSP_JOB_MEMBER
+PspNextJobMember(PEJOB Job, PPSP_JOB_MEMBER Previous)
 {
     PLIST_ENTRY Entry;
-    PEPROCESS Process;
-
-    ASSERT(ExIsResourceAcquiredSharedLite(&Job->JobLock) != 0 ||
-           ExIsResourceAcquiredExclusiveLite(&Job->JobLock) != 0);
-
-    /* Check if we're already starting somewhere */
-    if (PreviousProcess != NULL)
-    {
-        ASSERT(PreviousProcess->Job == Job);
-        ASSERT(!IsListEmpty(&PreviousProcess->JobLinks));
-
-        /* Start where we left off */
-        Entry = PreviousProcess->JobLinks.Flink;
-    }
-    else
-    {
-        /* Start at the beginning */
-        Entry = Job->ProcessListHead.Flink;
-    }
-
-    /* Check if enumeration has completed */
-    if (Entry == &Job->ProcessListHead)
-    {
-        return NULL;
-    }
-
-    ASSERT(Entry->Flink != NULL);
-    ASSERT(Entry->Blink != NULL);
-    ASSERT(Entry->Flink->Blink == Entry);
-    ASSERT(Entry->Blink->Flink == Entry);
-
-    Process = CONTAINING_RECORD(Entry, EPROCESS, JobLinks);
-    ASSERT(Process->Job == Job);
-    return Process;
-}
-
-/*!
- * Returns the next referenced process directly assigned to a job.
- *
- * @param[in] Job
- *     A pointer to the job object being enumerated.
- *
- * @param[in, optional] PreviousProcess
- *     A referenced process returned by the previous call, or NULL to start
- *     enumeration. When non-NULL, its reference is consumed by this function,
- *     regardless of whether another process is returned.
- *
- * @return
- *     A referenced pointer to the next process, or NULL if enumeration has
- *     completed.
- *
- * @remarks
- *     The returned reference must either be passed to the next call or
- *     released with ObDereferenceObject().
- *
- *     The job lock is not held when this function returns.
- *
- *     This relies on job membership remaining fixed until process object deletion.
- *     The reference to PreviousProcess therefore keeps its JobLinks valid until
- *     the next process has been selected.
- */
-static
-PEPROCESS
-PspGetNextProcessInJob(
-    _In_ PEJOB Job,
-    _In_opt_ PEPROCESS PreviousProcess
-)
-{
-    PEPROCESS Candidate;
-    PEPROCESS NextProcess = NULL;
+    PPSP_JOB_MEMBER Next = NULL, Member;
 
     ExEnterCriticalRegionAndAcquireResourceShared(&Job->JobLock);
-
-    Candidate = PreviousProcess;
-
-    while ((Candidate = PspGetNextProcessInJobLocked(Job, Candidate)) != NULL)
+    for (Entry = Previous ? Previous->JobLink.Flink : Job->ProcessListHead.Flink;
+         Entry != &Job->ProcessListHead;
+         Entry = Entry->Flink)
     {
-        /*
-         * Skip processes whose deletion has begun. JobLinks remains valid
-         * while the job lock is held, allowing enumeration to continue.
-         */
-        if (ObReferenceObjectSafe(Candidate))
+        Member = CONTAINING_RECORD(Entry, PSP_JOB_MEMBER, JobLink);
+        if (ObReferenceObjectSafe(Member->Process))
         {
-            NextProcess = Candidate;
+            Next = Member;
             break;
         }
     }
-
     ExReleaseResourceAndLeaveCriticalRegion(&Job->JobLock);
-
-    /*
-     * This must occur after releasing the job lock. The dereference can invoke
-     * the process delete procedure, which removes JobLinks under the same lock.
-     */
-    if (PreviousProcess != NULL)
-    {
-        ObDereferenceObject(PreviousProcess);
-    }
-
-    return NextProcess;
+    if (Previous)
+        ObDereferenceObject(Previous->Process);
+    return Next;
 }
 
 /*!
@@ -294,25 +198,17 @@ PspEnumerateProcessesInJob(
 )
 {
     NTSTATUS Status = STATUS_SUCCESS;
-    PEPROCESS Process;
+    PPSP_JOB_MEMBER Member;
 
-    /* Iterate through all processes in the job */
-    for (Process = PspGetNextProcessInJob(Job, NULL);
-         Process != NULL;
-         Process = PspGetNextProcessInJob(Job, Process))
+    for (Member = PspNextJobMember(Job, NULL); Member; Member = PspNextJobMember(Job, Member))
     {
-        Status = Callback(Process, Context);
+        Status = Callback(Member->Process, Context);
         if (!NT_SUCCESS(Status))
         {
-            /*
-             * On successful iteration, PspGetNextProcessInJob consumes
-             * this reference. On failure, it must be released explicitly.
-             */
-            ObDereferenceObject(Process);
+            ObDereferenceObject(Member->Process);
             break;
         }
     }
-
     return Status;
 }
 
@@ -351,21 +247,16 @@ PspEnumerateProcessesInJobLocked(
 )
 {
     NTSTATUS Status = STATUS_SUCCESS;
-    PEPROCESS Process;
+    PLIST_ENTRY Entry;
 
     ASSERT(ExIsResourceAcquiredSharedLite(&Job->JobLock) != 0 ||
            ExIsResourceAcquiredExclusiveLite(&Job->JobLock) != 0);
-
-    /* Iterate through all processes in the job */
-    for (Process = PspGetNextProcessInJobLocked(Job, NULL);
-         Process != NULL;
-         Process = PspGetNextProcessInJobLocked(Job, Process))
+    for (Entry = Job->ProcessListHead.Flink; Entry != &Job->ProcessListHead; Entry = Entry->Flink)
     {
-        Status = Callback(Process, Context);
+        Status = Callback(CONTAINING_RECORD(Entry, PSP_JOB_MEMBER, JobLink)->Process, Context);
         if (!NT_SUCCESS(Status))
             break;
     }
-
     return Status;
 }
 
@@ -414,359 +305,299 @@ PspSendJobMessageLocked(
                              Quota);
 }
 
-/*!
- * Assigns a process to a job object.
- 
- * @param[in] Process
- *     Pointer to the process to be assigned to the job.
- *
- * @param[in] Job
- *     Pointer to the job object to which the process is to be assigned.
- *
- * @returns
- *     STATUS_SUCCESS if the process is successfully assigned to the job.
- *     An appropriate NTSTATUS error code otherwise.
- */
+/* Append the part of Target's ancestry below Previous, in root-first order.
+ * The hierarchy lock serializes planners. No links are published until every
+ * job has passed validation and every membership record has been allocated. */
+static NTSTATUS
+PspPlanJob(PLIST_ENTRY Plan, PEJOB Previous, PEJOB Target, PEPROCESS Process)
+{
+    PLIST_ENTRY Tail = Plan->Blink;
+    PPSP_JOB_MEMBER Member;
+    PEJOB Job;
+
+    if (Target == Previous)
+        return STATUS_ACCESS_DENIED;
+
+    for (Job = Target; Job != Previous; Job = PspJobData(Job)->Parent)
+    {
+        if (!Job || PspJobData(Job)->Planned || Job->SessionId != PsGetProcessSessionId(Process))
+            return STATUS_ACCESS_DENIED;
+
+        Member = ExAllocatePoolWithTag(PagedPool, sizeof(*Member), TAG_JOB_MEMBER);
+        if (!Member)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        Member->Job = Job;
+        Member->Process = Process;
+        PspJobData(Job)->Planned = TRUE;
+        InsertHeadList(Tail, &Member->ProcessLink);
+
+        /* Only an empty root can become a new child. An established chain
+         * must lead back to the process's current leaf. */
+        if (!PspJobData(Job)->Parent && Previous)
+        {
+            if (Job != Target || Job->TotalProcesses || PspJobData(Job)->Children)
+                return STATUS_ACCESS_DENIED;
+            break;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID
+PspLockJobChain(PLIST_ENTRY Head)
+{
+    PLIST_ENTRY Entry;
+    for (Entry = Head->Flink; Entry != Head; Entry = Entry->Flink)
+        ExAcquireResourceExclusiveLite(&JobMember(Entry)->Job->JobLock, TRUE);
+}
+
+static VOID
+PspUnlockJobChain(PLIST_ENTRY Head)
+{
+    PLIST_ENTRY Entry;
+    for (Entry = Head->Blink; Entry != Head; Entry = Entry->Blink)
+        ExReleaseResourceLite(&JobMember(Entry)->Job->JobLock);
+}
+
 NTSTATUS
 NTAPI
-PspAssignProcessToJob(
+PspAssignProcessToJobs(
     _In_ PEPROCESS Process,
-    _In_ PEJOB Job
-)
+    _In_opt_ PEPROCESS Parent,
+    _In_ ULONG Flags,
+    _In_reads_opt_(Count) PEJOB *Jobs,
+    _In_ ULONG Count)
 {
+    LIST_ENTRY Plan;
+    PLIST_ENTRY Entry;
+    PEJOB Job, Previous, Leaf, Inherited;
+    PPSP_JOB_MEMBER Member;
+    ULONG Index;
+    BOOLEAN Breakaway = BooleanFlagOn(Flags, PROCESS_CREATE_FLAGS_BREAKAWAY);
     NTSTATUS Status = STATUS_SUCCESS;
-    NTSTATUS CalloutStatus = STATUS_SUCCESS;
-    PVOID PreviousJob;
 
     if (!ExAcquireRundownProtection(&Process->RundownProtect))
-    {
         return STATUS_PROCESS_IS_TERMINATING;
-    }
 
-    ExEnterCriticalRegionAndAcquireResourceExclusive(&Job->JobLock);
-
-    /* https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-assignprocesstojobobject:
-       "If the job or any of its parent jobs in the job chain is terminating
-       when AssignProcessToJob is called, the function fails" */
-    if (FlagOn(Job->JobFlags, PSP_JOB_TERMINATING))
+    InitializeListHead(&Plan);
+    ExEnterCriticalRegionAndAcquireResourceExclusive(&PspJobHierarchyLock);
+    Previous = Leaf = Process->Job;
+    if (Process->ProcessExiting || Process->ProcessDelete)
     {
-        Status = STATUS_INVALID_PARAMETER;
+        Status = STATUS_PROCESS_IS_TERMINATING;
         goto Exit;
     }
 
-    /* Prevent processes from being added to the job if it is flagged
-       for closing and has a limit on process termination on closing */
-    if (FlagOn(Job->LimitFlags, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) &&
-        FlagOn(Job->JobFlags, PSP_JOB_CLOSE_DONE))
+    Inherited = Parent ? Parent->Job : NULL;
+    while (Inherited)
     {
-        Status = STATUS_INVALID_PARAMETER;
-        goto Exit;
-    }
-
-    /* Check if the job has a limit on the number of active processes */
-    if (FlagOn(Job->LimitFlags, JOB_OBJECT_LIMIT_ACTIVE_PROCESS) &&
-        Job->ActiveProcesses >= Job->ActiveProcessLimit)
-    {
-        /* Check if job limit on active processes has been reached */
-        if (Job->CompletionPort)
+        ULONG Limits;
+        ExAcquireResourceSharedLite(&Inherited->JobLock, TRUE);
+        Limits = Inherited->LimitFlags;
+        ExReleaseResourceLite(&Inherited->JobLock);
+        if (!(Limits & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) &&
+            !(Breakaway && (Limits & JOB_OBJECT_LIMIT_BREAKAWAY_OK)))
         {
-            /* If the job has a completion port, notify the job that the
-               limit on the number of active processes has been exceeded */
-            (VOID)PspSendJobMessageLocked(Job,
-                                          JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT,
-                                          NULL,
-                                          TRUE);
+            if (Breakaway && Inherited == Parent->Job)
+            {
+                Status = STATUS_ACCESS_DENIED;
+                goto Exit;
+            }
+            break;
         }
+        Inherited = PspJobData(Inherited)->Parent;
+    }
 
-        Status = STATUS_QUOTA_EXCEEDED;
+    if (Inherited)
+    {
+        Status = PspPlanJob(&Plan, Leaf, Inherited, Process);
+        if (!NT_SUCCESS(Status))
+            goto Exit;
+        Leaf = Inherited;
+    }
+    for (Index = 0; Index < Count; Index++)
+    {
+        Status = PspPlanJob(&Plan, Leaf, Jobs[Index], Process);
+        if (!NT_SUCCESS(Status))
+            goto Exit;
+        Leaf = Jobs[Index];
+    }
+    if (IsListEmpty(&Plan))
         goto Exit;
-    }
 
-    /* Acquire the reference owned by Process->Job before publishing the pointer.
-       This ensures that every observable non-NULL Process->Job is already
-       backed by its lifetime reference. If another assignment wins the race,
-       release the unused reference. */
-    ObReferenceObject(Job);
-
-    /* JobLock protects the target job, but another caller may simultaneously
-       hold a different job's lock while trying to assign the same process */
-    PreviousJob = InterlockedCompareExchangePointer((PVOID)&Process->Job,
-                                                    Job,
-                                                    NULL);
-    if (PreviousJob)
+    /* Acquire existing memberships first, then their descendants. All
+     * other operations either use this order or take a single job lock. */
+    PspLockJobChain(&Process->JobLinks);
+    PspLockJobChain(&Plan);
+    for (Entry = Process->JobLinks.Flink; Entry != &Process->JobLinks; Entry = Entry->Flink)
     {
-        ObDereferenceObject(Job);
-        Status = STATUS_ACCESS_DENIED;
-        goto Exit;
+        Job = JobMember(Entry)->Job;
+        if (Job->UIRestrictionsClass || PspJobUnavailable(Job))
+        {
+            Status = STATUS_ACCESS_DENIED;
+            goto Unlock;
+        }
     }
-
-    /* Assignment is committed at this point. No subsequent structural
-       operation may fail.
-
-       Readers of Job->ProcessListHead are blocked by JobLock until the list
-       and counters are complete. */
-
-    ASSERT(IsListEmpty(&Process->JobLinks));
-
-    InsertTailList(&Job->ProcessListHead, &Process->JobLinks);
-
-    Job->TotalProcesses++;
-    Job->ActiveProcesses++;
-
-    if (Job->CompletionPort && Process->UniqueProcessId)
+    for (Entry = Plan.Flink; Entry != &Plan; Entry = Entry->Flink)
     {
-        /* If the job has a completion port and the process has a unique ID,
-           notify the job of the new process */
-        (VOID)PspSendJobMessageLocked(Job,
-                                      JOB_OBJECT_MSG_NEW_PROCESS,
-                                      Process->UniqueProcessId,
-                                      FALSE);
+        Job = JobMember(Entry)->Job;
+        if (PspJobUnavailable(Job))
+        {
+            Status = STATUS_INVALID_PARAMETER;
+            goto Unlock;
+        }
+        if (Job->UIRestrictionsClass && (Previous || Plan.Flink != Plan.Blink))
+        {
+            Status = STATUS_ACCESS_DENIED;
+            goto Unlock;
+        }
+        if ((Job->LimitFlags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS) &&
+            Job->ActiveProcesses >= Job->ActiveProcessLimit)
+        {
+            /* Explicit assignment terminates the rejected process. A
+             * failed creation has no process to charge to the hierarchy. */
+            if (!Parent)
+            {
+                PEJOB Ancestor;
+                for (Ancestor = Job; Ancestor; Ancestor = PspJobData(Ancestor)->Parent)
+                    Ancestor->TotalTerminatedProcesses++;
+            }
+            if (Job->CompletionPort)
+                PspSendJobMessageLocked(Job, JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT, NULL, TRUE);
+            Status = STATUS_QUOTA_EXCEEDED;
+            goto Unlock;
+        }
     }
 
-    /* Hand the process to win32k, which enforces the UI restrictions. One
-       that has not connected to win32k yet is picked up when it does. */
-    if (Job->UIRestrictionsClass != 0 && Process->Win32Process != NULL)
+    Job = Previous;
+    ObReferenceObject(Leaf);
+    while (!IsListEmpty(&Plan))
     {
-        CalloutStatus = PspInvokeW32JobCallout(Job,
-                                               PsW32JobCalloutAddProcess,
-                                               Process->Win32Process);
+        Entry = RemoveHeadList(&Plan);
+        Member = JobMember(Entry);
+        if (Job && !PspJobData(Member->Job)->Parent)
+        {
+            ObReferenceObject(Job);
+            InterlockedIncrement(&PspJobData(Job)->Children);
+            PspJobData(Member->Job)->Parent = Job;
+        }
+        Job = Member->Job;
+        PspJobData(Job)->Planned = FALSE;
+        InsertTailList(&Process->JobLinks, Entry);
+        InsertTailList(&Job->ProcessListHead, &Member->JobLink);
+        Job->TotalProcesses++;
+        Job->ActiveProcesses++;
+        if (Job->CompletionPort && Process->UniqueProcessId)
+            PspSendJobMessageLocked(Job, JOB_OBJECT_MSG_NEW_PROCESS, Process->UniqueProcessId, FALSE);
     }
+    /* The new leaf pins every ancestor, including the previous leaf. */
+    InterlockedExchangePointer((PVOID volatile *)&Process->Job, Leaf);
+    if (Previous)
+        ObDereferenceObject(Previous);
 
+Unlock:
+    PspUnlockJobChain(&Plan);
+    PspUnlockJobChain(&Process->JobLinks);
 Exit:
-    ExReleaseResourceAndLeaveCriticalRegion(&Job->JobLock);
-    ExReleaseRundownProtection(&Process->RundownProtect);
-
-    /* The assignment is committed, but win32k will not be enforcing the UI
-       restrictions, so the process must not run at all. The caller is told
-       the assignment failed, since that is what it asked for. */
-    if (!NT_SUCCESS(CalloutStatus))
+    while (!IsListEmpty(&Plan))
     {
-        DPRINT1("Failed to apply the UI restrictions of job %p to process %p: 0x%lx\n",
-                Job, Process, CalloutStatus);
-
-        (VOID)PsTerminateProcess(Process, CalloutStatus);
-        Status = CalloutStatus;
+        Entry = RemoveHeadList(&Plan);
+        Member = JobMember(Entry);
+        PspJobData(Member->Job)->Planned = FALSE;
+        ExFreePoolWithTag(Member, TAG_JOB_MEMBER);
     }
+    ExReleaseResourceAndLeaveCriticalRegion(&PspJobHierarchyLock);
 
-    /* TODO: Ensure that job limits are respected */
-
+    if (NT_SUCCESS(Status) && Leaf && !Previous && Process->Win32Process)
+    {
+        ExEnterCriticalRegionAndAcquireResourceExclusive(&Leaf->JobLock);
+        if (Leaf->UIRestrictionsClass)
+            Status = PspInvokeW32JobCallout(Leaf, PsW32JobCalloutAddProcess, Process->Win32Process);
+        ExReleaseResourceAndLeaveCriticalRegion(&Leaf->JobLock);
+        if (!NT_SUCCESS(Status))
+            PsTerminateProcess(Process, Status);
+    }
+    ExReleaseRundownProtection(&Process->RundownProtect);
     return Status;
 }
 
-/*!
- * Marks a process inactive in its assigned job.
- *
- * @param[in] Job
- *     A pointer to the process's assigned job.
- *
- * @param[in] Process
- *     A pointer to the process being marked inactive.
- *
- * @return
- *     TRUE if this call performed the active-to-inactive transition and
- *     reduced the job's active process count to zero; otherwise, FALSE.
- *
- * @remarks
- *     The caller must hold the job lock exclusively.
- */
-static 
-BOOLEAN
-PspDeactivateProcessFromJobLocked(
-    _In_ PEJOB Job,
-    _In_ PEPROCESS Process
-)
-{
-    ASSERT(Process->Job == Job);
-
-    ASSERT(ExIsResourceAcquiredExclusiveLite(&Job->JobLock) != 0);
-
-    if (FlagOn(Process->JobStatus, PSP_JOB_NOT_REALLY_ACTIVE))
-    {
-        return FALSE;
-    }
-
-    ASSERT(Job->ActiveProcesses != 0);
-
-    Job->ActiveProcesses--;
-
-    InterlockedOr((PLONG)&Process->JobStatus, PSP_JOB_NOT_REALLY_ACTIVE);
-
-    return Job->ActiveProcesses == 0;
-}
-
-/*!
- * Removes a process from its assigned job.
- *
- * @param[in] Process
- *     A pointer to the process being removed from its assigned job.
- *
- * @remarks
- *     This function is called from PspDeleteProcess() during process object
- *     deletion. The process must still be linked to its assigned job.
- */
+/* ObKillProcess has completed process rundown, so no assignment can be
+ * in flight. Keep enumeration cursors linked until process object deletion. */
 VOID
 NTAPI
-PspRemoveProcessFromJob(
-    _In_ PEPROCESS Process
-)
+PspExitProcessFromJob(_In_ PEPROCESS Process)
 {
+    PLIST_ENTRY Entry;
+    PROCESS_VALUES Values;
     PEJOB Job;
-    BOOLEAN ActiveProcessZero;
 
-    Job = Process->Job;
-    ASSERT(Job != NULL);
-
-    ExEnterCriticalRegionAndAcquireResourceExclusive(&Job->JobLock);
-
-    ASSERT(Process->Job == Job);
-    ASSERT(Process->JobLinks.Flink != NULL);
-    ASSERT(Process->JobLinks.Blink != NULL);
-    ASSERT(!IsListEmpty(&Process->JobLinks));
-
-    /* Remove the process from the job's process list */
-    RemoveEntryList(&Process->JobLinks);
-    InitializeListHead(&Process->JobLinks);
-
-    /* Decrement the job's active process count if it is still active */
-    ActiveProcessZero = PspDeactivateProcessFromJobLocked(Job, Process);
-
-    /* TODO: Ensure that job limits are respected */
-
-    /* If no active processes remain, notify the job completion port */
-    if (ActiveProcessZero && Job->CompletionPort)
+    KeEnterCriticalRegion();
+    PspLockJobChain(&Process->JobLinks);
+    if (!(Process->JobStatus & PSP_JOB_ACCOUNTING_FOLDED))
     {
-        (VOID)PspSendJobMessageLocked(Job,
-                                      JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO,
-                                      NULL,
-                                      FALSE);
-    }
-
-    ExReleaseResourceAndLeaveCriticalRegion(&Job->JobLock);
-}
-
-/*!
- * Handles the exit of a process from the specified job object.
- *
- * @param[in] Process
- *     A pointer to the process that is exiting the job.
- *
- * @remark
- *     This function is called from PspExitThread() when the last thread exits.
- *     The process must be assigned to a job.
- */
-VOID
-NTAPI
-PspExitProcessFromJob(
-    _In_ PEPROCESS Process
-)
-{
-    PEJOB Job;
-    BOOLEAN ActiveProcessZero;
-
-    Job = Process->Job;
-    ASSERT(Job != NULL);
-
-    ExEnterCriticalRegionAndAcquireResourceExclusive(&Job->JobLock);
-
-    /* Job membership is immutable in the current implementation */
-    ASSERT(Process->Job == Job);
-
-    /* Decrement the job's active process count if the process is still active */
-    ActiveProcessZero = PspDeactivateProcessFromJobLocked(Job, Process);
-
-    /* If no active processes remain, notify the job completion port */
-    if (ActiveProcessZero && Job->CompletionPort)
-    {
-        (VOID)PspSendJobMessageLocked(Job,
-                                      JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO,
-                                      NULL,
-                                      FALSE);
-    }
-
-    /* TODO: Ensure that job limits are respected */
-
-    ExReleaseResourceAndLeaveCriticalRegion(&Job->JobLock);
-}
-
-/*!
- * Callback function to terminate a process and update the job's
- * active process counter.
- *
- * @param[in] Process
- *     A pointer to the process object to be terminated.
- *
- * @param[in] Context
- *     A pointer to a PSP_TERMINATE_PROCESS_CONTEXT structure.
- *
- * @returns
- *     STATUS_SUCCESS.
- *
- * @remark
- *     The callback is invoked _without_ the job lock held. Process carries the
- *     reference acquired by the job enumerator for the duration of the call.
- */
-static
-NTSTATUS
-NTAPI
-PspTerminateProcessCallback(
-    _In_ PEPROCESS Process,
-    _In_ PVOID Context
-)
-{
-    NTSTATUS Status;
-    BOOLEAN ActiveProcessZero;
-    PPSP_TERMINATE_PROCESS_CONTEXT TerminateContext = (PPSP_TERMINATE_PROCESS_CONTEXT)Context;
-    PEJOB Job = TerminateContext->Job;
-    NTSTATUS ExitStatus = TerminateContext->ExitStatus;
-
-    ASSERT(Job != NULL);
-    ASSERT(Process->Job == Job);
-
-    /* Avoid entering process termination when the process has already
-       completed its active job transition */
-    ExEnterCriticalRegionAndAcquireResourceExclusive(&Job->JobLock);
-
-    if (FlagOn(Process->JobStatus, PSP_JOB_NOT_REALLY_ACTIVE))
-    {
-        goto Exit;
-    }
-
-    /* Terminate the process */
-    Status = PsTerminateProcess(Process, ExitStatus);
-
-    /* PsTerminateProcess can return STATUS_NOTHING_TO_TERMINATE
-       when it finds no threads (the ordinary process exit remains
-       responsible for completing job accounting in that case),
-       that should be treated as a no-op for job traversal */
-    if (!NT_SUCCESS(Status))
-    {
-        goto Exit;
-    }
-
-    /* Decrement the job's active process count if the process is still active */
-    ActiveProcessZero = PspDeactivateProcessFromJobLocked(Job, Process);
-
-    /* If there are no active processes left in the job, notify anyone waiting
-       for the job object by signaling completion */
-    if (ActiveProcessZero)
-    {
-        /* It is intended that the event is set to a signaled
-           state only in the termination path */
-        KeSetEvent(&Job->Event, IO_NO_INCREMENT, FALSE);
-
-        if (Job->CompletionPort)
+        KeQueryValuesProcess(&Process->Pcb, &Values);
+        for (Entry = Process->JobLinks.Flink; Entry != &Process->JobLinks; Entry = Entry->Flink)
         {
-            (VOID)PspSendJobMessageLocked(Job,
-                                          JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO,
-                                          NULL,
-                                          FALSE);
+            Job = JobMember(Entry)->Job;
+            Job->TotalUserTime.QuadPart += Values.TotalUserTime.QuadPart;
+            Job->TotalKernelTime.QuadPart += Values.TotalKernelTime.QuadPart;
+            Job->ThisPeriodTotalUserTime.QuadPart += Values.TotalUserTime.QuadPart;
+            Job->ThisPeriodTotalKernelTime.QuadPart += Values.TotalKernelTime.QuadPart;
+            Job->TotalPageFaultCount += Process->Vm.PageFaultCount;
+            Job->ReadOperationCount += Values.IoInfo.ReadOperationCount;
+            Job->WriteOperationCount += Values.IoInfo.WriteOperationCount;
+            Job->OtherOperationCount += Values.IoInfo.OtherOperationCount;
+            Job->ReadTransferCount += Values.IoInfo.ReadTransferCount;
+            Job->WriteTransferCount += Values.IoInfo.WriteTransferCount;
+            Job->OtherTransferCount += Values.IoInfo.OtherTransferCount;
+            ASSERT(Job->ActiveProcesses != 0);
+            Job->ActiveProcesses--;
+            if (Job->CompletionPort)
+                PspSendJobMessageLocked(Job, JOB_OBJECT_MSG_EXIT_PROCESS, Process->UniqueProcessId, FALSE);
+            if (!Job->ActiveProcesses)
+            {
+                if (Job->CompletionPort)
+                    PspSendJobMessageLocked(Job, JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO, NULL, FALSE);
+                if (Process->JobStatus & PSP_JOB_KILLED)
+                    KeSetEvent(&Job->Event, IO_NO_INCREMENT, FALSE);
+            }
         }
+        InterlockedOr((PLONG)&Process->JobStatus, PSP_JOB_NOT_REALLY_ACTIVE | PSP_JOB_ACCOUNTING_FOLDED);
     }
+    PspUnlockJobChain(&Process->JobLinks);
+    KeLeaveCriticalRegion();
+}
 
-Exit:
+VOID
+NTAPI
+PspRemoveProcessFromJob(_In_ PEPROCESS Process)
+{
+    PLIST_ENTRY Entry;
+    PPSP_JOB_MEMBER Member;
 
-    ExReleaseResourceAndLeaveCriticalRegion(&Job->JobLock);
+    /* A process which failed creation may never have had a last thread. */
+    if (!(Process->JobStatus & PSP_JOB_ACCOUNTING_FOLDED))
+        PspExitProcessFromJob(Process);
 
+    while (!IsListEmpty(&Process->JobLinks))
+    {
+        Entry = RemoveHeadList(&Process->JobLinks);
+        Member = JobMember(Entry);
+        ExEnterCriticalRegionAndAcquireResourceExclusive(&Member->Job->JobLock);
+        RemoveEntryList(&Member->JobLink);
+        ExReleaseResourceAndLeaveCriticalRegion(&Member->Job->JobLock);
+        ExFreePoolWithTag(Member, TAG_JOB_MEMBER);
+    }
+}
+
+static NTSTATUS NTAPI
+PspTerminateProcessCallback(PEPROCESS Process, PVOID Context)
+{
+    LONG OldStatus = InterlockedOr((PLONG)&Process->JobStatus, PSP_JOB_KILLED);
+
+    /* Termination can itself close job handles. Never hold JobLock here. */
+    if (!(OldStatus & (PSP_JOB_NOT_REALLY_ACTIVE | PSP_JOB_KILLED)))
+        PsTerminateProcess(Process, *(PNTSTATUS)Context);
     return STATUS_SUCCESS;
 }
 
@@ -792,7 +623,6 @@ PspTerminateJobObject(
 {
     NTSTATUS Status;
     LONG PreviousFlags;
-    PSP_TERMINATE_PROCESS_CONTEXT Context;
 
     PreviousFlags = InterlockedOr((PLONG)&Job->JobFlags, PSP_JOB_TERMINATING);
 
@@ -802,12 +632,9 @@ PspTerminateJobObject(
         return STATUS_SUCCESS;
     }
 
-    Context.Job = Job;
-    Context.ExitStatus = ExitStatus;
-
     Status = PspEnumerateProcessesInJob(Job,
                                         PspTerminateProcessCallback,
-                                        &Context);
+                                        &ExitStatus);
 
     /* The termination callback always returns STATUS_SUCCESS because
        per-process termination failures are handled locally */
@@ -863,8 +690,6 @@ PspCloseJob(
     /* Proceed only when the last handle is left */
     if (SystemHandleCount > 1)
     {
-        DPRINT1("PspJobClose called with unexpected SystemHandleCount: %lu\n",
-                SystemHandleCount);
         return;
     }
 
@@ -939,6 +764,13 @@ PspDeleteJob(_In_ PVOID ObjectBody)
     ExReleaseFastMutex(&PsJobListLock);
 
     /* TODO: Clean up security information */
+
+    if (PspJobData(Job)->Parent)
+    {
+        PEJOB Parent = PspJobData(Job)->Parent;
+        InterlockedDecrement(&PspJobData(Parent)->Children);
+        ObDereferenceObjectDeferDelete(Parent);
+    }
 
     /* Delete the resource associated with the job object */
     ExDeleteResource(&Job->JobLock);
@@ -1179,7 +1011,6 @@ PspAssociateCompletionPortCallback(
 
     Job = (PEJOB)Context;
 
-    ASSERT(Process->Job == Job);
     ASSERT(Job->CompletionPort != NULL);
 
     ASSERT(ExIsResourceAcquiredExclusiveLite(&Job->JobLock) != 0);
@@ -1331,7 +1162,7 @@ PspQueryJobBasicAccountingInfo(
          NextEntry != &Job->ProcessListHead;
          NextEntry = NextEntry->Flink)
     {
-        PEPROCESS Process = CONTAINING_RECORD(NextEntry, EPROCESS, JobLinks);
+        PEPROCESS Process = CONTAINING_RECORD(NextEntry, PSP_JOB_MEMBER, JobLink)->Process;
 
         /* Skip folded accounting processes */
         if (!FlagOn(Process->JobStatus, PSP_JOB_ACCOUNTING_FOLDED))
@@ -1341,6 +1172,9 @@ PspQueryJobBasicAccountingInfo(
             /* Accumulate user and kernel times, and I/O counts */
             BasicAndIo->BasicInfo.TotalUserTime.QuadPart += Values.TotalUserTime.QuadPart;
             BasicAndIo->BasicInfo.TotalKernelTime.QuadPart += Values.TotalKernelTime.QuadPart;
+            BasicAndIo->BasicInfo.ThisPeriodTotalUserTime.QuadPart += Values.TotalUserTime.QuadPart;
+            BasicAndIo->BasicInfo.ThisPeriodTotalKernelTime.QuadPart += Values.TotalKernelTime.QuadPart;
+            BasicAndIo->BasicInfo.TotalPageFaultCount += Process->Vm.PageFaultCount;
             BasicAndIo->IoInfo.ReadOperationCount += Values.IoInfo.ReadOperationCount;
             BasicAndIo->IoInfo.WriteOperationCount += Values.IoInfo.WriteOperationCount;
             BasicAndIo->IoInfo.OtherOperationCount += Values.IoInfo.OtherOperationCount;
@@ -1701,7 +1535,9 @@ PspSetJobUIRestrictions(
     ExEnterCriticalRegionAndAcquireResourceExclusive(&Job->JobLock);
 
     /* Only bother win32k if something actually changes */
-    if (Job->UIRestrictionsClass != UIRestrictionsClass)
+    if (UIRestrictionsClass && (PspJobData(Job)->Parent || PspJobData(Job)->Children))
+        Status = STATUS_ACCESS_DENIED;
+    else if (Job->UIRestrictionsClass != UIRestrictionsClass)
     {
         Status = PspInvokeW32JobCallout(Job,
                                         PsW32JobCalloutSetInformation,
@@ -1772,7 +1608,7 @@ NtCreateJobObject(
                             ObjectAttributes,
                             PreviousMode,
                             NULL,
-                            sizeof(EJOB),
+                            sizeof(PSP_JOB),
                             0,
                             0,
                             (PVOID *)&Job);
@@ -1785,7 +1621,7 @@ NtCreateJobObject(
 
     /* Initialize the job object */
 
-    RtlZeroMemory(Job, sizeof(*Job));
+    RtlZeroMemory(Job, sizeof(PSP_JOB));
 
     InitializeListHead(&Job->JobSetLinks);
     InitializeListHead(&Job->ProcessListHead);
@@ -1943,7 +1779,6 @@ NtAssignProcessToJobObject(
     PEPROCESS Process;
     PEJOB Job;
     KPROCESSOR_MODE PreviousMode;
-    ULONG SessionId;
     NTSTATUS Status;
 
     PAGED_CODE();
@@ -1963,7 +1798,7 @@ NtAssignProcessToJobObject(
         return Status;
     }
 
-    /* Reference the process. The handle must have the PROCESS_SET_QUOTA and 
+    /* Reference the process. The handle must have the PROCESS_SET_QUOTA and
        PROCESS_TERMINATE access rights. */
     Status = ObReferenceObjectByHandle(ProcessHandle,
                                        PROCESS_SET_QUOTA | PROCESS_TERMINATE,
@@ -1977,19 +1812,7 @@ NtAssignProcessToJobObject(
         return Status;
     }
 
-    /* Get the session ID - it must match the process and the job creator */
-    SessionId = PsGetProcessSessionId(Process);
-
-    if (Process->Job != NULL || SessionId != Job->SessionId)
-    {
-        /* Return STATUS_ACCESS_DENIED if the process is already assigned
-           to a job or the session ID is different */
-        ObDereferenceObject(Job);
-        ObDereferenceObject(Process);
-        return STATUS_ACCESS_DENIED;
-    }
-
-    Status = PspAssignProcessToJob(Process, Job);
+    Status = PspAssignProcessToJobs(Process, NULL, 0, &Job, 1);
 
     if (Status == STATUS_QUOTA_EXCEEDED)
     {
@@ -2058,7 +1881,7 @@ NtIsProcessInJob(
     }
 
     /* Get the job object associated with the process */
-    ProcessJob = Process->Job;
+    ProcessJob = InterlockedCompareExchangePointer((PVOID volatile *)&Process->Job, NULL, NULL);
 
     if (ProcessJob != NULL)
     {
@@ -2080,8 +1903,10 @@ NtIsProcessInJob(
                                                NULL);
             if (NT_SUCCESS(Status))
             {
-                /* Compare the job objects */
-                if ((ProcessJob == JobObjectFromHandle))
+                /* Parent links are immutable and pinned by the leaf. */
+                while (ProcessJob && ProcessJob != JobObjectFromHandle)
+                    ProcessJob = PspJobData(ProcessJob)->Parent;
+                if (ProcessJob)
                 {
                     Status = STATUS_PROCESS_IN_JOB;
                 }

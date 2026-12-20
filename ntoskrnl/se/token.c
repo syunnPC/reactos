@@ -29,6 +29,33 @@ static GENERIC_MAPPING SepTokenMapping = {
 
 /* PRIVATE FUNCTIONS *****************************************************************/
 
+BOOLEAN
+SepIsIntegritySid(_In_ PSID Sid)
+{
+    static const SID_IDENTIFIER_AUTHORITY Authority = {SECURITY_MANDATORY_LABEL_AUTHORITY};
+    PISID Label = Sid;
+
+    return Label && Label->Revision == SID_REVISION && Label->SubAuthorityCount == 1 &&
+           RtlEqualMemory(&Label->IdentifierAuthority, &Authority, sizeof(Authority));
+}
+
+/* The caller owns an unpublished token or holds its lock exclusively. */
+VOID
+SepSetIntegrityLevel(_Inout_ PTOKEN Token, _In_ ULONG Level)
+{
+    ULONG Index;
+
+    SepTokenPolicy(Token)->IntegrityLevel = Level;
+    for (Index = 1; Index < Token->UserAndGroupCount; Index++)
+    {
+        if (Token->UserAndGroups[Index].Attributes & SE_GROUP_INTEGRITY)
+        {
+            *RtlSubAuthoritySid(Token->UserAndGroups[Index].Sid, 0) = Level;
+            break;
+        }
+    }
+}
+
 /**
  * @brief
  * Creates a lock for the token.
@@ -253,6 +280,11 @@ SepCompareTokens(
     /* Lock the tokens */
     SepAcquireTokenLockShared(FirstToken);
     SepAcquireTokenLockShared(SecondToken);
+
+    if (SepTokenPolicy(FirstToken)->IntegrityLevel != SepTokenPolicy(SecondToken)->IntegrityLevel ||
+        SepTokenPolicy(FirstToken)->MandatoryPolicy != SepTokenPolicy(SecondToken)->MandatoryPolicy ||
+        SepTokenPolicy(FirstToken)->WriteRestricted != SepTokenPolicy(SecondToken)->WriteRestricted)
+        goto Quit;
 
     /* Check if every SID that is present in either token is also present in the other one */
     if (!SepCompareSidAndAttributesFromTokens(FirstToken->UserAndGroups,
@@ -1611,6 +1643,9 @@ SepDeleteToken(
 
     DPRINT("SepDeleteToken()\n");
 
+    if (SepTokenPolicy(AccessToken)->Link)
+        SepDereferenceTokenLink(SepTokenPolicy(AccessToken)->Link);
+
     /* Remove the referenced logon session from token */
     if (AccessToken->LogonSession)
     {
@@ -2106,8 +2141,6 @@ SeTokenIsAdmin(
 {
     PAGED_CODE();
 
-    // NOTE: Win7+ instead really checks the list of groups in the token
-    // (since TOKEN_HAS_ADMIN_GROUP == TOKEN_WRITE_RESTRICTED ...)
     return (((PTOKEN)Token)->TokenFlags & TOKEN_HAS_ADMIN_GROUP) != 0;
 }
 
@@ -2134,8 +2167,7 @@ SeTokenIsRestricted(
 
 /**
  * @brief
- * Determines if a token is write restricted, that is, nobody can write anything
- * to it.
+ * Determines whether the restricting SID list applies only to write access.
  *
  * @param[in] Token
  * A valid access token to determine if such token is write restricted.
@@ -2154,9 +2186,7 @@ SeTokenIsWriteRestricted(
 {
     PAGED_CODE();
 
-    // NOTE: NT 5.1 SP2 x86 checks the SE_BACKUP_PRIVILEGES_CHECKED flag
-    // while Vista+ checks the TOKEN_WRITE_RESTRICTED flag as one expects.
-    return (((PTOKEN)Token)->TokenFlags & SE_BACKUP_PRIVILEGES_CHECKED) != 0;
+    return SepTokenPolicy(Token)->WriteRestricted;
 }
 
 /**
@@ -2255,6 +2285,18 @@ SeTokenCanImpersonate(
     if (ImpersonationLevel > TokenToImpersonate->ImpersonationLevel)
     {
         DPRINT1("Cannot impersonate a client above the permitted impersonation level!\n");
+        CanImpersonate = FALSE;
+        goto Quit;
+    }
+
+    /* Matching account or logon IDs do not allow an unprivileged server
+     * to cross an integrity boundary or shed its token restrictions. */
+    if (SepTokenPolicy(ProcessToken)->IntegrityLevel < SepTokenPolicy(TokenToImpersonate)->IntegrityLevel ||
+        (SepTokenPolicy(ProcessToken)->Filtered && !SepTokenPolicy(TokenToImpersonate)->Filtered) ||
+        (SeTokenIsRestricted(ProcessToken) &&
+         (!SeTokenIsRestricted(TokenToImpersonate) ||
+          (!SepTokenPolicy(ProcessToken)->WriteRestricted && SepTokenPolicy(TokenToImpersonate)->WriteRestricted))))
+    {
         CanImpersonate = FALSE;
         goto Quit;
     }

@@ -864,6 +864,124 @@ SepAnalyzeAcesFromDacl(
     }
 }
 
+static ACCESS_MASK
+SepWriteAccessMask(PGENERIC_MAPPING Mapping)
+{
+    /* STANDARD_RIGHTS_WRITE includes READ_CONTROL. Synchronization and
+     * reading the descriptor must remain available to read-only callers. */
+    return (Mapping->GenericWrite & ~(READ_CONTROL | SYNCHRONIZE)) |
+           DELETE | WRITE_DAC | WRITE_OWNER;
+}
+
+/* The single non-inherit-only label in a SACL governs the object. */
+static NTSTATUS
+SepReadMandatoryLabel(PSECURITY_DESCRIPTOR Descriptor, PULONG Level, PULONG Mask)
+{
+    PACL Sacl = SepGetSaclFromDescriptor(Descriptor);
+    ULONG Index;
+    BOOLEAN Found = FALSE;
+    PSYSTEM_MANDATORY_LABEL_ACE Ace;
+    PISID Sid;
+
+    *Mask = 0;
+    *Level = MAXULONG;
+    if (!Sacl)
+        return STATUS_SUCCESS;
+
+    Ace = (PSYSTEM_MANDATORY_LABEL_ACE)(Sacl + 1);
+    for (Index = 0; Index < Sacl->AceCount; Index++,
+         Ace = (PSYSTEM_MANDATORY_LABEL_ACE)((PUCHAR)Ace + Ace->Header.AceSize))
+    {
+        if ((PUCHAR)Ace + sizeof(ACE_HEADER) > (PUCHAR)Sacl + Sacl->AclSize ||
+            Ace->Header.AceSize < sizeof(ACE_HEADER) ||
+            (PUCHAR)Ace + Ace->Header.AceSize > (PUCHAR)Sacl + Sacl->AclSize)
+            return STATUS_INVALID_ACL;
+        if (Ace->Header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE ||
+            (Ace->Header.AceFlags & INHERIT_ONLY_ACE))
+            continue;
+
+        Sid = (PISID)&Ace->SidStart;
+        if (Found || ((ULONG_PTR)Ace & (sizeof(ULONG) - 1)) ||
+            Ace->Header.AceSize < FIELD_OFFSET(SYSTEM_MANDATORY_LABEL_ACE, SidStart) + sizeof(SID) ||
+            !SepIsIntegritySid(Sid) || (Ace->Mask & ~SYSTEM_MANDATORY_LABEL_VALID_MASK))
+            return STATUS_INVALID_ACL;
+        *Level = Sid->SubAuthority[0];
+        *Mask = Ace->Mask;
+        Found = TRUE;
+    }
+    return STATUS_SUCCESS;
+}
+
+static ACCESS_MASK
+SepMandatoryDeniedAccess(PTOKEN Token, PSECURITY_DESCRIPTOR Descriptor, PGENERIC_MAPPING Mapping)
+{
+    PSEP_TOKEN_POLICY Policy = SepTokenPolicy(Token);
+    ACCESS_MASK Denied = 0;
+    ULONG Level, Mask;
+
+    if (!NT_SUCCESS(SepReadMandatoryLabel(Descriptor, &Level, &Mask)))
+        return MAXULONG;
+    if (Policy->IntegrityLevel >= Level)
+        return 0;
+
+    if ((Mask & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP) &&
+        (Policy->MandatoryPolicy & TOKEN_MANDATORY_POLICY_NO_WRITE_UP))
+        Denied |= SepWriteAccessMask(Mapping);
+    if (Mask & SYSTEM_MANDATORY_LABEL_NO_READ_UP)
+        Denied |= Mapping->GenericRead & ~SYNCHRONIZE;
+    if (Mask & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP)
+        Denied |= Mapping->GenericExecute & ~(READ_CONTROL | SYNCHRONIZE);
+    return Denied;
+}
+
+/* A caller-supplied primary token can also have open handles in the parent.
+ * Lower a private copy so launching a labeled image cannot modify that token. */
+NTSTATUS
+SepApplyImageIntegrity(_Inout_ PEPROCESS Process, _In_ PSECTION Section)
+{
+    PTOKEN Token, Copy;
+    PACCESS_TOKEN OldToken;
+    PFILE_OBJECT File;
+    PSECURITY_DESCRIPTOR Descriptor = NULL;
+    BOOLEAN Allocated;
+    ULONG Policy, Level, ImageLevel, Mask;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    PAGED_CODE();
+    Token = PsReferencePrimaryToken(Process);
+    SepAcquireTokenLockShared(Token);
+    Policy = SepTokenPolicy(Token)->MandatoryPolicy;
+    Level = SepTokenPolicy(Token)->IntegrityLevel;
+    SepReleaseTokenLock(Token);
+
+    if (!(Policy & TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN))
+        goto Exit;
+
+    File = MmGetFileObjectForSection(Section);
+    if (!File)
+        goto Exit;
+    Status = ObGetObjectSecurity(File, &Descriptor, &Allocated);
+    if (!NT_SUCCESS(Status) || !Descriptor)
+        goto Exit;
+    Status = SepReadMandatoryLabel(Descriptor, &ImageLevel, &Mask);
+    ObReleaseObjectSecurity(Descriptor, Allocated);
+    if (!NT_SUCCESS(Status) || ImageLevel >= Level)
+        goto Exit;
+
+    Status = SeSubProcessToken(Token, &Copy, FALSE, PsGetProcessSessionId(Process));
+    if (!NT_SUCCESS(Status))
+        goto Exit;
+    SepSetIntegrityLevel(Copy, min(SepTokenPolicy(Copy)->IntegrityLevel, ImageLevel));
+    ExAllocateLocallyUniqueId(&Copy->ModifiedId);
+    Status = SeExchangePrimaryToken(Process, Copy, &OldToken);
+    if (NT_SUCCESS(Status))
+        ObDereferenceObject(OldToken);
+    ObDereferenceObject(Copy);
+Exit:
+    PsDereferencePrimaryToken(Token);
+    return Status;
+}
+
 /**
  * @brief
  * Private worker function that determines whether security access rights can be
@@ -966,36 +1084,41 @@ SepAccessCheckWorker(
     BOOLEAN Defaulted;
     NTSTATUS Status;
     BOOLEAN AccessIsGranted = FALSE;
-    PACCESS_TOKEN Token = NULL;
+    PTOKEN Token = ClientAccessToken ? ClientAccessToken : PrimaryAccessToken;
     ACCESS_CHECK_RIGHTS AccessCheckRights = {0};
+    ACCESS_MASK MandatoryDenied, RestrictedMask;
+    BOOLEAN ResultListFilled = FALSE;
 
     PAGED_CODE();
+    ASSERT(SecurityDescriptor && Token);
 
-    /* A security descriptor must be expected for access checks */
-    ASSERT(SecurityDescriptor);
-
-    /* Check for no access desired */
-    if (!DesiredAccess)
-    {
-        /* Check if we had no previous access */
-        if (!PreviouslyGrantedAccess)
-        {
-            /* Then there's nothing to give */
-            DPRINT1("The caller has no previously granted access gained!\n");
-            Status = STATUS_ACCESS_DENIED;
-            goto ReturnCommonStatus;
-        }
-
-        /* Return the previous access only */
-        Status = STATUS_SUCCESS;
+    if (Privileges)
         *Privileges = NULL;
+    RtlMapGenericMask(&DesiredAccess, GenericMapping);
+    RtlMapGenericMask(&PreviouslyGrantedAccess, GenericMapping);
+    MandatoryDenied = SepMandatoryDeniedAccess(Token, SecurityDescriptor, GenericMapping);
+    RestrictedMask = SepTokenPolicy(Token)->WriteRestricted ? SepWriteAccessMask(GenericMapping) : MAXULONG;
+    if ((DesiredAccess | PreviouslyGrantedAccess) & MandatoryDenied)
+    {
+        PreviouslyGrantedAccess = 0;
+        Status = STATUS_ACCESS_DENIED;
         goto ReturnCommonStatus;
     }
 
-    /* Map given accesses */
-    RtlMapGenericMask(&DesiredAccess, GenericMapping);
-    if (PreviouslyGrantedAccess)
-        RtlMapGenericMask(&PreviouslyGrantedAccess, GenericMapping);
+    /* Owner rights are subject to the label even when they satisfy the
+     * entire request without consulting the discretionary ACL. */
+    if ((DesiredAccess & (WRITE_DAC | READ_CONTROL | MAXIMUM_ALLOWED)) &&
+        SepTokenIsOwner(Token, SecurityDescriptor, TRUE))
+    {
+        ACCESS_MASK OwnerRights = (WRITE_DAC | READ_CONTROL) & ~MandatoryDenied;
+        PreviouslyGrantedAccess |= (DesiredAccess & MAXIMUM_ALLOWED) ? OwnerRights : DesiredAccess & OwnerRights;
+        DesiredAccess &= ~OwnerRights;
+    }
+    if (!DesiredAccess)
+    {
+        Status = PreviouslyGrantedAccess ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+        goto ReturnCommonStatus;
+    }
 
     /* Initialize remaining access rights */
     RemainingAccess = DesiredAccess;
@@ -1016,24 +1139,6 @@ SepAccessCheckWorker(
             WantedRights = MaskDesired = DesiredAccess | PreviouslyGrantedAccess;
         }
     }
-
-    /*
-     * Obtain the token provided by the caller. Client (or also
-     * called impersonation or thread) token takes precedence over
-     * the primary token which is the token associated with the security
-     * context of the main calling process. This is because it is the
-     * client itself that requests access of an object or subset of
-     * multiple objects. Otherwise obtain the security context of the
-     * main process (the actual primary token).
-     */
-    Token = ClientAccessToken ? ClientAccessToken : PrimaryAccessToken;
-
-    /*
-     * We should at least expect a primary token
-     * to be present if client token is not
-     * available.
-     */
-    ASSERT(Token);
 
     /*
      * Check for ACCESS_SYSTEM_SECURITY and WRITE_OWNER access.
@@ -1131,7 +1236,7 @@ SepAccessCheckWorker(
      * Or if the caller is supplying a list of object types then determine
      * the rights of each object on that list.
      */
-    if ((DesiredAccess & MAXIMUM_ALLOWED) || UseResultList)
+    if ((DesiredAccess & MAXIMUM_ALLOWED) || UseResultList || (ObjectTypeList && SeTokenIsRestricted(Token)))
     {
         /* Perform access checks against ACEs from this DACL */
         SepAnalyzeAcesFromDacl(AccessCheckMaximum,
@@ -1147,25 +1252,39 @@ SepAccessCheckWorker(
                                UseResultList,
                                &AccessCheckRights);
 
-        /*
-         * Perform further access checks if this token
-         * has restricted SIDs.
-         */
+        /* Each pass starts with no grants. Only rights granted by both
+         * passes survive, except reads on a write-restricted token. */
         if (SeTokenIsRestricted(Token))
         {
-            SepAnalyzeAcesFromDacl(AccessCheckMaximum,
-                                   0,
-                                   Dacl,
-                                   Token,
-                                   PrimaryAccessToken,
-                                   TRUE,
-                                   PrincipalSelfSid,
-                                   GenericMapping,
-                                   ObjectTypeList,
-                                   ObjectTypeListLength,
-                                   UseResultList,
-                                   &AccessCheckRights);
+            ACCESS_CHECK_RIGHTS Restricted = {0};
+            POBJECT_TYPE_LIST_INTERNAL List = NULL;
+            if (ObjectTypeListLength)
+            {
+                SIZE_T Size = sizeof(*List) * ObjectTypeListLength;
+                List = ExAllocatePoolWithTag(PagedPool, Size, TAG_SE);
+                if (!List)
+                {
+                    Status = STATUS_INSUFFICIENT_RESOURCES;
+                    PreviouslyGrantedAccess = 0;
+                    goto ReturnCommonStatus;
+                }
+                RtlCopyMemory(List, ObjectTypeList, Size);
+                for (ObjectTypeIndex = 0; ObjectTypeIndex < ObjectTypeListLength; ObjectTypeIndex++)
+                    RtlZeroMemory(&List[ObjectTypeIndex].ObjectAccessRights, sizeof(ACCESS_CHECK_RIGHTS));
+            }
+            SepAnalyzeAcesFromDacl(AccessCheckMaximum, 0, Dacl, Token, PrimaryAccessToken,
+                                   TRUE, PrincipalSelfSid, GenericMapping, List, ObjectTypeListLength,
+                                   UseResultList, &Restricted);
+            AccessCheckRights.GrantedAccessRights &= Restricted.GrantedAccessRights | ~RestrictedMask;
+            for (ObjectTypeIndex = 0; ObjectTypeIndex < ObjectTypeListLength; ObjectTypeIndex++)
+                ObjectTypeList[ObjectTypeIndex].ObjectAccessRights.GrantedAccessRights &=
+                    List[ObjectTypeIndex].ObjectAccessRights.GrantedAccessRights | ~RestrictedMask;
+            if (List)
+                ExFreePoolWithTag(List, TAG_SE);
         }
+        AccessCheckRights.GrantedAccessRights &= ~MandatoryDenied;
+        for (ObjectTypeIndex = 0; ObjectTypeIndex < ObjectTypeListLength; ObjectTypeIndex++)
+            ObjectTypeList[ObjectTypeIndex].ObjectAccessRights.GrantedAccessRights &= ~MandatoryDenied;
 
         /* The caller did not provide an object type list, check access only for that object */
         if (!ObjectTypeList && !ObjectTypeListLength)
@@ -1282,6 +1401,7 @@ SepAccessCheckWorker(
                 GrantedAccessList[ObjectTypeIndex] = GrantedRights;
             }
 
+            ResultListFilled = TRUE;
             /*
              * We have built a list of access statuses for each object but
              * we still need to figure out the common status for the
@@ -1356,65 +1476,17 @@ SepAccessCheckWorker(
         }
     }
 
-    /*
-     * Perform further access checks if this token
-     * has restricted SIDs.
-     */
-    if (SeTokenIsRestricted(Token))
+    if (SeTokenIsRestricted(Token) && (RemainingAccess & RestrictedMask))
     {
-        SepAnalyzeAcesFromDacl(AccessCheckRegular,
-                               RemainingAccess,
-                               Dacl,
-                               Token,
-                               PrimaryAccessToken,
-                               TRUE,
-                               PrincipalSelfSid,
-                               GenericMapping,
-                               ObjectTypeList,
-                               ObjectTypeListLength,
-                               UseResultList,
-                               &AccessCheckRights);
-
-        /* The caller did not provide an object type list, check access only for that object */
-        if (!ObjectTypeList && !ObjectTypeListLength)
+        ACCESS_CHECK_RIGHTS Restricted = {0};
+        SepAnalyzeAcesFromDacl(AccessCheckRegular, RemainingAccess & RestrictedMask, Dacl,
+                               Token, PrimaryAccessToken, TRUE, PrincipalSelfSid, GenericMapping,
+                               NULL, 0, FALSE, &Restricted);
+        if (Restricted.RemainingAccessRights)
         {
-            /* Fail if some rights have not been granted */
-            if (AccessCheckRights.RemainingAccessRights != 0)
-            {
-                DPRINT("Failed to grant access rights, access denied. RemainingAccess = 0x%08lx  DesiredAccess = 0x%08lx\n", AccessCheckRights.RemainingAccessRights, DesiredAccess);
-                PreviouslyGrantedAccess = 0;
-                Status = STATUS_ACCESS_DENIED;
-                goto ReturnCommonStatus;
-            }
-        }
-        else
-        {
-            /*
-             * We have an object type list, look for the object of which remaining
-             * rights are all granted. The user may have access to the requested
-             * object but on a restricted token case the user is only granted partial
-             * access. If access is denied to restricted SIDs, the bottom line is that
-             * access is denied to the user.
-             */
-            AccessIsGranted = FALSE;
-            for (ObjectTypeIndex = 0;
-                 ObjectTypeIndex < ObjectTypeListLength;
-                 ObjectTypeIndex++)
-            {
-                if (ObjectTypeList[ObjectTypeIndex].ObjectAccessRights.RemainingAccessRights == 0)
-                {
-                    AccessIsGranted = TRUE;
-                    break;
-                }
-            }
-
-            if (!AccessIsGranted)
-            {
-                DPRINT("Failed to grant access rights to the whole object hierarchy list, access denied. DesiredAccess = 0x%08lx\n", DesiredAccess);
-                PreviouslyGrantedAccess = 0;
-                Status = STATUS_ACCESS_DENIED;
-                goto ReturnCommonStatus;
-            }
+            PreviouslyGrantedAccess = 0;
+            Status = STATUS_ACCESS_DENIED;
+            goto ReturnCommonStatus;
         }
     }
 
@@ -1436,7 +1508,18 @@ SepAccessCheckWorker(
     Status = STATUS_SUCCESS;
 
 ReturnCommonStatus:
-    if (!UseResultList)
+    PreviouslyGrantedAccess &= ~MandatoryDenied;
+    if (!ResultListFilled && NT_SUCCESS(Status) && !PreviouslyGrantedAccess)
+        Status = STATUS_ACCESS_DENIED;
+    if (UseResultList && !ResultListFilled)
+    {
+        for (ResultListIndex = 0; ResultListIndex < ObjectTypeListLength; ResultListIndex++)
+        {
+            GrantedAccessList[ResultListIndex] = PreviouslyGrantedAccess;
+            AccessStatusList[ResultListIndex] = Status;
+        }
+    }
+    else if (!UseResultList)
     {
         *GrantedAccessList = PreviouslyGrantedAccess;
         *AccessStatusList = Status;
@@ -1603,6 +1686,7 @@ SepAccessCheck(
     _Out_ PACCESS_MASK GrantedAccess,
     _Out_ PNTSTATUS AccessStatus)
 {
+    GENERIC_MAPPING CapturedMapping;
     PSECURITY_DESCRIPTOR CapturedSecurityDescriptor = NULL;
     POBJECT_TYPE_LIST_INTERNAL CapturedObjectTypeList = NULL;
     PSID CapturedPrincipalSelfSid = NULL;
@@ -1670,6 +1754,7 @@ SepAccessCheck(
 
         /* Capture the privilege set length and the mapping */
         CapturedPrivilegeSetLength = *PrivilegeSetLength;
+        CapturedMapping = *GenericMapping;
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
     {
@@ -1867,58 +1952,18 @@ SepAccessCheck(
     /* Lock the token */
     SepAcquireTokenLockShared(Token);
 
-    /* Check if the token is the owner and grant WRITE_DAC and READ_CONTROL rights */
-    if (DesiredAccess & (WRITE_DAC | READ_CONTROL | MAXIMUM_ALLOWED))
+    _SEH2_TRY
     {
-        if (SepTokenIsOwner(Token, CapturedSecurityDescriptor, FALSE))
-        {
-            if (DesiredAccess & MAXIMUM_ALLOWED)
-                PreviouslyGrantedAccess |= (WRITE_DAC | READ_CONTROL);
-            else
-                PreviouslyGrantedAccess |= (DesiredAccess & (WRITE_DAC | READ_CONTROL));
-
-            DesiredAccess &= ~(WRITE_DAC | READ_CONTROL);
-        }
+        SepAccessCheckWorker(CapturedSecurityDescriptor, Token, SubjectSecurityContext.PrimaryToken,
+                             CapturedPrincipalSelfSid, DesiredAccess, CapturedObjectTypeList,
+                             ObjectTypeListLength, PreviouslyGrantedAccess, &CapturedMapping, PreviousMode,
+                             UseResultList, NULL, GrantedAccess, AccessStatus);
     }
-
-    if (DesiredAccess == 0)
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
     {
-        /*
-         * Propagate the access and status for the whole hierarchy
-         * of the list or just to single target object.
-         */
-        if (UseResultList)
-        {
-            for (ResultListIndex = 0; ResultListIndex < ObjectTypeListLength; ResultListIndex++)
-            {
-                AccessStatus[ResultListIndex] = STATUS_SUCCESS;
-                GrantedAccess[ResultListIndex] = PreviouslyGrantedAccess;
-            }
-        }
-        else
-        {
-            *GrantedAccess = PreviouslyGrantedAccess;
-            *AccessStatus = STATUS_SUCCESS;
-        }
+        Status = _SEH2_GetExceptionCode();
     }
-    else
-    {
-        /* Now perform the access check */
-        SepAccessCheckWorker(CapturedSecurityDescriptor,
-                             Token,
-                             &SubjectSecurityContext.PrimaryToken,
-                             CapturedPrincipalSelfSid,
-                             DesiredAccess,
-                             CapturedObjectTypeList,
-                             ObjectTypeListLength,
-                             PreviouslyGrantedAccess,
-                             GenericMapping,
-                             PreviousMode,
-                             UseResultList,
-                             NULL,
-                             GrantedAccess,
-                             AccessStatus);
-    }
+    _SEH2_END;
 
     /* Release subject context and unlock the token */
     SeReleaseSubjectContext(&SubjectSecurityContext);
@@ -1940,8 +1985,7 @@ SepAccessCheck(
     /* Dereference the token */
     ObDereferenceObject(Token);
 
-    /* Check succeeded */
-    return STATUS_SUCCESS;
+    return Status;
 }
 
 /* PUBLIC FUNCTIONS ***********************************************************/
@@ -2049,58 +2093,10 @@ SeAccessCheck(
     if (!SubjectContextLocked)
         SeLockSubjectContext(SubjectSecurityContext);
 
-    /* Check if the token is the owner and grant WRITE_DAC and READ_CONTROL rights */
-    if (DesiredAccess & (WRITE_DAC | READ_CONTROL | MAXIMUM_ALLOWED))
-    {
-         PACCESS_TOKEN Token = SubjectSecurityContext->ClientToken ?
-             SubjectSecurityContext->ClientToken : SubjectSecurityContext->PrimaryToken;
-
-        if (SepTokenIsOwner(Token,
-                            SecurityDescriptor,
-                            FALSE))
-        {
-            if (DesiredAccess & MAXIMUM_ALLOWED)
-                PreviouslyGrantedAccess |= (WRITE_DAC | READ_CONTROL);
-            else
-                PreviouslyGrantedAccess |= (DesiredAccess & (WRITE_DAC | READ_CONTROL));
-
-            DesiredAccess &= ~(WRITE_DAC | READ_CONTROL);
-        }
-    }
-
-    if (DesiredAccess == 0)
-    {
-        *GrantedAccess = PreviouslyGrantedAccess;
-        if (PreviouslyGrantedAccess == 0)
-        {
-            DPRINT1("Request for zero access to an object. Denying.\n");
-            *AccessStatus = STATUS_ACCESS_DENIED;
-            ret = FALSE;
-        }
-        else
-        {
-            *AccessStatus = STATUS_SUCCESS;
-            ret = TRUE;
-        }
-    }
-    else
-    {
-        /* Call the internal function */
-        ret = SepAccessCheckWorker(SecurityDescriptor,
-                                   SubjectSecurityContext->ClientToken,
-                                   SubjectSecurityContext->PrimaryToken,
-                                   NULL,
-                                   DesiredAccess,
-                                   NULL,
-                                   0,
-                                   PreviouslyGrantedAccess,
-                                   GenericMapping,
-                                   AccessMode,
-                                   FALSE,
-                                   Privileges,
-                                   GrantedAccess,
-                                   AccessStatus);
-    }
+    ret = SepAccessCheckWorker(SecurityDescriptor, SubjectSecurityContext->ClientToken,
+                               SubjectSecurityContext->PrimaryToken, NULL, DesiredAccess,
+                               NULL, 0, PreviouslyGrantedAccess, GenericMapping, AccessMode,
+                               FALSE, Privileges, GrantedAccess, AccessStatus);
 
     /* Release the lock if needed */
     if (!SubjectContextLocked)
@@ -2150,6 +2146,10 @@ SeFastTraverseCheck(
     ASSERT(AccessMode != KernelMode);
 
     if (SecurityDescriptor == NULL)
+        return FALSE;
+
+    /* The fast path lacks the object mapping for mandatory label checks. */
+    if (SepGetSaclFromDescriptor(SecurityDescriptor))
         return FALSE;
 
     /* Get DACL */

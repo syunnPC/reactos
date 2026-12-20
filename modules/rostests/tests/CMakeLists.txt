@@ -38,7 +38,7 @@ set_module_type(ntimageexec_test nativecui)
 add_importlibs(ntimageexec_test ntdll)
 add_dependencies(ntimageexec_test psdk ntemudll)
 
-add_executable(ntuserprocess_test WIN32 EXCLUDE_FROM_ALL ntuserprocess.c ntuserprocess.rc)
+add_executable(ntuserprocess_test WIN32 EXCLUDE_FROM_ALL ntuserprocess.c ntuserprocess/isolation.c ntuserprocess.rc)
 set_module_type(ntuserprocess_test nativecui)
 add_importlibs(ntuserprocess_test ntdll)
 add_dependencies(ntuserprocess_test psdk)

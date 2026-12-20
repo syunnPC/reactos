@@ -4,20 +4,7 @@
  * PURPOSE:     Native process creation and inheritance
  */
 
-#define WIN32_NO_STATUS
-#include <wchar.h>
-#include <windef.h>
-#include <winbase.h>
-#include <intrin.h>
-#define NTOS_MODE_USER
-#include <ndk/exfuncs.h>
-#include <ndk/iofuncs.h>
-#include <ndk/kefuncs.h>
-#include <ndk/mmfuncs.h>
-#include <ndk/obfuncs.h>
-#include <ndk/psfuncs.h>
-#include <ndk/rtlfuncs.h>
-#include <ndk/sefuncs.h>
+#include "ntuserprocess/test.h"
 
 #ifdef _WIN64
 C_ASSERT(sizeof(PS_CREATE_INFO) == 0x58);
@@ -25,15 +12,7 @@ C_ASSERT(sizeof(PS_CREATE_INFO) == 0x58);
 C_ASSERT(sizeof(PS_CREATE_INFO) == 0x48);
 #endif
 
-static HANDLE ActiveChild;
-
-#define Check(Condition) do { \
-    if (!(Condition)) { \
-        DbgPrint("ntuserprocess: line %d failed: %s\n", __LINE__, #Condition); \
-        if (ActiveChild) NtTerminateProcess(ActiveChild, STATUS_UNSUCCESSFUL); \
-        NtTerminateProcess(NtCurrentProcess(), STATUS_UNSUCCESSFUL); \
-    } \
-} while (0)
+HANDLE ActiveChild;
 
 static UNICODE_STRING Command = RTL_CONSTANT_STRING(L"child \"\x65e5\x672c\x8a9e \x5f15\x6570\"");
 static WCHAR Environment[] = L"FIRST=1\0TEST=\x74b0\x5883\0";
@@ -77,15 +56,6 @@ CountHandles(VOID)
     ULONG Count;
     Check(NT_SUCCESS(NtQueryInformationProcess(NtCurrentProcess(), ProcessHandleCount, &Count, sizeof(Count), NULL)));
     return Count;
-}
-
-static VOID
-SetAttribute(PPS_ATTRIBUTE Attribute, ULONG_PTR Type, SIZE_T Size, PVOID Value)
-{
-    Attribute->Attribute = Type;
-    Attribute->Size = Size;
-    Attribute->ValuePtr = Value;
-    Attribute->ReturnLength = NULL;
 }
 
 static volatile LONG StopWorker;
@@ -156,8 +126,6 @@ CheckJobAndToken(PUNICODE_STRING Image)
     JOBOBJECT_BASIC_PROCESS_ID_LIST Ids;
     PROCESS_BASIC_INFORMATION Basic;
     LARGE_INTEGER Timeout;
-    HANDLE Parent = NtCurrentProcess();
-    CLIENT_ID Id = {0};
     ULONG Before, Length;
     NTSTATUS Status;
 
@@ -167,20 +135,10 @@ CheckJobAndToken(PUNICODE_STRING Image)
     Check(NT_SUCCESS(NtDuplicateToken(Token, TOKEN_ASSIGN_PRIMARY, NULL, FALSE, TokenImpersonation, &Impersonation)));
     Check(NT_SUCCESS(NtDuplicateObject(
         NtCurrentProcess(), Jobs[0], NtCurrentProcess(), &Limited, JOB_OBJECT_QUERY, 0, 0)));
-    /* A supervised shell may already be in a non-breakaway job. Select
-     * an ancestor outside that job for the explicit assignment. */
-    while (NtIsProcessInJob(Parent, NULL) == STATUS_PROCESS_IN_JOB)
-    {
-        Check(NT_SUCCESS(NtQueryInformationProcess(Parent, ProcessBasicInformation, &Basic, sizeof(Basic), NULL)));
-        Id.UniqueProcess = (HANDLE)Basic.InheritedFromUniqueProcessId;
-        if (Parent != NtCurrentProcess())
-            NtClose(Parent);
-        Check(NT_SUCCESS(NtOpenProcess(&Parent, PROCESS_CREATE_PROCESS | PROCESS_QUERY_INFORMATION, &Attributes, &Id)));
-    }
     Before = CountHandles();
     List.TotalLength = sizeof(List);
     SetAttribute(&List.Attributes[0], PS_ATTRIBUTE_IMAGE_NAME, Image->Length, Image->Buffer);
-    SetAttribute(&List.Attributes[2], PS_ATTRIBUTE_PARENT_PROCESS, sizeof(Parent), Parent);
+    SetAttribute(&List.Attributes[2], PS_ATTRIBUTE_PARENT_PROCESS, sizeof(HANDLE), NtCurrentProcess());
     Info.InitState.IFEOSkipDebugger = TRUE;
 #define CreateSuspended() \
     NtCreateUserProcess(&Process, &Thread, PROCESS_QUERY_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, \
@@ -217,13 +175,6 @@ CheckJobAndToken(PUNICODE_STRING Image)
     Jobs[1] = Jobs[0];
     Check(CreateSuspended() == STATUS_ACCESS_DENIED);
     List.Attributes[1].Size = sizeof(HANDLE);
-    if (Parent != NtCurrentProcess())
-    {
-        /* Assignment must unwind a child that already inherited a job. */
-        List.Attributes[2].ValuePtr = NtCurrentProcess();
-        Check(CreateSuspended() == STATUS_ACCESS_DENIED);
-        List.Attributes[2].ValuePtr = Parent;
-    }
     Check(!Process && !Thread && CountHandles() == Before);
     Check(NT_SUCCESS(NtQueryInformationJobObject(Jobs[0], JobObjectBasicProcessIdList, &Ids, sizeof(Ids), &Length)));
     Check(!Ids.NumberOfAssignedProcesses && !Ids.NumberOfProcessIdsInList);
@@ -248,8 +199,6 @@ CheckJobAndToken(PUNICODE_STRING Image)
     NtClose(Info.SuccessState.FileHandle);
     NtClose(Thread);
     NtClose(Process);
-    if (Parent != NtCurrentProcess())
-        NtClose(Parent);
     NtClose(Limited);
     NtClose(Impersonation);
     NtClose(Token);
@@ -438,6 +387,7 @@ Parent(PRTL_USER_PROCESS_PARAMETERS ParentParams)
     Before = CountHandles();
     CheckWriteBuffers();
     CheckJobAndToken(Image);
+    CheckIsolation(Image);
     CheckImageInformation();
     Check(CountHandles() == Before);
 
@@ -614,7 +564,7 @@ NtProcessStartup(PPEB Peb)
     Check(Peb == NtCurrentPeb());
     if (RtlEqualUnicodeString(&RtlNormalizeProcessParams(Peb->ProcessParameters)->CommandLine, &Command, FALSE))
         Child(Peb->ProcessParameters);
-    else
+    else if (!RunIsolationChild(&Peb->ProcessParameters->CommandLine))
         Parent(Peb->ProcessParameters);
     NtTerminateProcess(NtCurrentProcess(), STATUS_SUCCESS);
 }
