@@ -10,8 +10,11 @@
 #include "lx.h"
 #include "fileabi.h"
 #include "file.h"
+#include "input.h"
 #include <ndk/kefuncs.h>
 
+#define LX_NETLINK 16
+#define LX_KOBJECT_UEVENT 15
 #define LX_STREAM 1
 #define LX_DGRAM 2
 #define LX_SEQPACKET 5
@@ -78,7 +81,7 @@ typedef struct
     ULONGLONG Id, PeerId;
     ULONG Type, Owner, Alternate, Peer, Head, Tail, Bytes;
     ULONG Backlog, Pending, Next, Sequence;
-    ULONG ReadLimit, WriteLimit;
+    ULONG ReadLimit, WriteLimit, Filter, Instructions;
     BOOLEAN Bound, Listening, ReadClosed, WriteClosed, PassCred;
     LX_ADDRESS Local, Remote;
     LX_CREDENTIAL Credentials, PeerCred;
@@ -90,12 +93,14 @@ typedef struct
     LX_ENDPOINT Sockets[4096];
     LX_BLOCK Blocks[4096];
     LX_SESSION_FILES Files;
+    LX_INPUT_SESSION Input;
 } LX_TRANSPORT;
 
 static LX_TRANSPORT *Transport;
 static HANDLE Mutant, Arena;
 LUID LxLogon;
 LX_SESSION_FILES *LxSessionFiles;
+LX_INPUT_SESSION *LxInput;
 
 VOID
 LxIpcLock(VOID)
@@ -157,7 +162,10 @@ LxInitializeIpc(VOID)
         Status = NtMapViewOfSection(
             Arena, NtCurrentProcess(), (PVOID *)&Transport, 0, 0, NULL, &Bytes, ViewShare, 0, PAGE_READWRITE);
     if (NT_SUCCESS(Status))
+    {
         LxSessionFiles = &Transport->Files;
+        LxInput = &Transport->Input;
+    }
     LxIpcUnlock();
     return Status;
 }
@@ -210,7 +218,10 @@ SleepSocket(LX_FILE *File, ULONG Flags)
 {
     HANDLE Event;
     NTSTATUS Status;
+    LARGE_INTEGER Interval;
+    BOOLEAN Monitor = Transport->Sockets[File->Socket].Local.Family == LX_NETLINK;
 
+    Interval.QuadPart = -LX_INPUT_INTERVAL;
     if ((File->State->Flags & LX_O_NONBLOCK) || (Flags & LX_DONTWAIT))
         return -11;
     if (LxInterrupted())
@@ -219,7 +230,7 @@ SleepSocket(LX_FILE *File, ULONG Flags)
     if (!Event)
         return -12;
     LxIpcUnlock();
-    Status = NtWaitForSingleObject(Event, TRUE, NULL);
+    Status = NtWaitForSingleObject(Event, TRUE, Monitor ? &Interval : NULL);
     NtClose(Event);
     LxIpcLock();
     if (LxInterrupted())
@@ -367,6 +378,191 @@ InstallSocket(ULONG Index, ULONG Flags)
     return LxInstall(File, 0, FALSE, !!(Flags & LX_O_CLOEXEC));
 }
 
+typedef struct
+{
+    USHORT Family, Pad;
+    ULONG Port, Groups;
+} LX_NETLINK_ADDRESS;
+
+typedef struct
+{
+    USHORT Code;
+    UCHAR True, False;
+    ULONG Value;
+} LX_FILTER;
+
+static LONG
+BindMonitor(LX_ENDPOINT *Socket, PVOID User, ULONG Length)
+{
+    LX_NETLINK_ADDRESS Address, Other;
+    ULONG i, Port;
+
+    if (Length < sizeof(Address))
+        return -22;
+    if (!FileCopyIn(&Address, User, sizeof(Address)))
+        return -14;
+    if (Address.Family != LX_NETLINK)
+        return -22;
+    LxScanInput();
+    RtlCopyMemory(&Other, &Socket->Local, sizeof(Other));
+    Port = Address.Port ? Address.Port : Socket->Bound ? Other.Port : LxGetPid();
+    if (Socket->Bound && Port != Other.Port)
+        return -22;
+    for (i = 1; i < RTL_NUMBER_OF(Transport->Sockets); ++i)
+    {
+        LX_ENDPOINT *Entry = &Transport->Sockets[i];
+        if (Entry == Socket || Entry->Local.Family != LX_NETLINK || !Entry->Bound)
+            continue;
+        RtlCopyMemory(&Other, &Entry->Local, sizeof(Other));
+        if (Other.Port == Port)
+        {
+            if (Address.Port)
+                return -98;
+            Port = Port == (ULONG)LxGetPid() ? MAXULONG : Port - 1;
+            i = 0;
+        }
+    }
+    Address.Port = Port;
+    Address.Pad = 0;
+    RtlCopyMemory(&Socket->Local, &Address, sizeof(Address));
+    Socket->Bound = TRUE;
+    return 0;
+}
+
+/* Classic socket filter instructions used by udev subsystem and tag matches. */
+static LONG
+AttachFilter(LX_ENDPOINT *Socket, PVOID Data, ULONG Length)
+{
+    struct { USHORT Count; LX_FILTER *Code; } Program;
+    LX_FILTER *Code;
+    ULONG i, Size, Index;
+    LONG Result = -22;
+
+    if (Length != sizeof(Program))
+        return -22;
+    if (!FileCopyIn(&Program, Data, sizeof(Program)))
+        return -14;
+    if (!Program.Count || Program.Count > 4096)
+        return -22;
+    Size = Program.Count * sizeof(*Code);
+    Code = RtlAllocateHeap(RtlGetProcessHeap(), 0, Size);
+    if (!Code)
+        return -12;
+    if (!FileCopyIn(Code, Program.Code, Size))
+    {
+        Result = -14;
+        goto Done;
+    }
+    for (i = 0; i < Program.Count; ++i)
+    {
+        switch (Code[i].Code)
+        {
+            case 0x20: /* LD W ABS */
+            case 0x54: /* AND K */
+            case 0x06: /* RET K */
+                break;
+            case 0x15: /* JEQ K */
+            case 0x45: /* JSET K */
+                if (i + 1 + max(Code[i].True, Code[i].False) >= Program.Count)
+                    goto Done;
+                break;
+            default:
+                goto Done;
+        }
+    }
+    if (Code[Program.Count - 1].Code != 0x06)
+        goto Done;
+    Index = AllocateBlocks(Size);
+    if (!Index)
+    {
+        Result = -12;
+        goto Done;
+    }
+    BlockIo(Index, 0, Code, Size, TRUE);
+    FreeBlocks(Socket->Filter);
+    Socket->Filter = Index;
+    Socket->Instructions = Program.Count;
+    Result = 0;
+Done:
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Code);
+    return Result;
+}
+
+static ULONG
+FilterMessage(LX_ENDPOINT *Socket, PUCHAR Data, ULONG Length)
+{
+    ULONG i, Value = 0;
+    LX_FILTER Op;
+    BOOLEAN Match;
+
+    for (i = 0; i < Socket->Instructions; ++i)
+    {
+        BlockIo(Socket->Filter, i * sizeof(Op), &Op, sizeof(Op), FALSE);
+        switch (Op.Code)
+        {
+            case 0x20:
+                if (Length < 4 || Op.Value > Length - 4)
+                    return 0;
+                RtlCopyMemory(&Value, Data + Op.Value, sizeof(Value));
+                Value = RtlUlongByteSwap(Value);
+                break;
+            case 0x54:
+                Value &= Op.Value;
+                break;
+            case 0x15:
+            case 0x45:
+                Match = Op.Code == 0x15 ? Value == Op.Value : !!(Value & Op.Value);
+                i += Match ? Op.True : Op.False;
+                break;
+            case 0x06:
+                return min(Length, Op.Value);
+        }
+    }
+    return Length;
+}
+
+static VOID
+QueuePacket(LX_ENDPOINT *Socket, ULONG Index, LX_PACKET *Packet, PVOID Data)
+{
+    BlockIo(Index, 0, Packet, sizeof(*Packet), TRUE);
+    BlockIo(Index, Packet->Offset, Data, Packet->Length, TRUE);
+    if (Socket->Tail)
+        BlockIo(Socket->Tail, 0, &Index, sizeof(Index), TRUE);
+    else
+        Socket->Head = Index;
+    Socket->Tail = Index;
+    Socket->Bytes += Packet->Length;
+    Socket->Sequence++;
+    LxNotify();
+}
+
+VOID
+LxMulticast(ULONG Group, PVOID Data, ULONG Length)
+{
+    LX_NETLINK_ADDRESS Source = {LX_NETLINK, 0, 0, Group}, Address;
+    LX_PACKET Packet = {0};
+    ULONG i, Index;
+
+    RtlCopyMemory(&Packet.Source, &Source, sizeof(Source));
+    Packet.Source.Length = sizeof(Source);
+    Packet.Offset = sizeof(Packet);
+    for (i = 1; i < RTL_NUMBER_OF(Transport->Sockets); ++i)
+    {
+        LX_ENDPOINT *Socket = &Transport->Sockets[i];
+        if (!Socket->Bound || Socket->Local.Family != LX_NETLINK || Socket->ReadClosed)
+            continue;
+        RtlCopyMemory(&Address, &Socket->Local, sizeof(Address));
+        if (!(Address.Groups & Group))
+            continue;
+        Packet.Length = FilterMessage(Socket, Data, Length);
+        if (!Packet.Length || Socket->Bytes + Packet.Length > Socket->ReadLimit)
+            continue;
+        Index = AllocateBlocks(Packet.Offset + Packet.Length);
+        if (Index)
+            QueuePacket(Socket, Index, &Packet, Data);
+    }
+}
+
 static LONG
 CreateSocket(ULONG Domain, ULONG Flags, ULONG Protocol, PLONG Pair)
 {
@@ -374,14 +570,31 @@ CreateSocket(ULONG Domain, ULONG Flags, ULONG Protocol, PLONG Pair)
     ULONG Left, Right;
     LONG Fds[2], Result;
 
-    if (Domain != 1)
-        return -97;
-    if (Protocol)
-        return -93;
-    if (Type != LX_STREAM && Type != LX_DGRAM && Type != LX_SEQPACKET)
-        return -94;
+    if (Domain == LX_NETLINK)
+    {
+        if (Pair)
+            return -95;
+        if (Protocol != LX_KOBJECT_UEVENT)
+            return -93;
+        if (Type != LX_DGRAM && Type != 3)
+            return -94;
+    }
+    else
+    {
+        if (Domain != 1)
+            return -97;
+        if (Protocol)
+            return -93;
+        if (Type != LX_STREAM && Type != LX_DGRAM && Type != LX_SEQPACKET)
+            return -94;
+    }
     LxIpcLock();
     Left = AllocateSocket(Type);
+    if (Left && Domain == LX_NETLINK)
+    {
+        Transport->Sockets[Left].Local.Family = LX_NETLINK;
+        Transport->Sockets[Left].Local.Length = sizeof(LX_NETLINK_ADDRESS);
+    }
     Result = Left ? InstallSocket(Left, Flags) : -23;
     if (Result < 0 && Left)
         RtlZeroMemory(&Transport->Sockets[Left], sizeof(LX_ENDPOINT));
@@ -886,6 +1099,7 @@ LxCloseSocket(LX_FILE *File)
         if (Info.HandleCount == 1)
         {
             DiscardQueue(Socket);
+            FreeBlocks(Socket->Filter);
             RtlZeroMemory(Socket, sizeof(*Socket));
             LxNotify();
         }
@@ -903,7 +1117,7 @@ LxCloseSocket(LX_FILE *File)
 }
 
 LONG
-LxSocketEvents(LX_FILE *File, PULONG Available, PULONG Sequence)
+LxSocketEvents(LX_FILE *File, PULONG Available, PULONG Sequence, LX_WAIT_SET *Set)
 {
     LX_ENDPOINT *Socket, *Other;
     LX_PACKET Packet;
@@ -915,6 +1129,12 @@ LxSocketEvents(LX_FILE *File, PULONG Available, PULONG Sequence)
         Result = LX_POLLERR;
     else
     {
+        if (Socket->Local.Family == LX_NETLINK)
+        {
+            if (Set)
+                Set->Rescan = TRUE;
+            LxScanInput();
+        }
         if (Sequence)
             *Sequence = Socket->Sequence;
         if (Socket->Head)
@@ -1031,16 +1251,7 @@ SendPacket(LX_FILE *File, LX_ENDPOINT *Socket, LX_MESSAGE *Message, ULONG Flags,
             return Result;
         }
     }
-    BlockIo(Index, 0, &Packet, sizeof(Packet), TRUE);
-    BlockIo(Index, Packet.Offset, Data, Size, TRUE);
-    if (Other->Tail)
-        BlockIo(Other->Tail, 0, &Index, sizeof(Index), TRUE);
-    else
-        Other->Head = Index;
-    Other->Tail = Index;
-    Other->Bytes += Size;
-    Other->Sequence++;
-    LxNotify();
+    QueuePacket(Other, Index, &Packet, Data);
     return Size;
 }
 
@@ -1056,7 +1267,7 @@ ReceivePacket(LX_FILE *File, LX_ENDPOINT *Socket, LX_MESSAGE *Message, ULONG Fla
 
     Message->Flags = 0;
     Message->ControlLength = 0;
-    if (Socket->Listening || (!Socket->Peer && Socket->Type != LX_DGRAM))
+    if (Socket->Listening || (!Socket->Peer && Socket->Type != LX_DGRAM && Socket->Local.Family != LX_NETLINK))
         return -107;
     if (!Size && Socket->Type == LX_STREAM)
         return 0;
@@ -1067,6 +1278,12 @@ ReceivePacket(LX_FILE *File, LX_ENDPOINT *Socket, LX_MESSAGE *Message, ULONG Fla
     }
     while (!Socket->Head)
     {
+        if (Socket->Local.Family == LX_NETLINK)
+        {
+            LxScanInput();
+            if (Socket->Head)
+                break;
+        }
         Other = Peer(Socket);
         if (Socket->ReadClosed || (Socket->Peer && (!Other || Other->WriteClosed)))
             return 0;
@@ -1181,6 +1398,8 @@ MessageIo(LX_FILE *File, LX_MESSAGE *Message, ULONG Flags, BOOLEAN Write)
     Socket = Endpoint(File->Socket, File->Id);
     if (!Socket)
         Result = -9;
+    else if (Write && Socket->Local.Family == LX_NETLINK)
+        Result = -95;
     else if (Write && Length > Limit && Socket->Type != LX_STREAM)
         Result = -90;
     else if (Write)
@@ -1228,8 +1447,39 @@ SocketOption(LX_ENDPOINT *Socket, BOOLEAN Set, ULONG Level, ULONG Name, PVOID Da
 
     if (Level != 1)
         return -92;
+    if (!Set && Name == 26 && Socket->Local.Family == LX_NETLINK)
+    {
+        LX_FILTER Op;
+        ULONG i;
+        if (!FileCopyIn(&Size, (PVOID)Length, sizeof(Size)))
+            return -14;
+        if (Size && Size < Socket->Instructions)
+            return -22;
+        for (i = 0; Size && i < Socket->Instructions; ++i)
+        {
+            BlockIo(Socket->Filter, i * sizeof(Op), &Op, sizeof(Op), FALSE);
+            if (FileCopyOut((LX_FILTER *)Data + i, &Op, sizeof(Op)))
+                return -14;
+        }
+        return FileCopyOut((PVOID)Length, &Socket->Instructions, sizeof(ULONG));
+    }
     if (Set)
     {
+        if (Socket->Local.Family == LX_NETLINK)
+        {
+            if (Name == 26)
+                return AttachFilter(Socket, Data, Length);
+            if (Name == 27)
+            {
+                if (!Socket->Filter)
+                    return -2;
+                FreeBlocks(Socket->Filter);
+                Socket->Filter = Socket->Instructions = 0;
+                return 0;
+            }
+            if (Name == 33)
+                Name = 8;
+        }
         if (Length < sizeof(Value))
             return -22;
         if (!FileCopyIn(&Value, Data, sizeof(Value)))
@@ -1279,10 +1529,10 @@ SocketOption(LX_ENDPOINT *Socket, BOOLEAN Set, ULONG Level, ULONG Name, PVOID Da
             Value = Socket->Listening;
             break;
         case 38:
-            Value = 0;
+            Value = Socket->Local.Family == LX_NETLINK ? LX_KOBJECT_UEVENT : 0;
             break;
         case 39:
-            Value = 1;
+            Value = Socket->Local.Family;
             break;
         default:
             return -92;
@@ -1348,6 +1598,10 @@ SocketOperation(ULONG Op, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, UL
         Socket = Endpoint(File->Socket, File->Id);
         if (!Socket)
             Result = -9;
+        else if (Socket->Local.Family == LX_NETLINK && Op == 2)
+            Result = BindMonitor(Socket, (PVOID)B, C);
+        else if (Socket->Local.Family == LX_NETLINK && Op != 6 && Op != 14 && Op != 15)
+            Result = -95;
         else
             switch (Op)
             {

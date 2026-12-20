@@ -10,6 +10,8 @@ add_library(lxabi MODULE
     abi.c
     file.c
     ipc.c
+    input.c
+    inputfs.c
     pty.c
     vfs.c
     signals.c

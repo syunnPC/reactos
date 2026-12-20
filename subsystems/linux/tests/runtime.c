@@ -80,6 +80,7 @@ Call(word Number, word A, word B, word C, word D, word E, word F)
 #endif
 
 static char Buffer[8192], Alt[262144], Stack[65536] __attribute__((aligned(16)));
+#include "input.h"
 static volatile int Received, Started;
 #ifdef __ia64__
 void
@@ -477,6 +478,10 @@ Runtime(word *StackBase)
         Check(Write(1, "p\n") == 2);
         Exit(0);
     }
+    if (Test == 'd') TestInput();
+    if (Test == 'v') TestLiveInput();
+    if (Test == 'o') TestOverflow();
+    if (Test == 't') TestTablet();
     if (!Test || Test == 'l') TestLinks();
     if (!Test || Test == 'f') Files();
     if (!Test || Test == 'm') Memory();

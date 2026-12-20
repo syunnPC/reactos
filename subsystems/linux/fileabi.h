@@ -85,7 +85,7 @@ typedef struct
     ULONGLONG Inode, Size, Blocks, AttributesMask;
     LX_TIMESTAMP Access, Birth, Change, Write;
     ULONG RdevMajor, RdevMinor, Major, Minor;
-    ULONGLONG Tail[14];
+    ULONGLONG MountId, Tail[13];
 } LX_STATX;
 C_ASSERT(sizeof(LX_STATX) == 256);
 

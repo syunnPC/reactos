@@ -25,7 +25,8 @@ typedef enum
     LxPtyMaster,
     LxPtySlave,
     LxFull,
-    LxVirtualFile
+    LxVirtualFile,
+    LxEvdev
 } LX_TYPE;
 
 typedef struct _LX_DIRECTORY_ENTRY LX_DIRECTORY_ENTRY;
@@ -125,7 +126,7 @@ LONG LxEpollEvents(LX_FILE *File, LX_WAIT_SET *Set, PULONG Sequence);
 LONG
 LxIpcEvents(LX_FILE *File, PULONG Sequence);
 LONG
-LxSocketEvents(LX_FILE *File, PULONG Available, PULONG Sequence);
+LxSocketEvents(LX_FILE *File, PULONG Available, PULONG Sequence, LX_WAIT_SET *Set);
 VOID
 LxForkSocket(LX_FILE *File, ULONG Pid);
 VOID
