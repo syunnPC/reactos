@@ -55,6 +55,7 @@ typedef struct tagCONSOLE_CURSOR_INFO
 
 #include <blue/ntddblue.h>
 #include <blue/ntconio.h>
+#include <blue/display.h>
 #include <bootvid/framebuf.h>
 #include "screen.h"
 
@@ -76,6 +77,9 @@ typedef struct _DEVICE_EXTENSION
     SIZE_T VideoMemorySize;
     BOOLEAN Planar;
     BOOLEAN Monitoring;
+    BOOLEAN PixelMode;
+    BOOLEAN DirectCopy;
+    ULONG Red[256], Green[256], Blue[256];
 } DEVICE_EXTENSION, *PDEVICE_EXTENSION;
 
 extern const UCHAR DefaultPalette[16 * 3];
@@ -83,7 +87,9 @@ extern const UCHAR DefaultPalette[16 * 3];
 VOID
 ScrFindFramebuffer(PDEVICE_EXTENSION DeviceExtension);
 NTSTATUS
-ScrMapFramebuffer(PDEVICE_EXTENSION DeviceExtension);
+ScrMapFramebuffer(PDEVICE_EXTENSION DeviceExtension, BOOLEAN PixelMode);
+NTSTATUS
+ScrBlitFramebuffer(PDEVICE_EXTENSION DeviceExtension, const BOOT_DISPLAY_UPDATE *Update, const UCHAR *Source);
 VOID
 ScrFlushFramebuffer(PDEVICE_EXTENSION DeviceExtension, BOOLEAN Redraw);
 

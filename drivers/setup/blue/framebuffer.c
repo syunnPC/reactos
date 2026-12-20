@@ -96,7 +96,8 @@ ScrFindFramebuffer(
 
 NTSTATUS
 ScrMapFramebuffer(
-    _Inout_ PDEVICE_EXTENSION DeviceExtension)
+    _Inout_ PDEVICE_EXTENSION DeviceExtension,
+    _In_ BOOLEAN PixelMode)
 {
     PCM_FRAMEBUF_DEVICE_DATA Config = &DeviceExtension->VideoConfig;
     PBLUE_FRAMEBUFFER Frame = &DeviceExtension->Frame;
@@ -107,7 +108,8 @@ ScrMapFramebuffer(
     ULONG Bytes = (Config->BitsPerPixel + 7) / 8;
     ULONG Size, i;
 
-    if (Bytes < 2 || Bytes > 4 || Width < BLUE_FONT_WIDTH || Height < BLUE_FONT_HEIGHT ||
+    if (Bytes < 2 || Bytes > 4 || !Width || !Height ||
+        (!PixelMode && (Width < BLUE_FONT_WIDTH || Height < BLUE_FONT_HEIGHT)) ||
         Config->PixelsPerScanLine < Width || Config->FrameBufferOffset >= DeviceExtension->VideoRamSize ||
         Config->PixelsPerScanLine > (DeviceExtension->VideoRamSize - Config->FrameBufferOffset) / Height / Bytes)
     {
@@ -130,7 +132,7 @@ ScrMapFramebuffer(
 #endif
     if (AddressSpace == 0)
     {
-        DeviceExtension->VideoMemory = MmMapIoSpace(Physical, Size, MmFrameBufferCached);
+        DeviceExtension->VideoMemory = MmMapIoSpace(Physical, Size, MmWriteCombined);
         if (!DeviceExtension->VideoMemory)
             DeviceExtension->VideoMemory = MmMapIoSpace(Physical, Size, MmNonCached);
         if (!DeviceExtension->VideoMemory)
@@ -150,6 +152,23 @@ ScrMapFramebuffer(
         Config->PixelMasks.BlueMask = Bytes > 2 ? 0x0000FF : 0x001F;
     }
 
+    if (PixelMode)
+    {
+        DeviceExtension->DirectCopy = Bytes == 4 && Config->PixelMasks.RedMask == 0xFF0000 &&
+                                      Config->PixelMasks.GreenMask == 0x00FF00 && Config->PixelMasks.BlueMask == 0x0000FF;
+        if (!DeviceExtension->DirectCopy)
+        {
+            /* Precompute each channel independently, including non-contiguous masks. */
+            for (i = 0; i < RTL_NUMBER_OF(DeviceExtension->Red); i++)
+            {
+                DeviceExtension->Red[i] = ScrPackColor((UCHAR)i, Config->PixelMasks.RedMask);
+                DeviceExtension->Green[i] = ScrPackColor((UCHAR)i, Config->PixelMasks.GreenMask);
+                DeviceExtension->Blue[i] = ScrPackColor((UCHAR)i, Config->PixelMasks.BlueMask);
+            }
+        }
+        return STATUS_SUCCESS;
+    }
+
     for (i = 0; i < RTL_NUMBER_OF(Frame->Palette); i++)
     {
         Frame->Palette[i] = ScrPackColor(DefaultPalette[i * 3], Config->PixelMasks.RedMask) |
@@ -162,6 +181,44 @@ ScrMapFramebuffer(
     Screen->Columns = min(MAXSHORT, Width / (BLUE_FONT_WIDTH * Frame->Scale));
     Screen->Rows = min(MAXSHORT, Height / (BLUE_FONT_HEIGHT * Frame->Scale));
     DeviceExtension->WindowRows = Screen->Rows;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+ScrBlitFramebuffer(
+    _In_ PDEVICE_EXTENSION DeviceExtension,
+    _In_ const BOOT_DISPLAY_UPDATE *Update,
+    _In_ const UCHAR *Source)
+{
+    PBLUE_FRAMEBUFFER Frame = &DeviceExtension->Frame;
+    ULONG Bytes = Frame->BytesPerPixel;
+    PUCHAR Base = Frame->Base + Update->Y * Frame->Stride + Update->X * Bytes;
+    ULONG X, Y, Pixel;
+
+    for (Y = 0; Y < Update->Height; Y++)
+    {
+        const UCHAR *Row = Source + Y * Update->Stride;
+        PUCHAR Dest = Base + Y * Frame->Stride;
+
+        if (!DeviceExtension->Enabled)
+            return STATUS_DEVICE_NOT_READY;
+        if (DeviceExtension->DirectCopy)
+        {
+            RtlCopyMemory(Dest, Row, Update->Width * sizeof(ULONG));
+            continue;
+        }
+
+        for (X = 0; X < Update->Width; X++, Row += sizeof(ULONG), Dest += Bytes)
+        {
+            Pixel = DeviceExtension->Red[Row[2]] | DeviceExtension->Green[Row[1]] | DeviceExtension->Blue[Row[0]];
+            if (Bytes == 4)
+                RtlCopyMemory(Dest, &Pixel, 4);
+            else if (Bytes == 2)
+                RtlCopyMemory(Dest, &Pixel, 2);
+            else
+                RtlCopyMemory(Dest, &Pixel, 3);
+        }
+    }
     return STATUS_SUCCESS;
 }
 

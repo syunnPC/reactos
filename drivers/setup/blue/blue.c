@@ -38,7 +38,7 @@ const UCHAR DefaultPalette[] =
 
 static PDEVICE_EXTENSION DisplayDevice;
 
-/* INBV can call at HIGH_LEVEL. The console contents live in the cell buffer. */
+/* INBV can call at HIGH_LEVEL. Defer recovery to the monitor or the next blit. */
 static BOOLEAN
 NTAPI
 ScrResetDisplayParameters(
@@ -50,6 +50,14 @@ ScrResetDisplayParameters(
 }
 
 static VOID
+ScrEnable(
+    _Inout_ PDEVICE_EXTENSION DeviceExtension)
+{
+    DeviceExtension->Enabled = TRUE;
+    InbvNotifyDisplayOwnershipLost(ScrResetDisplayParameters);
+}
+
+static VOID
 ScrFlush(
     _Inout_ PDEVICE_EXTENSION DeviceExtension,
     _In_ BOOLEAN Redraw)
@@ -58,7 +66,7 @@ ScrFlush(
     ULONG Cursor = Screen->CursorY * Screen->Columns + Screen->CursorX;
     USHORT Top = DeviceExtension->WindowTop;
 
-    if (!DeviceExtension->Enabled)
+    if (!DeviceExtension->Enabled || !Screen->Cells)
         return;
 
     if (Screen->Unicode)
@@ -118,9 +126,6 @@ InbvMonitorThread(
     {
         Delay.QuadPart = DeviceExtension->Enabled ? -10000000 : -1000000;
         KeDelayExecutionThread(KernelMode, FALSE, &Delay);
-        if (DeviceExtension->Enabled)
-            continue;
-
         KeWaitForSingleObject(&DeviceExtension->Lock, Executive, KernelMode, FALSE, NULL);
         if (!DeviceExtension->Screen.Cells)
         {
@@ -131,8 +136,7 @@ InbvMonitorThread(
         }
         if (!DeviceExtension->Enabled && !InbvCheckDisplayOwnership())
         {
-            DeviceExtension->Enabled = TRUE;
-            InbvNotifyDisplayOwnershipLost(ScrResetDisplayParameters);
+            ScrEnable(DeviceExtension);
             ScrFlush(DeviceExtension, TRUE);
         }
         KeReleaseMutex(&DeviceExtension->Lock, FALSE);
@@ -145,7 +149,7 @@ ScrDisable(
 {
     PBLUE_SCREEN Screen = &DeviceExtension->Screen;
 
-    if (Screen->Cells)
+    if (Screen->Cells || DeviceExtension->PixelMode)
     {
         DeviceExtension->Enabled = FALSE;
         if (!InbvCheckDisplayOwnership())
@@ -153,8 +157,9 @@ ScrDisable(
             InbvNotifyDisplayOwnershipLost(NULL);
             InbvAcquireDisplayOwnership();
         }
-        ExFreePoolWithTag(Screen->Cells, TAG_BLUE);
     }
+    if (Screen->Cells)
+        ExFreePoolWithTag(Screen->Cells, TAG_BLUE);
     if (DeviceExtension->VideoMemory)
         MmUnmapIoSpace(DeviceExtension->VideoMemory, DeviceExtension->VideoMemorySize);
     if (Screen->FontBitfield)
@@ -164,6 +169,7 @@ ScrDisable(
     DeviceExtension->WindowTop = DeviceExtension->LastCursor = 0;
     DeviceExtension->WindowRows = 1;
     DeviceExtension->Planar = FALSE;
+    DeviceExtension->PixelMode = FALSE;
     RtlZeroMemory(&DeviceExtension->Frame, sizeof(DeviceExtension->Frame));
     RtlZeroMemory(Screen, sizeof(*Screen));
     Screen->Columns = Screen->Rows = 1;
@@ -187,7 +193,7 @@ ScrResetScreen(
         return STATUS_SUCCESS;
 
     if (DeviceExtension->VideoConfig.BitsPerPixel)
-        Status = ScrMapFramebuffer(DeviceExtension);
+        Status = ScrMapFramebuffer(DeviceExtension, FALSE);
 #ifdef BLUE_VGA
     else
         Status = ScrMapVga(DeviceExtension);
@@ -234,10 +240,74 @@ ScrResetScreen(
         Screen->Cells[i].Attribute = Screen->CharAttribute;
     }
 
-    DeviceExtension->Enabled = TRUE;
-    InbvNotifyDisplayOwnershipLost(ScrResetDisplayParameters);
+    ScrEnable(DeviceExtension);
     ScrFlush(DeviceExtension, TRUE);
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+ScrAcquireDisplay(
+    _Inout_ PDEVICE_EXTENSION DeviceExtension,
+    _Out_ BOOT_DISPLAY_INFO *Info)
+{
+    NTSTATUS Status;
+
+    if (!DeviceExtension->VideoConfig.BitsPerPixel)
+        return STATUS_NOT_SUPPORTED;
+
+    ScrDisable(DeviceExtension);
+    Status = ScrMapFramebuffer(DeviceExtension, TRUE);
+    if (!NT_SUCCESS(Status))
+    {
+        ScrDisable(DeviceExtension);
+        return Status;
+    }
+
+    DeviceExtension->PixelMode = TRUE;
+    ScrEnable(DeviceExtension);
+    Info->Width = DeviceExtension->VideoConfig.ScreenWidth;
+    Info->Height = DeviceExtension->VideoConfig.ScreenHeight;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+ScrUpdateDisplay(
+    _Inout_ PDEVICE_EXTENSION DeviceExtension,
+    _In_ PIRP Irp,
+    _In_ ULONG InputLength,
+    _In_ ULONG OutputLength)
+{
+    const BOOT_DISPLAY_UPDATE *Update = Irp->AssociatedIrp.SystemBuffer;
+    PCM_FRAMEBUF_DEVICE_DATA Config = &DeviceExtension->VideoConfig;
+    ULONGLONG Length;
+    PUCHAR Source;
+
+    if (!DeviceExtension->PixelMode)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (InputLength < sizeof(*Update) || !Update->Width || !Update->Height ||
+        Update->X >= Config->ScreenWidth || Update->Y >= Config->ScreenHeight ||
+        Update->Width > Config->ScreenWidth - Update->X || Update->Height > Config->ScreenHeight - Update->Y ||
+        Update->Width > Update->Stride / sizeof(ULONG))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    Length = (ULONGLONG)(Update->Height - 1) * Update->Stride + (ULONGLONG)Update->Width * sizeof(ULONG);
+    if (!Irp->MdlAddress || Length > OutputLength || Length > MmGetMdlByteCount(Irp->MdlAddress))
+        return STATUS_INVALID_BUFFER_SIZE;
+
+    Source = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
+    if (!Source)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    /* Pixel mode has no backing cells to redraw when the debugger releases the screen. */
+    if (!DeviceExtension->Enabled)
+    {
+        if (InbvCheckDisplayOwnership())
+            return STATUS_DEVICE_NOT_READY;
+        ScrEnable(DeviceExtension);
+    }
+    return ScrBlitFramebuffer(DeviceExtension, Update, Source);
 }
 
 static DRIVER_DISPATCH ScrCreateClose;
@@ -273,19 +343,22 @@ ScrWrite(
 {
     PDEVICE_EXTENSION DeviceExtension = DeviceObject->DeviceExtension;
     PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+    NTSTATUS Status = STATUS_SUCCESS;
 
     Irp->IoStatus.Information = 0;
     KeWaitForSingleObject(&DeviceExtension->Lock, Executive, KernelMode, FALSE, NULL);
-    if (DeviceExtension->Screen.Cells)
+    if (DeviceExtension->PixelMode)
+        Status = STATUS_INVALID_DEVICE_STATE;
+    else if (DeviceExtension->Screen.Cells)
     {
         Irp->IoStatus.Information = ScrWriteText(
             &DeviceExtension->Screen, Irp->AssociatedIrp.SystemBuffer, Stack->Parameters.Write.Length, FALSE);
         ScrFlush(DeviceExtension, FALSE);
     }
     KeReleaseMutex(&DeviceExtension->Lock, FALSE);
-    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Status = Status;
     IoCompleteRequest(Irp, IO_VIDEO_INCREMENT);
-    return STATUS_SUCCESS;
+    return Status;
 }
 
 static ULONG
@@ -429,8 +502,30 @@ ScrIoControl(
 
     Irp->IoStatus.Information = 0;
     KeWaitForSingleObject(&DeviceExtension->Lock, Executive, KernelMode, FALSE, NULL);
+    if (DeviceExtension->PixelMode && Code != IOCTL_BOOT_DISPLAY_ACQUIRE &&
+        Code != IOCTL_BOOT_DISPLAY_UPDATE && Code != IOCTL_CONSOLE_RESET_SCREEN)
+    {
+        Status = STATUS_INVALID_DEVICE_STATE;
+        goto Complete;
+    }
+
     switch (Code)
     {
+        case IOCTL_BOOT_DISPLAY_ACQUIRE:
+            if (OutputLength < sizeof(BOOT_DISPLAY_INFO))
+            {
+                Status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            Status = ScrAcquireDisplay(DeviceExtension, Buffer);
+            if (NT_SUCCESS(Status))
+                Irp->IoStatus.Information = sizeof(BOOT_DISPLAY_INFO);
+            break;
+
+        case IOCTL_BOOT_DISPLAY_UPDATE:
+            Status = ScrUpdateDisplay(DeviceExtension, Irp, InputLength, OutputLength);
+            break;
+
         case IOCTL_CONSOLE_RESET_SCREEN:
             if (InputLength >= sizeof(ULONG))
                 Status = ScrResetScreen(DeviceExtension, !!*(PULONG)Buffer);
@@ -598,6 +693,7 @@ ScrIoControl(
 
     if (NT_SUCCESS(Status) && Flush)
         ScrFlush(DeviceExtension, Redraw);
+Complete:
     KeReleaseMutex(&DeviceExtension->Lock, FALSE);
 
     Irp->IoStatus.Status = Status;
