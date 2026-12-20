@@ -19,258 +19,145 @@ extern KSPIN_LOCK KiReverseStallIpiLock;
 /* PRIVATE FUNCTIONS *********************************************************/
 
 #ifndef _M_AMD64
-
-VOID
-NTAPI
-KiIpiGenericCallTarget(IN PKIPI_CONTEXT PacketContext,
-                       IN PVOID BroadcastFunction,
-                       IN PVOID Argument,
-                       IN PVOID Count)
-{
-    /* FIXME: TODO */
-    ASSERTMSG("Not yet implemented\n", FALSE);
-}
-
 VOID
 FASTCALL
-KiIpiSend(IN KAFFINITY TargetProcessors,
-          IN ULONG IpiRequest)
-{
-    /* FIXME: TODO */
-    ASSERTMSG("Not yet implemented\n", FALSE);
-}
-
-VOID
-NTAPI
-KiIpiSendPacket(IN KAFFINITY TargetProcessors,
-                IN PKIPI_WORKER WorkerFunction,
-                IN PKIPI_BROADCAST_WORKER BroadcastFunction,
-                IN ULONG_PTR Context,
-                IN PULONG Count)
-{
-    /* FIXME: TODO */
-    ASSERTMSG("Not yet implemented\n", FALSE);
-}
-
-VOID
-FASTCALL
-KiIpiSignalPacketDone(IN PKIPI_CONTEXT PacketContext)
-{
-    /* FIXME: TODO */
-    ASSERTMSG("Not yet implemented\n", FALSE);
-}
-
-VOID
-FASTCALL
-KiIpiSignalPacketDoneAndStall(IN PKIPI_CONTEXT PacketContext,
-                              IN volatile PULONG ReverseStall)
-{
-    /* FIXME: TODO */
-    ASSERTMSG("Not yet implemented\n", FALSE);
-}
-
-#if 0
-VOID
-NTAPI
-KiIpiSendRequest(IN KAFFINITY TargetSet,
-                 IN ULONG IpiRequest)
+KiIpiSend(KAFFINITY Targets, ULONG Request)
 {
 #ifdef CONFIG_SMP
-    LONG i;
-    PKPRCB Prcb;
-    KAFFINITY Current;
+    KAFFINITY Remaining = Targets;
+    ULONG Cpu;
 
-    for (i = 0, Current = 1; i < KeNumberProcessors; i++, Current <<= 1)
+    while (BitScanForwardAffinity(&Cpu, Remaining))
     {
-        if (TargetSet & Current)
-        {
-            /* Get the PRCB for this CPU */
-            Prcb = KiProcessorBlock[i];
-
-            InterlockedBitTestAndSet((PLONG)&Prcb->IpiFrozen, IpiRequest);
-            HalRequestIpi(i);
-        }
+        InterlockedBitTestAndSet((PLONG)&KiProcessorBlock[Cpu]->RequestSummary, Request);
+        Remaining &= ~AFFINITY_MASK(Cpu);
     }
+    HalRequestIpi(Targets);
 #endif
 }
 
-VOID
+BOOLEAN
 NTAPI
-KiIpiSendPacket(IN KAFFINITY TargetSet,
-                IN PKIPI_BROADCAST_WORKER WorkerRoutine,
-                IN ULONG_PTR Argument,
-                IN ULONG Count,
-                IN BOOLEAN Synchronize)
+KiIpiServiceRoutine(PKTRAP_FRAME TrapFrame, PKEXCEPTION_FRAME ExceptionFrame)
 {
 #ifdef CONFIG_SMP
-    KAFFINITY Processor;
-    LONG i;
-    PKPRCB Prcb, CurrentPrcb;
-    KIRQL oldIrql;
+    PKPRCB Prcb = KeGetCurrentPrcb();
+    ULONG Requests = InterlockedExchange((PLONG)&Prcb->RequestSummary, 0);
 
-    ASSERT(KeGetCurrentIrql() == SYNCH_LEVEL);
-
-    CurrentPrcb = KeGetCurrentPrcb();
-    (void)InterlockedExchangeUL(&CurrentPrcb->TargetSet, TargetSet);
-    (void)InterlockedExchangeUL(&CurrentPrcb->WorkerRoutine, (ULONG_PTR)WorkerRoutine);
-    (void)InterlockedExchangePointer(&CurrentPrcb->CurrentPacket[0], Argument);
-    (void)InterlockedExchangeUL(&CurrentPrcb->CurrentPacket[1], Count);
-    (void)InterlockedExchangeUL(&CurrentPrcb->CurrentPacket[2], Synchronize ? 1 : 0);
-
-    for (i = 0, Processor = 1; i < KeNumberProcessors; i++, Processor <<= 1)
+    if (Requests & (1 << IPI_APC))
+        HalRequestSoftwareInterrupt(APC_LEVEL);
+    if (Requests & (1 << IPI_DPC))
     {
-        if (TargetSet & Processor)
-        {
-            Prcb = KiProcessorBlock[i];
-            while (0 != InterlockedCompareExchangeUL(&Prcb->SignalDone, (LONG)CurrentPrcb, 0));
-            InterlockedBitTestAndSet((PLONG)&Prcb->IpiFrozen, IPI_SYNCH_REQUEST);
-            if (Processor != CurrentPrcb->SetMember)
-            {
-                HalRequestIpi(i);
-            }
-        }
+        Prcb->DpcInterruptRequested = TRUE;
+        HalRequestSoftwareInterrupt(DISPATCH_LEVEL);
     }
-    if (TargetSet & CurrentPrcb->SetMember)
+    if (Requests & (1 << IPI_PACKET_READY))
     {
-        KeRaiseIrql(IPI_LEVEL, &oldIrql);
-        KiIpiServiceRoutine(NULL, NULL);
-        KeLowerIrql(oldIrql);
+        PKPRCB Sender = (PKPRCB)Prcb->SignalDone;
+        Sender->WorkerRoutine(Sender, (PVOID)Sender->CurrentPacket[0],
+                              (PVOID)Sender->CurrentPacket[1], (PVOID)Sender->CurrentPacket[2]);
     }
 #endif
+    return TRUE;
+}
+
+#ifdef CONFIG_SMP
+VOID
+NTAPI
+KiIpiSendPacket(
+    KAFFINITY Targets,
+    PKIPI_WORKER Worker,
+    PKIPI_BROADCAST_WORKER Function,
+    ULONG_PTR Argument,
+    PULONG Count)
+{
+    PKPRCB Sender = KeGetCurrentPrcb();
+    KAFFINITY Remaining = Targets;
+    ULONG Cpu;
+
+    Sender->WorkerRoutine = Worker;
+    Sender->CurrentPacket[0] = Function;
+    Sender->CurrentPacket[1] = (PVOID)Argument;
+    Sender->CurrentPacket[2] = Count;
+    Sender->TargetSet = Targets;
+    while (BitScanForwardAffinity(&Cpu, Remaining))
+    {
+        PKPRCB Target = KiProcessorBlock[Cpu];
+        while (InterlockedCompareExchangePointer((PVOID *)&Target->SignalDone, Sender, NULL))
+            YieldProcessor();
+        Remaining &= ~AFFINITY_MASK(Cpu);
+    }
+    KiIpiSend(Targets, IPI_PACKET_READY);
+}
+#endif
+#endif
+
+#ifdef CONFIG_SMP
+VOID
+FASTCALL
+KiIpiSignalPacketDone(PKIPI_CONTEXT Packet)
+{
+    PKPRCB Sender = Packet;
+    PKPRCB Prcb = KeGetCurrentPrcb();
+
+#ifndef _M_AMD64
+    InterlockedExchangePointer((PVOID *)&Prcb->SignalDone, NULL);
+#endif
+    InterlockedBitTestAndResetAffinity(&Sender->TargetSet, Prcb->Number);
+}
+
+static VOID
+NTAPI
+KiIpiGenericCallTarget(PKIPI_CONTEXT Packet, PVOID Function, PVOID Argument, PVOID Barrier)
+{
+    InterlockedDecrement((PLONG)Barrier);
+    while (*(volatile ULONG *)Barrier)
+        YieldProcessor();
+    KeMemoryBarrier();
+    ((PKIPI_BROADCAST_WORKER)Function)((ULONG_PTR)Argument);
+    KiIpiSignalPacketDone(Packet);
 }
 #endif
 
 /* PUBLIC FUNCTIONS **********************************************************/
 
-/*
- * @implemented
- */
-BOOLEAN
-NTAPI
-KiIpiServiceRoutine(IN PKTRAP_FRAME TrapFrame,
-                    IN PKEXCEPTION_FRAME ExceptionFrame)
-{
-#ifdef CONFIG_SMP
-    PKPRCB Prcb;
-    ASSERT(KeGetCurrentIrql() == IPI_LEVEL);
-
-    Prcb = KeGetCurrentPrcb();
-
-    if (InterlockedBitTestAndReset((PLONG)&Prcb->IpiFrozen, IPI_APC))
-    {
-        HalRequestSoftwareInterrupt(APC_LEVEL);
-    }
-
-    if (InterlockedBitTestAndReset((PLONG)&Prcb->IpiFrozen, IPI_DPC))
-    {
-        Prcb->DpcInterruptRequested = TRUE;
-        HalRequestSoftwareInterrupt(DISPATCH_LEVEL);
-    }
-
-    if (InterlockedBitTestAndReset((PLONG)&Prcb->IpiFrozen, IPI_SYNCH_REQUEST))
-    {
-#if defined(_M_ARM) || defined(_M_AMD64)
-        DbgBreakPoint();
-#else
-        (void)InterlockedDecrementUL(&Prcb->SignalDone->CurrentPacket[1]);
-        if (InterlockedCompareExchangeUL(&Prcb->SignalDone->CurrentPacket[2], 0, 0))
-        {
-            while (0 != InterlockedCompareExchangeUL(&Prcb->SignalDone->CurrentPacket[1], 0, 0));
-        }
-        ((VOID (NTAPI*)(PVOID))(Prcb->SignalDone->WorkerRoutine))(Prcb->SignalDone->CurrentPacket[0]);
-        InterlockedBitTestAndReset((PLONG)&Prcb->SignalDone->TargetSet, KeGetCurrentProcessorNumber());
-        if (InterlockedCompareExchangeUL(&Prcb->SignalDone->CurrentPacket[2], 0, 0))
-        {
-            while (0 != InterlockedCompareExchangeUL(&Prcb->SignalDone->TargetSet, 0, 0));
-        }
-        (void)InterlockedExchangePointer((PVOID*)&Prcb->SignalDone, NULL);
-#endif // _M_ARM
-    }
-#endif
-   return TRUE;
-}
-
-/*
- * @implemented
- */
 ULONG_PTR
 NTAPI
-KeIpiGenericCall(IN PKIPI_BROADCAST_WORKER Function,
-                 IN ULONG_PTR Argument)
+KeIpiGenericCall(PKIPI_BROADCAST_WORKER Function, ULONG_PTR Argument)
 {
-    ULONG_PTR Status;
-    KIRQL OldIrql, OldIrql2;
+    ULONG_PTR Result;
+    KIRQL OldIrql = KeGetCurrentIrql();
+    KIRQL Irql;
 #ifdef CONFIG_SMP
-    KAFFINITY Affinity;
-    ULONG Count;
-    PKPRCB Prcb = KeGetCurrentPrcb();
+    PKPRCB Prcb;
+    KAFFINITY Targets, Remaining;
+    volatile ULONG Count = 1;
 #endif
 
-    /* Raise to DPC level if required */
-    OldIrql = KeGetCurrentIrql();
-    if (OldIrql < DISPATCH_LEVEL) KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
-
-#ifdef CONFIG_SMP
-    /* Get current processor count and affinity */
-    Count = KeNumberProcessors;
-    Affinity = KeActiveProcessors;
-
-    /* Exclude ourselves */
-    Affinity &= ~Prcb->SetMember;
-#endif
-
-    /* Acquire the IPI lock */
+    if (OldIrql < DISPATCH_LEVEL)
+        KeRaiseIrql(DISPATCH_LEVEL, &Irql);
     KeAcquireSpinLockAtDpcLevel(&KiReverseStallIpiLock);
-
 #ifdef CONFIG_SMP
-    /* Make sure this is MP */
-    if (Affinity)
+    Prcb = KeGetCurrentPrcb();
+    Targets = KeActiveProcessors & ~Prcb->SetMember;
+    if (Targets)
     {
-        /* Send an IPI */
-        KiIpiSendPacket(Affinity,
-                        KiIpiGenericCallTarget,
-                        Function,
-                        Argument,
-                        &Count);
-
-        /* Spin until the other processors are ready */
+        for (Remaining = Targets; Remaining; Remaining &= Remaining - 1)
+            ++Count;
+        KiIpiSendPacket(Targets, KiIpiGenericCallTarget, Function, Argument, (PULONG)&Count);
         while (Count != 1)
-        {
             YieldProcessor();
-            KeMemoryBarrierWithoutFence();
-        }
     }
 #endif
-
-    /* Raise to IPI level */
-    KeRaiseIrql(IPI_LEVEL, &OldIrql2);
-
+    KeRaiseIrql(IPI_LEVEL, &Irql);
 #ifdef CONFIG_SMP
-    /* Let the other processors know it is time */
-    Count = 0;
+    InterlockedDecrement((PLONG)&Count);
 #endif
-
-    /* Call the function */
-    Status = Function(Argument);
-
+    Result = Function(Argument);
 #ifdef CONFIG_SMP
-    /* If this is MP, wait for the other processors to finish */
-    if (Affinity)
-    {
-        /* Sanity check */
-        ASSERT(Prcb == KeGetCurrentPrcb());
-
-        /* FIXME: TODO */
-        ASSERTMSG("Not yet implemented\n", FALSE);
-    }
+    KiIpiStallOnPacketTargets(Prcb);
 #endif
-
-    /* Release the lock */
     KeReleaseSpinLockFromDpcLevel(&KiReverseStallIpiLock);
-
-    /* Lower IRQL back */
     KeLowerIrql(OldIrql);
-    return Status;
+    return Result;
 }
-
-#endif // !_M_AMD64

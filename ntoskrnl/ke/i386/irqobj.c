@@ -169,6 +169,17 @@ KiUnexpectedInterruptTailHandler(IN PKTRAP_FRAME TrapFrame)
     /* Increase interrupt count */
     KeGetCurrentPrcb()->InterruptCount++;
 
+#ifdef CONFIG_SMP
+    /* The APIC HAL reserves vector 0xE1 for processor requests. */
+    if (TrapFrame->ErrCode == 0xE1)
+    {
+        if (!HalBeginSystemInterrupt(IPI_LEVEL, TrapFrame->ErrCode, &OldIrql))
+            KiExitInterrupt(TrapFrame, OldIrql, TRUE);
+        KiIpiServiceRoutine(TrapFrame, NULL);
+        KiExitInterrupt(TrapFrame, OldIrql, FALSE);
+    }
+#endif
+
     /* Start the interrupt */
     if (HalBeginSystemInterrupt(HIGH_LEVEL, TrapFrame->ErrCode, &OldIrql))
     {

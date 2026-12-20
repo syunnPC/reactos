@@ -23,6 +23,8 @@ typedef struct _PSP_CREATE_DATA
     UNICODE_STRING ImageName;
     PS_MEMORY_RESERVE Reserve;
     PS_STD_HANDLE_INFO StdHandles;
+    PEJOB *Jobs;
+    ULONG JobCount;
     RTL_USER_PROCESS_PARAMETERS Parameters;
     GROUP_AFFINITY Affinity;
     PROCESSOR_NUMBER IdealProcessor;
@@ -37,6 +39,39 @@ PspCompareHandles(const void *Left, const void *Right)
     ULONG_PTR B = *(const ULONG_PTR *)Right;
 
     return (A > B) - (A < B);
+}
+
+static NTSTATUS
+PspCaptureJobList(
+    _Inout_ PPSP_CREATE_DATA Data,
+    _In_ PPS_ATTRIBUTE Attribute,
+    _In_ KPROCESSOR_MODE Mode)
+{
+    SIZE_T Size = Attribute->Size;
+    SIZE_T Count = Size / sizeof(HANDLE);
+    NTSTATUS Status;
+
+    if (!Count || Size % sizeof(HANDLE) || Count > (1UL << HANDLE_INDEX_BITS))
+        return STATUS_INVALID_PARAMETER;
+    if (Mode != KernelMode)
+        ProbeForRead(Attribute->ValuePtr, Size, TYPE_ALIGNMENT(HANDLE));
+
+    /* Replace each captured handle with its reference as it is validated. */
+    Data->Jobs = ExAllocatePoolWithTag(PagedPool, Size, TAG_USER_PROCESS);
+    if (!Data->Jobs)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlCopyMemory(Data->Jobs, Attribute->ValuePtr, Size);
+    while (Data->JobCount < Count)
+    {
+        PEJOB *Job = &Data->Jobs[Data->JobCount];
+        Status = ObReferenceObjectByHandle(*Job, JOB_OBJECT_ASSIGN_PROCESS, PsJobType, Mode, (PVOID *)Job, NULL);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        Data->JobCount++;
+    }
+
+    /* EPROCESS has one job link. Reject nesting before publishing membership. */
+    return Count == 1 ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
 }
 
 static NTSTATUS
@@ -95,6 +130,14 @@ PspCaptureProcessAttributes(
                 RtlCopyMemory(Data->Context.HandleList, Attribute->ValuePtr, Size);
                 qsort(Data->Context.HandleList, Data->Context.HandleCount, sizeof(HANDLE), PspCompareHandles);
                 break;
+
+            case PS_ATTRIBUTE_JOB_LIST:
+            {
+                NTSTATUS Status = PspCaptureJobList(Data, Attribute, Mode);
+                if (!NT_SUCCESS(Status))
+                    return Status;
+                break;
+            }
 
             case PS_ATTRIBUTE_PRIORITY_CLASS:
                 if (Size != sizeof(UCHAR) || !Attribute->Value ||
@@ -762,7 +805,7 @@ NtCreateUserProcess(
     PPS_ATTRIBUTE Attributes;
     OBJECT_ATTRIBUTES ObjectAttributes;
     IO_STATUS_BLOCK IoStatus;
-    PS_CREATE_INFO Input;
+    PS_CREATE_INFO Input = {0};
     HANDLE File = NULL, Section = NULL, Process = NULL, Thread = NULL;
     HANDLE UserFile = NULL, UserSection = NULL, Parent;
     PETHREAD InitialThread = NULL;
@@ -774,7 +817,7 @@ NtCreateUserProcess(
 
     if (ProcessFlags & ~(PROCESS_CREATE_FLAGS_BREAKAWAY | PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT |
                          PROCESS_CREATE_FLAGS_INHERIT_HANDLES | PROCESS_CREATE_FLAGS_SUSPENDED) ||
-        ThreadFlags & ~THREAD_CREATE_FLAGS_CREATE_SUSPENDED)
+        ThreadFlags & ~(THREAD_CREATE_FLAGS_CREATE_SUSPENDED | THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER))
         return STATUS_INVALID_PARAMETER;
 
     Data = ExAllocatePoolWithTag(PagedPool, sizeof(*Data), TAG_USER_PROCESS);
@@ -795,7 +838,7 @@ NtCreateUserProcess(
     }
     _SEH2_END;
     if (!NT_SUCCESS(Status))
-        goto Cleanup;
+        goto ReturnInfo;
 
     InitializeObjectAttributes(
         &ObjectAttributes, &Data->ImageName,
@@ -817,7 +860,7 @@ NtCreateUserProcess(
     {
         Status = ZwQuerySection(Section, SectionImageInformation, &Data->Image, sizeof(Data->Image), NULL);
         if (!NT_SUCCESS(Status))
-            goto Cleanup;
+            goto ReturnInfo;
         if (Data->Image.Machine != IMAGE_FILE_MACHINE_NATIVE)
             Status = STATUS_INVALID_IMAGE_FORMAT;
     }
@@ -863,7 +906,20 @@ NtCreateUserProcess(
         ProcessFlags & ~PROCESS_CREATE_FLAGS_SUSPENDED, Section, Attributes[PsAttributeDebugObject].ValuePtr, NULL,
         FALSE, &Data->Context);
     if (!NT_SUCCESS(Status))
-        goto Cleanup;
+        goto ReturnInfo;
+
+    if (Data->JobCount)
+    {
+        PEJOB Job = Data->Jobs[0];
+        if (Job->SessionId != PsGetProcessSessionId(Data->Context.Process))
+        {
+            Status = STATUS_ACCESS_DENIED;
+            goto ReturnInfo;
+        }
+        Status = PspAssignProcessToJob(Data->Context.Process, Job);
+        if (!NT_SUCCESS(Status))
+            goto ReturnInfo;
+    }
 
     if (Attributes[PsAttributeErrorMode].Size)
     {
@@ -878,12 +934,12 @@ NtCreateUserProcess(
                                    &Data->Emulator.Startup.Info.GuestFileHandle,
                                    FILE_READ_DATA | FILE_EXECUTE | SYNCHRONIZE, 0, 0, KernelMode);
         if (!NT_SUCCESS(Status))
-            goto Cleanup;
+            goto ReturnInfo;
     }
 
     Status = PspDuplicateStandardHandles(Data, ProcessFlags, Mode);
     if (!NT_SUCCESS(Status))
-        goto Cleanup;
+        goto ReturnInfo;
     Status = PspInitializeUserProcess(Data, ProcessParameters, Mode, Input.InitState.DetectManifest);
     if (Status == STATUS_INVALID_IMAGE_FORMAT)
     {
@@ -892,14 +948,14 @@ NtCreateUserProcess(
         goto ReturnInfo;
     }
     if (!NT_SUCCESS(Status))
-        goto Cleanup;
+        goto ReturnInfo;
 
     Status = PspReturnImageHandle(File, &UserFile);
     if (!NT_SUCCESS(Status))
-        goto Cleanup;
+        goto ReturnInfo;
     Status = PspReturnImageHandle(Section, &UserSection);
     if (!NT_SUCCESS(Status))
-        goto Cleanup;
+        goto ReturnInfo;
 
     StartRoutine = Data->Image.TransferAddress;
     if (Emulated)
@@ -908,26 +964,27 @@ NtCreateUserProcess(
         Status = RtlpFindExportedRoutineByName(PspSystemDllBase, "RtlExitUserThread", &StartRoutine,
                                                NULL, STATUS_PROCEDURE_NOT_FOUND);
         if (!NT_SUCCESS(Status))
-            goto Cleanup;
+            goto ReturnInfo;
     }
 
     /* Publish the results before allowing the initial thread to run. */
     Status = PspCreateUserThread(
         &Thread, ThreadDesiredAccess, ThreadObjectAttributes, Data->Context.Process, StartRoutine,
-        Data->Context.Process->Peb, THREAD_CREATE_FLAGS_CREATE_SUSPENDED, Emulated ? 0 : Data->Image.ZeroBits,
-        Emulated ? PAGE_SIZE : Data->Image.CommittedStackSize, Emulated ? 0x100000 : Data->Image.MaximumStackSize, &Data->ClientId, &Data->Teb, Data->Affinity.Mask,
-        Data->IdealProcessor.Number);
+        Data->Context.Process->Peb, ThreadFlags | THREAD_CREATE_FLAGS_CREATE_SUSPENDED,
+        Emulated ? 0 : Data->Image.ZeroBits, Emulated ? PAGE_SIZE : Data->Image.CommittedStackSize,
+        Emulated ? 0x100000 : Data->Image.MaximumStackSize, &Data->ClientId, &Data->Teb,
+        Data->Affinity.Mask, Data->IdealProcessor.Number);
     if (!NT_SUCCESS(Status))
     {
         Thread = NULL;
-        goto Cleanup;
+        goto ReturnInfo;
     }
 
     if (!(ThreadFlags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) && !(ProcessFlags & PROCESS_CREATE_FLAGS_SUSPENDED))
     {
         Status = PsLookupThreadByThreadId(Data->ClientId.UniqueThread, &InitialThread);
         if (!NT_SUCCESS(Status))
-            goto Cleanup;
+            goto ReturnInfo;
     }
 
     Data->Info.State = PsCreateSuccess;
@@ -935,6 +992,15 @@ NtCreateUserProcess(
     Data->Info.SuccessState.SectionHandle = UserSection;
 
 ReturnInfo:
+    if (Data->Info.State == PsCreateInitialState)
+    {
+        /* Only return an initial-state record on request. Discard partial
+         * success data, including addresses in a failed process. */
+        if (!Data->Info.Size || !Input.InitState.WriteOutputOnExit)
+            goto Cleanup;
+        RtlZeroMemory(&Data->Info, sizeof(Data->Info));
+        Data->Info.Size = sizeof(Data->Info);
+    }
     _SEH2_TRY
     {
         PspReturnUserProcess(Data, ProcessHandle, ThreadHandle, CreateInfo, Process, Thread);
@@ -984,6 +1050,15 @@ Cleanup:
     if (File)
         ZwClose(File);
     RtlpFreeImageEmulator(&Data->Emulator);
+    if (Data->Jobs)
+    {
+        while (Data->JobCount)
+        {
+            Data->JobCount--;
+            ObDereferenceObject(Data->Jobs[Data->JobCount]);
+        }
+        ExFreePoolWithTag(Data->Jobs, TAG_USER_PROCESS);
+    }
     if (Data->Context.HandleList)
         ExFreePoolWithTag(Data->Context.HandleList, TAG_USER_PROCESS);
     if (Data->ImageName.Buffer)

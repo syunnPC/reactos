@@ -20,6 +20,9 @@ EXTERN KiGeneralProtectionFaultHandler:PROC
 EXTERN KiXmmExceptionHandler:PROC
 EXTERN KiDeliverApc:PROC
 EXTERN KiDpcInterruptHandler:PROC
+#ifdef CONFIG_SMP
+EXTERN KiIpiServiceRoutine:PROC
+#endif
 EXTERN PsConvertToGuiThread:PROC
 EXTERN MmCreateKernelStack:PROC
 EXTERN MmDeleteKernelStack:PROC
@@ -692,7 +695,11 @@ PUBLIC KiIpiInterrupt
     /* End the interrupt */
     mov dword ptr [APIC_EOI], 0
 
-    int 3
+#ifdef CONFIG_SMP
+    mov rcx, rbp
+    xor edx, edx
+    call KiIpiServiceRoutine
+#endif
 
     /* Go back to the old irql */
     movzx rax, byte ptr [rbp + KTRAP_FRAME_PreviousIrql]

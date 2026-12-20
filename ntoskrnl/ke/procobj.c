@@ -31,6 +31,47 @@ PVOID KeRaiseUserExceptionDispatcher;
 
 /* PRIVATE FUNCTIONS *********************************************************/
 
+#ifdef CONFIG_SMP
+static VOID
+NTAPI
+KiFlushProcessWriteBuffersTarget(PKIPI_CONTEXT Packet, PVOID Argument1, PVOID Argument2, PVOID Argument3)
+{
+    KeMemoryBarrier();
+    KiIpiSignalPacketDone(Packet);
+}
+#endif
+
+VOID
+NTAPI
+KeFlushProcessWriteBuffers(VOID)
+{
+#ifdef CONFIG_SMP
+    KIRQL OldIrql = KeRaiseIrqlToSynchLevel();
+    PKPRCB Prcb = KeGetCurrentPrcb();
+    KAFFINITY Targets;
+
+    /* Process switches update ActiveProcessors with interlocked operations. */
+    KeMemoryBarrier();
+    Targets = PsGetCurrentProcess()->Pcb.ActiveProcessors & KeActiveProcessors & ~Prcb->SetMember;
+    if (Targets)
+    {
+        KiIpiSendPacket(Targets, KiFlushProcessWriteBuffersTarget, NULL, 0, NULL);
+        KiIpiStallOnPacketTargets(Prcb);
+    }
+    KeLowerIrql(OldIrql);
+#else
+    KeMemoryBarrier();
+#endif
+}
+
+NTSTATUS
+NTAPI
+NtFlushProcessWriteBuffers(VOID)
+{
+    KeFlushProcessWriteBuffers();
+    return STATUS_SUCCESS;
+}
+
 VOID
 NTAPI
 KiAttachProcess(IN PKTHREAD Thread,

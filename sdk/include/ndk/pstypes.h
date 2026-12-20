@@ -144,6 +144,10 @@ typedef enum _PS_ATTRIBUTE_NUM
     PsAttributePreferredNode,
     PsAttributeIdealProcessor,
     PsAttributeUmsThread,
+    PsAttributeMitigationOptions,
+    PsAttributeProtectionLevel,
+    PsAttributeSecureProcess,
+    PsAttributeJobList,
     PsAttributeMax
 } PS_ATTRIBUTE_NUM;
 
@@ -163,6 +167,7 @@ typedef enum _PS_ATTRIBUTE_NUM
 #define PS_ATTRIBUTE_PREFERRED_NODE  PsAttributeValue(PsAttributePreferredNode, FALSE, TRUE, FALSE)
 #define PS_ATTRIBUTE_IDEAL_PROCESSOR PsAttributeValue(PsAttributeIdealProcessor, TRUE, TRUE, FALSE)
 #define PS_ATTRIBUTE_UMS_THREAD      PsAttributeValue(PsAttributeUmsThread, TRUE, TRUE, FALSE)
+#define PS_ATTRIBUTE_JOB_LIST        PsAttributeValue(PsAttributeJobList, FALSE, TRUE, FALSE)
 
 typedef struct _PS_ATTRIBUTE
 {

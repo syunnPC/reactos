@@ -22,6 +22,7 @@ SECTIONS
     .rdata ALIGN(0x2000) :
     {
         *(.rodata .rodata.* .gnu.linkonce.r.*)
+        KEEP(*(.rdata$T))
         *(.data.rel.ro .data.rel.ro.*)
         *(.opd)
         . = ALIGN(8);

@@ -349,6 +349,10 @@ KeWaitForGate(
 /* ipi.c ********************************************************************/
 
 VOID
+NTAPI
+KeFlushProcessWriteBuffers(VOID);
+
+VOID
 FASTCALL
 KiIpiSend(
     KAFFINITY TargetSet,
@@ -371,12 +375,16 @@ KiIpiSignalPacketDone(
     IN PKIPI_CONTEXT PacketContext
 );
 
+#ifdef CONFIG_SMP
+FORCEINLINE
 VOID
-FASTCALL
-KiIpiSignalPacketDoneAndStall(
-    IN PKIPI_CONTEXT PacketContext,
-    IN volatile PULONG ReverseStall
-);
+KiIpiStallOnPacketTargets(_In_ PKPRCB Prcb)
+{
+    while (*(volatile KAFFINITY *)&Prcb->TargetSet)
+        YieldProcessor();
+    KeMemoryBarrier();
+}
+#endif
 
 /* next file ***************************************************************/
 

@@ -1412,6 +1412,16 @@ GetStartupInfoW(IN LPSTARTUPINFOW lpStartupInfo)
 /*
  * @implemented
  */
+VOID
+WINAPI
+FlushProcessWriteBuffers(VOID)
+{
+    NtFlushProcessWriteBuffers();
+}
+
+/*
+ * @implemented
+ */
 BOOL
 WINAPI
 FlushInstructionCache(IN HANDLE hProcess,

@@ -442,7 +442,8 @@ TestCompletion(VOID)
     Check(NtRemoveIoCompletionEx(Port, Entries, 0, &Count, &Poll, FALSE) == STATUS_INVALID_PARAMETER);
     for (i = 0; i < RTL_NUMBER_OF(Entries) + 1; ++i)
         Check(NtSetIoCompletion(Port, UlongToPtr(i), Port, STATUS_CANCELLED, i + 10) == STATUS_SUCCESS);
-    Check(NtRemoveIoCompletionEx(Port, (PVOID)(ULONG_PTR)-1, 1, &Count, &Poll, FALSE) == STATUS_ACCESS_VIOLATION);
+    Check(NtRemoveIoCompletionEx(Port, (PVOID)((PUCHAR)Entries + 1), 1, &Count, &Poll, FALSE) == STATUS_DATATYPE_MISALIGNMENT);
+    Check(NtRemoveIoCompletionEx(Port, (PVOID)(ULONG_PTR)-PAGE_SIZE, 1, &Count, &Poll, FALSE) == STATUS_ACCESS_VIOLATION);
     Check(NtRemoveIoCompletionEx(Port, Entries, RTL_NUMBER_OF(Entries), &Count, &Poll, FALSE) == STATUS_SUCCESS);
     Check(Count == RTL_NUMBER_OF(Entries));
     for (i = 0; i < Count; ++i)

@@ -21,6 +21,7 @@ foreach(base IN LISTS dll_bases)
     math(EXPR ${base} "${${base}} - 0x10400000000" OUTPUT_FORMAT HEXADECIMAL)
 endforeach()
 add_subdirectory(dll/ntdll)
+add_subdirectory(modules/rostests/tests EXCLUDE_FROM_ALL)
 
 add_subdirectory(base/applications/ntview)
 add_subdirectory(base/system/ntcomp)
@@ -38,6 +39,12 @@ add_custom_target(ia64_native_check
             $<TARGET_FILE:smss> $<TARGET_FILE:psxss> $<TARGET_FILE:elfss>
             $<TARGET_FILE:lxabi>
             $<TARGET_FILE:psxtest> $<TARGET_FILE:psxcat>
+            $<TARGET_FILE:ntalpc_test> $<TARGET_FILE:ntalpcview_test> $<TARGET_FILE:ntalpclist_test>
+            $<TARGET_FILE:ntsync_test> $<TARGET_FILE:ntthread_test>
+            $<TARGET_FILE:ntclone_test> $<TARGET_FILE:ntuserprocess_test>
+            $<TARGET_FILE:ntimageexec_test> $<TARGET_FILE:ntimageexec_win32> $<TARGET_FILE:ntemudll>
+            $<TARGET_FILE:ntelf_test> $<TARGET_FILE:ntelfprocess_test>
+            $<TARGET_FILE:ntdisplay_test> $<TARGET_FILE:ntsurface_test>
     VERBATIM)
 
 add_subdirectory(sdk/lib/cmlib EXCLUDE_FROM_ALL)

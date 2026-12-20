@@ -962,9 +962,19 @@ MmCreateTeb(IN PEPROCESS Process,
     }
     _SEH2_END;
 
-    //
-    // Return
-    //
+#ifdef _M_IA64
+    /* The RSE spills into the low end of a thread's stack allocation.
+     * Record it while attached, before the thread can run. */
+    if (NT_SUCCESS(Status) && InitialTeb->AllocatedStackBase)
+    {
+        MmLockAddressSpace(&Process->Vm);
+        Vad = MiLocateAddress(InitialTeb->AllocatedStackBase);
+        if (Vad && !MI_IS_ROSMM_VAD(Vad) && Vad->u.VadFlags.PrivateMemory)
+            Vad->u.VadFlags.BackingStore = TRUE;
+        MmUnlockAddressSpace(&Process->Vm);
+    }
+#endif
+
     KeDetachProcess();
     if (NT_SUCCESS(Status))
         *BaseTeb = Teb;

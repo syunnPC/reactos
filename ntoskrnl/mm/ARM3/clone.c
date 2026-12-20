@@ -415,10 +415,13 @@ MiCloneVadPages(
     BOOLEAN CopyOnWrite = TRUE;
 
 #ifdef _M_IA64
-    /* Trap entry must flush the user register stack before it can service
-     * a write fault. Keep the active backing store writable in both processes. */
+    /* Trap entry must spill registers before handling a write fault. Keep
+     * every thread's backing store writable, including the caller's current
+     * register stack if it has switched to a different allocation. */
     PKTHREAD Thread = KeGetCurrentThread();
-    if (!Area && Parent == PsGetCurrentThread()->ThreadsProcess && Thread->TrapFrame)
+    if (!Area && Vad->u.VadFlags.BackingStore)
+        CopyOnWrite = FALSE;
+    else if (!Area && Parent == PsGetCurrentThread()->ThreadsProcess && Thread->TrapFrame)
     {
         ULONG_PTR BspVpn = Thread->TrapFrame->RsBSP >> PAGE_SHIFT;
         if (BspVpn >= Start && BspVpn <= Vad->EndingVpn)

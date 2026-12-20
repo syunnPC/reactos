@@ -458,6 +458,13 @@ NtCreateThreadEx(
 NTSYSCALLAPI
 NTSTATUS
 NTAPI
+NtFlushProcessWriteBuffers(
+    VOID
+);
+
+NTSYSCALLAPI
+NTSTATUS
+NTAPI
 NtCreateUserProcess(
     _Out_ PHANDLE ProcessHandle,
     _Out_ PHANDLE ThreadHandle,
@@ -795,6 +802,13 @@ ZwCreateThreadEx(
     _In_ SIZE_T StackSize,
     _In_ SIZE_T MaximumStackSize,
     _In_opt_ PPS_ATTRIBUTE_LIST AttributeList
+);
+
+NTSYSAPI
+NTSTATUS
+NTAPI
+ZwFlushProcessWriteBuffers(
+    VOID
 );
 
 NTSYSAPI

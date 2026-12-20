@@ -12,6 +12,7 @@
 #define NTOS_MODE_USER
 #include <ndk/exfuncs.h>
 #include <ndk/iofuncs.h>
+#include <ndk/kefuncs.h>
 #include <ndk/mmfuncs.h>
 #include <ndk/obfuncs.h>
 #include <ndk/psfuncs.h>
@@ -85,6 +86,174 @@ SetAttribute(PPS_ATTRIBUTE Attribute, ULONG_PTR Type, SIZE_T Size, PVOID Value)
     Attribute->Size = Size;
     Attribute->ValuePtr = Value;
     Attribute->ReturnLength = NULL;
+}
+
+static volatile LONG StopWorker;
+static ULONG WorkerCpu;
+
+static NTSTATUS NTAPI
+FlushWorker(PVOID Ready)
+{
+    WorkerCpu = NtGetCurrentProcessorNumber();
+    Check(NT_SUCCESS(NtSetEvent(Ready, NULL)));
+    do
+    {
+        Check(ZwFlushProcessWriteBuffers() == STATUS_SUCCESS);
+    } while (!StopWorker);
+    return STATUS_SUCCESS;
+}
+
+static VOID
+CheckWriteBuffers(VOID)
+{
+    PS_ATTRIBUTE_LIST List;
+    GROUP_AFFINITY WorkerAffinity = {0};
+    THREAD_BASIC_INFORMATION Basic;
+    PROCESS_BASIC_INFORMATION Process;
+    KAFFINITY Mask, First;
+    HANDLE Ready, Worker;
+    LARGE_INTEGER Timeout;
+    ULONG Index;
+
+    Check(NT_SUCCESS(NtQueryInformationThread(NtCurrentThread(), ThreadBasicInformation, &Basic, sizeof(Basic), NULL)));
+    Check(NT_SUCCESS(NtQueryInformationProcess(
+        NtCurrentProcess(), ProcessBasicInformation, &Process, sizeof(Process), NULL)));
+    First = Basic.AffinityMask & -Basic.AffinityMask;
+    Mask = Process.AffinityMask & ~First;
+    WorkerAffinity.Mask = Mask ? Mask & -Mask : First;
+    Check(NT_SUCCESS(NtSetInformationThread(NtCurrentThread(), ThreadAffinityMask, &First, sizeof(First))));
+    Check(NT_SUCCESS(NtCreateEvent(&Ready, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE)));
+    List.TotalLength = sizeof(List);
+    SetAttribute(&List.Attributes[0], PS_ATTRIBUTE_GROUP_AFFINITY, sizeof(WorkerAffinity), &WorkerAffinity);
+    Check(NT_SUCCESS(NtCreateThreadEx(
+        &Worker, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(), FlushWorker, Ready, 0, 0, 0, 0, &List)));
+    Timeout.QuadPart = -100000000;
+    Check(NtWaitForSingleObject(Ready, FALSE, &Timeout) == STATUS_SUCCESS);
+    Check(((KAFFINITY)1 << WorkerCpu) == WorkerAffinity.Mask);
+    Check(((KAFFINITY)1 << NtGetCurrentProcessorNumber()) == First);
+    for (Index = 0; Index < 128; ++Index)
+        Check(NtFlushProcessWriteBuffers() == STATUS_SUCCESS);
+    InterlockedExchange(&StopWorker, TRUE);
+    Check(NtWaitForSingleObject(Worker, FALSE, &Timeout) == STATUS_SUCCESS);
+    Check(NT_SUCCESS(NtSetInformationThread(
+        NtCurrentThread(), ThreadAffinityMask, &Basic.AffinityMask, sizeof(Basic.AffinityMask))));
+    NtClose(Worker);
+    NtClose(Ready);
+    DbgPrint("ntuserprocess: flushed on masks %Ix and %Ix\n", First, WorkerAffinity.Mask);
+}
+
+static VOID
+CheckJobAndToken(PUNICODE_STRING Image)
+{
+    struct
+    {
+        SIZE_T TotalLength;
+        PS_ATTRIBUTE Attributes[3];
+    } List;
+    PS_CREATE_INFO Info = {sizeof(Info), PsCreateInitialState};
+    OBJECT_ATTRIBUTES Attributes;
+    HANDLE Jobs[2], Process = NULL, Thread = NULL, Token, Impersonation, Limited;
+    JOBOBJECT_BASIC_PROCESS_ID_LIST Ids;
+    PROCESS_BASIC_INFORMATION Basic;
+    LARGE_INTEGER Timeout;
+    HANDLE Parent = NtCurrentProcess();
+    CLIENT_ID Id = {0};
+    ULONG Before, Length;
+    NTSTATUS Status;
+
+    InitializeObjectAttributes(&Attributes, NULL, 0, NULL, NULL);
+    Check(NT_SUCCESS(NtCreateJobObject(&Jobs[0], JOB_OBJECT_ALL_ACCESS, &Attributes)));
+    Check(NT_SUCCESS(NtOpenProcessToken(NtCurrentProcess(), TOKEN_DUPLICATE, &Token)));
+    Check(NT_SUCCESS(NtDuplicateToken(Token, TOKEN_ASSIGN_PRIMARY, NULL, FALSE, TokenImpersonation, &Impersonation)));
+    Check(NT_SUCCESS(NtDuplicateObject(
+        NtCurrentProcess(), Jobs[0], NtCurrentProcess(), &Limited, JOB_OBJECT_QUERY, 0, 0)));
+    /* A supervised shell may already be in a non-breakaway job. Select
+     * an ancestor outside that job for the explicit assignment. */
+    while (NtIsProcessInJob(Parent, NULL) == STATUS_PROCESS_IN_JOB)
+    {
+        Check(NT_SUCCESS(NtQueryInformationProcess(Parent, ProcessBasicInformation, &Basic, sizeof(Basic), NULL)));
+        Id.UniqueProcess = (HANDLE)Basic.InheritedFromUniqueProcessId;
+        if (Parent != NtCurrentProcess())
+            NtClose(Parent);
+        Check(NT_SUCCESS(NtOpenProcess(&Parent, PROCESS_CREATE_PROCESS | PROCESS_QUERY_INFORMATION, &Attributes, &Id)));
+    }
+    Before = CountHandles();
+    List.TotalLength = sizeof(List);
+    SetAttribute(&List.Attributes[0], PS_ATTRIBUTE_IMAGE_NAME, Image->Length, Image->Buffer);
+    SetAttribute(&List.Attributes[2], PS_ATTRIBUTE_PARENT_PROCESS, sizeof(Parent), Parent);
+    Info.InitState.IFEOSkipDebugger = TRUE;
+#define CreateSuspended() \
+    NtCreateUserProcess(&Process, &Thread, PROCESS_QUERY_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, \
+                        THREAD_QUERY_INFORMATION, NULL, NULL, 0, THREAD_CREATE_FLAGS_CREATE_SUSPENDED, \
+                        NULL, &Info, (PPS_ATTRIBUTE_LIST)&List)
+
+    SetAttribute(&List.Attributes[1], PS_ATTRIBUTE_TOKEN, sizeof(HANDLE), UlongToHandle(0xdead));
+    Check(CreateSuspended() == STATUS_INVALID_HANDLE);
+    List.Attributes[1].ValuePtr = Impersonation;
+    Check(CreateSuspended() == STATUS_BAD_TOKEN_TYPE);
+    List.Attributes[1].ValuePtr = Token;
+    Check(CreateSuspended() == STATUS_ACCESS_DENIED);
+
+    SetAttribute(&List.Attributes[1], PS_ATTRIBUTE_JOB_LIST, sizeof(Jobs) - 1, Jobs);
+    Info.InitState.WriteOutputOnExit = TRUE;
+    Check(CreateSuspended() == STATUS_INVALID_PARAMETER);
+    Check(Info.Size == sizeof(Info) && Info.State == PsCreateInitialState && !Info.InitState.InitFlags);
+    Info.InitState.IFEOSkipDebugger = TRUE;
+    List.Attributes[1].Size = 0;
+    Check(CreateSuspended() == STATUS_INVALID_PARAMETER);
+    List.Attributes[1].Size = sizeof(HANDLE);
+    List.Attributes[1].ValuePtr = (PUCHAR)Jobs + 1;
+    Check(CreateSuspended() == STATUS_DATATYPE_MISALIGNMENT);
+    List.Attributes[1].ValuePtr = (PVOID)(ULONG_PTR)-PAGE_SIZE;
+    Check(CreateSuspended() == STATUS_ACCESS_VIOLATION);
+    List.Attributes[1].ValuePtr = Jobs;
+    List.Attributes[1].Size = sizeof(Jobs);
+    Jobs[1] = NULL;
+    Check(CreateSuspended() == STATUS_INVALID_HANDLE);
+    Jobs[1] = Token;
+    Check(CreateSuspended() == STATUS_OBJECT_TYPE_MISMATCH);
+    Jobs[1] = Limited;
+    Check(CreateSuspended() == STATUS_ACCESS_DENIED);
+    Jobs[1] = Jobs[0];
+    Check(CreateSuspended() == STATUS_ACCESS_DENIED);
+    List.Attributes[1].Size = sizeof(HANDLE);
+    if (Parent != NtCurrentProcess())
+    {
+        /* Assignment must unwind a child that already inherited a job. */
+        List.Attributes[2].ValuePtr = NtCurrentProcess();
+        Check(CreateSuspended() == STATUS_ACCESS_DENIED);
+        List.Attributes[2].ValuePtr = Parent;
+    }
+    Check(!Process && !Thread && CountHandles() == Before);
+    Check(NT_SUCCESS(NtQueryInformationJobObject(Jobs[0], JobObjectBasicProcessIdList, &Ids, sizeof(Ids), &Length)));
+    Check(!Ids.NumberOfAssignedProcesses && !Ids.NumberOfProcessIdsInList);
+
+    Status = CreateSuspended();
+    if (!NT_SUCCESS(Status))
+        DbgPrint("ntuserprocess: job creation failed %08lx state %d\n", Status, Info.State);
+    Check(NT_SUCCESS(Status));
+#undef CreateSuspended
+    ActiveChild = Process;
+    Check(NT_SUCCESS(NtQueryInformationProcess(Process, ProcessBasicInformation, &Basic, sizeof(Basic), NULL)));
+    Check(NT_SUCCESS(NtQueryInformationJobObject(Jobs[0], JobObjectBasicProcessIdList, &Ids, sizeof(Ids), &Length)));
+    Check(Ids.NumberOfAssignedProcesses == 1 && Ids.NumberOfProcessIdsInList == 1);
+    Check(Ids.ProcessIdList[0] == Basic.UniqueProcessId);
+    Check(NT_SUCCESS(NtTerminateJobObject(Jobs[0], 73)));
+    Timeout.QuadPart = -100000000;
+    Check(NtWaitForSingleObject(Process, FALSE, &Timeout) == STATUS_SUCCESS);
+    Check(NT_SUCCESS(NtQueryInformationProcess(Process, ProcessBasicInformation, &Basic, sizeof(Basic), NULL)));
+    Check(Basic.ExitStatus == 73);
+    ActiveChild = NULL;
+    NtClose(Info.SuccessState.SectionHandle);
+    NtClose(Info.SuccessState.FileHandle);
+    NtClose(Thread);
+    NtClose(Process);
+    if (Parent != NtCurrentProcess())
+        NtClose(Parent);
+    NtClose(Limited);
+    NtClose(Impersonation);
+    NtClose(Token);
+    NtClose(Jobs[0]);
 }
 
 static VOID
@@ -233,6 +402,7 @@ Parent(PRTL_USER_PROCESS_PARAMETERS ParentParams)
     LARGE_INTEGER Timeout;
     HANDLE Handles[3];
     PROCESSOR_NUMBER Processor = {0};
+    BOOLEAN Hidden;
     BOOLEAN CheckOptions = wcsstr(ParentParams->CommandLine.Buffer, L"/ifeo") != NULL;
 
     InitializeObjectAttributes(&Attributes, NULL, OBJ_INHERIT, NULL, NULL);
@@ -266,6 +436,8 @@ Parent(PRTL_USER_PROCESS_PARAMETERS ParentParams)
     SetAttribute(&List.Attributes[8], PS_ATTRIBUTE_ERROR_MODE, sizeof(ULONG), UlongToPtr(SEM_FAILCRITICALERRORS));
     SetAttribute(&List.Attributes[9], PS_ATTRIBUTE_HANDLE_LIST, sizeof(Handles), Handles);
     Before = CountHandles();
+    CheckWriteBuffers();
+    CheckJobAndToken(Image);
     CheckImageInformation();
     Check(CountHandles() == Before);
 
@@ -350,7 +522,8 @@ Parent(PRTL_USER_PROCESS_PARAMETERS ParentParams)
             NtClose(ParentToken);
             List.TotalLength = sizeof(List);
             SetAttribute(&List.Attributes[10], PS_ATTRIBUTE_TOKEN, sizeof(HANDLE), ChildToken);
-            Status = Create(PROCESS_CREATE_FLAGS_INHERIT_HANDLES, THREAD_CREATE_FLAGS_CREATE_SUSPENDED);
+            Status = Create(PROCESS_CREATE_FLAGS_INHERIT_HANDLES,
+                            THREAD_CREATE_FLAGS_CREATE_SUSPENDED | THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER);
         }
         else if (Index == 1)
         {
@@ -398,6 +571,8 @@ Parent(PRTL_USER_PROCESS_PARAMETERS ParentParams)
             NtQueryInformationThread(Thread, ThreadBasicInformation, &ThreadInfo, sizeof(ThreadInfo), NULL)));
         Check(ThreadInfo.ClientId.UniqueThread == ClientId.UniqueThread && ThreadInfo.TebBaseAddress == Teb);
         Check(ThreadInfo.AffinityMask == Affinity.Mask);
+        Check(NT_SUCCESS(NtQueryInformationThread(Thread, ThreadHideFromDebugger, &Hidden, sizeof(Hidden), NULL)));
+        Check(Hidden == (Index == 0));
         if (Index != 1)
         {
             Check(NtWaitForSingleObject(Process, FALSE, &Zero) == STATUS_TIMEOUT);

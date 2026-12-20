@@ -110,9 +110,10 @@ def verify(path, subsystem, dll, exports=None, kernel=False):
         if not kernel and path.name == 'ntdll.dll':
             assert not entry and directory(1) == (0, 0)
             return symbols
-        if path.name == 'lxabi.dll':
-            assert not entry and 'LxInitialize' in symbols
-            descriptor = symbols['LxInitialize']
+        if path.name in ('ntemudll.dll', 'lxabi.dll'):
+            name = 'NtEmulatorEntry' if path.name == 'ntemudll.dll' else 'LxInitialize'
+            assert not entry and name in symbols
+            descriptor = symbols[name]
             assert descriptor in relocated and descriptor + 8 in relocated
             assert pointer(descriptor) - base - delta in sections[b'.text']
             assert pointer(descriptor + 8) == base + delta + gp
@@ -169,10 +170,20 @@ def verify(path, subsystem, dll, exports=None, kernel=False):
         assert slot == iat + length
         if kernel:
             return symbols, modules
+        if path.stem == 'ntimageexec_win32':
+            assert {'CreateProcessW', 'GetLastError'} <= modules.pop('kernel32.dll')
         assert modules.keys() == {'ntdll.dll'}
         names = modules['ntdll.dll']
         assert names <= exports.keys(), names - exports.keys()
         assert 'NtTerminateProcess' in names
+        if path.stem == 'ntclone_test':
+            tls, length = directory(9)
+            assert length == 40 and tls in sections[b'.rdata']
+            assert all(tls + i in relocated for i in (0, 8, 16))
+            start, end, index = (pointer(tls + i) - base - delta for i in (0, 8, 16))
+            assert end - start == 4 and struct.unpack_from('<I', image, start) == (0x12345678,)
+            assert index in sections[b'.sdata'] or index in sections[b'.bss']
+            assert not pointer(tls + 24)
         if path.stem == 'smss':
             assert handlers and 'RtlUnwindEx' in names
         if path.stem in ('ntinit', 'smss'):
@@ -255,7 +266,8 @@ elif sys.argv[1] == '--kernel':
 elif sys.argv[1] == '--native':
     exports = verify(sys.argv[2], 3, True)
     for path in map(Path, sys.argv[3:]):
-        verify(path, 7 if path.stem in ('psxtest', 'psxcat') else 1, path.suffix == '.dll', exports)
+        subsystem = {'psxtest': 7, 'psxcat': 7, 'ntimageexec_win32': 3}.get(path.stem, 1)
+        verify(path, subsystem, path.suffix == '.dll', exports)
 else:
     verify(sys.argv[1], 10, False)
     verify(sys.argv[2], 1, True)

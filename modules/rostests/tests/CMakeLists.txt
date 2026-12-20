@@ -1,6 +1,8 @@
-add_subdirectory(mmixer_test)
-add_subdirectory(dllexport)
-add_subdirectory(spec2def)
+if(NOT ARCH STREQUAL "ia64")
+    add_subdirectory(mmixer_test)
+    add_subdirectory(dllexport)
+    add_subdirectory(spec2def)
+endif()
 add_subdirectory(ntsync)
 add_subdirectory(ntthread)
 

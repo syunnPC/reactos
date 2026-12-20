@@ -231,6 +231,10 @@ KiSwapContextResume(
     NewProcess = NewThread->ApcState.Process;
     if (OldProcess != NewProcess)
     {
+#ifdef CONFIG_SMP
+        InterlockedBitTestAndSetAffinity(&NewProcess->ActiveProcessors, KeGetCurrentProcessorNumber());
+        InterlockedBitTestAndResetAffinity(&OldProcess->ActiveProcessors, KeGetCurrentProcessorNumber());
+#endif
         /* Switch address space and flush TLB */
         __writecr3(NewProcess->DirectoryTableBase[0]);
 

@@ -325,4 +325,5 @@
     SVC_(AlpcOpenSenderProcess, 6)
     SVC_(AlpcOpenSenderThread, 6)
     SVC_(RemoveIoCompletionEx, 6)
+    SVC_(FlushProcessWriteBuffers, 0)
 #endif

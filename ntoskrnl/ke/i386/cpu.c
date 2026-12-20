@@ -1264,19 +1264,18 @@ KeGetRecommendedSharedDataAlignment(VOID)
     return KeLargestCacheLine;
 }
 
-VOID
+#ifdef CONFIG_SMP
+static VOID
 NTAPI
 KiFlushTargetEntireTb(IN PKIPI_CONTEXT PacketContext,
                       IN PVOID Ignored1,
                       IN PVOID Ignored2,
                       IN PVOID Ignored3)
 {
-    /* Signal this packet as done */
-    KiIpiSignalPacketDone(PacketContext);
-
-    /* Flush the TB for the Current CPU */
     KeFlushCurrentTb();
+    KiIpiSignalPacketDone(PacketContext);
 }
+#endif
 
 /*
  * @implemented
@@ -1289,7 +1288,7 @@ KeFlushEntireTb(IN BOOLEAN Invalid,
     KIRQL OldIrql;
 #ifdef CONFIG_SMP
     KAFFINITY TargetAffinity;
-    PKPRCB Prcb = KeGetCurrentPrcb();
+    PKPRCB Prcb;
 #endif
 
     /* Raise the IRQL for the TB Flush */
@@ -1299,6 +1298,7 @@ KeFlushEntireTb(IN BOOLEAN Invalid,
     /* FIXME: Use KiTbFlushTimeStamp to synchronize TB flush */
 
     /* Get the current processor affinity, and exclude ourselves */
+    Prcb = KeGetCurrentPrcb();
     TargetAffinity = KeActiveProcessors;
     TargetAffinity &= ~Prcb->SetMember;
 
@@ -1318,15 +1318,7 @@ KeFlushEntireTb(IN BOOLEAN Invalid,
     KeFlushCurrentTb();
 
 #ifdef CONFIG_SMP
-    /* If this is MP, wait for the other processors to finish */
-    if (TargetAffinity)
-    {
-        /* Sanity check */
-        ASSERT(Prcb == KeGetCurrentPrcb());
-
-        /* FIXME: TODO */
-        ASSERTMSG("Not yet implemented\n", FALSE);
-    }
+    KiIpiStallOnPacketTargets(Prcb);
 #endif
 
     /* Update the flush stamp and return to original IRQL */

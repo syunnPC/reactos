@@ -39,12 +39,53 @@ KiIpiSend(
     }
 }
 
-ULONG_PTR
+#ifdef CONFIG_SMP
+VOID
 NTAPI
-KeIpiGenericCall(
-    _In_ PKIPI_BROADCAST_WORKER Function,
-    _In_ ULONG_PTR Argument)
+KiIpiSendPacket(
+    KAFFINITY Targets,
+    PKIPI_WORKER Worker,
+    PKIPI_BROADCAST_WORKER Function,
+    ULONG_PTR Argument,
+    PULONG Count)
 {
-    __debugbreak();
-    return 0;
+    PKPRCB Sender = KeGetCurrentPrcb();
+    KAFFINITY Remaining = Targets;
+    ULONG Cpu;
+
+    Sender->TargetSet = Targets;
+    while (BitScanForwardAffinity(&Cpu, Remaining))
+    {
+        PKPRCB Target = KiProcessorBlock[Cpu];
+        PKREQUEST_PACKET Packet = &Target->RequestMailbox[Sender->Number].RequestPacket;
+
+        /* Each sender owns its mailbox until the target acknowledges it. */
+        Packet->WorkerRoutine = Worker;
+        Packet->CurrentPacket[0] = Function;
+        Packet->CurrentPacket[1] = (PVOID)Argument;
+        Packet->CurrentPacket[2] = Count;
+        InterlockedOr64((PLONG64)&Target->SenderSummary, Sender->SetMember);
+        Remaining &= ~AFFINITY_MASK(Cpu);
+    }
+    HalRequestIpi(Targets);
 }
+
+BOOLEAN
+NTAPI
+KiIpiServiceRoutine(PKTRAP_FRAME TrapFrame, PKEXCEPTION_FRAME ExceptionFrame)
+{
+    PKPRCB Prcb = KeGetCurrentPrcb();
+    KAFFINITY Senders = InterlockedExchange64((PLONG64)&Prcb->SenderSummary, 0);
+    ULONG Cpu;
+
+    while (BitScanForwardAffinity(&Cpu, Senders))
+    {
+        PKREQUEST_PACKET Packet = &Prcb->RequestMailbox[Cpu].RequestPacket;
+        PKIPI_WORKER Worker = Packet->WorkerRoutine;
+
+        Worker(KiProcessorBlock[Cpu], Packet->CurrentPacket[0], Packet->CurrentPacket[1], Packet->CurrentPacket[2]);
+        Senders &= ~AFFINITY_MASK(Cpu);
+    }
+    return TRUE;
+}
+#endif

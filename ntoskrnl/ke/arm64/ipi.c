@@ -147,9 +147,7 @@ KeIpiGenericCall(PKIPI_BROADCAST_WORKER Function, ULONG_PTR Argument)
 #endif
     Result = Function(Argument);
 #ifdef CONFIG_SMP
-    while (Prcb->TargetSet)
-        YieldProcessor();
-    KeMemoryBarrier();
+    KiIpiStallOnPacketTargets(Prcb);
 #endif
     KeReleaseSpinLockFromDpcLevel(&KiReverseStallIpiLock);
     KeLowerIrql(Irql);

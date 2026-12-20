@@ -685,7 +685,11 @@ typedef struct _MMADDRESS_LIST
 //
 typedef struct _MMVAD_FLAGS
 {
-#ifdef _WIN64
+#ifdef _M_IA64
+    /* A region has at most 2^48 pages with an 8 KiB page size. */
+    ULONG_PTR CommitCharge:50;
+    ULONG_PTR BackingStore:1;
+#elif defined(_WIN64)
     ULONG_PTR CommitCharge:51;
 #else
     ULONG_PTR CommitCharge:19;
