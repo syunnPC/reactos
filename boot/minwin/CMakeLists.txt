@@ -48,6 +48,7 @@ set(boot_files
     "${boot_dir}/empty"
     "freeldr.ini=${freeldr_ini}")
 set(files
+    "reactos/reactos.bmp=${REACTOS_SOURCE_DIR}/base/system/userinit/res/rosbitmap.bmp"
     "reactos/TEMP=${boot_dir}/empty"
     "reactos/AppPatch/drvmain.sdb=${REACTOS_BINARY_DIR}/media/sdb/drvmain.sdb"
     "reactos/winsxs/manifests/systemcompatible.manifest=${CMAKE_CURRENT_SOURCE_DIR}/systemcompatible.manifest"
@@ -70,7 +71,7 @@ endif()
 
 set(system_files
     ntoskrnl hal kdcom lfbbvid
-    ntdll smss autochk ntinit ntsh elfss psxss)
+    ntdll smss autochk ntinit ntsh ntview elfss psxss)
 foreach(module lxabi ntkrnlmp halacpi halaacpi halapic halmacpi halmp)
     if(TARGET ${module} AND NOT (ARCH STREQUAL "ia64" AND module STREQUAL "ntkrnlmp"))
         list(APPEND system_files ${module})
@@ -142,6 +143,11 @@ list(PREPEND registry ${CMAKE_CURRENT_BINARY_DIR}/hardware.inf)
 list(APPEND registry ${CMAKE_CURRENT_SOURCE_DIR}/minwin.inf)
 function(add_minwin_image target)
     set(image ${REACTOS_BINARY_DIR}/${target}.iso)
+    if(target STREQUAL "minwin")
+        list(APPEND system_files ntcomp)
+        list(APPEND registry ${CMAKE_CURRENT_SOURCE_DIR}/native.inf)
+        list(APPEND files "reactos/system32/$<TARGET_FILE_NAME:ntcomp>=$<TARGET_FILE:ntcomp>")
+    endif()
     if(TARGET isoboot)
         set(hybrid COMMAND native-isohybrid -b ${boot_dir}/freeldr/bootsect/isombr.bin -t 0x96 ${image})
     endif()

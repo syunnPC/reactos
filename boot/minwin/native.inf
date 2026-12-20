@@ -1,0 +1,6 @@
+[Version]
+Signature = "$Windows NT$"
+
+[AddReg]
+; Keep the native session namespace available across surface manager restarts.
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager","ObjectDirectories",0x00010008,"\BaseNamedObjects"

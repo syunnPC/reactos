@@ -11,7 +11,7 @@ add_custom_command(
     VERBATIM)
 
 add_library(blue_screen STATIC render.c text.c ${CMAKE_CURRENT_BINARY_DIR}/glyphs.h)
-add_dependencies(blue_screen psdk)
+add_dependencies(blue_screen psdk bugcodes)
 
 list(APPEND SOURCE
     blue.c

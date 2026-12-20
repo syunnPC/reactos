@@ -1,0 +1,6 @@
+add_executable(ntcomp WIN32 EXCLUDE_FROM_ALL server.c window.c render.c input.c)
+set_module_type(ntcomp nativecui)
+target_include_directories(ntcomp PRIVATE ${REACTOS_SOURCE_DIR}/drivers/setup/blue)
+target_link_libraries(ntcomp ntsurface ntcon blue_screen)
+add_importlibs(ntcomp ntdll)
+add_dependencies(ntcomp psdk)

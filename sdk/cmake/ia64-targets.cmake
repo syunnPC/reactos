@@ -23,6 +23,7 @@ endforeach()
 add_subdirectory(dll/ntdll)
 
 add_subdirectory(base/applications/ntview)
+add_subdirectory(base/system/ntcomp)
 add_subdirectory(base/system/ntinit)
 add_subdirectory(base/system/ntsh)
 add_subdirectory(base/system/smss)

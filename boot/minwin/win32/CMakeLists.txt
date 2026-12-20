@@ -12,7 +12,7 @@ add_importlibs(mwsurf user32 gdi32 kernel32 ntdll)
 add_dependencies(mwsurf psdk)
 
 set(windows
-    win32k csrss csrsrv basesrv winsrv mwsess mwsurf ntview
+    win32k csrss csrsrv basesrv winsrv mwsess mwsurf
     kernel32 kernel32_vista ntdll_vista advapi32 advapi32_vista
     msvcrt rpcrt4 ws2_32 user32 gdi32 imm32 lpk usp10 version
     ftfd framebuf)
@@ -46,7 +46,6 @@ if(NOT (ARCH STREQUAL "arm64" OR ARCH STREQUAL "ia64"))
     endforeach()
 endif()
 
-list(APPEND files "reactos/reactos.bmp=${REACTOS_SOURCE_DIR}/base/system/userinit/res/rosbitmap.bmp")
 foreach(module IN LISTS windows)
     list(APPEND files "reactos/system32/$<TARGET_FILE_NAME:${module}>=$<TARGET_FILE:${module}>")
 endforeach()
