@@ -1,0 +1,146 @@
+[Version]
+Signature = "$Windows NT$"
+
+[AddReg]
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager","MinWinShell",0x00000000,"\SystemRoot\System32\mwdesk.exe"
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\Environment","ComSpec",0x00020000,"%SystemRoot%\system32\cmd.exe"
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\Environment","USERPROFILE",0x00020000,"%SystemDrive%\Users\Default"
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\Environment","ALLUSERSPROFILE",0x00020000,"%SystemDrive%\ProgramData"
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon","Shell",0x00020000,"%SystemRoot%\explorer.exe"
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList","Default",0x00000000,"%SystemDrive%\Users\Default"
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList","ProfilesDirectory",0x00020000,"%SystemDrive%\Users"
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList","ProgramData",0x00020000,"%SystemDrive%\ProgramData"
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList","Public",0x00020000,"%SystemDrive%\Users\Public"
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-18","ProfileImagePath",0x00020000,"%SystemDrive%\Users\Default"
+
+HKLM,"SYSTEM\CurrentControlSet\Services\bochsmp\Device0","DefaultSettings.XResolution",0x00010001,1024
+HKLM,"SYSTEM\CurrentControlSet\Services\bochsmp\Device0","DefaultSettings.YResolution",0x00010001,768
+
+; The shell folders are part of the read-only image.
+HKCU,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders","Desktop",0x00020000,"%SystemDrive%\Users\Default\Desktop"
+HKCU,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders","Personal",0x00020000,"%SystemDrive%\Users\Default\Documents"
+HKCU,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders","Start Menu",0x00020000,"%SystemDrive%\Users\Default\Start Menu"
+HKCU,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders","Programs",0x00020000,"%SystemDrive%\Users\Default\Start Menu\Programs"
+HKCU,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders","Startup",0x00020000,"%SystemDrive%\Users\Default\Start Menu\Programs\Startup"
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders","Common Desktop",0x00020000,"%SystemDrive%\Users\Public\Desktop"
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders","Common Start Menu",0x00020000,"%SystemDrive%\ProgramData\Start Menu"
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders","Common Programs",0x00020000,"%SystemDrive%\ProgramData\Start Menu\Programs"
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders","Common Startup",0x00020000,"%SystemDrive%\ProgramData\Start Menu\Programs\Startup"
+HKCU,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced","HideFileExt",0x00010001,0
+HKCU,"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer","NoLogoff",0x00010001,1
+HKCU,"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer","NoRecentDocsMenu",0x00010001,1
+HKCU,"Control Panel\Colors","Background",0x00000000,"58 110 165"
+HKCU,"Control Panel\Mouse","MouseSpeed",0x00000000,"0"
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{20D04FE0-3AEA-1069-A2D8-08002B30309D}","",0x00000000,"My Computer"
+HKCR,"CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}","LocalizedString",0x00020000,"@%SystemRoot%\system32\shell32.dll,-9216"
+HKCR,"CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\DefaultIcon","",0x00020000,"%SystemRoot%\system32\shell32.dll,-16"
+HKCR,"CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\ShellFolder","HideOnDesktopPerUser",0x00000000,""
+
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\ShellServiceObjectDelayLoad",,0x00000012
+HKCR,"CLSID\{450D8FBA-AD25-11D0-98A8-0800361B1103}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{450D8FBA-AD25-11D0-98A8-0800361B1103}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{450D8FBA-AD25-11D0-98A8-0800361B1103}\ShellFolder","Attributes",0x00010001,0xf080013d
+HKCR,"CLSID\{450D8FBA-AD25-11D0-98A8-0800361B1103}\ShellFolder","CallForAttributes",0x00010001,0x00020040
+HKCR,"CLSID\{871C5380-42A0-1069-A2EA-08002B30309D}\ShellFolder","Attributes",0x00010001,0x24
+HKCR,"CLSID\{208D2C60-3AEA-1069-A2D7-08002B30309D}\ShellFolder","HideOnDesktopPerUser",0x00000000,""
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\ClassicStartMenu","{871C5380-42A0-1069-A2EA-08002B30309D}",0x00010001,1
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\ClassicStartMenu","{208D2C60-3AEA-1069-A2D7-08002B30309D}",0x00010001,1
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel","{871C5380-42A0-1069-A2EA-08002B30309D}",0x00010001,1
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel","{208D2C60-3AEA-1069-A2D7-08002B30309D}",0x00010001,1
+
+; IRemUnknown
+HKCR,"Interface\{00000131-0000-0000-C000-000000000046}","",0x00000000,"IRemUnknown"
+HKCR,"Interface\{00000131-0000-0000-C000-000000000046}\NumMethods","",0x00000000,"6"
+HKCR,"Interface\{00000131-0000-0000-C000-000000000046}\ProxyStubClsid32","",0x00000000,"{00000320-0000-0000-C000-000000000046}"
+
+; IDropTarget
+HKCR,"Interface\{00000122-0000-0000-C000-000000000046}","",0x00000000,"IDropTarget"
+HKCR,"Interface\{00000122-0000-0000-C000-000000000046}\NumMethods","",0x00000000,"7"
+HKCR,"Interface\{00000122-0000-0000-C000-000000000046}\ProxyStubClsid32","",0x00000000,"{00000320-0000-0000-C000-000000000046}"
+
+; PSFactoryBuffer
+HKCR,"CLSID\{00000320-0000-0000-C000-000000000046}","",0x00000000,"PSFactoryBuffer"
+HKCR,"CLSID\{00000320-0000-0000-C000-000000000046}\InProcServer32","",0x00000000,"ole32.dll"
+HKCR,"CLSID\{00000320-0000-0000-C000-000000000046}\InProcServer32","ThreadingModel",0x00000000,"Both"
+
+; shell32.dll
+HKCR,"CLSID\{00021400-0000-0000-C000-000000000046}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{00021400-0000-0000-C000-000000000046}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{F3364BA0-65B9-11CE-A9BA-00AA004AE837}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{F3364BA0-65B9-11CE-A9BA-00AA004AE837}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{00021401-0000-0000-C000-000000000046}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{00021401-0000-0000-C000-000000000046}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{26FDC864-BE88-46E7-9235-032D8EA5162E}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{26FDC864-BE88-46E7-9235-032D8EA5162E}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{4622AD11-FF23-11D0-8D34-00A0C90F2719}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{4622AD11-FF23-11D0-8D34-00A0C90F2719}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{5B4DAE26-B807-11D0-9815-00C04FD91972}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{5B4DAE26-B807-11D0-9815-00C04FD91972}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{E13EF4E4-D2F2-11D0-9816-00C04FD91972}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{E13EF4E4-D2F2-11D0-9816-00C04FD91972}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{ECD4FC4F-521C-11D0-B792-00A0C90312E1}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{ECD4FC4F-521C-11D0-B792-00A0C90312E1}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{A07034FD-6CAA-4954-AC3F-97A27216F98A}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{A07034FD-6CAA-4954-AC3F-97A27216F98A}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{4657278A-411B-11D2-839A-00C04FD918D0}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{4657278A-411B-11D2-839A-00C04FD918D0}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{86C86720-42A0-1069-A2E8-08002B30309D}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{86C86720-42A0-1069-A2E8-08002B30309D}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{75048700-EF1F-11D0-9888-006097DEACF9}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{75048700-EF1F-11D0-9888-006097DEACF9}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{864A1288-354C-4D19-9D68-C2742BB14997}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{864A1288-354C-4D19-9D68-C2742BB14997}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{21EC2020-3AEA-1069-A2DD-08002B30309D}\InprocServer32","",0x00000000,"shell32.dll"
+HKCR,"CLSID\{21EC2020-3AEA-1069-A2DD-08002B30309D}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+
+; browseui.dll
+HKCR,"CLSID\{ECD4FC4D-521C-11D0-B792-00A0C90312E1}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{ECD4FC4D-521C-11D0-B792-00A0C90312E1}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{ECD4FC4E-521C-11D0-B792-00A0C90312E1}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{ECD4FC4E-521C-11D0-B792-00A0C90312E1}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{56FDF344-FD6D-11D0-958A-006097C9A090}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{56FDF344-FD6D-11D0-958A-006097C9A090}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{603D3800-BD81-11D0-A3A5-00C04FD706EC}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{603D3800-BD81-11D0-A3A5-00C04FD706EC}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{EF8AD2D1-AE36-11D1-B2D2-006097DF8C11}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{EF8AD2D1-AE36-11D1-B2D2-006097DF8C11}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{00BB2763-6A77-11D0-A535-00C04FD7D062}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{00BB2763-6A77-11D0-A535-00C04FD7D062}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{00BB2765-6A77-11D0-A535-00C04FD7D062}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{00BB2765-6A77-11D0-A535-00C04FD7D062}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{00BB2764-6A77-11D0-A535-00C04FD7D062}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{00BB2764-6A77-11D0-A535-00C04FD7D062}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{03C036F1-A186-11D0-824A-00AA005B4383}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{03C036F1-A186-11D0-824A-00AA005B4383}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{6935DB93-21E8-4CCC-BEB9-9FE3C77A297A}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{6935DB93-21E8-4CCC-BEB9-9FE3C77A297A}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{F8383852-FCD3-11D1-A6B9-006097DF5BD4}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{F8383852-FCD3-11D1-A6B9-006097DF5BD4}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{01E04581-4EEE-11D0-BFE9-00AA005B4383}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{01E04581-4EEE-11D0-BFE9-00AA005B4383}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{A08C11D2-A228-11D0-825B-00AA005B4383}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{A08C11D2-A228-11D0-825B-00AA005B4383}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{F61FFEC1-754F-11D0-80CA-00AA005B4383}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{F61FFEC1-754F-11D0-80CA-00AA005B4383}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{5E6AB780-7743-11CF-A12B-00AA004AE837}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{5E6AB780-7743-11CF-A12B-00AA004AE837}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{AF604EFE-8897-11D1-B944-00A0C90312E1}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{AF604EFE-8897-11D1-B944-00A0C90312E1}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{D82BE2B0-5764-11D0-A96E-00C04FD705A2}\InprocServer32","",0x00000000,"browseui.dll"
+HKCR,"CLSID\{D82BE2B0-5764-11D0-A96E-00C04FD705A2}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+
+; shdocvw.dll
+HKCR,"CLSID\{EFA24E64-B078-11D0-89E4-00C04FC9E26E}\InprocServer32","",0x00000000,"shdocvw.dll"
+HKCR,"CLSID\{EFA24E64-B078-11D0-89E4-00C04FC9E26E}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{EFA24E61-B078-11D0-89E4-00C04FC9E26E}\InprocServer32","",0x00000000,"shdocvw.dll"
+HKCR,"CLSID\{EFA24E61-B078-11D0-89E4-00C04FC9E26E}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{42AEDC87-2188-41FD-B9A3-0C966FEABEC1}\InprocServer32","",0x00000000,"shdocvw.dll"
+HKCR,"CLSID\{42AEDC87-2188-41FD-B9A3-0C966FEABEC1}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+HKCR,"CLSID\{53BD6B4E-3780-4693-AFC3-7161C2F3EE9C}\InprocServer32","",0x00000000,"shdocvw.dll"
+HKCR,"CLSID\{53BD6B4E-3780-4693-AFC3-7161C2F3EE9C}\InprocServer32","ThreadingModel",0x00000000,"Apartment"
+
+; Quick Launch
+HKCR,"CLSID\{260CB95D-4544-44F6-A079-575BAA60B72F}\InprocServer32","",0x00000000,"rshell.dll"
+HKCR,"CLSID\{260CB95D-4544-44F6-A079-575BAA60B72F}\InprocServer32","ThreadingModel",0x00000000,"Both"

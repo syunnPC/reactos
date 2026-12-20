@@ -781,14 +781,31 @@ HandleReadIrp(
     IN PIRP Irp OPTIONAL)
 {
     NTSTATUS Status;
-    KIRQL OldIrql;
+    KIRQL OldIrql, CancelIrql;
 
     TRACE_(CLASS_NAME, "HandleReadIrp(DeviceObject %p, ReadData %p, Irp %p)\n", DeviceObject, ReadData, Irp);
 
+    /* Serialize checking the input queue with publishing or claiming a read. */
+    KeAcquireSpinLock(&ReadData->SpinLock, &OldIrql);
     if (!Irp)
+    {
         Irp = ReadData->PendingIrp;
-    if (!Irp)
-        return STATUS_SUCCESS;
+        if (!Irp || !ReadData->InputCount || !IoSetCancelRoutine(Irp, NULL))
+        {
+            /* A read already claimed by ClassCancelRoutine belongs to it. */
+            KeReleaseSpinLock(&ReadData->SpinLock, OldIrql);
+            return STATUS_SUCCESS;
+        }
+        ReadData->PendingIrp = NULL;
+    }
+    else if (ReadData->PendingIrp)
+    {
+        KeReleaseSpinLock(&ReadData->SpinLock, OldIrql);
+        Irp->IoStatus.Status = STATUS_DEVICE_BUSY;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_DEVICE_BUSY;
+    }
 
     if (ReadData->InputCount > 0)
     {
@@ -802,7 +819,6 @@ HandleReadIrp(
         else
             Destination = Irp->UserBuffer;
 
-        KeAcquireSpinLock(&ReadData->SpinLock, &OldIrql);
         NumberOfEntries = MIN(
             ReadData->InputCount,
             IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.Length / sizeof(MOUSE_INPUT_DATA));
@@ -828,32 +844,29 @@ HandleReadIrp(
             Irp->IoStatus.Information = NumberOfEntries * sizeof(MOUSE_INPUT_DATA);
         }
 
-        /* Go to next packet and complete this request */
-        Irp->IoStatus.Status = Status;
-
-        (VOID)IoSetCancelRoutine(Irp, NULL);
-        IoCompleteRequest(Irp, IO_MOUSE_INCREMENT);
-        ReadData->PendingIrp = NULL;
         KeReleaseSpinLock(&ReadData->SpinLock, OldIrql);
-
+        Irp->IoStatus.Status = Status;
+        IoCompleteRequest(Irp, IO_MOUSE_INCREMENT);
         return Status;
     }
 
-    IoAcquireCancelSpinLock(&OldIrql);
+    IoAcquireCancelSpinLock(&CancelIrql);
     if (Irp->Cancel)
     {
-        ReadData->PendingIrp = NULL;
-        Status = STATUS_CANCELLED;
+        IoReleaseCancelSpinLock(CancelIrql);
+        KeReleaseSpinLock(&ReadData->SpinLock, OldIrql);
+        Irp->IoStatus.Status = STATUS_CANCELLED;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_CANCELLED;
     }
-    else
-    {
-        IoMarkIrpPending(Irp);
-        ReadData->PendingIrp = Irp;
-        (VOID)IoSetCancelRoutine(Irp, ClassCancelRoutine);
-        Status = STATUS_PENDING;
-    }
-    IoReleaseCancelSpinLock(OldIrql);
-    return Status;
+
+    IoMarkIrpPending(Irp);
+    ReadData->PendingIrp = Irp;
+    (VOID)IoSetCancelRoutine(Irp, ClassCancelRoutine);
+    IoReleaseCancelSpinLock(CancelIrql);
+    KeReleaseSpinLock(&ReadData->SpinLock, OldIrql);
+    return STATUS_PENDING;
 }
 
 static NTSTATUS NTAPI

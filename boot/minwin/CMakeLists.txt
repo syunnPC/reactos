@@ -220,3 +220,4 @@ endfunction()
 
 add_minwin_image(minwin)
 add_subdirectory(win32)
+add_subdirectory(desktop)
