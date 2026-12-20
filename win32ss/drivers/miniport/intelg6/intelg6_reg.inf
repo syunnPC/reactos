@@ -25,3 +25,5 @@ HKLM,"SYSTEM\CurrentControlSet\Services\intelg6\Video","Service",0x00000000,"int
 HKLM,"SYSTEM\CurrentControlSet\Services\intelg6\Device0","Device Description",0x00000000,"Intel Sandy Bridge HD Graphics"
 HKLM,"SYSTEM\CurrentControlSet\Services\intelg6\Device0","InstalledDisplayDrivers",0x00010000,"framebuf"
 HKLM,"SYSTEM\CurrentControlSet\Services\intelg6\Device0","VgaCompatible",0x00010001,0
+HKLM,"SYSTEM\CurrentControlSet\Services\intelg6\Device0","Attach.ToDesktop",0x00010001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\intelg6\Device0","Attach.PrimaryDevice",0x00010001,1

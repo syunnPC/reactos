@@ -35,7 +35,7 @@ InitDeviceImpl(VOID)
 static
 BOOLEAN
 EngpHasVgaDriver(
-    _In_ PGRAPHICS_DEVICE pGraphicsDevice)
+    _In_ PCWSTR DeviceKey)
 {
     WCHAR awcDeviceKey[256], awcServiceName[100];
     PWSTR lastBkSlash;
@@ -43,29 +43,14 @@ EngpHasVgaDriver(
     ULONG cbValue;
     HKEY hkey;
 
-    /* Open the key for the adapters */
-    Status = RegOpenKey(L"\\Registry\\Machine\\HARDWARE\\DEVICEMAP\\VIDEO", &hkey);
-    if (!NT_SUCCESS(Status))
-    {
-        ERR("Could not open HARDWARE\\DEVICEMAP\\VIDEO registry key: 0x%08lx\n", Status);
+    if (!NT_SUCCESS(RtlStringCchCopyW(awcDeviceKey, ARRAYSIZE(awcDeviceKey), DeviceKey)))
         return FALSE;
-    }
-
-    /* Read the name of the device key */
-    cbValue = sizeof(awcDeviceKey);
-    Status = RegQueryValue(hkey, pGraphicsDevice->szNtDeviceName, REG_SZ, awcDeviceKey, &cbValue);
-    ZwClose(hkey);
-    if (!NT_SUCCESS(Status))
-    {
-        ERR("Could not read '%S' registry value: 0x%08lx\n", Status);
-        return FALSE;
-    }
 
     /* Replace 'DeviceN' by 'Video' */
     lastBkSlash = wcsrchr(awcDeviceKey, L'\\');
     if (!lastBkSlash)
     {
-        ERR("Invalid registry key '%S'\n", lastBkSlash);
+        ERR("Invalid registry key '%S'\n", DeviceKey);
         return FALSE;
     }
     if (!NT_SUCCESS(RtlStringCchCopyW(lastBkSlash + 1,
@@ -170,6 +155,38 @@ EngpUnlinkGraphicsDevice(
     }
 }
 
+static BOOLEAN
+EngpIsFirmwareFramebuffer(_In_ PWSTR DeviceKey)
+{
+    HKEY Key;
+    DWORD Firmware = 0;
+
+    if (NT_SUCCESS(RegOpenKey(DeviceKey, &Key)))
+    {
+        RegReadDWORD(Key, L"FirmwareFramebuffer", &Firmware);
+        ZwClose(Key);
+    }
+    return Firmware != 0;
+}
+
+/* DISPLAY numbers are assigned on successful opens and can differ from
+ * the miniport numbers when an adapter fails or is deferred. */
+static BOOLEAN
+EngpIsRegistered(_In_ PCWSTR DeviceName)
+{
+    PGRAPHICS_DEVICE Device;
+
+    EngAcquireSemaphoreShared(ghsemGraphicsDeviceList);
+    for (Device = gpGraphicsDeviceFirst; Device; Device = Device->pNextGraphicsDevice)
+    {
+        if (!_wcsicmp(Device->szNtDeviceName, DeviceName) ||
+            (Device->pVgaDevice && !_wcsicmp(Device->pVgaDevice->szNtDeviceName, DeviceName)))
+            break;
+    }
+    EngReleaseSemaphore(ghsemGraphicsDeviceList);
+    return Device != NULL;
+}
+
 /* Goal of this function is to:
  * - detect new graphic devices (from registry) and initialize them
  * - link primary device and VGA device (if available) using pVgaDevice field
@@ -182,8 +199,9 @@ NTSTATUS
 EngpUpdateGraphicsDeviceList(VOID)
 {
     ULONG iDevNum, ulMaxObjectNumber = 0;
-    WCHAR awcDeviceName[20], awcWinDeviceName[20];
-    UNICODE_STRING ustrDeviceName;
+    WCHAR awcDeviceName[20], FirmwareName[20] = {0}, FirmwareKey[256];
+    PGRAPHICS_DEVICE Hardware = NULL;
+    BOOLEAN IsVga;
     WCHAR awcBuffer[256];
     NTSTATUS Status;
     PGRAPHICS_DEVICE pGraphicsDevice, pNewPrimaryGraphicsDevice = NULL;
@@ -212,16 +230,8 @@ EngpUpdateGraphicsDeviceList(VOID)
         /* Create the adapter's key name */
         _swprintf(awcDeviceName, L"\\Device\\Video%lu", iDevNum);
 
-        /* Create the display device name */
-        _swprintf(awcWinDeviceName, L"\\\\.\\DISPLAY%lu", iDevNum + 1);
-        RtlInitUnicodeString(&ustrDeviceName, awcWinDeviceName);
-
-        /* Check if the device exists already */
-        pGraphicsDevice = EngpFindGraphicsDevice(&ustrDeviceName, iDevNum);
-        if (pGraphicsDevice != NULL)
-        {
+        if (EngpIsRegistered(awcDeviceName))
             continue;
-        }
 
         /* Read the reg key name */
         cbValue = sizeof(awcBuffer);
@@ -232,84 +242,60 @@ EngpUpdateGraphicsDeviceList(VOID)
             continue;
         }
 
-        /* Initialize the driver for this device */
+        /* The firmware surface aliases a PCI scanout. Do not attach it
+         * as a second desktop when a hardware miniport opens successfully. */
+        if (EngpIsFirmwareFramebuffer(awcBuffer))
+        {
+            RtlStringCchCopyW(FirmwareName, ARRAYSIZE(FirmwareName), awcDeviceName);
+            RtlStringCchCopyW(FirmwareKey, ARRAYSIZE(FirmwareKey), awcBuffer);
+            continue;
+        }
+        IsVga = EngpHasVgaDriver(awcBuffer);
+        if (gbBaseVideo && !IsVga)
+            continue;
         pGraphicsDevice = InitDisplayDriver(awcDeviceName, awcBuffer);
-        if (!pGraphicsDevice) continue;
-    }
+        if (!pGraphicsDevice)
+            continue;
 
-    /* Close the device map registry key */
+        if (IsVga)
+        {
+            if (pGraphicsDevice->StateFlags & DISPLAY_DEVICE_VGA_COMPATIBLE)
+                gpVgaGraphicsDevice = pGraphicsDevice;
+            continue;
+        }
+        if (!Hardware && pGraphicsDevice->PhysDeviceHandle &&
+            !(pGraphicsDevice->StateFlags & DISPLAY_DEVICE_VGA_COMPATIBLE))
+            Hardware = pGraphicsDevice;
+        if (!pNewPrimaryGraphicsDevice)
+            pNewPrimaryGraphicsDevice = pGraphicsDevice;
+    }
     ZwClose(hkey);
 
-    /* Choose a VGA device */
-    /* Try a device with DISPLAY_DEVICE_VGA_COMPATIBLE flag. If not found,
-     * fall back to current VGA device */
-    for (pGraphicsDevice = gpGraphicsDeviceFirst;
-         pGraphicsDevice;
-         pGraphicsDevice = pGraphicsDevice->pNextGraphicsDevice)
-    {
-        if (pGraphicsDevice == gpVgaGraphicsDevice)
-            continue;
-        if (pGraphicsDevice->StateFlags & DISPLAY_DEVICE_VGA_COMPATIBLE && EngpHasVgaDriver(pGraphicsDevice))
-        {
-            gpVgaGraphicsDevice = pGraphicsDevice;
-            break;
-        }
-    }
-
-    /* Handle gbBaseVideo */
-    if (gbBaseVideo)
-    {
-        PGRAPHICS_DEVICE pToDelete;
-
-        /* Lock list */
-        EngAcquireSemaphore(ghsemGraphicsDeviceList);
-
-        /* Remove every device from linked list, except base-video one */
-        pGraphicsDevice = gpGraphicsDeviceFirst;
-        while (pGraphicsDevice)
-        {
-            if (!EngpHasVgaDriver(pGraphicsDevice))
-            {
-                /* Not base-video device. Remove it */
-                pToDelete = pGraphicsDevice;
-                TRACE("Removing non-base-video device %S (%S)\n", pToDelete->szWinDeviceName, pToDelete->szNtDeviceName);
-
-                EngpUnlinkGraphicsDevice(pGraphicsDevice);
-                pGraphicsDevice = pGraphicsDevice->pNextGraphicsDevice;
-
-                /* Free memory */
-                ExFreePoolWithTag(pToDelete->pDiplayDrivers, GDITAG_DRVSUP);
-                ExFreePoolWithTag(pToDelete, GDITAG_GDEVICE);
-            }
-            else
-            {
-                pGraphicsDevice = pGraphicsDevice->pNextGraphicsDevice;
-            }
-        }
-
-        /* Unlock list */
-        EngReleaseSemaphore(ghsemGraphicsDeviceList);
-    }
-
-    /* Choose a primary device (if none already exists) */
     if (!gpPrimaryGraphicsDevice)
     {
-        for (pGraphicsDevice = gpGraphicsDeviceFirst;
-             pGraphicsDevice;
-             pGraphicsDevice = pGraphicsDevice->pNextGraphicsDevice)
+        if (FirmwareName[0])
         {
-            if (!EngpHasVgaDriver(pGraphicsDevice))
-            {
-                pNewPrimaryGraphicsDevice = pGraphicsDevice;
-                break;
-            }
+            PGRAPHICS_DEVICE Preferred = Hardware;
+            if (!Preferred)
+                Preferred = InitDisplayDriver(FirmwareName, FirmwareKey);
+            if (Preferred)
+                pNewPrimaryGraphicsDevice = Preferred;
         }
         if (!pNewPrimaryGraphicsDevice)
             pNewPrimaryGraphicsDevice = gpGraphicsDeviceFirst;
         if (pNewPrimaryGraphicsDevice)
         {
+            /* The default PDEV is created from adapter zero. */
+            EngAcquireSemaphore(ghsemGraphicsDeviceList);
+            if (pNewPrimaryGraphicsDevice != gpGraphicsDeviceFirst)
+            {
+                EngpUnlinkGraphicsDevice(pNewPrimaryGraphicsDevice);
+                pNewPrimaryGraphicsDevice->pNextGraphicsDevice = gpGraphicsDeviceFirst;
+                gpGraphicsDeviceFirst = pNewPrimaryGraphicsDevice;
+            }
             pNewPrimaryGraphicsDevice->StateFlags |= DISPLAY_DEVICE_PRIMARY_DEVICE;
             gpPrimaryGraphicsDevice = pNewPrimaryGraphicsDevice;
+            EngReleaseSemaphore(ghsemGraphicsDeviceList);
         }
     }
 
@@ -744,6 +730,7 @@ EngpRegisterGraphicsDevice(
     {
         ERR("Could not allocate string buffer\n");
         ASSERT(FALSE); // FIXME
+        ObDereferenceObject(pFileObject);
         ExFreePoolWithTag(pGraphicsDevice, GDITAG_GDEVICE);
         return NULL;
     }

@@ -67,6 +67,9 @@ typedef struct _G6_STATE
 
 typedef struct _G6_DEVICE
 {
+    PCWSTR Stage;
+    USHORT DeviceId, Ggc;
+    ULONG Bridge, ProbeError;
     PUCHAR Registers;
     PUCHAR Pixels;
     PHYSICAL_ADDRESS Mmio, Aperture;

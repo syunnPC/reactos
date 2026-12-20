@@ -22,6 +22,11 @@ typedef struct _NT_DISPLAY
 NTSTATUS NTAPI
 NtDisplayOpen(PNT_DISPLAY Display);
 
+/* A console owner can duplicate its existing screen handle. Query-only
+ * opens leave the console in text mode and allocate no pixel buffer. */
+NTSTATUS NTAPI
+NtDisplayOpenEx(_Out_ PNT_DISPLAY Display, _In_opt_ HANDLE Screen, _In_ BOOLEAN QueryOnly);
+
 NTSTATUS NTAPI
 NtDisplayPresent(PNT_DISPLAY Display, const NT_SURFACE_RECT *Damage);
 

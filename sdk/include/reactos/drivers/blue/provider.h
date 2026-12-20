@@ -22,7 +22,8 @@ typedef enum _BOOT_DISPLAY_OPERATION
     BootDisplayRelease,
     BootDisplayCloseAdapter,
     BootDisplayStop,
-    BootDisplayRemove
+    BootDisplayRemove,
+    BootDisplayCheckOwnership
 } BOOT_DISPLAY_OPERATION;
 
 /* The provider retains ownership of the aperture. The caller holds the

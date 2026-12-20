@@ -11,8 +11,13 @@ target_link_libraries(mwsurf ntsurface)
 add_importlibs(mwsurf user32 gdi32 kernel32 ntdll)
 add_dependencies(mwsurf psdk)
 
+add_executable(mwdisp EXCLUDE_FROM_ALL mwdisp.c)
+set_module_type(mwdisp win32cui UNICODE)
+add_importlibs(mwdisp user32 advapi32 msvcrt kernel32)
+add_dependencies(mwdisp psdk)
+
 set(windows
-    win32k csrss csrsrv basesrv winsrv mwsess mwsurf
+    win32k csrss csrsrv basesrv winsrv mwsess mwsurf mwdisp
     kernel32 kernel32_vista ntdll_vista advapi32 advapi32_vista
     msvcrt rpcrt4 ws2_32 user32 gdi32 imm32 lpk usp10 version
     ftfd framebuf)

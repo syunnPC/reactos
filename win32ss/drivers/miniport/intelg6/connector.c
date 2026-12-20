@@ -243,7 +243,7 @@ G6Connected(_In_ PG6_DEVICE Device)
         return !(Value & (1 << 23)) || (Value & (3 << 24)) != 0;
 
     /* HPD pulses are latched even after unplug. Confirm presence over AUX. */
-    return ((Value & 4) || (G6Read(Device, 0xc4000) & (1u << (Device->Connector + 18)))) &&
+    return ((Value & (G6_ENABLE | 4)) || (G6Read(Device, 0xc4000) & (1u << (Device->Connector + 18)))) &&
            G6Aux(Device, 9, 0, &Revision, 1) && Revision >= 0x10;
 }
 
@@ -252,6 +252,7 @@ G6Discover(_Inout_ PG6_DEVICE Device)
 {
     static const ULONG Ports[] = {G6_LVDS, G6_ADPA, G6_DP_B, G6_DP_B + 0x100, G6_DP_B + 0x200};
     ULONG Index, Pipe, Port, Route;
+    ULONG Vga = G6Read(Device, G6_VGA);
 
     /* Keep the firmware route. CPT selects a DP port at the transcoder,
      * whereas the DAC and LVDS select a transcoder at the port. */
@@ -264,6 +265,9 @@ G6Discover(_Inout_ PG6_DEVICE Device)
         Device->Connector = Index + 1;
         for (Pipe = 0; Pipe < 2; ++Pipe)
         {
+            /* A legacy boot console can be routed to the external display. */
+            if (!(Vga & G6_ENABLE) && ((Vga >> 29) & 1) != Pipe)
+                continue;
             if (!(G6Read(Device, G6_PIPE_CONF + Pipe * 4096) & G6_RUNNING) ||
                 !(G6Read(Device, G6_TRANS + Pipe * 4096) & G6_RUNNING))
                 continue;

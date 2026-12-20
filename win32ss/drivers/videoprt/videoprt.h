@@ -122,6 +122,9 @@ typedef struct _VIDEO_PORT_DEVICE_EXTENSTION
    CHAR POINTER_ALIGNMENT MiniPortDeviceExtension[1];
 } VIDEO_PORT_DEVICE_EXTENSION, *PVIDEO_PORT_DEVICE_EXTENSION;
 
+NTSTATUS
+IntRegisterDisplayCallback(_In_opt_ PVIDEO_PORT_DEVICE_EXTENSION Device, _Out_ PVOID *Registration);
+
 VOID
 IntStopDisplayProvider(_Inout_ PVIDEO_PORT_DEVICE_EXTENSION Device, _In_ BOOLEAN Surprise);
 

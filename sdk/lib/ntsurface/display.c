@@ -13,6 +13,12 @@
 NTSTATUS NTAPI
 NtDisplayOpen(PNT_DISPLAY Display)
 {
+    return NtDisplayOpenEx(Display, NULL, FALSE);
+}
+
+NTSTATUS NTAPI
+NtDisplayOpenEx(_Out_ PNT_DISPLAY Display, _In_opt_ HANDLE Screen, _In_ BOOLEAN QueryOnly)
+{
     UNICODE_STRING Name = RTL_CONSTANT_STRING(L"\\Device\\BlueScreen");
     OBJECT_ATTRIBUTES Attributes;
     BOOT_DISPLAY_INFO Info;
@@ -21,8 +27,13 @@ NtDisplayOpen(PNT_DISPLAY Display)
 
     RtlZeroMemory(Display, sizeof(*Display));
     InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
-    Status = NtOpenFile(&Display->Handle, GENERIC_WRITE | SYNCHRONIZE, &Attributes, &Io, 0, FILE_SYNCHRONOUS_IO_NONALERT);
-    if (!NT_SUCCESS(Status))
+    if (Screen)
+        Status = NtDuplicateObject(NtCurrentProcess(), Screen, NtCurrentProcess(), &Display->Handle,
+                                   0, 0, DUPLICATE_SAME_ACCESS);
+    else
+        Status = NtOpenFile(&Display->Handle, GENERIC_WRITE | SYNCHRONIZE, &Attributes, &Io, 0,
+                            FILE_SYNCHRONOUS_IO_NONALERT);
+    if (!NT_SUCCESS(Status) || QueryOnly)
         return Status;
     Status = NtDeviceIoControlFile(Display->Handle, NULL, NULL, NULL, &Io, IOCTL_BOOT_DISPLAY_ACQUIRE,
                                    NULL, 0, &Info, sizeof(Info));
@@ -126,7 +137,7 @@ NtDisplayQueryMode(_Inout_ PNT_DISPLAY Display, _Out_ BOOT_DISPLAY_STATE *State)
     NTSTATUS Status;
 
     Status = DisplayControl(Display, IOCTL_BOOT_DISPLAY_QUERY_MODE, NULL, 0, State, sizeof(*State));
-    if (!NT_SUCCESS(Status) ||
+    if (!NT_SUCCESS(Status) || !Display->Image.Pixels ||
         (State->Mode.Width == Display->Image.Width && State->Mode.Height == Display->Image.Height))
         return Status;
 

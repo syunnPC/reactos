@@ -951,6 +951,11 @@ VideoPortGetAccessRanges(
             else
                 DeviceExtension->InterruptShared = FALSE;
         }
+        else if (Descriptor->Type == CmResourceTypeDevicePrivate)
+        {
+            /* Bus-specific metadata does not describe an access range. */
+            continue;
+        }
         // else if (Descriptor->Type == CmResourceTypeDma) // TODO!
         else
         {

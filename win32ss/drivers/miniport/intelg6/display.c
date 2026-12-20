@@ -116,72 +116,68 @@ G6InstallPages(_In_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages)
 BOOLEAN
 G6MapPages(_Inout_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages)
 {
-    ULONG Offset, Run = 0, Entry, Floor, Scratch, BootStart, BootEnd, BootPte;
+    ULONG Start[2] = {0}, End[2] = {0};
+    ULONG Pipe, Base, Offset, Run, Entry, Floor, Scratch, Pass;
+    ULONGLONG Bytes;
 
-    /* Never overwrite a live firmware translation or use the legacy VGA
-     * reservation. Search downwards, leaving the final guard page intact. */
+    /* Protect both firmware planes, including linear and tiled offsets.
+     * The other pipe can remain active throughout the driver's lifetime. */
+    for (Pipe = 0; Pipe < 2; ++Pipe)
+    {
+        Base = Pipe * 4096;
+        if (!(G6Read(Device, G6_PLANE + Base) & G6_ENABLE))
+            continue;
+        Start[Pipe] = G6Read(Device, G6_SURFACE + Base) & ~0xfffu;
+        Bytes = (ULONGLONG)G6Read(Device, G6_STRIDE + Base) *
+                ((G6Read(Device, G6_SOURCE + Base) & 0xfff) + 1 +
+                 (G6Read(Device, G6_TILEOFF + Base) >> 16)) + G6Read(Device, G6_LINOFF + Base);
+        Bytes = (Bytes + PAGE_SIZE - 1) & ~((ULONGLONG)PAGE_SIZE - 1);
+        End[Pipe] = (ULONG)min(Device->ApertureSize, Start[Pipe] + Bytes);
+    }
+
+    /* Prefer non-present entries. Some firmware fills the rest of the
+     * aperture with the same scratch PTE, including the final guard page. */
     Device->HasScratchPte = FALSE;
     Device->ScratchPte = 0;
-    for (Offset = Device->ApertureSize - PAGE_SIZE; Offset > 0x100000; )
+    Scratch = G6Read(Device, G6_GGTT + ((Device->ApertureSize - PAGE_SIZE) >> 10));
+    for (Pass = 0; Pass < 2; ++Pass)
     {
-        Offset -= PAGE_SIZE;
-        Entry = G6Read(Device, G6_GGTT + (Offset >> 10));
-        Run = (Entry & 1) ? 0 : Run + PAGE_SIZE;
-        if (Run == Device->Length)
-            break;
-    }
-    if (Run != Device->Length)
-    {
-        /* Some BIOS/UEFI images pre-populate unused GGTT slots above stolen
-         * memory with a uniform scratch page. Claim only an identical run
-         * outside stolen memory and the active boot surface. */
-        Scratch = G6Read(Device, G6_GGTT + ((Device->ApertureSize - PAGE_SIZE) >> 10));
-        Floor = max(0x100000u, Device->StolenSize);
-        BootStart = Device->Boot.Surface & ~0xfffu;
-        BootEnd = BootStart;
-        BootPte = 0;
-        if (Device->Boot.Plane & G6_ENABLE)
+        Floor = 0x100000;
+        if (Pass)
         {
-            ULONGLONG BootBytes = (ULONGLONG)Device->Boot.Stride * ((Device->Boot.Source & 0xffff) + 1);
-            if (BootBytes > Device->ApertureSize)
-                BootBytes = Device->ApertureSize;
-            BootEnd = BootStart + (ULONG)ROUND_TO_PAGES(BootBytes);
-            if (BootEnd < BootStart)
-                BootEnd = Device->ApertureSize;
-            if (BootStart < Device->ApertureSize)
-                BootPte = G6Read(Device, G6_GGTT + (BootStart >> 10));
+            if (!(Scratch & 1))
+                break;
+            for (Pipe = 0; Pipe < 2; ++Pipe)
+                if (End[Pipe] > Start[Pipe] && G6Read(Device, G6_GGTT + (Start[Pipe] >> 10)) == Scratch)
+                    return FALSE;
+            Floor = max(Floor, Device->StolenSize);
         }
+
         Run = 0;
-        if ((Scratch & 1) && (!BootPte || Scratch != BootPte) && Floor < Device->ApertureSize - PAGE_SIZE)
+        for (Offset = Device->ApertureSize - PAGE_SIZE; Offset > Floor; )
         {
-            for (Offset = Device->ApertureSize - PAGE_SIZE; Offset > Floor; )
+            Offset -= PAGE_SIZE;
+            Entry = G6Read(Device, G6_GGTT + (Offset >> 10));
+            if ((Offset >= Start[0] && Offset < End[0]) || (Offset >= Start[1] && Offset < End[1]) ||
+                (Pass ? Entry != Scratch : (Entry & 1)))
             {
-                Offset -= PAGE_SIZE;
-                if (Offset >= BootStart && Offset < BootEnd)
-                {
-                    Run = 0;
-                    continue;
-                }
-                Entry = G6Read(Device, G6_GGTT + (Offset >> 10));
-                Run = (Entry == Scratch) ? Run + PAGE_SIZE : 0;
-                if (Run == Device->Length)
-                    break;
+                Run = 0;
+                continue;
+            }
+            Run += PAGE_SIZE;
+            if (Run == Device->Length)
+            {
+                Device->Address = Offset;
+                Device->HasScratchPte = Pass != 0;
+                Device->ScratchPte = Pass ? Scratch : 0;
+                if (G6InstallPages(Device, Pages))
+                    return TRUE;
+                Device->Address = 0;
+                return FALSE;
             }
         }
-        if (Run != Device->Length)
-            return FALSE;
-        Device->HasScratchPte = TRUE;
-        Device->ScratchPte = Scratch;
     }
-    Device->Address = Offset;
-    if (!G6InstallPages(Device, Pages))
-    {
-        Device->Address = 0;
-        Device->HasScratchPte = FALSE;
-        Device->ScratchPte = 0;
-        return FALSE;
-    }
-    return TRUE;
+    return FALSE;
 }
 
 static VOID
@@ -350,15 +346,20 @@ G6BuildModes(_Inout_ PG6_DEVICE Device)
     for (Index = 0; Index < 3; ++Index)
         Device->PanelDelays[Index] = G6Read(Device, 0xc7208 + Index * 4);
     G6Save(Device, Boot);
+    /* An already lit panel can have a clear target or asset-ready bit.
+     * Only the power state and sequence progress describe the live panel. */
+    Device->Stage = L"panel";
     if (Device->Connector == BOOT_CONNECTOR_LVDS &&
-        (!(Boot->Power & 1) || !G6Wait(Device, G6_PP_STATUS, 0xb0000000, G6_ENABLE, 2000000)))
+        !G6Wait(Device, G6_PP_STATUS, 0xb0000000, G6_ENABLE, 2000000))
         return FALSE;
+    Device->Stage = L"pipe";
     if (!(Boot->Vga & G6_ENABLE) && ((Boot->Vga >> 29) & 1) != Device->Pipe)
         return FALSE;
     if (!(Boot->Dpll & G6_ENABLE) || !(Boot->Tx & Boot->Rx & G6_ENABLE) ||
         (Boot->Pipe & (7 << 21)) || !G6Frame(Device))
         return FALSE;
 
+    Device->Stage = L"timings";
     RtlCopyMemory(Wire.Reg, Boot->Cpu, sizeof(Wire.Reg));
     Width = (Wire.Reg[0] & 0xffff) + 1;
     Height = (Wire.Reg[3] & 0xffff) + 1;
@@ -381,6 +382,7 @@ G6BuildModes(_Inout_ PG6_DEVICE Device)
         else if (!Device->SharedPll && Detailed.Clock <= 270000)
             Wire = Detailed;
     }
+    Device->Stage = L"modes";
     G6AddMode(Device, (Wire.Reg[0] & 0xffff) + 1, (Wire.Reg[3] & 0xffff) + 1, &Wire);
     if (!Device->Count)
     {
@@ -612,7 +614,7 @@ G6Disable(_In_ PG6_DEVICE Device, _In_ BOOLEAN Recovering)
     if (!G6Wait(Device, G6_TRANS + Pipe, G6_RUNNING, 0, 100000))
         return FALSE;
     if (Device->Connector >= BOOT_CONNECTOR_DP_B)
-        G6Write(Device, G6_TRANS_DP + Pipe, G6Read(Device, G6_TRANS_DP + Pipe) & ~G6_ENABLE);
+        G6Write(Device, G6_TRANS_DP + Pipe, (G6Read(Device, G6_TRANS_DP + Pipe) & ~G6_ENABLE) | (3u << 29));
     G6Write(Device, G6_DPLL_SEL, G6Read(Device, G6_DPLL_SEL) & ~(8u << (4 * Device->Pipe)));
     if (!Device->SharedPll)
     {
@@ -743,7 +745,7 @@ G6Enable(_In_ PG6_DEVICE Device, _In_ const G6_STATE *State)
         return FALSE;
     if (Device->Connector == BOOT_CONNECTOR_LVDS)
     {
-        ULONG Power = G6_PP_UNLOCK | (State->Power & 0xffff);
+        ULONG Power = G6_PP_UNLOCK | (State->Power & 0xffff) | 1;
 
         if (!G6Wait(Device, G6_PP_STATUS, 0x38000000, 0, 5000000))
             return FALSE;
@@ -767,20 +769,48 @@ G6Enable(_In_ PG6_DEVICE Device, _In_ const G6_STATE *State)
     return G6Frame(Device);
 }
 
+/* Preserve the firmware link when only the source changes. Arm an
+ * identity fitter for one frame before resizing an unfitted source. */
 static BOOLEAN
-G6Apply(_In_ PG6_DEVICE Device, _In_ const G6_STATE *From, _In_ const G6_STATE *To)
+G6UpdatePlane(_In_ PG6_DEVICE Device, _In_ const G6_STATE *From, _In_ const G6_STATE *To)
 {
-    /* Only a previously fitted non-VGA pipe can resize live. */
-    if ((From->Vga & To->Vga & G6_ENABLE) && (From->Fitter & To->Fitter & G6_ENABLE) &&
-        (From->Plane & To->Plane & G6_ENABLE) && From->Surface == To->Surface &&
-        RtlCompareMemory(From->Cpu, To->Cpu, sizeof(To->Cpu)) == sizeof(To->Cpu) &&
-        G6LinkReady(Device))
+    ULONG Pipe = Device->Pipe * 4096, Index;
+
+    for (Index = 3; Index; --Index)
+        G6Write(Device, 0x45104 + Index * 4, 0);
+    if (!(From->Vga & G6_ENABLE) && (To->Vga & G6_ENABLE))
     {
-        G6Fitter(Device, To);
-        G6Plane(Device, To);
-        return G6Frame(Device);
+        G6WriteSequencer(From->Sequencer | 0x20);
+        G6Delay(300);
+        G6Write(Device, G6_VGA, From->Vga | G6_ENABLE);
+        G6Read(Device, G6_VGA);
     }
-    return G6Disable(Device, FALSE) && G6Enable(Device, To);
+    if (From->Source != To->Source && !(From->Fitter & G6_ENABLE))
+    {
+        G6Write(Device, G6_PF_CTL + Pipe / 2, G6_ENABLE | (1 << 23));
+        G6Write(Device, G6_PF_POS + Pipe / 2, 0);
+        G6Write(Device, G6_PF_SIZE + Pipe / 2, From->Source + 0x10001);
+        if (!G6Frame(Device))
+            return FALSE;
+    }
+    if (!(To->Vga & G6_ENABLE))
+    {
+        G6Write(Device, G6_PLANE + Pipe, From->Plane & ~G6_ENABLE);
+        G6Write(Device, G6_SURFACE + Pipe, From->Surface);
+        if (!G6Frame(Device))
+            return FALSE;
+    }
+
+    G6Write(Device, 0x45100 + Device->Pipe * 4, To->Watermark);
+    G6Fitter(Device, To);
+    G6Plane(Device, To);
+    if (!G6Frame(Device))
+        return FALSE;
+    for (Index = 0; Index < 3; ++Index)
+        G6Write(Device, 0x45108 + Index * 4, To->LowPower[Index]);
+    return G6Read(Device, G6_SOURCE + Pipe) == To->Source &&
+           G6Read(Device, G6_STRIDE + Pipe) == To->Stride &&
+           G6Read(Device, G6_SURFACE + Pipe) == To->Surface;
 }
 
 BOOLEAN
@@ -798,7 +828,20 @@ G6SetMode(_Inout_ PG6_DEVICE Device, _In_ ULONG Index)
         return G6Frame(Device);
 
     G6Save(Device, &Before);
-    if (G6Apply(Device, &Before, &Target))
+    if ((Before.Pipe & Before.Trans & G6_RUNNING) &&
+        RtlCompareMemory(Before.Cpu, Target.Cpu, sizeof(Target.Cpu)) == sizeof(Target.Cpu) &&
+        Before.Dpll == Target.Dpll && G6LinkReady(Device))
+    {
+        if (G6UpdatePlane(Device, &Before, &Target))
+        {
+            Device->Current = Index;
+            return TRUE;
+        }
+        G6Save(Device, &Target);
+        if (G6UpdatePlane(Device, &Target, &Before))
+            return FALSE;
+    }
+    else if (G6Disable(Device, FALSE) && G6Enable(Device, &Target))
     {
         Device->Current = Index;
         return TRUE;

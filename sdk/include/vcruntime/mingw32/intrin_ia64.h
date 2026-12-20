@@ -142,6 +142,13 @@ IA64_BIT_TEST(__int64, 64, 64_nf, __ATOMIC_RELAXED)
 
 #undef IA64_BIT_TEST
 
+__INTRIN_INLINE unsigned char __cdecl
+_rotr8(unsigned char Value, unsigned char Shift)
+{
+    unsigned int Count = Shift & 7;
+    return (unsigned char)((Value >> Count) | (Value << ((8 - Count) & 7)));
+}
+
 __INTRIN_INLINE unsigned int __cdecl
 _rotl(unsigned int Value, int Shift)
 {

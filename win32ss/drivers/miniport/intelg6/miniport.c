@@ -6,6 +6,7 @@
 
 #include "intelg6.h"
 #include <ndk/halfuncs.h>
+#include <ntstrsafe.h>
 #define __BROKEN__
 #include <miniport.h>
 #include <video.h>
@@ -78,31 +79,38 @@ G6Probe(_Inout_ PG6_DEVICE Device, _Out_ PPHYSICAL_ADDRESS Registers)
 {
     PCI_COMMON_CONFIG Config;
     VIDEO_ACCESS_RANGE Ranges[12] = {0};
-    ULONG Index, Host, Bridge, Stolen;
-    USHORT Ggc;
+    ULONG Index, Host, Stolen;
     PULONG Bar;
     BOOLEAN Found = FALSE;
 
-    if (VideoPortGetAccessRanges(Device, 0, NULL, RTL_NUMBER_OF(Ranges), Ranges, NULL, NULL, NULL) != NO_ERROR ||
-        VideoPortGetBusData(Device, PCIConfiguration, 0, &Config, 0, PCI_COMMON_HDR_LENGTH) != PCI_COMMON_HDR_LENGTH ||
-        Config.VendorID != 0x8086 || !G6Supported(Config.DeviceID) || Config.BaseClass != PCI_CLASS_DISPLAY_CTLR ||
+    Device->Stage = L"pci";
+    if (VideoPortGetBusData(Device, PCIConfiguration, 0, &Config, 0, PCI_COMMON_HDR_LENGTH) != PCI_COMMON_HDR_LENGTH)
+        return FALSE;
+    Device->DeviceId = Config.DeviceID;
+    Device->Revision = Config.RevisionID;
+    if (Config.VendorID != 0x8086 || !G6Supported(Config.DeviceID) || Config.BaseClass != PCI_CLASS_DISPLAY_CTLR ||
         !(Config.Command & PCI_ENABLE_MEMORY_SPACE))
         return FALSE;
 
-    /* VideoPortGetBusData on a PnP adapter always targets its own PDO. */
-    if (HalGetBusDataByOffset(PCIConfiguration, 0, 31, &Bridge, 0, 4) != 4 ||
-        ((Bridge & 0xffe0ffff) != 0x1c408086 && (Bridge & 0xffe0ffff) != 0x1e408086) ||
-        HalGetBusDataByOffset(PCIConfiguration, 0, 0, &Host, 0, 4) != 4 || (Host & 0xffff) != 0x8086 ||
-        HalGetBusDataByOffset(PCIConfiguration, 0, 0, &Ggc, 0x50, 2) != 2 ||
-        HalGetBusDataByOffset(PCIConfiguration, 0, 0, &Stolen, 0x5c, 4) != 4 ||
-        ((Ggc >> 8) & 3) == 0 || ((Ggc >> 8) & 3) == 3)
-    {
-        VideoPortDebugPrint(Error, "intelg6: unsupported host/PCH config (dev=%04x)\n", Config.DeviceID);
+    Device->Stage = L"pch";
+    if (HalGetBusDataByOffset(PCIConfiguration, 0, 31, &Device->Bridge, 0, 4) != 4 ||
+        ((Device->Bridge & 0xffe0ffff) != 0x1c408086 && (Device->Bridge & 0xffe0ffff) != 0x1e408086))
         return FALSE;
-    }
-    Device->Revision = Config.RevisionID;
+
+    Device->Stage = L"ggc";
+    if (HalGetBusDataByOffset(PCIConfiguration, 0, 0, &Host, 0, 4) != 4 || (Host & 0xffff) != 0x8086 ||
+        HalGetBusDataByOffset(PCIConfiguration, 0, 0, &Device->Ggc, 0x50, 2) != 2 ||
+        ((Device->Ggc >> 8) & 3) == 0 || ((Device->Ggc >> 8) & 3) == 3)
+        return FALSE;
+
+    /* IGD mirrors the host bridge's 0xb0 stolen memory base at 0x5c. */
+    Device->Stage = L"bdsm";
+    if (VideoPortGetBusData(Device, PCIConfiguration, 0, &Stolen, 0x5c, 4) != 4 &&
+        HalGetBusDataByOffset(PCIConfiguration, 0, 0, &Stolen, 0xb0, 4) != 4)
+        return FALSE;
     Device->StolenBase = Stolen & 0xfff00000;
-    Device->StolenSize = ((Ggc >> 3) & 31) << 25;
+    Device->StolenSize = ((Device->Ggc >> 3) & 31) << 25;
+    Device->Stage = L"bars";
     Bar = Config.u.type0.BaseAddresses;
     if ((Bar[0] & 7) != PCI_TYPE_64BIT || (Bar[2] & 7) != PCI_TYPE_64BIT)
         return FALSE;
@@ -110,7 +118,13 @@ G6Probe(_Inout_ PG6_DEVICE Device, _Out_ PPHYSICAL_ADDRESS Registers)
     Registers->HighPart = Bar[1];
     Device->Aperture.LowPart = Bar[2] & ~15u;
     Device->Aperture.HighPart = Bar[3];
-    if (!Registers->QuadPart || !Device->Aperture.QuadPart)
+    if (Registers->QuadPart <= 0 || Device->Aperture.QuadPart <= 0 ||
+        Registers->QuadPart == Device->Aperture.QuadPart)
+        return FALSE;
+
+    Device->Stage = L"ranges";
+    Device->ProbeError = VideoPortGetAccessRanges(Device, 0, NULL, RTL_NUMBER_OF(Ranges), Ranges, NULL, NULL, NULL);
+    if (Device->ProbeError != NO_ERROR)
         return FALSE;
 
     /* The boot framebuffer can have live mappings. Never relocate it
@@ -160,14 +174,17 @@ G6Allocate(_Inout_ PG6_DEVICE Device)
 {
     PHYSICAL_ADDRESS Zero = {0}, High, Address;
 
+    Device->Stage = L"pages";
     High.QuadPart = 0xffffffffffLL;
     Device->Pages = MmAllocatePagesForMdl(Zero, High, Zero, Device->Length);
     if (!Device->Pages || MmGetMdlByteCount(Device->Pages) != Device->Length)
         return FALSE;
     Device->SavedPtes = ExAllocatePoolWithTag(NonPagedPool, Device->Length / PAGE_SIZE * sizeof(ULONG), G6_TAG);
+    Device->Stage = L"ggtt";
     if (!Device->SavedPtes || !G6MapPages(Device, MmGetMdlPfnArray(Device->Pages)))
         return FALSE;
     Address.QuadPart = Device->Aperture.QuadPart + Device->Address;
+    Device->Stage = L"aperture";
     Device->MappingFlags = VIDEO_MEMORY_SPACE_P6CACHE;
     Device->Pixels = VideoPortGetDeviceBase(Device, Address, Device->Length, Device->MappingFlags);
     if (!Device->Pixels)
@@ -268,7 +285,8 @@ G6NativeRequest(_Inout_ PG6_DEVICE Device, _Inout_ BOOT_DISPLAY_REQUEST *Request
         Device->Win32Owner = FALSE;
         return G6SetMode(Device, G6_BOOT) ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
     }
-    if (Device->Win32Owner || (!Device->NativeOwner && Request->Operation != BootDisplayAcquire))
+    if (Device->Win32Owner || (!Device->NativeOwner && Request->Operation != BootDisplayAcquire &&
+        Request->Operation != BootDisplayQuery && Request->Operation != BootDisplayEnumerate))
         return STATUS_DEVICE_BUSY;
 
     switch (Request->Operation)
@@ -322,6 +340,9 @@ G6NativeRequest(_Inout_ PG6_DEVICE Device, _Inout_ BOOT_DISPLAY_REQUEST *Request
     }
 
     Index = Request->Operation == BootDisplayEnumerate ? Request->Set.ModeIndex : Device->Current;
+    /* Before acquisition, advertise the preferred mode without programming it. */
+    if (Request->Operation == BootDisplayQuery && Index == G6_BOOT)
+        Index = 0;
     if (Index >= Device->Count)
         return STATUS_INVALID_PARAMETER;
     State->Mode = Device->Modes[Index].Info;
@@ -344,6 +365,52 @@ G6Provider(_In_ PVOID Context, _Inout_ BOOT_DISPLAY_REQUEST *Request)
     KeReleaseMutex(&Device->Lock, FALSE);
 }
 
+static NTSTATUS
+G6FormatStatus(_In_ PG6_DEVICE Device, _In_ ULONG ErrorCode, _Out_writes_z_(Count) PWSTR Text, _In_ SIZE_T Count)
+{
+    ULONG Power = 0, Control = 0, Pipe = 0, Trans = 0;
+
+    if (Device->Registers)
+    {
+        Power = G6Read(Device, G6_PP_STATUS);
+        Control = G6Read(Device, G6_PP_CONTROL);
+        Pipe = G6Read(Device, G6_PIPE_CONF + Device->Pipe * 4096);
+        Trans = G6Read(Device, G6_TRANS + Device->Pipe * 4096);
+    }
+    return RtlStringCchPrintfW(Text, Count,
+        L"%ls err=%08lx pci=%04x pch=%04lx ggc=%04x bdsm=%08lx mmio=%x:%08lx ap=%x:%08lx/%lx "
+        L"port=%lu pipe=%lu conf=%08lx trans=%08lx pp=%08lx/%08lx modes=%lu %lux%lu ggtt=%lx/%lx",
+        Device->Stage, ErrorCode, Device->DeviceId, Device->Bridge >> 16, Device->Ggc, Device->StolenBase,
+        Device->Mmio.HighPart, Device->Mmio.LowPart, Device->Aperture.HighPart, Device->Aperture.LowPart,
+        Device->ApertureSize, Device->Connector, Device->Pipe, Pipe, Trans, Power, Control,
+        Device->Count, Device->Modes[0].Info.Width, Device->Modes[0].Info.Height, Device->Address, Device->Length);
+}
+
+static VOID
+G6Report(_In_ PG6_DEVICE Device, _In_ ULONG ErrorCode)
+{
+    UNICODE_STRING Path = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\intelg6\\Diagnostics");
+    UNICODE_STRING Name = RTL_CONSTANT_STRING(L"Status");
+    OBJECT_ATTRIBUTES Attributes;
+    WCHAR Text[320];
+    HANDLE Key;
+    NTSTATUS Status;
+
+    if (!NT_SUCCESS(G6FormatStatus(Device, ErrorCode, Text, RTL_NUMBER_OF(Text))))
+        return;
+    VideoPortDebugPrint(Info, "intelg6: %S\n", Text);
+    InitializeObjectAttributes(&Attributes, &Path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    Status = ZwCreateKey(&Key, KEY_SET_VALUE, &Attributes, 0, NULL, REG_OPTION_VOLATILE, NULL);
+    if (NT_SUCCESS(Status))
+    {
+        Status = ZwSetValueKey(Key, &Name, 0, REG_SZ, Text, (wcslen(Text) + 1) * sizeof(WCHAR));
+        ZwClose(Key);
+    }
+    if (!NT_SUCCESS(Status))
+        VideoPortDebugPrint(Error, "intelg6: cannot save status (0x%lx)\n", Status);
+}
+
 static VP_STATUS NTAPI
 G6FindAdapter(
     _In_ PVOID Context,
@@ -357,27 +424,36 @@ G6FindAdapter(
     *Again = FALSE;
     RtlZeroMemory(Device, sizeof(*Device));
     KeInitializeMutex(&Device->Lock, 0);
-    if (VideoPortIsBaseVideo() || Config->AdapterInterfaceType != PCIBus || !G6Probe(Device, &Device->Mmio))
-        return ERROR_DEV_NOT_EXIST;
+    Device->Stage = L"safe-video";
+    if (VideoPortIsBaseVideo())
+        goto Failure;
+    Device->Stage = L"bus";
+    if (Config->AdapterInterfaceType != PCIBus || !G6Probe(Device, &Device->Mmio))
+        goto Failure;
 
+    Device->Stage = L"mmio";
     Device->PowerState = VideoPowerOn;
     Device->Registers = VideoPortGetDeviceBase(Device, Device->Mmio, G6_MMIO_SIZE, 0);
-    if (!Device->Registers || !G6Discover(Device) || !G6BuildModes(Device) || !G6Allocate(Device))
-    {
-        VideoPortDebugPrint(Error,
-                            "intelg6: init failed (regs=%p conn=%lu pipe=%lu modes=%lu len=%lu ap=%lu stolen=%lu)\n",
-                            Device->Registers, Device->Connector, Device->Pipe, Device->Count, Device->Length,
-                            Device->ApertureSize, Device->StolenSize);
-        G6Free(Device, FALSE);
-        return ERROR_DEV_NOT_EXIST;
-    }
+    if (!Device->Registers)
+        goto Failure;
+    Device->Stage = L"route";
+    if (!G6Discover(Device) || !G6BuildModes(Device) || !G6Allocate(Device))
+        goto Failure;
+
+    Device->Stage = L"provider";
     Device->Ready = TRUE;
-    if (!NT_SUCCESS(VideoPortRegisterDisplayProvider(Device, G6Provider)))
-    {
-        G6Free(Device, FALSE);
-        return ERROR_DEV_NOT_EXIST;
-    }
+    Device->ProbeError = VideoPortRegisterDisplayProvider(Device, G6Provider);
+    if (!NT_SUCCESS((NTSTATUS)Device->ProbeError))
+        goto Failure;
+
+    Device->Stage = L"ready";
+    G6Report(Device, NO_ERROR);
     return NO_ERROR;
+
+Failure:
+    G6Report(Device, Device->ProbeError ? Device->ProbeError : ERROR_DEV_NOT_EXIST);
+    G6Free(Device, FALSE);
+    return ERROR_DEV_NOT_EXIST;
 }
 
 static BOOLEAN NTAPI

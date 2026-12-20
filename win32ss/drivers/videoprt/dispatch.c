@@ -382,6 +382,7 @@ IntVideoPortDispatchOpen(
     NTSTATUS Status;
     PVIDEO_PORT_DEVICE_EXTENSION DeviceExtension;
     PVIDEO_PORT_DRIVER_EXTENSION DriverExtension;
+    PFILE_OBJECT File = IoGetCurrentIrpStackLocation(Irp)->FileObject;
 
     TRACE_(VIDEOPRT, "IntVideoPortDispatchOpen\n");
 
@@ -414,6 +415,10 @@ IntVideoPortDispatchOpen(
             goto Complete;
     }
 
+    Status = IntRegisterDisplayCallback(NULL, &File->FsContext);
+    if (!NT_SUCCESS(Status))
+        goto Complete;
+
     // FIXME: (Re-)initialize INBV only if DeviceObject doesn't belong to a mirror driver.
     if (!DeviceExtension->Provider)
         IntVideoPortInbvInitialize();
@@ -430,6 +435,8 @@ IntVideoPortDispatchOpen(
     }
     else
     {
+        ExUnregisterCallback(File->FsContext);
+        File->FsContext = NULL;
         Status = STATUS_UNSUCCESSFUL;
     }
 
@@ -455,9 +462,13 @@ IntVideoPortDispatchClose(
     IN PDEVICE_OBJECT DeviceObject,
     IN PIRP Irp)
 {
+    PFILE_OBJECT File = IoGetCurrentIrpStackLocation(Irp)->FileObject;
+
     TRACE_(VIDEOPRT, "IntVideoPortDispatchClose\n");
 
     IntVideoPortInbvCleanup(DeviceObject);
+    ExUnregisterCallback(File->FsContext);
+    File->FsContext = NULL;
 
     Irp->IoStatus.Status = STATUS_SUCCESS;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -948,7 +959,11 @@ IntVideoPortPnPStartDevice(
 
     /* Store some resources in the DeviceExtension */
     AllocatedResources = Stack->Parameters.StartDevice.AllocatedResources;
-    if (AllocatedResources != NULL)
+    /* Miniports expect bus addresses. Use the translated list only when
+     * the bus supplied no raw descriptors. */
+    if (!AllocatedResources || !AllocatedResources->Count || !AllocatedResources->List[0].PartialResourceList.Count)
+        AllocatedResources = Stack->Parameters.StartDevice.AllocatedResourcesTranslated;
+    if (AllocatedResources && AllocatedResources->Count)
     {
         CM_FULL_RESOURCE_DESCRIPTOR *FullList;
         CM_PARTIAL_RESOURCE_DESCRIPTOR *Descriptor;

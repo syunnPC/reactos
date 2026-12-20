@@ -143,6 +143,33 @@ InbvMonitorThread(
     }
 }
 
+/* Query before changing INBV ownership, even on firmware-only systems. */
+static NTSTATUS
+ScrCheckOwnership(_Out_opt_ PCALLBACK_OBJECT *Provider)
+{
+    UNICODE_STRING Name = RTL_CONSTANT_STRING(BOOT_DISPLAY_CALLBACK);
+    OBJECT_ATTRIBUTES Attributes;
+    BOOT_DISPLAY_REQUEST Request = {BootDisplayCheckOwnership};
+    PCALLBACK_OBJECT Callback;
+    NTSTATUS Status;
+
+    if (Provider)
+        *Provider = NULL;
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    Status = ExCreateCallback(&Callback, &Attributes, FALSE, FALSE);
+    if (Status == STATUS_OBJECT_NAME_NOT_FOUND || Status == STATUS_OBJECT_PATH_NOT_FOUND)
+        return STATUS_SUCCESS;
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    ExNotifyCallback(Callback, &Request, NULL);
+    if (NT_SUCCESS(Request.Status) && Provider)
+        *Provider = Callback;
+    else
+        ObDereferenceObject(Callback);
+    return Request.Status;
+}
+
 static NTSTATUS
 ScrProviderRequest(
     _In_ PDEVICE_EXTENSION Device,
@@ -198,14 +225,10 @@ ScrRestoreBootDisplay(_Inout_ PDEVICE_EXTENSION Device)
 static NTSTATUS
 ScrAcquireProvider(_Inout_ PDEVICE_EXTENSION Device, _Out_ BOOT_DISPLAY_INFO *Info)
 {
-    UNICODE_STRING Name = RTL_CONSTANT_STRING(BOOT_DISPLAY_CALLBACK);
-    OBJECT_ATTRIBUTES Attributes;
     BOOT_DISPLAY_REQUEST Request = {BootDisplayAcquire};
     NTSTATUS Status;
 
-    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    Status = ExCreateCallback(&Device->Provider, &Attributes, FALSE, FALSE);
-    if (!NT_SUCCESS(Status))
+    if (!Device->Provider)
         return STATUS_NOT_SUPPORTED;
     Status = ScrProviderRequest(Device, &Request);
     if (!NT_SUCCESS(Status))
@@ -286,7 +309,7 @@ ScrModeControl(
     NTSTATUS Status;
     ULONG Length;
 
-    if (!Device->PixelMode)
+    if (!Device->PixelMode && Code != IOCTL_BOOT_DISPLAY_ENUM_MODE && Code != IOCTL_BOOT_DISPLAY_QUERY_MODE)
         return STATUS_INVALID_DEVICE_STATE;
 
     switch (Code)
@@ -304,14 +327,31 @@ ScrModeControl(
             }
             if (OutputLength < Length)
                 return STATUS_BUFFER_TOO_SMALL;
-            if (Device->Provider)
+            if (!Device->PixelMode)
             {
-                Status = ScrProviderRequest(Device, &Request);
+                /* Inspection must leave the text console and scanout intact. */
+                PCALLBACK_OBJECT Callback;
+
+                Status = ScrCheckOwnership(&Callback);
                 if (!NT_SUCCESS(Status))
                     return Status;
+                Request.Status = STATUS_DEVICE_NOT_CONNECTED;
+                if (Callback)
+                {
+                    ExNotifyCallback(Callback, &Request, NULL);
+                    ObDereferenceObject(Callback);
+                }
+                Status = Request.Status;
             }
+            else if (Device->Provider)
+                Status = ScrProviderRequest(Device, &Request);
             else
+                Status = STATUS_DEVICE_NOT_CONNECTED;
+
+            if (Status == STATUS_DEVICE_NOT_CONNECTED && !Device->Provider)
             {
+                if (!Config->BitsPerPixel)
+                    return Device->PixelMode ? STATUS_INVALID_DEVICE_STATE : STATUS_NOT_SUPPORTED;
                 if (Request.Set.ModeIndex)
                     return STATUS_INVALID_PARAMETER;
                 State->ModeCount = 1;
@@ -319,8 +359,10 @@ ScrModeControl(
                 State->Mode.Height = Config->ScreenHeight;
                 State->Mode.BitsPerPixel = Config->BitsPerPixel;
                 State->Mode.Flags = BOOT_MODE_FIRMWARE;
-                State->Stride = Device->Frame.Stride;
+                State->Stride = Config->PixelsPerScanLine * ((Config->BitsPerPixel + 7) / 8);
             }
+            else if (!NT_SUCCESS(Status))
+                return Status;
             State->ModeGeneration = Device->ModeGeneration;
             State->Pending = Device->Deadline != 0;
             RtlCopyMemory(Buffer, State, Length);
@@ -421,6 +463,12 @@ ScrResetScreen(
     NTSTATUS Status;
     ULONG i, Rows, Count;
 
+    if (Enable)
+    {
+        Status = ScrCheckOwnership(NULL);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
     ScrDisable(DeviceExtension);
     if (!Enable)
         return STATUS_SUCCESS;
@@ -483,14 +531,24 @@ ScrAcquireDisplay(
     _Inout_ PDEVICE_EXTENSION DeviceExtension,
     _Out_ BOOT_DISPLAY_INFO *Info)
 {
-    NTSTATUS Status;
+    PCALLBACK_OBJECT Callback;
+    NTSTATUS Status = ScrCheckOwnership(&Callback);
 
+    if (!NT_SUCCESS(Status))
+        return Status;
     ScrDisable(DeviceExtension);
+    DeviceExtension->Provider = Callback;
     Status = ScrAcquireProvider(DeviceExtension, Info);
     if (NT_SUCCESS(Status))
         return Status;
+    if (Status == STATUS_DEVICE_NOT_CONNECTED)
+        Status = STATUS_NOT_SUPPORTED;
     if (Status != STATUS_DEVICE_BUSY && DeviceExtension->VideoConfig.BitsPerPixel)
-        Status = ScrMapFramebuffer(DeviceExtension, TRUE);
+    {
+        Status = ScrCheckOwnership(NULL);
+        if (NT_SUCCESS(Status))
+            Status = ScrMapFramebuffer(DeviceExtension, TRUE);
+    }
     if (!NT_SUCCESS(Status))
     {
         ScrDisable(DeviceExtension);

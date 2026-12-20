@@ -913,7 +913,7 @@ IntLoadRegistryParameters(VOID)
         VideoPortDebugPrint(Info, "VESA mode enabled\n");
 
     /* If we are in BASEVIDEO, create the volatile registry key for Win32k */
-    if (VpBaseVideo)
+    if (VpBaseVideo || VpSafeVideo)
     {
         RtlInitUnicodeString(&KeyPath, L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\GraphicsDrivers\\BaseVideo");
         InitializeObjectAttributes(&ObjectAttributes,
@@ -1940,6 +1940,8 @@ VideoPortIsNoVesa(VOID)
     return VpNoVesa;
 }
 
+static PVOID DisplayProvider;
+
 static VOID NTAPI
 IntDisplayCallback(
     _In_ PVOID Context,
@@ -1949,7 +1951,14 @@ IntDisplayCallback(
     PVIDEO_PORT_DEVICE_EXTENSION Device = Context;
     BOOT_DISPLAY_REQUEST *Request = Argument1;
 
-    if (Request && Request->Operation <= BootDisplayRelease)
+    if (!Request)
+        return;
+    if (!Device)
+    {
+        if (Request->Operation == BootDisplayCheckOwnership)
+            Request->Status = STATUS_DEVICE_BUSY;
+    }
+    else if (Request->Operation <= BootDisplayRelease)
         Device->Provider(Device->MiniPortDeviceExtension, Request);
 }
 
@@ -1959,35 +1968,49 @@ VideoPortIsBaseVideo(VOID)
     return VpBaseVideo || VpSafeVideo;
 }
 
+/* Each open adapter file holds a registration until IRP_MJ_CLOSE. Only
+ * the single hardware provider answers requests other than ownership. */
+NTSTATUS
+IntRegisterDisplayCallback(
+    _In_opt_ PVIDEO_PORT_DEVICE_EXTENSION Device,
+    _Out_ PVOID *Registration)
+{
+    UNICODE_STRING Name = RTL_CONSTANT_STRING(BOOT_DISPLAY_CALLBACK);
+    OBJECT_ATTRIBUTES Attributes;
+    PCALLBACK_OBJECT Callback;
+    NTSTATUS Status;
+
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+    Status = ExCreateCallback(&Callback, &Attributes, TRUE, TRUE);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    *Registration = ExRegisterCallback(Callback, IntDisplayCallback, Device);
+    ObDereferenceObject(Callback);
+    return *Registration ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+}
+
 NTSTATUS NTAPI
 VideoPortRegisterDisplayProvider(
     _In_ PVOID Context,
     _In_ PBOOT_DISPLAY_PROVIDER Provider)
 {
     PVIDEO_PORT_DEVICE_EXTENSION Device = VIDEO_PORT_GET_DEVICE_EXTENSION(Context);
-    UNICODE_STRING Name = RTL_CONSTANT_STRING(BOOT_DISPLAY_CALLBACK);
-    OBJECT_ATTRIBUTES Attributes;
-    PCALLBACK_OBJECT Callback;
     NTSTATUS Status;
 
     if (VideoPortIsBaseVideo() || !Provider || Device->Provider)
         return STATUS_INVALID_DEVICE_STATE;
-
-    /* A named callback works in either load order and needs no CSRSS open. */
-    InitializeObjectAttributes(&Attributes, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
-    Status = ExCreateCallback(&Callback, &Attributes, TRUE, FALSE);
-    if (!NT_SUCCESS(Status))
-        return Status;
+    if (InterlockedCompareExchangePointer(&DisplayProvider, Device, NULL))
+        return STATUS_DEVICE_BUSY;
 
     Device->Provider = Provider;
-    Device->Registration = ExRegisterCallback(Callback, IntDisplayCallback, Device);
-    ObDereferenceObject(Callback);
-    if (!Device->Registration)
+    Status = IntRegisterDisplayCallback(Device, &Device->Registration);
+    if (!NT_SUCCESS(Status))
     {
         Device->Provider = NULL;
-        return STATUS_DEVICE_BUSY;
+        InterlockedExchangePointer(&DisplayProvider, NULL);
     }
-    return STATUS_SUCCESS;
+    return Status;
 }
 
 VOID
@@ -2003,4 +2026,5 @@ IntStopDisplayProvider(_Inout_ PVIDEO_PORT_DEVICE_EXTENSION Device, _In_ BOOLEAN
     Request.Operation = Surprise ? BootDisplayRemove : BootDisplayStop;
     Device->Provider(Device->MiniPortDeviceExtension, &Request);
     Device->Provider = NULL;
+    InterlockedExchangePointer(&DisplayProvider, NULL);
 }

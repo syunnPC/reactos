@@ -1,4 +1,5 @@
 [AddReg]
+HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",,0x00000012
 HKLM,"SYSTEM\CurrentControlSet\Services\gopmp","ErrorControl",0x00010001,1
 HKLM,"SYSTEM\CurrentControlSet\Services\gopmp","Group",0x00000000,"Video"
 HKLM,"SYSTEM\CurrentControlSet\Services\gopmp","ImagePath",0x00020000,"system32\drivers\gopmp.sys"
@@ -9,3 +10,4 @@ HKLM,"SYSTEM\CurrentControlSet\Services\gopmp\Device0","InstalledDisplayDrivers"
 HKLM,"SYSTEM\CurrentControlSet\Services\gopmp\Device0","Device Description",0x00000000,"UEFI GOP Framebuffer"
 HKLM,"SYSTEM\CurrentControlSet\Services\gopmp\Device0","Attach.ToDesktop",0x00010001,1
 HKLM,"SYSTEM\CurrentControlSet\Services\gopmp\Device0","Attach.PrimaryDevice",0x00010001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\gopmp\Device0","FirmwareFramebuffer",0x00010001,1
