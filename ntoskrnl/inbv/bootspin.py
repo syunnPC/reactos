@@ -2,17 +2,47 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Regenerate resources/bootspin.ttf with Python 3 and fontTools 4.69.1."""
 
-from math import cos, sin, tau
+from bisect import bisect_left
+from math import cos, pi, sin, sqrt, tau
 from pathlib import Path
 
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 
-EM = 2048
+EM = 8192
+ORBIT_RADIUS = 3360
+DOT_RADIUS = 432
 FRAMES = 120
-LAP = 40
-DELAY = 8
+LAP = 42
+DELAY = 7
 FADE = 8
+SPEED_RATIO = 3.6
+
+
+def pendulum_angles():
+    # With unit speed at the top, conservation of energy gives
+    # speed^2 = 1 + 2g (1 + cos(angle)). Integrate dt = d(angle) / speed
+    # from bottom to top using the midpoint rule.
+    gravity = (SPEED_RATIO ** 2 - 1) / 4
+    steps = 65536
+    delta = pi / steps
+    times = [0.0]
+    for i in range(steps):
+        speed = sqrt(1 + 2 * gravity * (1 + cos((i + 0.5) * delta)))
+        times.append(times[-1] + delta / speed)
+
+    # Sample at equal time intervals and mirror the ascent for the descent.
+    half = LAP // 2
+    angles = [0.0]
+    for position in range(1, half):
+        time = times[-1] * position / half
+        i = bisect_left(times, time)
+        fraction = (time - times[i - 1]) / (times[i] - times[i - 1])
+        angles.append((i - 1 + fraction) * delta)
+    return angles + [pi] + [tau - angle for angle in angles[:0:-1]]
+
+
+ANGLES = pendulum_angles()
 
 
 def opacity(step):
@@ -25,16 +55,13 @@ def opacity(step):
 
 
 def circle(pen, position):
-    # Integrate 1 + 0.732 cos(phase)^3 to limit crowding near the top
-    # while keeping velocity and acceleration continuous between laps.
-    phase = tau * position / LAP
-    angle = phase + 0.549 * sin(phase) + 0.061 * sin(3 * phase)
-    cx = round(EM / 2 - 840 * sin(angle))
-    cy = round(EM / 2 - 840 * cos(angle))
+    angle = ANGLES[position]
+    cx = round(EM / 2 - ORBIT_RADIUS * sin(angle))
+    cy = round(EM / 2 - ORBIT_RADIUS * cos(angle))
 
     # Adjacent tangent intersections imply the on-curve midpoints.
     points = []
-    radius = 108 / cos(tau / 32)
+    radius = DOT_RADIUS / cos(tau / 32)
     for i in range(16):
         angle = -(i + 0.5) * tau / 16
         points.append((cx + round(radius * cos(angle)),
