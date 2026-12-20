@@ -11,7 +11,6 @@
 #include "bootfont.h"
 #include <bootspin.h>
 
-#define BOOT_EMBLEM 0xe000
 #define BOOT_FIRST_FRAME 0xe052
 #define BOOT_FRAME_COUNT 120
 #define BOOT_FRAME_TIME 250000 /* 25 ms in 100 ns units */
@@ -26,9 +25,9 @@ typedef struct _BOOT_RASTER
 {
     BOOT_OUTLINE Outline;
     BOOT_EDGE Edges[16 * BOOT_MAX_POINTS];
-    ULONG EdgeCount, LayerEnds[2];
-    SHORT Crossings[4 * BOOT_MAX_SIZE + 1][4];
-    UCHAR Coverage[BOOT_MAX_SIZE][4];
+    ULONG EdgeCount;
+    SHORT Crossings[4 * BOOT_MAX_SIZE + 1];
+    UCHAR Coverage[BOOT_MAX_SIZE];
 } BOOT_RASTER;
 
 /* Coordinates use sixteenths of a pixel. Horizontal edges never cross
@@ -132,11 +131,10 @@ BootContour(BOOT_RASTER *Raster, ULONG First, ULONG Last)
 }
 
 static VOID
-BootScanLine(BOOT_RASTER *Raster, LONG Y, ULONG Size, ULONG Layers)
+BootScanLine(BOOT_RASTER *Raster, LONG Y, ULONG Size)
 {
     LONG Left = 4 * Size, Right = 0;
-    LONG W0 = 0, W1 = 0, W2 = 0;
-    ULONG Layer = 0;
+    LONG Winding = 0;
 
     for (ULONG i = 0; i < Raster->EdgeCount; ++i)
     {
@@ -145,8 +143,6 @@ BootScanLine(BOOT_RASTER *Raster, LONG Y, ULONG Size, ULONG Layers)
 
         if ((Edge->Y0 > Y) == (Edge->Y1 > Y))
             continue;
-        while (Layer + 1 < Layers && i >= Raster->LayerEnds[Layer])
-            ++Layer;
 
         Dx = Edge->X1 - Edge->X0;
         Dy = Edge->Y1 - Edge->Y0;
@@ -156,20 +152,17 @@ BootScanLine(BOOT_RASTER *Raster, LONG Y, ULONG Size, ULONG Layers)
         if (Dy < 0)
             Numerator = -Numerator;
         X = BootQuotient((ULONG)(Numerator + 4 * abs(Dy) - 1), (ULONG)(4 * abs(Dy)));
-        Raster->Crossings[X][Layer] += Dy > 0 ? 1 : -1;
+        Raster->Crossings[X] += Dy > 0 ? 1 : -1;
         Left = min(Left, X);
         Right = max(Right, X);
     }
 
     for (LONG X = Left; X <= Right; ++X)
     {
-        SHORT *Delta = Raster->Crossings[X];
-        W0 += Delta[0];
-        W1 += Delta[1];
-        W2 += Delta[2];
-        Delta[0] = Delta[1] = Delta[2] = 0;
-        if (X < Right && (W0 || W1 || W2))
-            ++Raster->Coverage[X / 4][W2 ? 2 : W1 ? 1 : 0];
+        Winding += Raster->Crossings[X];
+        Raster->Crossings[X] = 0;
+        if (X < Right && Winding)
+            ++Raster->Coverage[X / 4];
     }
 }
 
@@ -180,7 +173,7 @@ RenderGlyph(BOOT_RASTER *Raster, FONT_BYTES Data, ULONG Length, USHORT Code,
     BOOT_OUTLINE *Shape = &Raster->Outline;
     BOOT_FONT Font;
     ULONG Index = FontOpen(&Font, Data, Length, Code);
-    ULONG First = 0, Layers = 1, Bytes = Display->BitsPerPixel / 8, Stride;
+    ULONG First = 0, Bytes = Display->BitsPerPixel / 8, Stride;
 
     Shape->Points = Shape->Contours = Shape->Components = 0;
     if (!Index || !Size || Size > BOOT_MAX_SIZE || Bytes < 2 || Bytes > 4 ||
@@ -204,13 +197,6 @@ RenderGlyph(BOOT_RASTER *Raster, FONT_BYTES Data, ULONG Length, USHORT Code,
     {
         BootContour(Raster, First, Shape->Ends[i]);
         First = Shape->Ends[i] + 1;
-        /* Paint the two annuli and the core separately, each with
-         * non-zero winding. The last layer covers the earlier ones. */
-        if (Code == BOOT_EMBLEM && Shape->Contours == 5 && (i == 1 || i == 3))
-        {
-            Raster->LayerEnds[Layers - 1] = Raster->EdgeCount;
-            ++Layers;
-        }
     }
 
     Stride = BootProduct(Size, Bytes);
@@ -221,22 +207,14 @@ RenderGlyph(BOOT_RASTER *Raster, FONT_BYTES Data, ULONG Length, USHORT Code,
 
         RtlZeroMemory(Raster->Coverage, Size * sizeof(Raster->Coverage[0]));
         for (ULONG Sample = 2; Sample < 16; Sample += 4)
-            BootScanLine(Raster, Row * 16 + Sample, Size, Layers);
+            BootScanLine(Raster, Row * 16 + Sample, Size);
 
         for (ULONG Column = 0; Column < Size; ++Column, Pixel += Bytes)
         {
-            UCHAR *Hits = Raster->Coverage[Column];
             ULONG Color = 0;
-            if (Layers == 3)
+            if (Raster->Coverage[Column])
             {
-                ULONG Red = BootProduct(Hits[0], 38) + BootProduct(Hits[1], 51) + BootProduct(Hits[2], 219);
-                ULONG Green = BootProduct(Hits[0], 115) + BootProduct(Hits[1], 205) + BootProduct(Hits[2], 250);
-                ULONG Blue = BootProduct(Hits[0], 235) + BootProduct(Hits[1] + Hits[2], 255);
-                Color = BootPackRgb(Display, Red / 16, Green / 16, Blue / 16);
-            }
-            else if (Hits[0])
-            {
-                UCHAR Gray = (UCHAR)(BootProduct(Hits[0], 255) / 16);
+                UCHAR Gray = (UCHAR)(BootProduct(Raster->Coverage[Column], 255) / 16);
                 Color = BootPackRgb(Display, Gray, Gray, Gray);
             }
             BootStorePixel(Pixel, Bytes, Color);
@@ -304,17 +282,6 @@ InbvInitializeBootGraphics(PLOADER_BOOT_GRAPHICS Graphics)
     }
 
     SetupSpinner(&Spinner, &Graphics->Display, Graphics->Top + Graphics->Height);
-    if (Graphics->UseFallbackEmblem && Graphics->Width == Graphics->Height)
-    {
-        BOOT_RASTER *Raster = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Raster), 'vbnI');
-        if (Raster)
-        {
-            /* Leave the loader image intact if the glyph cannot be decoded. */
-            RenderGlyph(Raster, BootSpinFont, sizeof(BootSpinFont), BOOT_EMBLEM,
-                        Graphics->Width, &Graphics->Display, Graphics->Pixels);
-            ExFreePoolWithTag(Raster, 'vbnI');
-        }
-    }
 
     InbvAcquireLock();
     if (InbvGetDisplayState() == INBV_DISPLAY_STATE_OWNED)

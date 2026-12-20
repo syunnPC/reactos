@@ -6,6 +6,7 @@
  */
 
 #include <uefildr.h>
+#include <bootlogo.h>
 #include "../vidfb.h"
 #include <drivers/bootvid/bootgraphics.h>
 
@@ -45,6 +46,7 @@ static UEFI_BGRT_LOGO UefiBgrtLogo = {0};
 
 #define BMP_SIGNATURE 0x4D42
 #define BI_RGB        0
+#define BI_RLE4       2
 
 #define BGRT_STATUS_ORIENTATION_MASK  (0x3 << 1)
 #define BGRT_ORIENTATION_0            0
@@ -518,84 +520,22 @@ UefiBlitLogo(PUCHAR Destination, ULONG Pitch)
     }
 }
 
-/* Two inclined elliptical orbits around a bright core. Sample a 4x4
- * grid per pixel in a normalized square spanning -512 to +512. */
-static VOID
-UefiDrawEmblem(PLOADER_BOOT_GRAPHICS Graphics)
-{
-    ULONG X, Y, I, J, Size = Graphics->Width;
-    ULONG Bytes = FrameBufferData->BitsPerPixel / 8;
-    PUCHAR Pixel = Graphics->Pixels;
-
-    for (Y = 0; Y < Size; ++Y)
-    {
-        for (X = 0; X < Size; ++X)
-        {
-            ULONG Red = 0, Green = 0, Blue = 0;
-            for (J = 0; J < 4; ++J)
-            {
-                LONG V = (LONG)((Y * 1024 + J * 256 + 128) / Size) - 512;
-                for (I = 0; I < 4; ++I)
-                {
-                    LONG U = (LONG)((X * 1024 + I * 256 + 128) / Size) - 512;
-                    LONG A = (4 * U + 3 * V) / 5, B = (4 * V - 3 * U) / 5;
-                    LONG C = (4 * U - 3 * V) / 5, D = (4 * V + 3 * U) / 5;
-                    LONG Outer = A * A + 5 * B * B;
-                    LONG Inner = C * C + 5 * D * D;
-
-                    if (U * U + V * V < 112 * 112)
-                    {
-                        Red += 219;
-                        Green += 250;
-                        Blue += 255;
-                    }
-                    else if (Inner < 506 * 506 && Inner > 416 * 416)
-                    {
-                        Red += 51;
-                        Green += 205;
-                        Blue += 255;
-                    }
-                    else if (Outer < 506 * 506 && Outer > 416 * 416)
-                    {
-                        Red += 38;
-                        Green += 115;
-                        Blue += 235;
-                    }
-                }
-            }
-            BootStorePixel(Pixel, Bytes, BootPackRgb(FrameBufferData, Red / 16, Green / 16, Blue / 16));
-            Pixel += Bytes;
-        }
-    }
-}
-
-PLOADER_BOOT_GRAPHICS
-UefiPrepareBootGraphics(VOID)
+static PLOADER_BOOT_GRAPHICS
+UefiAllocateBootGraphics(ULONG Width, ULONG Height)
 {
     PLOADER_BOOT_GRAPHICS Graphics;
-    ULONG Width, Height, Bytes, Pitch, Row;
-    PUCHAR Destination;
+    ULONG Bytes = FrameBufferData->BitsPerPixel / 8;
     SIZE_T Length;
 
-    if (!FrameBufferData || !VramAddress)
+    /* VidFbInitializeVideo has checked that the entire display fits in VRAM. */
+    if (!Width || !Height ||
+        Width > FrameBufferData->ScreenWidth || Height > FrameBufferData->ScreenHeight)
+    {
         return NULL;
-
-    Width = FrameBufferData->ScreenWidth;
-    Height = FrameBufferData->ScreenHeight;
-    Bytes = FrameBufferData->BitsPerPixel / 8;
-    Pitch = FrameBufferData->PixelsPerScanLine * Bytes;
-    if (UefiBgrtLogo.Valid)
-    {
-        Width = UefiBgrtLogo.DrawWidth;
-        Height = UefiBgrtLogo.DrawHeight;
-    }
-    else
-    {
-        Width = Height = min(Width, Height) / 5;
     }
 
     Length = (SIZE_T)Width * Bytes * Height;
-    if (!Length || Length > MAXULONG_PTR - sizeof(*Graphics) - PAGE_SIZE)
+    if (Length > MAXULONG_PTR - sizeof(*Graphics) - PAGE_SIZE)
         return NULL;
 
     Graphics = MmAllocateMemoryWithType(sizeof(*Graphics) + Length, LoaderOsloaderHeap);
@@ -604,27 +544,232 @@ UefiPrepareBootGraphics(VOID)
 
     Graphics->Display = *FrameBufferData;
     Graphics->FrameBuffer = NULL;
-    Graphics->UseFallbackEmblem = !UefiBgrtLogo.Valid;
     Graphics->Width = Width;
     Graphics->Height = Height;
+    return Graphics;
+}
+
+static BOOLEAN
+UefiDecodeLogoPixels(
+    _Inout_ PLOADER_BOOT_GRAPHICS Graphics,
+    _In_reads_bytes_(Length) const UCHAR *Data,
+    _In_ ULONG Length,
+    _In_reads_(Colors) const ULONG *Palette,
+    _In_ ULONG Colors,
+    _In_ ULONG Scale,
+    _In_ BOOLEAN TopDown,
+    _In_ BOOLEAN Compressed)
+{
+    ULONG Width = Graphics->Width / Scale, Height = Graphics->Height / Scale;
+    ULONG Bytes = Graphics->Display.BitsPerPixel / 8;
+    ULONG Pitch = Graphics->Width * Bytes;
+    ULONG X = 0, Y = 0, Stride;
+
+    if (Compressed)
+    {
+        /* Deltas and short rows leave pixels at palette index zero. */
+        for (ULONG i = 0; i < Pitch * Graphics->Height; i += Bytes)
+            BootStorePixel(Graphics->Pixels + i, Bytes, Palette[0]);
+    }
+    else if (!UefiCalculateBmpRowStride(Width, 4, &Stride) || Height > Length / Stride)
+    {
+        return FALSE;
+    }
+
+    for (;;)
+    {
+        const UCHAR *Run;
+        ULONG Count, Row;
+        BOOLEAN Encoded = FALSE;
+
+        if (!Compressed)
+        {
+            if (Y == Height)
+                return TRUE;
+            Run = Data + Y * Stride;
+            Count = Width;
+        }
+        else
+        {
+            if (Length < 2)
+                return FALSE;
+
+            Count = Data[0];
+            Run = Data + 1;
+            Data += 2;
+            Length -= 2;
+            if (Count)
+            {
+                Encoded = TRUE;
+            }
+            else if (*Run == 1)
+            {
+                return TRUE;
+            }
+            else if (*Run == 0)
+            {
+                if (Y >= Height)
+                    return FALSE;
+                X = 0;
+                ++Y;
+                continue;
+            }
+            else if (*Run == 2)
+            {
+                if (Length < 2 || Data[0] >= Width - X || Data[1] >= Height - Y)
+                    return FALSE;
+                X += Data[0];
+                Y += Data[1];
+                Data += 2;
+                Length -= 2;
+                continue;
+            }
+            else
+            {
+                /* Absolute runs are padded to a word boundary. */
+                ULONG Size = ((*Run + 3) / 4) * 2;
+
+                if (Size > Length)
+                    return FALSE;
+                Count = *Run;
+                Run = Data;
+                Data += Size;
+                Length -= Size;
+            }
+        }
+
+        if (Y >= Height || Count > Width - X)
+            return FALSE;
+
+        Row = (TopDown ? Y : Height - 1 - Y) * Scale;
+        for (ULONG i = 0; i < Count; ++i, ++X)
+        {
+            UCHAR Pair = Run[Encoded ? 0 : i / 2];
+            ULONG Index = (i & 1) ? (Pair & 0x0F) : (Pair >> 4);
+            PUCHAR Pixel = Graphics->Pixels + Row * Pitch + X * Scale * Bytes;
+
+            if (Index >= Colors)
+                return FALSE;
+            for (ULONG j = 0; j < Scale; ++j)
+            {
+                for (ULONG k = 0; k < Scale; ++k)
+                    BootStorePixel(Pixel + j * Pitch + k * Bytes, Bytes, Palette[Index]);
+            }
+        }
+
+        if (!Compressed)
+        {
+            X = 0;
+            ++Y;
+        }
+    }
+}
+
+static PLOADER_BOOT_GRAPHICS
+UefiDrawReactOsLogo(_In_reads_bytes_(Length) const UCHAR *Data, _In_ SIZE_T Length)
+{
+    const BMP_FILE_HEADER *File = (const BMP_FILE_HEADER *)Data;
+    const BMP_INFO_HEADER *Info;
+    PLOADER_BOOT_GRAPHICS Graphics;
+    ULONG ScreenWidth = FrameBufferData->ScreenWidth;
+    ULONG ScreenHeight = FrameBufferData->ScreenHeight;
+    ULONG HeaderSize, ImageSize, Palette[16], Colors;
+    ULONG Width, Height, Scale, Center;
+
+    if (Length < sizeof(*File) + sizeof(*Info) ||
+        File->Type != BMP_SIGNATURE || File->Size > Length ||
+        File->BitsOffset < sizeof(*File) + sizeof(*Info) ||
+        File->BitsOffset > File->Size)
+    {
+        return NULL;
+    }
+
+    Info = (const BMP_INFO_HEADER *)(File + 1);
+    if (Info->Size < sizeof(*Info) || Info->Size > File->BitsOffset - sizeof(*File) ||
+        Info->Width <= 0 || !Info->Height || Info->Planes != 1 || Info->BitCount != 4 ||
+        (Info->Compression != BI_RGB && Info->Compression != BI_RLE4))
+    {
+        return NULL;
+    }
+
+    HeaderSize = sizeof(*File) + Info->Size;
+    Colors = Info->ClrUsed ? Info->ClrUsed : RTL_NUMBER_OF(Palette);
+    ImageSize = File->Size - File->BitsOffset;
+    if (Colors > RTL_NUMBER_OF(Palette) || Colors > (File->BitsOffset - HeaderSize) / 4 ||
+        Info->SizeImage > ImageSize)
+    {
+        return NULL;
+    }
+    if (Info->SizeImage)
+        ImageSize = Info->SizeImage;
+
+    Scale = max(1ul, min(ScreenWidth / 1280, ScreenHeight / 960));
+    Width = Info->Width;
+    Height = (ULONG)ABS((LONGLONG)Info->Height);
+    if (Width > ScreenWidth / Scale || Height > ScreenHeight / Scale)
+        return NULL;
+
+    Width *= Scale;
+    Height *= Scale;
+    Graphics = UefiAllocateBootGraphics(Width, Height);
+    if (!Graphics)
+        return NULL;
+
+    for (ULONG i = 0; i < Colors; ++i)
+    {
+        const UCHAR *Entry = Data + HeaderSize + 4 * i;
+        Palette[i] = BootPackRgb(FrameBufferData, Entry[2], Entry[1], Entry[0]);
+    }
+
+    if (!UefiDecodeLogoPixels(Graphics, Data + File->BitsOffset, ImageSize,
+                              Palette, Colors, Scale, Info->Height < 0,
+                              Info->Compression == BI_RLE4))
+    {
+        MmFreeMemory(Graphics);
+        return NULL;
+    }
+
+    Center = (ULONG)((ULONGLONG)ScreenHeight * 2 / 5);
+    Graphics->Left = (ScreenWidth - Width) / 2;
+    Graphics->Top = (Center > Height / 2) ? min(Center - Height / 2, ScreenHeight - Height) : 0;
+    return Graphics;
+}
+
+PLOADER_BOOT_GRAPHICS
+UefiPrepareBootGraphics(VOID)
+{
+    PLOADER_BOOT_GRAPHICS Graphics;
+    ULONG Bytes, Pitch, Row, Stride;
+    PUCHAR Destination;
+
+    if (!FrameBufferData || !VramAddress)
+        return NULL;
+
+    Bytes = FrameBufferData->BitsPerPixel / 8;
+    Pitch = FrameBufferData->PixelsPerScanLine * Bytes;
     if (UefiBgrtLogo.Valid)
     {
+        Graphics = UefiAllocateBootGraphics(UefiBgrtLogo.DrawWidth, UefiBgrtLogo.DrawHeight);
+        if (!Graphics)
+            return NULL;
+
         Graphics->Left = UefiBgrtLogo.PositionX;
         Graphics->Top = UefiBgrtLogo.PositionY;
-        UefiBlitLogo(Graphics->Pixels, Width * Bytes);
+        UefiBlitLogo(Graphics->Pixels, Graphics->Width * Bytes);
     }
     else
     {
-        Graphics->Left = (FrameBufferData->ScreenWidth - Width) / 2;
-        Graphics->Top = FrameBufferData->ScreenHeight * 2 / 5 - Height / 2;
-        UefiDrawEmblem(Graphics);
+        Graphics = UefiDrawReactOsLogo(BootReactOsLogo, sizeof(BootReactOsLogo));
+        if (!Graphics)
+            return NULL;
     }
 
     RtlZeroMemory((PVOID)VramAddress, Pitch * FrameBufferData->ScreenHeight);
     Destination = (PUCHAR)VramAddress + Graphics->Top * Pitch + Graphics->Left * Bytes;
-    for (Row = 0; Row < Height; ++Row)
+    Stride = Graphics->Width * Bytes;
+    for (Row = 0; Row < Graphics->Height; ++Row)
     {
-        RtlCopyMemory(Destination, Graphics->Pixels + Row * Width * Bytes, Width * Bytes);
+        RtlCopyMemory(Destination, Graphics->Pixels + Row * Stride, Stride);
         Destination += Pitch;
     }
     return Graphics;

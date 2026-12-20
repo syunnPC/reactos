@@ -12,31 +12,17 @@ EM = 2048
 FRAMES = 120
 
 
-def ellipse(pen, cx, cy, rx, ry, dx=1, dy=0, segments=12):
+def circle(pen, cx, cy, radius):
     # Intersections of adjacent tangents. TrueType implies the on-curve
     # midpoint of each pair, including the pair across the contour seam.
     points = []
-    scale = 1 / cos(tau / (2 * segments))
-    for i in range(segments):
-        angle = -(i + 0.5) * tau / segments
-        x = rx * scale * cos(angle)
-        y = ry * scale * sin(angle)
-        points.append((round(cx + dx*x - dy*y), round(cy + dy*x + dx*y)))
+    scale = 1 / cos(tau / 24)
+    for i in range(12):
+        angle = -(i + 0.5) * tau / 12
+        points.append((round(cx + radius * scale * cos(angle)),
+                       round(cy + radius * scale * sin(angle))))
     pen.qCurveTo(*points, None)
     pen.closePath()
-
-
-def emblem():
-    pen = TTGlyphPen(None)
-    # Two inclined annuli and a central disc, in painting order.
-    for slope in (-0.6, 0.6):
-        for radius in (1012, -832):
-            ellipse(pen, 1024, 1024, radius, abs(radius) / sqrt(5),
-                    0.8, slope, 16)
-    ellipse(pen, 1024, 1024, 224, 224)
-    glyph = pen.glyph()
-    glyph.flags[0] |= 0x40  # OVERLAP_SIMPLE
-    return glyph
 
 
 def frame(index):
@@ -50,17 +36,15 @@ def frame(index):
         # Ease the area down to zero at the bottom of the orbit.
         fade = min(t, FRAMES - t, 7) / 7
         radius = 70 * fade * sqrt(3 - 2 * fade)
-        ellipse(pen, 1024 - 920 * sin(angle), 1024 - 920 * cos(angle),
-                radius, radius)
+        circle(pen, 1024 - 920 * sin(angle), 1024 - 920 * cos(angle), radius)
     return pen.glyph()
 
 
 def main():
-    glyphs = {".notdef": TTGlyphPen(None).glyph(), "emblem": emblem()}
+    glyphs = {".notdef": TTGlyphPen(None).glyph()}
     glyphs.update((f"frame{i}", frame(i)) for i in range(FRAMES))
-    cmap = {0xE000: "emblem"}
     # The last two code points in E052..E0CB wrap to the first two frames.
-    cmap.update((0xE052 + i, f"frame{i % FRAMES}") for i in range(FRAMES + 2))
+    cmap = {0xE052 + i: f"frame{i % FRAMES}" for i in range(FRAMES + 2)}
 
     builder = FontBuilder(EM, isTTF=True)
     builder.setupGlyphOrder(list(glyphs))

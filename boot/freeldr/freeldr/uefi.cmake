@@ -94,12 +94,21 @@ else()
     #TBD
 endif()
 
+set(BOOT_LOGO "${REACTOS_SOURCE_DIR}/ntoskrnl/inbv/resources/logo.bmp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BOOT_LOGO}")
+file(READ "${BOOT_LOGO}" logo_data HEX)
+string(REGEX REPLACE "(..)" "0x\\1,\n" logo_data "${logo_data}")
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/include/bootlogo.h"
+    CONTENT "static const UCHAR BootReactOsLogo[] = {\n${logo_data}};\n")
+unset(logo_data)
+
 add_library(uefifreeldr_common
     ${uefifreeldr_common_asm}
     ${UEFILDR_ARC_SOURCE}
     ${FREELDR_BOOTLIB_SOURCE}
     ${UEFILDR_BOOTMGR_SOURCE})
 
+target_include_directories(uefifreeldr_common PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/include)
 target_compile_definitions(uefifreeldr_common PRIVATE _FRLDRLIB_ UEFIBOOT)
 
 if((CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID STREQUAL "Clang") AND
