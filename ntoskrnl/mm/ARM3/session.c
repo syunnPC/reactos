@@ -394,7 +394,7 @@ MiDeleteSessionTables(
     MiDeleteSessionEntry(MiAddressToPxe(MmSessionBase), FALSE);
 #endif
 #if defined(_M_IX86) || defined(_M_AMD64)
-    KeFlushCurrentTb();
+    KeFlushEntireTb(TRUE, TRUE);
 #endif
     MiReleasePfnLock(OldIrql);
 }
@@ -514,7 +514,7 @@ MiDereferenceSession(VOID)
         RtlZeroMemory(First, (End - First) * sizeof(*First));
 #endif
 #if defined(_M_IX86) || defined(_M_AMD64)
-        KeFlushCurrentTb();
+        KeFlushEntireTb(TRUE, TRUE);
 #endif
     }
     MiReleaseExpansionLock(OldIrql);

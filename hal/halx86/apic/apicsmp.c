@@ -58,7 +58,7 @@
 FORCEINLINE
 VOID
 ApicRequestGlobalInterrupt(
-    _In_ UCHAR DestinationProcessor,
+    _In_ ULONG DestinationProcessor,
     _In_ UCHAR Vector,
     _In_ APIC_MT MessageType,
     _In_ APIC_TGM TriggerMode,
@@ -83,15 +83,24 @@ ApicRequestGlobalInterrupt(
     Icr.MessageType = MessageType;
     Icr.DestinationMode = APIC_DM_Physical;
     Icr.DeliveryStatus = 0;
-    Icr.Level = 0;
+    Icr.Level = APIC_LEVEL_Assert;
     Icr.TriggerMode = TriggerMode;
     Icr.RemoteReadStatus = 0;
     Icr.DestinationShortHand = DestinationShortHand;
     Icr.Destination = DestinationProcessor;
 
-    /* Write the low dword last to send the interrupt */
-    ApicWrite(APIC_ICR1, Icr.Long1);
-    ApicWrite(APIC_ICR0, Icr.Long0);
+    if (HalpX2Apic)
+    {
+        /* x2APIC accepts the full destination and command in one MSR write. */
+        Icr.Long1 = DestinationProcessor;
+        KeMemoryBarrier();
+        __writemsr(0x830, Icr.LongLong);
+    }
+    else
+    {
+        ApicWrite(APIC_ICR1, Icr.Long1);
+        ApicWrite(APIC_ICR0, Icr.Long0);
+    }
 
     /* Finally, restore the original interrupt state */
     if (Flags & EFLAGS_INTERRUPT_MASK)
@@ -103,24 +112,26 @@ ApicRequestGlobalInterrupt(
 
 /* SMP SUPPORT FUNCTIONS ******************************************************/
 
-VOID
+BOOLEAN
 ApicStartApplicationProcessor(
     _In_ ULONG NTProcessorNumber,
-    _In_ PHYSICAL_ADDRESS StartupLoc)
+    _In_ PHYSICAL_ADDRESS StartupLoc,
+    _In_ PVOID LowStub)
 {
     APIC_VERSION_REGISTER ApicVersion;
+    volatile LONG *Claim = (PLONG)((PUCHAR)LowStub + PAGE_SIZE - sizeof(LONG));
+    ULONG Retry;
 
     ASSERT(StartupLoc.HighPart == 0);
     ASSERT((StartupLoc.QuadPart & 0xFFF) == 0);
     ASSERT((StartupLoc.QuadPart & 0xFFF00FFF) == 0);
 
+    /* The AP claims the stub before accessing any per-processor storage. */
+    InterlockedExchange(Claim, 0);
+
     /* Init IPI */
     ApicRequestGlobalInterrupt(HalpProcessorIdentity[NTProcessorNumber].LapicId, 0,
         APIC_MT_INIT, APIC_TGM_Edge, APIC_DSH_Destination);
-
-    /* De-Assert Init IPI */
-    ApicRequestGlobalInterrupt(HalpProcessorIdentity[NTProcessorNumber].LapicId, 0,
-        APIC_MT_INIT, APIC_TGM_Level, APIC_DSH_Destination);
 
     /* Give the APIC time to latch INIT before the first SIPI: MPS Spec - B.4 */
     KeStallExecutionProcessor(10000);
@@ -140,9 +151,16 @@ ApicStartApplicationProcessor(
         ApicRequestGlobalInterrupt(HalpProcessorIdentity[NTProcessorNumber].LapicId, (StartupLoc.LowPart) >> 12,
             APIC_MT_Startup, APIC_TGM_Edge, APIC_DSH_Destination);
 
-        /* Give the AP time to come up before returning */
-        KeStallExecutionProcessor(200);
+        for (Retry = 0; Retry < 20000; ++Retry)
+        {
+            if (*Claim)
+                return TRUE;
+            KeStallExecutionProcessor(100);
+        }
     }
+
+    /* Cancel an unclaimed startup. A late SIPI must not use released memory. */
+    return InterlockedCompareExchange(Claim, -1, 0) == 1;
 }
 
 /* HAL IPI FUNCTIONS **********************************************************/
@@ -192,23 +210,7 @@ HalRequestIpiSpecifyVector(
     /* Sanitize the target set */
     TargetSet &= ActiveProcessors;
 
-    /* Check if all processors are requested */
-    if (TargetSet == ActiveProcessors)
-    {
-        /* Send an IPI to all processors, including this processor */
-        HalpBroadcastIpiSpecifyVector(Vector, TRUE);
-        return;
-    }
-
-    /* Check if all processors except the current one are requested */
-    if (TargetSet == (ActiveProcessors & ~KeGetCurrentPrcb()->SetMember))
-    {
-        /* Send an IPI to all processors, excluding this processor */
-        HalpBroadcastIpiSpecifyVector(Vector, FALSE);
-        return;
-    }
-
-    /* Loop while we have more processors */
+    /* Shorthand broadcasts would also reach processors excluded by NUMPROC. */
     RemainingSet = TargetSet;
     while (RemainingSet != 0)
     {

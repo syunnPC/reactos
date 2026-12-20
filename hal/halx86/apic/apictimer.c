@@ -66,6 +66,7 @@ FASTCALL
 HalpProfileInterruptHandler(_In_ PKTRAP_FRAME TrapFrame)
 {
     KeProfileInterruptWithSource(TrapFrame, ProfileTime);
+    ApicWrite(APIC_EOI, 0);
 }
 
 

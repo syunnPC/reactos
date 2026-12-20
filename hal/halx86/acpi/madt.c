@@ -29,6 +29,7 @@ extern ULONG HalpIsaIrqToGsi[HALP_ISA_IRQ_COUNT];
 /* The table is parsed before debug output works, so problems are reported later */
 static ULONG HalpMadtIgnoredEntries;
 static BOOLEAN HalpMadtTruncated;
+static BOOLEAN HalpMadtX2Apic;
 
 /* FUNCTIONS ******************************************************************/
 
@@ -57,8 +58,8 @@ HalpMadtAddProcessor(
     if (!(Flags & ACPI_MADT_ENABLED))
         return;
 
-    /* TODO: LapicId holds 8 bits, and 0xFF is the broadcast ID, we eventually want to support x2APIC however. */
-    if (ApicId >= 0xFF)
+    /* Exclude broadcast and unaddressable destinations. */
+    if (ApicId == MAXULONG || (!HalpMadtX2Apic && ApicId >= 0xFF))
     {
         HalpMadtIgnoredEntries++;
         return;
@@ -77,7 +78,6 @@ HalpMadtAddProcessor(
         return;
     }
 
-    /* FIXME: Only extend tracking when we get x2APIC support */
     HalpProcessorIdentity[Index].ProcessorId = ProcessorId;
     HalpProcessorIdentity[Index].LapicId = ApicId;
     HalpApicInfoTable.ProcessorCount++;
@@ -260,10 +260,11 @@ HalpMadtPlaceBootProcessor(VOID)
 {
     PROCESSOR_IDENTITY BootProcessor;
     ULONG Index;
-    UCHAR BootApicId;
+    ULONG BootApicId;
 
     /* The kernel fills this from CPUID before initializing the processor with the HAL */
-    BootApicId = (UCHAR)KeGetCurrentPrcb()->InitialApicId;
+    BootApicId = HalpMadtX2Apic ? (ULONG)__readmsr(0x802) :
+                                 (UCHAR)KeGetCurrentPrcb()->InitialApicId;
 
     for (Index = 0; Index < HalpApicInfoTable.ProcessorCount; Index++)
     {
@@ -297,6 +298,7 @@ HalpParseApicTables(
 {
     ACPI_TABLE_MADT *MadtTable;
 
+    HalpMadtX2Apic = (__readmsr(0x1B) & 0x400) != 0;
     MadtTable = HalAcpiGetTable(LoaderBlock, APIC_SIGNATURE);
     if (MadtTable && (MadtTable->Header.Length >= sizeof(*MadtTable)))
     {

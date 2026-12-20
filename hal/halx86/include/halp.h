@@ -62,9 +62,9 @@ VOID
 #define IDT_DEVICE              0x21
 
 #ifdef _M_AMD64
-#define HALP_LOW_STUB_SIZE_IN_PAGES 5
+#define HALP_AP_TABLE_PAGES 4
 #else
-#define HALP_LOW_STUB_SIZE_IN_PAGES 3
+#define HALP_AP_TABLE_PAGES 2
 #endif
 
 FORCEINLINE

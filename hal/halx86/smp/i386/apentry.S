@@ -20,9 +20,23 @@ PUBLIC _HalpAPEntry16End
 .code16
 _HalpAPEntry16:
     cli
+    mov ax, cs
+    mov ds, ax
+
+    /* Claim the last DWORD in the SIPI page unless the BSP cancelled. */
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword ptr [PAGE_SIZE - 4], edx
+    je ApClaimed
+ApCancelled:
+    hlt
+    jmp ApCancelled
+ApClaimed:
+    cld
 
     /* Calculate the flat base address */
-    mov ebp, cs
+    xor ebp, ebp
+    mov bp, cs
     shl ebp, 4
 
     /* Use flat addressing */
@@ -45,7 +59,6 @@ _HalpAPEntry16:
     or eax, HEX(80000001) /* CR0_PG | CR0_PE */
     mov cr0, eax
 
-.align 4
     /* Long jump, 32bit address */
     .byte HEX(66)
     .byte HEX(EA)
@@ -97,6 +110,8 @@ _HalpAPEntry32:
     mov gs, eax
 
     /* Write CR registers with ProcessorState values */
+    mov eax, [esi + PsSpecialRegisters + SrCr0]
+    mov cr0, eax
     mov eax, [esi + PsSpecialRegisters + SrCr3]
     mov cr3, eax
     mov eax, [esi + PsSpecialRegisters + SrCr4]
@@ -128,7 +143,8 @@ _HalpAPEntry32:
 
     /* Load flags */
     mov eax, [esi + PsContextFrame + CsEflags]
-    sahf
+    push eax
+    popfd
 
     /* Set up all GP registers */
     xor edi, edi

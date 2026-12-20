@@ -18,6 +18,7 @@ typedef struct _APINFO
     DECLSPEC_ALIGN(PAGE_SIZE) KIDTENTRY Idt[256];
     DECLSPEC_ALIGN(PAGE_SIZE) KGDTENTRY Gdt[128];
     DECLSPEC_ALIGN(16) UINT8 NMIStackData[DOUBLE_FAULT_STACK_SIZE];
+    DECLSPEC_ALIGN(16) UINT8 DoubleFaultStack[DOUBLE_FAULT_STACK_SIZE];
     KIPCR Pcr;
     ETHREAD Thread;
     KTSS Tss;
@@ -31,7 +32,9 @@ typedef struct _AP_SETUP_STACK
     PVOID KxLoaderBlock;
 } AP_SETUP_STACK, *PAP_SETUP_STACK; // Note: expected layout only for 32-bit x86
 
-/* FUNCTIONS *****************************************************************/
+extern UCHAR KiDoubleFaultTSS[], KiNMITSS[];
+VOID NTAPI KiInitializeTSS2(PKTSS Tss, PKGDTENTRY TssEntry);
+VOID NTAPI KiInitializeTSS(PKTSS Tss);
 
 CODE_SEG("INIT")
 VOID
@@ -42,6 +45,9 @@ KeStartAllProcessors(VOID)
     PAPINFO APInfo;
     ULONG ProcessorCount;
     ULONG MaximumProcessors;
+    ULONG_PTR OldStack = KeLoaderBlock->KernelStack, OldThread = KeLoaderBlock->Thread;
+    ULONG_PTR OldPrcb = KeLoaderBlock->Prcb;
+    ULONGLONG Start;
 
     /* NOTE: NT6+ HAL exports HalEnumerateProcessors() and
      * HalQueryMaximumProcessorCount() that help determining
@@ -55,8 +61,6 @@ KeStartAllProcessors(VOID)
     /* Limit also the number of processors we can start during boot-time */
     if (KeBootprocSpecified)
         MaximumProcessors = min(MaximumProcessors, KeBootprocSpecified);
-
-    // TODO: Support processor nodes
 
     /* Start ProcessorCount at 1 because we already have the boot CPU */
     for (ProcessorCount = 1; ProcessorCount < MaximumProcessors; ++ProcessorCount)
@@ -72,11 +76,11 @@ KeStartAllProcessors(VOID)
 
         KernelStack = MmCreateKernelStack(FALSE, 0);
         if (!KernelStack)
-            break;
+            goto Cleanup;
 
         DPCStack = MmCreateKernelStack(FALSE, 0);
         if (!DPCStack)
-            break;
+            goto Cleanup;
 
         // Initalize a new PCR for the specific AP
         KiInitializePcr(ProcessorCount,
@@ -102,11 +106,15 @@ KeStartAllProcessors(VOID)
         // Clear TSS Busy flag (aka set the type to "TSS (Available)")
         KiGetGdtEntry(&APInfo->Gdt, KGDT_TSS)->HighWord.Bits.Type = I386_TSS;
 
-        APInfo->TssDoubleFault.Esp0 = (ULONG_PTR)&APInfo->NMIStackData;
-        APInfo->TssDoubleFault.Esp = (ULONG_PTR)&APInfo->NMIStackData;
-
-        APInfo->TssNMI.Esp0 = (ULONG_PTR)&APInfo->NMIStackData;
-        APInfo->TssNMI.Esp = (ULONG_PTR)&APInfo->NMIStackData;
+        KiInitializeTSS2(&APInfo->Tss, KiGetGdtEntry(APInfo->Gdt, KGDT_TSS));
+        KiInitializeTSS(&APInfo->Tss);
+        APInfo->Tss.Esp0 = (ULONG_PTR)KernelStack;
+        RtlCopyMemory(&APInfo->TssDoubleFault, KiDoubleFaultTSS, KTSS_IO_MAPS);
+        RtlCopyMemory(&APInfo->TssNMI, KiNMITSS, KTSS_IO_MAPS);
+        APInfo->TssDoubleFault.Esp0 = APInfo->TssDoubleFault.Esp =
+            (ULONG_PTR)APInfo->DoubleFaultStack + sizeof(APInfo->DoubleFaultStack);
+        APInfo->TssNMI.Esp0 = APInfo->TssNMI.Esp =
+            (ULONG_PTR)APInfo->NMIStackData + sizeof(APInfo->NMIStackData);
 
         // Fill the processor state
         PKPROCESSOR_STATE ProcessorState = &APInfo->Pcr.Prcb->ProcessorState;
@@ -117,8 +125,8 @@ KeStartAllProcessors(VOID)
         ProcessorState->SpecialRegisters.Cr4 = __readcr4();
 
         ProcessorState->ContextFrame.SegCs = KGDT_R0_CODE;
-        ProcessorState->ContextFrame.SegDs = KGDT_R3_DATA;
-        ProcessorState->ContextFrame.SegEs = KGDT_R3_DATA;
+        ProcessorState->ContextFrame.SegDs = KGDT_R3_DATA | RPL_MASK;
+        ProcessorState->ContextFrame.SegEs = KGDT_R3_DATA | RPL_MASK;
         ProcessorState->ContextFrame.SegSs = KGDT_R0_DATA;
         ProcessorState->ContextFrame.SegFs = KGDT_R0_PCR;
 
@@ -140,34 +148,34 @@ KeStartAllProcessors(VOID)
 
         // Update the LOADER_PARAMETER_BLOCK structure for the new processor
         KeLoaderBlock->KernelStack = (ULONG_PTR)KernelStack;
-        KeLoaderBlock->Prcb = (ULONG_PTR)&APInfo->Pcr.Prcb;
-        KeLoaderBlock->Thread = (ULONG_PTR)&APInfo->Pcr.Prcb->IdleThread;
+        KeLoaderBlock->Prcb = (ULONG_PTR)APInfo->Pcr.Prcb;
+        KeLoaderBlock->Thread = (ULONG_PTR)&APInfo->Thread.Tcb;
 
-        // Start the CPU
-        DPRINT("Attempting to Start a CPU with number: %lu\n", ProcessorCount);
+        KeMemoryBarrier();
         if (!HalStartNextProcessor(KeLoaderBlock, ProcessorState))
-        {
-            break;
-        }
+            goto Cleanup;
 
-        // And wait for it to start
-        while (KeLoaderBlock->Prcb != 0)
+        Start = KeQueryInterruptTime();
+        while (*(volatile ULONG_PTR *)&KeLoaderBlock->Prcb)
         {
-            //TODO: Add a time out so we don't wait forever
-            KeMemoryBarrier();
+            if (KeQueryInterruptTime() - Start > 100000000ULL)
+                KeBugCheckEx(PHASE1_INITIALIZATION_FAILED, STATUS_IO_TIMEOUT, ProcessorCount, 0, 0);
             YieldProcessor();
         }
+        KeMemoryBarrier();
+        continue;
+
+Cleanup:
+        if (KernelStack)
+            MmDeleteKernelStack(KernelStack, FALSE);
+        if (DPCStack)
+            MmDeleteKernelStack(DPCStack, FALSE);
+        ExFreePoolWithTag(APInfo, TAG_KERNEL);
+        break;
     }
 
-    // The last CPU didn't start - clean the data
-    ProcessorCount--;
-
-    if (APInfo)
-        ExFreePoolWithTag(APInfo, TAG_KERNEL);
-    if (KernelStack)
-        MmDeleteKernelStack(KernelStack, FALSE);
-    if (DPCStack)
-        MmDeleteKernelStack(DPCStack, FALSE);
-
-    DPRINT1("KeStartAllProcessors: Successful AP startup count is %lu\n", ProcessorCount);
+    KeLoaderBlock->KernelStack = OldStack;
+    KeLoaderBlock->Thread = OldThread;
+    KeLoaderBlock->Prcb = OldPrcb;
+    DPRINT1("SMP: %u processors online, mask %p\n", KeNumberProcessors, (PVOID)KeActiveProcessors);
 }

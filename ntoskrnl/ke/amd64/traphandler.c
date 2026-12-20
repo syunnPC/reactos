@@ -27,7 +27,6 @@ NTAPI
 KiDpcInterruptHandler(VOID)
 {
     PKPRCB Prcb = KeGetCurrentPrcb();
-    PKTHREAD NewThread, OldThread;
     KIRQL OldIrql;
 
     /* Raise to DISPATCH_LEVEL */
@@ -57,26 +56,7 @@ KiDpcInterruptHandler(VOID)
     }
     else if (Prcb->NextThread)
     {
-        /* Acquire the PRCB lock */
-        KiAcquirePrcbLock(Prcb);
-
-        /* Capture current thread data */
-        OldThread = Prcb->CurrentThread;
-        NewThread = Prcb->NextThread;
-
-        /* Set new thread data */
-        Prcb->NextThread = NULL;
-        Prcb->CurrentThread = NewThread;
-
-        /* The thread is now running */
-        NewThread->State = Running;
-        OldThread->WaitReason = WrDispatchInt;
-
-        /* Make the old thread ready */
-        KxQueueReadyThread(OldThread, Prcb);
-
-        /* Swap to the new thread */
-        KiSwapContext(APC_LEVEL, OldThread);
+        KiDispatchReadyThread(Prcb);
     }
 
     /* Disable interrupts and go back to old irql */

@@ -103,7 +103,6 @@ VOID
 KiIdleLoop(VOID)
 {
     PKPRCB Prcb = KeGetCurrentPrcb();
-    PKTHREAD OldThread, NewThread;
 
     /* Now loop forever */
     while (TRUE)
@@ -132,29 +131,7 @@ KiIdleLoop(VOID)
             /* Enable interrupts */
             _enable();
 
-            /* Capture current thread data */
-            OldThread = Prcb->CurrentThread;
-            NewThread = Prcb->NextThread;
-
-            /* Set new thread data */
-            Prcb->NextThread = NULL;
-            Prcb->CurrentThread = NewThread;
-
-            /* The thread is now running */
-            NewThread->State = Running;
-
-#ifdef CONFIG_SMP
-            /* Do the swap at SYNCH_LEVEL */
-            KfRaiseIrql(SYNCH_LEVEL);
-#endif
-
-            /* Switch away from the idle thread */
-            KiSwapContext(APC_LEVEL, OldThread);
-
-#ifdef CONFIG_SMP
-            /* Go back to DISPATCH_LEVEL */
-            KeLowerIrql(DISPATCH_LEVEL);
-#endif
+            KiDispatchReadyThread(Prcb);
         }
         else
         {
@@ -172,9 +149,9 @@ KiSwapProcess(IN PKPROCESS NewProcess,
     PKIPCR Pcr = (PKIPCR)KeGetPcr();
 
 #ifdef CONFIG_SMP
-    /* Update active processor mask */
-    InterlockedXor64((PLONG64)&NewProcess->ActiveProcessors, Pcr->Prcb.SetMember);
-    InterlockedXor64((PLONG64)&OldProcess->ActiveProcessors, Pcr->Prcb.SetMember);
+    ULONG Cpu = KeGetCurrentProcessorNumber();
+    InterlockedBitTestAndSetAffinity(&NewProcess->ActiveProcessors, Cpu);
+    InterlockedBitTestAndResetAffinity(&OldProcess->ActiveProcessors, Cpu);
 #endif
 
     /* Update CR3 */

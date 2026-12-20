@@ -170,6 +170,11 @@ extern VOID __cdecl KiInterruptTemplate(VOID);
 
 /* INTERNAL KERNEL FUNCTIONS ************************************************/
 
+#if defined(_M_AMD64) || defined(_M_IX86)
+VOID
+KiDispatchReadyThread(_In_ PKPRCB Prcb);
+#endif
+
 /* Finds a new thread to run */
 LONG_PTR
 FASTCALL
@@ -376,12 +381,18 @@ KiIpiSignalPacketDone(
 );
 
 #ifdef CONFIG_SMP
+VOID
+KiCheckForFreeze(VOID);
+
 FORCEINLINE
 VOID
 KiIpiStallOnPacketTargets(_In_ PKPRCB Prcb)
 {
     while (*(volatile KAFFINITY *)&Prcb->TargetSet)
+    {
+        KiCheckForFreeze();
         YieldProcessor();
+    }
     KeMemoryBarrier();
 }
 #endif

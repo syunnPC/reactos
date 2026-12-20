@@ -340,10 +340,14 @@ typedef union _IOAPIC_REDIRECTION_REGISTER
 } IOAPIC_REDIRECTION_REGISTER;
 #include <poppack.h>
 
+extern BOOLEAN HalpX2Apic;
+
 FORCEINLINE
 ULONG
 ApicRead(APIC_REGISTER Register)
 {
+    if (HalpX2Apic)
+        return (ULONG)__readmsr(0x800 + (Register >> 4));
     return READ_REGISTER_ULONG((PULONG)(APIC_BASE + Register));
 }
 
@@ -351,7 +355,10 @@ FORCEINLINE
 VOID
 ApicWrite(APIC_REGISTER Register, ULONG Value)
 {
-    WRITE_REGISTER_ULONG((PULONG)(APIC_BASE + Register), Value);
+    if (HalpX2Apic)
+        __writemsr(0x800 + (Register >> 4), Value);
+    else
+        WRITE_REGISTER_ULONG((PULONG)(APIC_BASE + Register), Value);
 }
 
 VOID

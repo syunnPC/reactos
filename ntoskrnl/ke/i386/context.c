@@ -23,12 +23,9 @@ KiSwapProcess(IN PKPROCESS NewProcess,
 {
     PKIPCR Pcr = (PKIPCR)KeGetPcr();
 #ifdef CONFIG_SMP
-    LONG SetMember;
-
-    /* Update active processor mask */
-    SetMember = (LONG)Pcr->SetMember;
-    InterlockedXor((PLONG)&NewProcess->ActiveProcessors, SetMember);
-    InterlockedXor((PLONG)&OldProcess->ActiveProcessors, SetMember);
+    ULONG Cpu = KeGetCurrentProcessorNumber();
+    InterlockedBitTestAndSetAffinity(&NewProcess->ActiveProcessors, Cpu);
+    InterlockedBitTestAndResetAffinity(&OldProcess->ActiveProcessors, Cpu);
 #endif
 
     /* Check for new LDT */

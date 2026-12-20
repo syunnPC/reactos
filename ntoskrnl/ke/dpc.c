@@ -751,8 +751,7 @@ KeInsertQueueDpc(IN PKDPC Dpc,
         Cpu = Prcb->Number;
     }
 
-    /* ROS Sanity Check */
-    ASSERT(Prcb == CurrentPrcb);
+    ASSERT(Cpu < KeNumberProcessors && Prcb != NULL);
 
     /* Check if this is a threaded DPC and threaded DPCs are enabled */
     if ((Dpc->Type == ThreadedDpcObject) && (Prcb->ThreadDpcEnable))
@@ -809,16 +808,11 @@ KeInsertQueueDpc(IN PKDPC Dpc,
                 /* Check if this is the same CPU */
                 if (Prcb != CurrentPrcb)
                 {
-                    /*
-                     * Check if the DPC is of high importance or above the
-                     * maximum depth. If it is, then make sure that the CPU
-                     * isn't idle, or that it's sleeping.
-                     */
-                    if (((Dpc->Importance == HighImportance) ||
+                    /* Wake an idle CPU or preempt a busy one for urgent/full queues. */
+                    if ((Dpc->Importance == HighImportance) ||
                         (DpcData->DpcQueueDepth >=
-                         Prcb->MaximumDpcQueueDepth)) &&
-                        (!(AFFINITY_MASK(Cpu) & KiIdleSummary) ||
-                         (Prcb->Sleeping)))
+                         Prcb->MaximumDpcQueueDepth) ||
+                        (AFFINITY_MASK(Cpu) & KiIdleSummary))
                     {
                         /* Set interrupt requested */
                         Prcb->DpcInterruptRequested = TRUE;
@@ -1003,25 +997,56 @@ NTAPI
 KeGenericCallDpc(IN PKDEFERRED_ROUTINE Routine,
                  IN PVOID Context)
 {
-    ULONG Barrier = KeNumberProcessors;
+    volatile ULONG Barrier;
     KIRQL OldIrql;
     DEFERRED_REVERSE_BARRIER ReverseBarrier;
-    ASSERT(KeGetCurrentIrql () < DISPATCH_LEVEL);
+#ifdef CONFIG_SMP
+    PKPRCB CurrentPrcb;
+    KAFFINITY Targets, Remaining;
+    ULONG Cpu, Count = 0;
+#endif
+    ASSERT(KeGetCurrentIrql() < DISPATCH_LEVEL);
 
-    //
-    // The barrier is the number of processors, each processor will decrement it
-    // by one, so when all processors have run the DPC, the barrier reaches zero
-    //
+#ifdef CONFIG_SMP
+    ExAcquireFastMutex(&KiGenericCallDpcMutex);
+    KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
+
+    CurrentPrcb = KeGetCurrentPrcb();
+    Targets = KeActiveProcessors;
+    for (Remaining = Targets; Remaining; Remaining &= Remaining - 1)
+        ++Count;
+
+    Barrier = Count;
+    ReverseBarrier.Barrier = Count;
+    ReverseBarrier.TotalProcessors = Count;
+
+    Remaining = Targets & ~CurrentPrcb->SetMember;
+    while (BitScanForwardAffinity(&Cpu, Remaining))
+    {
+        PKDPC Dpc = &KiProcessorBlock[Cpu]->CallDpc;
+        KeInitializeDpc(Dpc, Routine, Context);
+        KeSetTargetProcessorDpc(Dpc, (CCHAR)Cpu);
+        KeSetImportanceDpc(Dpc, HighImportance);
+        KeInsertQueueDpc(Dpc, (PVOID)&Barrier, &ReverseBarrier);
+        Remaining &= ~AFFINITY_MASK(Cpu);
+    }
+
+    Routine(&CurrentPrcb->CallDpc, Context, (PVOID)&Barrier, &ReverseBarrier);
+    while (Barrier)
+        YieldProcessor();
+    KeMemoryBarrier();
+
+    KeLowerIrql(OldIrql);
+    ExReleaseFastMutex(&KiGenericCallDpcMutex);
+#else
+    Barrier = KeNumberProcessors;
     ReverseBarrier.Barrier = Barrier;
     ReverseBarrier.TotalProcessors = Barrier;
 
-    //
-    // But we don't need the barrier on UP, since we can simply call the routine
-    // directly while at DISPATCH_LEVEL and not worry about anything else
-    //
     KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
-    Routine(&KeGetCurrentPrcb()->CallDpc, Context, &Barrier, &ReverseBarrier);
+    Routine(&KeGetCurrentPrcb()->CallDpc, Context, (PVOID)&Barrier, &ReverseBarrier);
     KeLowerIrql(OldIrql);
+#endif
 }
 
 /*
@@ -1031,9 +1056,7 @@ VOID
 NTAPI
 KeSignalCallDpcDone(IN PVOID SystemArgument1)
 {
-    //
-    // Decrement the barrier, which is actually the processor count
-    //
+    /* Decrement the completion count shared across all active processors. */
     InterlockedDecrement((PLONG)SystemArgument1);
 }
 
@@ -1044,11 +1067,29 @@ BOOLEAN
 NTAPI
 KeSignalCallDpcSynchronize(IN PVOID SystemArgument2)
 {
-    //
-    // There is nothing to do on UP systems -- the processor calling this wins
-    //
+#ifdef CONFIG_SMP
+    PDEFERRED_REVERSE_BARRIER ReverseBarrier = SystemArgument2;
+    ULONG Value, Sense;
+
+    /* Flip the high sense bit when the last processor arrives so the barrier
+     * can be reused across multiple synchronization points in one call. */
+    Value = (ULONG)InterlockedDecrement((PLONG)&ReverseBarrier->Barrier);
+    Sense = Value & 0x80000000UL;
+    if ((Value & 0x7FFFFFFFUL) == 0)
+    {
+        InterlockedExchange((PLONG)&ReverseBarrier->Barrier,
+                            (LONG)((Sense ^ 0x80000000UL) | ReverseBarrier->TotalProcessors));
+        return TRUE;
+    }
+
+    while ((*(volatile ULONG *)&ReverseBarrier->Barrier & 0x80000000UL) == Sense)
+        YieldProcessor();
+    KeMemoryBarrier();
+    return FALSE;
+#else
     UNREFERENCED_PARAMETER(SystemArgument2);
     return TRUE;
+#endif
 }
 
 /* EOF */

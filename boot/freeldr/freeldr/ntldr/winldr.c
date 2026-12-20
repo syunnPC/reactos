@@ -5,7 +5,12 @@
  * COPYRIGHT:   Copyright 2006-2019 Aleksey Bragin <aleksey@reactos.org>
  */
 
+#ifdef UEFIBOOT
+#include <uefildr.h>
+#else
 #include <freeldr.h>
+#include <drivers/acpi/acpi.h>
+#endif
 #include <ndk/kefuncs.h> // For KeFindConfiguration*Entry()
 #include <ndk/ldrtypes.h>
 #include "winldr.h"
@@ -732,6 +737,343 @@ NtLdrDetectBootVid(
     }
 }
 
+#ifndef UEFIBOOT
+static
+BOOLEAN
+WinLdrCopyPhysical(
+    _In_ ULONG64 PhysicalAddress,
+    _Out_writes_bytes_(Size) PVOID Buffer,
+    _In_ ULONG Size)
+{
+    if (!Size || PhysicalAddress > ~0ULL - Size)
+        return FALSE;
+
+#if defined(_M_AMD64)
+    /* BIOS FreeLdr identity-maps only the first 1 GiB before MempSetupPaging.
+     * Map higher physical ranges temporarily through PDP[1] at 1 GiB. */
+    if (PhysicalAddress + Size > 0x40000000ULL)
+    {
+        static DECLSPEC_ALIGN(PAGE_SIZE) ULONG64 TempPd[512];
+        ULONG64 Cr3 = __readcr3() & ~0xFFFULL;
+        PULONG64 Pml4, Pdp;
+        ULONG64 PdpAddr, OldPdp1;
+        PUCHAR Out = Buffer;
+        ULONG Remaining = Size;
+
+        if (!Cr3 || Cr3 >= 0x40000000ULL)
+            return FALSE;
+        Pml4 = (PULONG64)(ULONG_PTR)Cr3;
+        if (!(Pml4[0] & 1))
+            return FALSE;
+        PdpAddr = Pml4[0] & 0x000FFFFFFFFFF000ULL;
+        if (!PdpAddr || PdpAddr >= 0x40000000ULL)
+            return FALSE;
+        Pdp = (PULONG64)(ULONG_PTR)PdpAddr;
+        OldPdp1 = Pdp[1];
+        RtlZeroMemory(TempPd, sizeof(TempPd));
+
+        while (Remaining)
+        {
+            ULONG64 Aligned = PhysicalAddress & ~0x1FFFFFULL;
+            ULONG Offset = (ULONG)(PhysicalAddress & 0x1FFFFFULL);
+            ULONG Chunk = min(Remaining, 0x200000UL - Offset);
+
+            TempPd[0] = Aligned | 0x83ULL; /* Present | Write | 2 MiB PS */
+            Pdp[1] = (ULONG_PTR)TempPd | 0x03ULL;
+            __writecr3(Cr3);
+            RtlCopyMemory(Out, (PUCHAR)(ULONG_PTR)(0x40000000ULL + Offset), Chunk);
+
+            PhysicalAddress += Chunk;
+            Out += Chunk;
+            Remaining -= Chunk;
+        }
+
+        Pdp[1] = OldPdp1;
+        __writecr3(Cr3);
+        return TRUE;
+    }
+#else
+    if (PhysicalAddress + Size > 0x100000000ULL)
+        return FALSE;
+#endif
+
+    RtlCopyMemory(Buffer, (PVOID)(ULONG_PTR)PhysicalAddress, Size);
+    return TRUE;
+}
+#endif
+
+static
+PDESCRIPTION_HEADER
+WinLdrFindMadt(
+    _In_ PCONFIGURATION_COMPONENT_DATA ConfigTree,
+    _Out_ PBOOLEAN Allocated)
+{
+    *Allocated = FALSE;
+#ifdef UEFIBOOT
+    return UefiFindAcpiTable(APIC_SIGNATURE);
+#else
+    PCONFIGURATION_COMPONENT_DATA Entry, Next = NULL;
+    PCM_PARTIAL_RESOURCE_LIST Resources;
+    DESCRIPTION_HEADER Root, TableHeader;
+    PDESCRIPTION_HEADER Table;
+    ULONG64 RootAddress, EntryAddress;
+    ULONG Width, Offset;
+
+    while ((Entry = KeFindConfigurationNextEntry(ConfigTree, AdapterClass,
+                                                  MultiFunctionAdapter, NULL, &Next)))
+    {
+        if (Entry->ComponentEntry.Identifier &&
+            !_stricmp(Entry->ComponentEntry.Identifier, "ACPI BIOS"))
+            break;
+        Next = Entry;
+    }
+
+    if (!Entry || !Entry->ConfigurationData)
+        return NULL;
+
+    Resources = Entry->ConfigurationData;
+    RtlCopyMemory(&RootAddress, Resources + 1, sizeof(RootAddress));
+    if (!RootAddress || !WinLdrCopyPhysical(RootAddress, &Root, sizeof(Root)) ||
+        Root.Length < sizeof(Root) || Root.Length > 0x100000)
+        return NULL;
+
+    if (Root.Signature == XSDT_SIGNATURE)
+        Width = sizeof(ULONG64);
+    else if (Root.Signature == RSDT_SIGNATURE)
+        Width = sizeof(ULONG);
+    else
+        return NULL;
+
+    for (Offset = sizeof(Root); Offset < Root.Length && Root.Length - Offset >= Width; Offset += Width)
+    {
+        EntryAddress = 0;
+        if (!WinLdrCopyPhysical(RootAddress + Offset, &EntryAddress, Width) || !EntryAddress)
+            continue;
+        if (!WinLdrCopyPhysical(EntryAddress, &TableHeader, sizeof(TableHeader)))
+            continue;
+        if (TableHeader.Signature == APIC_SIGNATURE &&
+            TableHeader.Length >= sizeof(TableHeader) && TableHeader.Length <= 0x100000)
+        {
+            Table = FrLdrTempAlloc(TableHeader.Length, 'TDAM');
+            if (!Table)
+                return NULL;
+            if (!WinLdrCopyPhysical(EntryAddress, Table, TableHeader.Length))
+            {
+                FrLdrTempFree(Table, 'TDAM');
+                return NULL;
+            }
+            *Allocated = TRUE;
+            return Table;
+        }
+    }
+    return NULL;
+#endif
+}
+
+#if defined(_M_ARM64) && defined(UEFIBOOT)
+extern EFI_SYSTEM_TABLE *GlobalSystemTable;
+
+static
+BOOLEAN
+WinLdrFdtHasMultipleProcessors(VOID)
+{
+    static const EFI_GUID DeviceTreeGuid =
+        {0xb1b621d5, 0xf19c, 0x41a5, {0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0}};
+    EFI_CONFIGURATION_TABLE *Table = GlobalSystemTable->ConfigurationTable;
+    UINTN Index;
+    PULONG Header;
+    ULONG Size, Offset, Strings, StringSize, Length, Name, Depth = 0, Count = 0;
+    PUCHAR Tree, Data, End;
+    BOOLEAN Cpus = FALSE, Cpu = FALSE, Enabled = FALSE;
+
+    for (Index = 0; Index < GlobalSystemTable->NumberOfTableEntries; ++Index)
+    {
+        if (RtlEqualMemory(&Table[Index].VendorGuid, &DeviceTreeGuid, sizeof(DeviceTreeGuid)))
+            break;
+    }
+    if (Index == GlobalSystemTable->NumberOfTableEntries)
+        return FALSE;
+
+    Header = Table[Index].VendorTable;
+    if (!Header || RtlUlongByteSwap(Header[0]) != 0xd00dfeed)
+        return FALSE;
+
+    Tree = (PUCHAR)Header;
+    Size = RtlUlongByteSwap(Header[1]);
+    Offset = RtlUlongByteSwap(Header[2]);
+    Strings = RtlUlongByteSwap(Header[3]);
+    StringSize = RtlUlongByteSwap(Header[8]);
+    Length = RtlUlongByteSwap(Header[9]);
+    if (Size < 40 || Offset > Size || (Offset & 3) || Length > Size - Offset ||
+        Strings > Size || StringSize > Size - Strings)
+        return FALSE;
+
+    /* Walk only immediate children of /cpus. Ignore cpu-map and cache nodes. */
+    Data = Tree + Offset;
+    End = Data + Length;
+    while (End - Data >= sizeof(ULONG))
+    {
+        ULONG Token = RtlUlongByteSwap(*(PULONG)Data);
+        Data += sizeof(ULONG);
+        switch (Token)
+        {
+            case 1: /* FDT_BEGIN_NODE */
+                ++Depth;
+                if (Depth == 2)
+                    Cpus = End - Data >= 5 && RtlEqualMemory(Data, "cpus", 5);
+                if (Depth == 3 && Cpus)
+                {
+                    Cpu = End - Data >= 4 && RtlEqualMemory(Data, "cpu@", 4);
+                    Enabled = TRUE;
+                }
+                while (Data < End && *Data)
+                    ++Data;
+                if (Data == End)
+                    return FALSE;
+                Data = ALIGN_UP_POINTER_BY(Data + 1, sizeof(ULONG));
+                break;
+
+            case 2: /* FDT_END_NODE */
+                if (!Depth)
+                    return FALSE;
+                if (Depth == 3 && Cpus && Cpu && Enabled && ++Count > 1)
+                    return TRUE;
+                --Depth;
+                break;
+
+            case 3: /* FDT_PROP */
+                if (End - Data < 8)
+                    return FALSE;
+                Length = RtlUlongByteSwap(((PULONG)Data)[0]);
+                Name = RtlUlongByteSwap(((PULONG)Data)[1]);
+                Data += 8;
+                if (Length > End - Data || Name >= StringSize)
+                    return FALSE;
+                if (Depth == 3 && Cpus)
+                {
+                    PUCHAR Key = Tree + Strings + Name;
+                    if (StringSize - Name >= 12 && RtlEqualMemory(Key, "device_type", 12))
+                        Cpu = Length >= 4 && RtlEqualMemory(Data, "cpu", 4);
+                    if (StringSize - Name >= 7 && RtlEqualMemory(Key, "status", 7))
+                        Enabled = (Length >= 5 && RtlEqualMemory(Data, "okay", 5)) ||
+                                  (Length >= 3 && RtlEqualMemory(Data, "ok", 3));
+                }
+                Data = ALIGN_UP_POINTER_BY(Data + Length, sizeof(ULONG));
+                break;
+
+            case 4: /* FDT_NOP */
+                break;
+            default:
+                return FALSE;
+        }
+        if (Data > End)
+            return FALSE;
+    }
+    return FALSE;
+}
+#endif
+
+static
+BOOLEAN
+WinLdrHasMultipleProcessors(
+    _In_ PCONFIGURATION_COMPONENT_DATA ConfigTree)
+{
+    BOOLEAN Allocated = FALSE;
+    PDESCRIPTION_HEADER Madt = WinLdrFindMadt(ConfigTree, &Allocated);
+    PUCHAR Entry;
+    ULONG Length, Id, Flags, FirstId = 0, Count = 0;
+    BOOLEAN Result;
+#ifdef _M_IX86
+    BOOLEAN IoApic = FALSE;
+#endif
+
+#if defined(_M_ARM64) && defined(UEFIBOOT)
+    if (!Madt)
+        return WinLdrFdtHasMultipleProcessors();
+#endif
+
+    /* The MADT header includes the local controller address and flags. */
+    if (!Madt || Madt->Length < sizeof(*Madt) + 8)
+    {
+        if (Allocated)
+            FrLdrTempFree(Madt, 'TDAM');
+        return FALSE;
+    }
+    Entry = (PUCHAR)(Madt + 1) + 8;
+    Length = Madt->Length - sizeof(*Madt) - 8;
+    while (Length >= 2 && Entry[1] >= 2 && Entry[1] <= Length)
+    {
+        Flags = Id = 0;
+#if defined(_M_IX86) || defined(_M_AMD64)
+        if (Entry[0] == 0 && Entry[1] >= 8) /* Local APIC */
+        {
+            Id = Entry[3];
+            RtlCopyMemory(&Flags, Entry + 4, sizeof(Flags));
+        }
+        else if (Entry[0] == 9 && Entry[1] >= 16) /* Local x2APIC */
+        {
+            RtlCopyMemory(&Id, Entry + 4, sizeof(Id));
+            RtlCopyMemory(&Flags, Entry + 8, sizeof(Flags));
+        }
+#ifdef _M_IX86
+        else if (Entry[0] == 1 && Entry[1] >= 12) /* I/O APIC */
+        {
+            ULONG Address;
+            RtlCopyMemory(&Address, Entry + 4, sizeof(Address));
+            if (Address)
+                IoApic = TRUE;
+        }
+#endif
+#elif defined(_M_ARM64)
+        if (Entry[0] == 11 && Entry[1] >= 16) /* GICC */
+        {
+            RtlCopyMemory(&Id, Entry + 8, sizeof(Id));
+            RtlCopyMemory(&Flags, Entry + 12, sizeof(Flags));
+        }
+#elif defined(_M_IA64)
+        if (Entry[0] == 7 && Entry[1] >= 12) /* Local SAPIC */
+        {
+            Id = (Entry[3] << 8) | Entry[4];
+            RtlCopyMemory(&Flags, Entry + 8, sizeof(Flags));
+        }
+#endif
+        /* Firmware can list the same CPU in both LAPIC and x2APIC entries. */
+        if (Flags & 1)
+        {
+            if (!Count)
+                FirstId = Id;
+            if (!Count || Id != FirstId)
+                ++Count;
+        }
+        Length -= Entry[1];
+        Entry += Entry[1];
+    }
+    Result = Count > 1;
+#ifdef _M_IX86
+    if (!IoApic)
+        Result = FALSE;
+#endif
+    if (Allocated)
+        FrLdrTempFree(Madt, 'TDAM');
+    return Result;
+}
+
+static
+BOOLEAN
+WinLdrModuleExists(
+    _In_ PCSTR Directory,
+    _In_ PCSTR Name)
+{
+    CHAR Path[MAX_PATH];
+    ULONG FileId;
+
+    if (!NT_SUCCESS(RtlStringCbPrintfA(Path, sizeof(Path), "%s%s", Directory, Name)) ||
+        ArcOpen(Path, OpenReadOnly, &FileId) != ESUCCESS)
+        return FALSE;
+    ArcClose(FileId);
+    return TRUE;
+}
+
 static
 BOOLEAN
 LoadWindowsCore(IN USHORT OperatingSystemVersion,
@@ -837,6 +1179,27 @@ LoadWindowsCore(IN USHORT OperatingSystemVersion,
     RtlStringCbCopyA(HalFileName   , sizeof(HalFileName)   , "hal.dll");
     RtlStringCbCopyA(KernelFileName, sizeof(KernelFileName), "ntoskrnl.exe");
 
+    /* An explicit choice of either module disables automatic pairing. */
+    if (NtLdrGetOption(BootOptions, "DETECTHAL") &&
+        !NtLdrGetOption(BootOptions, "HAL=") && !NtLdrGetOption(BootOptions, "KERNEL="))
+    {
+#if defined(_M_IX86)
+        PCSTR MpHal = "halmacpi.dll";
+        if (IsAcpiPresent() && WinLdrModuleExists(DirPath, "halacpi.dll"))
+            RtlStringCbCopyA(HalFileName, sizeof(HalFileName), "halacpi.dll");
+#elif defined(_M_AMD64)
+        PCSTR MpHal = "halmp.dll";
+#else
+        PCSTR MpHal = "hal.dll";
+#endif
+        if (WinLdrHasMultipleProcessors(LoaderBlock->ConfigurationRoot) &&
+            WinLdrModuleExists(DirPath, "ntkrnlmp.exe") && WinLdrModuleExists(DirPath, MpHal))
+        {
+            RtlStringCbCopyA(KernelFileName, sizeof(KernelFileName), "ntkrnlmp.exe");
+            RtlStringCbCopyA(HalFileName, sizeof(HalFileName), MpHal);
+        }
+    }
+
     Option = NtLdrGetOptionEx(BootOptions, "HAL=", &OptionLength);
     if (Option && (OptionLength > 4))
     {
@@ -845,13 +1208,6 @@ LoadWindowsCore(IN USHORT OperatingSystemVersion,
         RtlStringCbCopyNA(HalFileName, sizeof(HalFileName), Option, OptionLength);
         _strlwr(HalFileName);
     }
-#ifdef _M_IX86
-    else if (NtLdrGetOption(BootOptions, "DETECTHAL") && IsAcpiPresent())
-    {
-        /* ACPI alone does not imply that an APIC is available. */
-        RtlStringCbCopyA(HalFileName, sizeof(HalFileName), "halacpi.dll");
-    }
-#endif
 
     Option = NtLdrGetOptionEx(BootOptions, "KERNEL=", &OptionLength);
     if (Option && (OptionLength > 7))

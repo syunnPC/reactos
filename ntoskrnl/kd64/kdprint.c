@@ -10,6 +10,9 @@
 /* INCLUDES ******************************************************************/
 
 #include <ntoskrnl.h>
+#ifdef KDBG
+#include <kdbg/kdb.h>
+#endif
 #define NDEBUG
 #include <debug.h>
 
@@ -274,6 +277,21 @@ KdpSymbol(IN PSTRING DllPath,
     /* Check if we need to do anything */
     if ((PreviousMode != KernelMode) || (KdDebuggerNotPresent)) return;
 
+#if defined(KDBG) && defined(CONFIG_SMP) && defined(_M_IX86)
+    /* The local symbol loader allocates nonpaged pool and signals its worker.
+     * Do this before freezing the other processors at HIGH_LEVEL. */
+    if (KeGetCurrentIrql() <= DISPATCH_LEVEL)
+    {
+        PLDR_DATA_TABLE_ENTRY LdrEntry;
+        KIRQL OldIrql = KeRaiseIrqlToDpcLevel();
+
+        if (KdbpSymFindModule(SymbolInfo->BaseOfDll, -1, &LdrEntry))
+            KdbSymProcessSymbols(LdrEntry, !Unload);
+        KeLowerIrql(OldIrql);
+        return;
+    }
+#endif
+
     /* Enter the debugger */
     Enable = KdEnterDebugger(TrapFrame, ExceptionFrame);
 
@@ -501,6 +519,21 @@ KdpPrint(
         *Handled = TRUE;
         return STATUS_DEVICE_NOT_CONNECTED;
     }
+
+#if defined(CONFIG_SMP) && defined(_M_AMD64)
+    /* A print packet only needs exclusive access to the transport. Avoid
+     * interrupting all processors with an NMI for each line of output. */
+    if (!(KeGetCurrentPrcb()->IpiFrozen & IPI_FROZEN_FLAG_ACTIVE))
+    {
+        KIRQL OldIrql = KdpAcquireLock(&KdpDebuggerLock);
+        KdSave(FALSE);
+        Status = KdpPrintString(&OutputString) ? STATUS_BREAKPOINT : STATUS_SUCCESS;
+        KdRestore(FALSE);
+        KdpReleaseLock(&KdpDebuggerLock, OldIrql);
+        *Handled = TRUE;
+        return Status;
+    }
+#endif
 
     /* Enter the debugger */
     Enable = KdEnterDebugger(TrapFrame, ExceptionFrame);

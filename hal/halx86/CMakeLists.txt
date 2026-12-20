@@ -41,6 +41,14 @@ include(apic.cmake)
 include(up.cmake)
 include(smp.cmake)
 
+# These objects also run on APs in halmacpi. Use FS-relative PCR access
+# even when the same object is linked into a uniprocessor HAL.
+if(ARCH STREQUAL "i386")
+    foreach(component generic acpi apic)
+        target_compile_definitions(lib_hal_${component} PRIVATE CONFIG_SMP)
+    endforeach()
+endif()
+
 if(ARCH STREQUAL "i386")
     include(pcidata.cmake)
     include(legacy.cmake)

@@ -22,15 +22,24 @@
 /* Function pointer for early debug prints */
 ULONG (*FrLdrDbgPrint)(const char *Format, ...);
 
-/* Spinlocks used only on X86 */
-KSPIN_LOCK KiFreezeExecutionLock;
-
 
 KIPCR KiInitialPcr;
+static BOOLEAN KiX2Apic;
+
+VOID
+KiSendEOI(VOID)
+{
+    if (KiX2Apic)
+        __writemsr(0x80B, 0);
+    else
+        *(volatile ULONG *)APIC_EOI_REGISTER = 0;
+}
 
 /* Boot and double-fault/NMI/DPC stack */
 UCHAR DECLSPEC_ALIGN(16) KiP0BootStackData[KERNEL_STACK_SIZE] = {0};
 UCHAR DECLSPEC_ALIGN(16) KiP0DoubleFaultStackData[KERNEL_STACK_SIZE] = {0};
+static UCHAR DECLSPEC_ALIGN(16) KiP0NmiStack[KERNEL_STACK_SIZE];
+static UCHAR DECLSPEC_ALIGN(16) KiP0MachineCheckStack[KERNEL_STACK_SIZE];
 PVOID KiP0BootStack = &KiP0BootStackData[KERNEL_STACK_SIZE];
 PVOID KiP0DoubleFaultStack = &KiP0DoubleFaultStackData[KERNEL_STACK_SIZE];
 
@@ -133,8 +142,6 @@ KiInitializePcr(
     /* Set TssBase */
     Pcr->TssBase = TssBase;
 
-    Pcr->Prcb.RspBase = Pcr->TssBase->Rsp0; // FIXME
-
     /* Set DPC Stack */
     Pcr->Prcb.DpcStack = DpcStack;
 
@@ -188,7 +195,6 @@ KiInitializeCpu(PKIPCR Pcr)
     }
 
     /* Set DEP to always on */
-    SharedUserData->NXSupportPolicy = NX_SUPPORT_POLICY_ALWAYSON;
     FeatureBits |= KF_NX_ENABLED;
 
     /* Save feature bits */
@@ -251,7 +257,8 @@ KiInitializeTss(
     _Out_ PKTSS64 Tss,
     _In_ PVOID InitialStack,
     _In_ PVOID DoubleFaultStack,
-    _In_ PVOID NmiStack)
+    _In_ PVOID NmiStack,
+    _In_ PVOID MachineCheckStack)
 {
     PKGDTENTRY64 TssEntry;
 
@@ -274,7 +281,7 @@ KiInitializeTss(
     Tss->Ist[1] = (ULONG64)DoubleFaultStack;
 
     /* Setup a stack for CheckAbort Traps */
-    Tss->Ist[2] = (ULONG64)DoubleFaultStack;
+    Tss->Ist[2] = (ULONG64)MachineCheckStack;
 
     /* Setup a stack for NMI Traps */
     Tss->Ist[3] = (ULONG64)NmiStack;
@@ -292,8 +299,21 @@ KiInitializeProcessorBootStructures(
     _In_ PVOID KernelStack,
     _In_ PVOID DpcStack,
     _In_ PVOID DoubleFaultStack,
-    _In_ PVOID NmiStack)
+    _In_ PVOID NmiStack,
+    _In_ PVOID MachineCheckStack)
 {
+    if (ProcessorNumber)
+    {
+        KDESCRIPTOR Gdt, Idt;
+
+        __sgdt(&Gdt.Limit);
+        __sidt(&Idt.Limit);
+        ASSERT(Gdt.Limit < 128 * sizeof(*GdtBase));
+        ASSERT(Idt.Limit < 256 * sizeof(*IdtBase));
+        RtlCopyMemory(GdtBase, Gdt.Base, Gdt.Limit + 1);
+        RtlCopyMemory(IdtBase, Idt.Base, Idt.Limit + 1);
+    }
+
     /* Initialize the PCR */
     KiInitializePcr(Pcr,
                     ProcessorNumber,
@@ -309,7 +329,9 @@ KiInitializeProcessorBootStructures(
                     TssBase,
                     KernelStack,
                     DoubleFaultStack,
-                    NmiStack);
+                    NmiStack,
+                    MachineCheckStack);
+    Pcr->Prcb.RspBase = TssBase->Rsp0;
 }
 
 CODE_SEG("INIT")
@@ -346,7 +368,8 @@ KiInitializeP0BootStructures(
                                         KiP0BootStack,
                                         KiP0DoubleFaultStack,
                                         KiP0DoubleFaultStack,
-                                        KiP0DoubleFaultStack);
+                                        KiP0NmiStack + KERNEL_STACK_SIZE,
+                                        KiP0MachineCheckStack + KERNEL_STACK_SIZE);
 }
 
 CODE_SEG("INIT")
@@ -492,19 +515,12 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     ULONG64 InitialStack;
     PKIPCR Pcr;
 
-    /* Boot cycles timestamp */
-    BootCycles = __rdtsc();
-
-    /* HACK */
-    FrLdrDbgPrint = LoaderBlock->u.I386.CommonDataArea;
-    //FrLdrDbgPrint("Hello from KiSystemStartup!!!\n");
-
-    /* Get the current CPU number */
-    Cpu = KeNumberProcessors++; // FIXME
-
-    /* LoaderBlock initialization for Cpu 0 */
+    Cpu = KeNumberProcessors;
     if (Cpu == 0)
     {
+        BootCycles = __rdtsc();
+        FrLdrDbgPrint = LoaderBlock->u.I386.CommonDataArea;
+
         /* Save the loader block */
         KeLoaderBlock = LoaderBlock;
 
@@ -541,24 +557,14 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         KeInitExceptions();
     }
 
-    /* Acquire lock */
-    while (InterlockedBitTestAndSet64((PLONG64)&KiFreezeExecutionLock, 0))
-    {
-        /* Loop until lock is free */
-        while ((*(volatile KSPIN_LOCK*)&KiFreezeExecutionLock) & 1);
-    }
-
-    /* Initialize the Processor with HAL */
-    HalInitializeProcessor(Cpu, KeLoaderBlock);
-
-    /* Set processor as active */
-    KeActiveProcessors |= 1ULL << Cpu;
-
-    /* Release lock */
-    InterlockedAnd64((PLONG64)&KiFreezeExecutionLock, 0);
+    HalInitializeProcessor(Cpu, LoaderBlock);
 
     if (Cpu == 0)
     {
+        KiX2Apic = (__readmsr(0x1B) & 0x400) != 0;
+        KeNumberProcessors = 1;
+        KeActiveProcessors = 1;
+
         /* Initialize debugging system */
         KdInitSystem(0, KeLoaderBlock);
 

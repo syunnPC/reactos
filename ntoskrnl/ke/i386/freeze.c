@@ -11,27 +11,53 @@
 #define NDEBUG
 #include <debug.h>
 
-VOID
-NTAPI
-KxFreezeExecution(
-    VOID)
-{
-    UNIMPLEMENTED;
-}
+VOID KiFreezeTarget(_In_ PKPRCB CurrentPrcb);
 
 VOID
 NTAPI
-KxThawExecution(
-    VOID)
+KiRestoreProcessorState(
+    _Out_ PKTRAP_FRAME TrapFrame,
+    _Out_ PKEXCEPTION_FRAME ExceptionFrame)
 {
-    UNIMPLEMENTED;
+    PKPROCESSOR_STATE State = &KeGetCurrentPrcb()->ProcessorState;
+
+    KeContextToTrapFrame(&State->ContextFrame, NULL, TrapFrame,
+                         State->ContextFrame.ContextFlags, KiUserTrap(TrapFrame) ? UserMode : KernelMode);
+    KiRestoreProcessorControlState(State);
 }
 
-KCONTINUE_STATUS
-NTAPI
-KxSwitchKdProcessor(
-    _In_ ULONG ProcessorIndex)
+BOOLEAN
+KiProcessorFreezeHandler(
+    _In_opt_ PKTRAP_FRAME TrapFrame,
+    _In_opt_ PKEXCEPTION_FRAME ExceptionFrame)
 {
-    UNIMPLEMENTED;
-    return ContinueError;
+    PKPRCB CurrentPrcb = KeGetCurrentPrcb();
+
+    /* Make sure this is a freeze request */
+    if (CurrentPrcb->IpiFrozen != IPI_FROZEN_STATE_TARGET_FREEZE)
+    {
+        /* Not a freeze request, return FALSE to signal it is unhandled */
+        return FALSE;
+    }
+
+    if (TrapFrame)
+    {
+        KiSaveProcessorState(TrapFrame, ExceptionFrame);
+    }
+    else
+    {
+        RtlCaptureContext(&CurrentPrcb->ProcessorState.ContextFrame);
+        KiSaveProcessorControlState(&CurrentPrcb->ProcessorState);
+    }
+    KiFreezeTarget(CurrentPrcb);
+
+    /* Restore the processor state */
+    if (TrapFrame)
+        KiRestoreProcessorState(TrapFrame, ExceptionFrame);
+
+    KeMemoryBarrier();
+    CurrentPrcb->IpiFrozen = IPI_FROZEN_STATE_RUNNING;
+
+    /* Return TRUE to signal that we handled the freeze */
+    return TRUE;
 }

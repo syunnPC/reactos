@@ -22,7 +22,6 @@ ULONG_PTR P0BootStack = (ULONG_PTR)&P0BootStackData[KERNEL_STACK_SIZE];
 ULONG_PTR KiDoubleFaultStack = (ULONG_PTR)&KiDoubleFaultStackData[KERNEL_STACK_SIZE];
 
 /* Spinlocks used only on X86 */
-KSPIN_LOCK KiFreezeExecutionLock;
 KSPIN_LOCK Ki486CompatibilityLock;
 
 /* Perf */
@@ -127,6 +126,9 @@ KiInitMachineDependent(VOID)
             /* Run on this CPU */
             i &= ~Affinity;
             KeSetSystemAffinityThread(Affinity);
+
+            Sample = 0;
+            CurrentSample = Samples;
 
             /* Reset MHz to 0 for this CPU */
             KeGetCurrentPrcb()->MHz = 0;
@@ -321,10 +323,7 @@ KiInitializePcr(IN ULONG ProcessorNumber,
 
     /* Set the Processor Number and current Processor Mask */
     Pcr->PrcbData.Number = (UCHAR)ProcessorNumber;
-    Pcr->PrcbData.SetMember = 1 << ProcessorNumber;
-
-    /* Set the PRCB for this Processor */
-    KiProcessorBlock[ProcessorNumber] = Pcr->Prcb;
+    Pcr->PrcbData.SetMember = 1UL << ProcessorNumber;
 
     /* Start us out at PASSIVE_LEVEL */
     Pcr->Irql = PASSIVE_LEVEL;
@@ -516,7 +515,6 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
         KeLowerIrql(APC_LEVEL);
 
         /* Initialize some spinlocks */
-        KeInitializeSpinLock(&KiFreezeExecutionLock);
         KeInitializeSpinLock(&Ki486CompatibilityLock);
 
         /* Initialize portable parts of the OS */
@@ -535,8 +533,15 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
     }
     else
     {
-        /* FIXME */
-        DPRINT1("Starting CPU#%u - you are brave\n", Number);
+        /* The BSP enables WP after patching the kernel. APs must already
+         * honor read-only mappings when they enter the scheduler. */
+        KiSetCR0Bits();
+        Prcb->MultiThreadSetMaster = Prcb;
+        Prcb->MaximumDpcQueueDepth = KiMaximumDpcQueueDepth;
+        Prcb->MinimumDpcRate = KiMinimumDpcRate;
+        Prcb->AdjustDpcThreshold = KiAdjustDpcThreshold;
+        ExInitPoolLookasidePointers();
+        KeLowerIrql(APC_LEVEL);
     }
 
     /* Setup the Idle Thread */
@@ -548,12 +553,12 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
                        NULL,
                        NULL,
                        IdleStack);
-    InitThread->NextProcessor = Number;
+    InitThread->NextProcessor = InitThread->IdealProcessor = Number;
     InitThread->Priority = HIGH_PRIORITY;
     InitThread->State = Running;
-    InitThread->Affinity = 1 << Number;
+    InitThread->Affinity = 1UL << Number;
     InitThread->WaitIrql = DISPATCH_LEVEL;
-    InitProcess->ActiveProcessors |= 1 << Number;
+    InterlockedBitTestAndSetAffinity(&InitProcess->ActiveProcessors, Number);
 
     /* HACK for MmUpdatePageDir */
     ((PETHREAD)InitThread)->ThreadsProcess = (PEPROCESS)InitProcess;
@@ -593,7 +598,8 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
     Prcb->StartCycles = __rdtsc();
 
     /* Initialize the Kernel Executive */
-    ExpInitializeExecutive(Number, LoaderBlock);
+    if (!Number)
+        ExpInitializeExecutive(Number, LoaderBlock);
 
     /* Only do this on the boot CPU */
     if (!Number)
@@ -628,16 +634,24 @@ KiInitializeKernel(IN PKPROCESS InitProcess,
     KeRaiseIrql(DISPATCH_LEVEL, &DummyIrql);
 
     /* Set the Idle Priority to 0. This will jump into Phase 1 */
-    KeSetPriorityThread(InitThread, 0);
+    if (!Number)
+        KeSetPriorityThread(InitThread, 0);
+    else
+    {
+        InitThread->Priority = 0;
+        KeMemoryBarrier();
+        KeNumberProcessors = Number + 1;
+        InterlockedBitTestAndSetAffinity(&KeActiveProcessors, Number);
+    }
 
     /* If there's no thread scheduled, put this CPU in the Idle summary */
     KiAcquirePrcbLock(Prcb);
-    if (!Prcb->NextThread) KiIdleSummary |= 1 << Number;
+    if (!Prcb->NextThread) InterlockedBitTestAndSetAffinity(&KiIdleSummary, Number);
     KiReleasePrcbLock(Prcb);
 
     /* Raise back to HIGH_LEVEL and clear the PRCB for the loader block */
     KeRaiseIrql(HIGH_LEVEL, &DummyIrql);
-    LoaderBlock->Prcb = 0;
+    InterlockedExchangePointer((PVOID *)&LoaderBlock->Prcb, NULL);
 }
 
 CODE_SEG("INIT")
@@ -694,7 +708,7 @@ KiSystemStartupBootStack(VOID)
                        (PKTHREAD)KeLoaderBlock->Thread,
                        (PVOID)(KeLoaderBlock->KernelStack & ~3),
                        (PKPRCB)__readfsdword(KPCR_PRCB),
-                       KeNumberProcessors - 1,
+                       KeGetCurrentProcessorNumber(),
                        KeLoaderBlock);
 
     /* Set the priority of this thread to 0 */
@@ -750,14 +764,11 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     PKIPCR Pcr;
     KIRQL DummyIrql;
 
-    /* Boot cycles timestamp */
-    BootCycles = __rdtsc();
-
-    /* Save the loader block and get the current CPU */
-    KeLoaderBlock = LoaderBlock;
     Cpu = KeNumberProcessors;
     if (!Cpu)
     {
+        BootCycles = __rdtsc();
+        KeLoaderBlock = LoaderBlock;
         /* If this is the boot CPU, set FS and the CPU Number*/
         Ke386SetFs(KGDT_R0_PCR);
         __writefsdword(KPCR_PROCESSOR_NUMBER, Cpu);
@@ -825,43 +836,30 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     RtlCopyMemory(&Idt[8], &DoubleFaultEntry, sizeof(KIDTENTRY));
 
 AppCpuInit:
-    //TODO: We don't setup IPIs yet so freeze other processors here.
     if (Cpu)
     {
-        KeMemoryBarrier();
-        LoaderBlock->Prcb = 0;
-
-        for (;;)
-        {
-            YieldProcessor();
-        }
+        Pcr = (PKIPCR)KeGetPcr();
+        InitialThread->ApcState.Process = &KiInitialProcess.Pcb;
     }
-
-    /* Loop until we can release the freeze lock */
-    do
-    {
-        /* Loop until execution can continue */
-        while (*(volatile PKSPIN_LOCK*)&KiFreezeExecutionLock == (PVOID)1);
-    } while(InterlockedBitTestAndSet((PLONG)&KiFreezeExecutionLock, 0));
+    KiProcessorBlock[Cpu] = Pcr->Prcb;
 
     /* Setup CPU-related fields */
     __writefsdword(KPCR_NUMBER, Cpu);
-    __writefsdword(KPCR_SET_MEMBER, 1 << Cpu);
-    __writefsdword(KPCR_SET_MEMBER_COPY, 1 << Cpu);
-    __writefsdword(KPCR_PRCB_SET_MEMBER, 1 << Cpu);
+    __writefsdword(KPCR_SET_MEMBER, 1UL << Cpu);
+    __writefsdword(KPCR_SET_MEMBER_COPY, 1UL << Cpu);
+    __writefsdword(KPCR_PRCB_SET_MEMBER, 1UL << Cpu);
 
     KiVerifyCpuFeatures(Pcr->Prcb);
 
     /* Initialize the Processor with HAL */
     HalInitializeProcessor(Cpu, KeLoaderBlock);
 
-    /* Set active processors */
-    KeActiveProcessors |= __readfsdword(KPCR_SET_MEMBER);
-    KeNumberProcessors++;
-
     /* Check if this is the boot CPU */
     if (!Cpu)
     {
+        KeNumberProcessors = 1;
+        KeActiveProcessors = 1;
+
         /* Initialize debugging system */
         KdInitSystem(0, KeLoaderBlock);
 

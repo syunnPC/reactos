@@ -131,7 +131,7 @@ KiInitializeHandBuiltThread(
     Thread->State = Running;
     Thread->Affinity = (ULONG_PTR)1 << Prcb->Number;
     Thread->WaitIrql = DISPATCH_LEVEL;
-    Process->ActiveProcessors |= (ULONG_PTR)1 << Prcb->Number;
+    InterlockedBitTestAndSetAffinity(&Process->ActiveProcessors, Prcb->Number);
 
 }
 
@@ -183,7 +183,11 @@ KiSystemStartupBootStack(VOID)
     else
     {
         /* Initialize the startup thread */
+        Prcb->MultiThreadSetMaster = Prcb;
         KiInitializeHandBuiltThread(Thread, Process, KernelStack);
+        Prcb->MaximumDpcQueueDepth = KiMaximumDpcQueueDepth;
+        Prcb->MinimumDpcRate = KiMinimumDpcRate;
+        Prcb->AdjustDpcThreshold = KiAdjustDpcThreshold;
     }
 
     /* Calculate the CPU frequency */
@@ -193,16 +197,24 @@ KiSystemStartupBootStack(VOID)
     KfRaiseIrql(DISPATCH_LEVEL);
 
     /* Set the Idle Priority to 0. This will jump into Phase 1 */
-    KeSetPriorityThread(Thread, 0);
+    if (!Prcb->Number)
+        KeSetPriorityThread(Thread, 0);
+    else
+    {
+        Thread->Priority = 0;
+        KeMemoryBarrier();
+        KeNumberProcessors = Prcb->Number + 1;
+        InterlockedBitTestAndSetAffinity(&KeActiveProcessors, Prcb->Number);
+    }
 
     /* If there's no thread scheduled, put this CPU in the Idle summary */
     KiAcquirePrcbLock(Prcb);
-    if (!Prcb->NextThread) KiIdleSummary |= (ULONG_PTR)1 << Prcb->Number;
+    if (!Prcb->NextThread) InterlockedBitTestAndSetAffinity(&KiIdleSummary, Prcb->Number);
     KiReleasePrcbLock(Prcb);
 
     /* Raise back to HIGH_LEVEL and clear the PRCB for the loader block */
     KfRaiseIrql(HIGH_LEVEL);
-    LoaderBlock->Prcb = 0;
+    InterlockedExchangePointer((PVOID *)&LoaderBlock->Prcb, NULL);
 
     /* Set the priority of this thread to 0 */
     Thread = KeGetCurrentThread();

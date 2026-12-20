@@ -28,6 +28,7 @@ HalpSetupProcessorsTable(
      */
     CurrentPrcb = KeGetCurrentPrcb();
     HalpProcessorIdentity[NTProcessorNumber].ProcessorPrcb = CurrentPrcb;
+    HalpProcessorIdentity[NTProcessorNumber].ProcessorStarted = TRUE;
 }
 
 VOID
@@ -35,6 +36,8 @@ FASTCALL
 HalpBroadcastClockIpi(
     _In_ UCHAR Vector)
 {
-    /* Send a clock IPI to all processors */
-    HalpBroadcastIpiSpecifyVector(Vector, FALSE);
+    KAFFINITY Targets = KeQueryActiveProcessors() & ~KeGetCurrentPrcb()->SetMember;
+
+    if (Targets)
+        HalRequestIpiSpecifyVector(Targets, Vector);
 }

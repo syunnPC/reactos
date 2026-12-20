@@ -2422,8 +2422,8 @@ MmChangeKernelResourceSectionProtection(IN ULONG_PTR ProtectionMask)
         MI_UPDATE_VALID_PTE(PointerPte, TempPte);
     }
 
-    /* Only flush the current processor's TLB */
-    KeFlushCurrentTb();
+    /* The kernel image may already be mapped on other processors. */
+    KeFlushEntireTb(TRUE, TRUE);
     return TRUE;
 }
 

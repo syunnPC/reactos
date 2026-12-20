@@ -20,6 +20,8 @@ extern BOOLEAN HalpOnlyBootProcessor;
 
 extern PHYSICAL_ADDRESS HalpLowStubPhysicalAddress;
 extern PVOID HalpLowStub;
+extern PVOID HalpApPageTables;
+extern PHYSICAL_ADDRESS HalpApPageTablesPhysicalAddress;
 
 // The data necessary for a boot (stored inside HalpLowStub)
 extern PVOID HalpAPEntry16;
@@ -27,8 +29,6 @@ extern PVOID HalpAPEntryData;
 extern PVOID HalpAPEntry32;
 extern PVOID HalpAPEntry16End;
 extern HALP_APIC_INFO_TABLE HalpApicInfoTable;
-
-ULONG HalpStartedProcessorCount = 1;
 
 #ifndef Add2Ptr
 #define Add2Ptr(P,I) ((PVOID)((PUCHAR)(P) + (I)))
@@ -55,32 +55,20 @@ ULONG
 HalpSetupTemporaryMappings(
     _In_ PKPROCESSOR_STATE ProcessorState)
 {
-    PMMPDE RootPageTable = Add2Ptr(HalpLowStub, PAGE_SIZE);
-    PMMPDE LowMapPde = Add2Ptr(HalpLowStub, 2 * PAGE_SIZE);
-    PMMPTE LowStubPte = MiAddressToPte(HalpLowStub);
-    PHYSICAL_ADDRESS PhysicalAddress;
-    ULONG StartPti;
+    PMMPDE RootPageTable = HalpApPageTables;
+    PMMPDE LowMapPde = Add2Ptr(HalpApPageTables, PAGE_SIZE);
+    ULONG Index = HalpLowStubPhysicalAddress.LowPart >> PAGE_SHIFT;
 
-    /* Copy current mappings */
-    RtlCopyMemory(RootPageTable, MiAddressToPde(NULL), PAGE_SIZE);
+    if (__readcr3() != ProcessorState->SpecialRegisters.Cr3)
+        return 0;
 
-    /* Set up low PDE */
-    PhysicalAddress = MmGetPhysicalAddress(LowMapPde);
-    RootPageTable[0].u.Hard.PageFrameNumber = PhysicalAddress.QuadPart >> PAGE_SHIFT;
-    RootPageTable[0].u.Hard.Valid = 1;
-    RootPageTable[0].u.Hard.Write = 1;
+    /* Reuse the two reserved pages, without inheriting low user mappings. */
+    RtlZeroMemory(RootPageTable, 2 * PAGE_SIZE);
+    RtlCopyMemory(RootPageTable + 512, MiAddressToPde(NULL) + 512, PAGE_SIZE / 2);
+    RootPageTable[0].u.Long = (HalpApPageTablesPhysicalAddress.LowPart + PAGE_SIZE) | 3;
+    LowMapPde[Index].u.Long = HalpLowStubPhysicalAddress.LowPart | 3;
 
-    /* Copy low stub PTEs */
-    StartPti = MiAddressToPteOffset(HalpLowStubPhysicalAddress.QuadPart);
-    ASSERT(StartPti + HALP_LOW_STUB_SIZE_IN_PAGES < 1024);
-    for (ULONG i = 0; i < HALP_LOW_STUB_SIZE_IN_PAGES; i++)
-    {
-        LowMapPde[StartPti + i] = LowStubPte[i];
-    }
-
-    PhysicalAddress = MmGetPhysicalAddress(RootPageTable);
-    ASSERT(PhysicalAddress.QuadPart < 0x100000000);
-    return (ULONG)PhysicalAddress.QuadPart;
+    return HalpApPageTablesPhysicalAddress.LowPart;
 }
 
 BOOLEAN
@@ -89,39 +77,30 @@ HalStartNextProcessor(
     _In_ PLOADER_PARAMETER_BLOCK LoaderBlock,
     _In_ PKPROCESSOR_STATE ProcessorState)
 {
-    /* Bail out if we only use the boot CPU */
-    if (HalpOnlyBootProcessor)
+    ULONG Cpu = KeNumberProcessors;
+    ULONG Size = PtrOffset(&HalpAPEntry16, &HalpAPEntry16End);
+    ULONG InitialCr3;
+    PAP_ENTRY_DATA Data;
+
+    if (HalpOnlyBootProcessor || Cpu >= HalpApicInfoTable.ProcessorCount ||
+        !HalpApPageTables || !HalpLowStub || Size > PAGE_SIZE - sizeof(LONG))
         return FALSE;
 
-    /* Bail out if we have started all available CPUs */
-    if (HalpStartedProcessorCount == HalpApicInfoTable.ProcessorCount)
+    InitialCr3 = HalpSetupTemporaryMappings(ProcessorState);
+    if (!InitialCr3)
         return FALSE;
 
-    // Initalize the temporary page table
-    // TODO: clean it up after an AP boots successfully
-    ULONG initialCr3 = HalpSetupTemporaryMappings(ProcessorState);
-    if (!initialCr3)
-        return FALSE;
-
-    // Put the bootstrap code into low memory
-    RtlCopyMemory(HalpLowStub, &HalpAPEntry16, (ULONG_PTR)&HalpAPEntry16End - (ULONG_PTR)&HalpAPEntry16);
-
-    // Get a pointer to apEntryData
-    PAP_ENTRY_DATA apEntryData = (PVOID)((ULONG_PTR)HalpLowStub + ((ULONG_PTR)&HalpAPEntryData - (ULONG_PTR)&HalpAPEntry16));
-
-    *apEntryData = (AP_ENTRY_DATA){
+    RtlCopyMemory(HalpLowStub, &HalpAPEntry16, Size);
+    Data = Add2Ptr(HalpLowStub, PtrOffset(&HalpAPEntry16, &HalpAPEntryData));
+    *Data = (AP_ENTRY_DATA){
         .Jump32Offset = (ULONG)&HalpAPEntry32,
         .Jump32Segment = (ULONG)ProcessorState->ContextFrame.SegCs,
-        .SelfPtr = (PVOID)apEntryData,
-        .PageTableRoot = initialCr3,
+        .SelfPtr = (PVOID)Data,
+        .PageTableRoot = InitialCr3,
         .ProcessorState = ProcessorState,
         .Gdtr = ProcessorState->SpecialRegisters.Gdtr,
         .Idtr = ProcessorState->SpecialRegisters.Idtr,
     };
 
-    ApicStartApplicationProcessor(HalpStartedProcessorCount, HalpLowStubPhysicalAddress);
-
-    HalpStartedProcessorCount++;
-
-    return TRUE;
+    return ApicStartApplicationProcessor(Cpu, HalpLowStubPhysicalAddress, HalpLowStub);
 }

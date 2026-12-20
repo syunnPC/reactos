@@ -251,9 +251,6 @@ static const struct
     /* When using SCREEN debug port, we need boot video */
     {"/DEBUGPORT=SCREEN", NULL, "/NOGUIBOOT"},
 
-    /* DETECTHAL has a higher precedence than HAL= or KERNEL= */
-    {"/HAL=/KERNEL=", NULL, "/DETECTHAL"},
-
     /* NOPAE has a higher precedence than PAE */
     {"/PAE", NULL, "/NOPAE"},
 

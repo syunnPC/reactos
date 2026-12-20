@@ -269,20 +269,31 @@ KeRestoreInterrupts(BOOLEAN WereEnabled)
 //
 // Invalidates the TLB entry for a specified address
 //
+VOID
+NTAPI
+KeFlushSingleTb(_In_ PVOID Address, _In_ BOOLEAN AllProcessors);
+
 FORCEINLINE
 VOID
 KeInvalidateTlbEntry(IN PVOID Address)
 {
-    /* Invalidate the TLB entry for this address */
+#ifdef CONFIG_SMP
+    KeFlushSingleTb(Address, TRUE);
+#else
     __invlpg(Address);
+#endif
 }
 
 FORCEINLINE
 VOID
 KeFlushProcessTb(VOID)
 {
-    /* Flush the TLB by resetting CR3 */
+#ifdef CONFIG_SMP
+    /* System mappings can also be invalidated through this interface. */
+    KeFlushEntireTb(TRUE, TRUE);
+#else
     __writecr3(__readcr3());
+#endif
 }
 
 FORCEINLINE
@@ -351,13 +362,7 @@ KeQueryInterruptHandler(IN ULONG Vector)
                    (ULONG64)Idt->OffsetLow);
 }
 
-FORCEINLINE
-VOID
-KiSendEOI(VOID)
-{
-    /* Write 0 to the apic EOI register */
-    *((volatile ULONG*)APIC_EOI_REGISTER) = 0;
-}
+VOID KiSendEOI(VOID);
 
 FORCEINLINE
 VOID
@@ -397,6 +402,20 @@ Ki386PerfEnd(VOID)
 }
 
 struct _KPCR;
+
+VOID
+KiInitializeProcessorBootStructures(
+    _In_ ULONG ProcessorNumber,
+    _Out_ PKIPCR Pcr,
+    _In_ PKGDTENTRY64 GdtBase,
+    _In_ PKIDTENTRY64 IdtBase,
+    _In_ PKTSS64 TssBase,
+    _In_ PKTHREAD IdleThread,
+    _In_ PVOID KernelStack,
+    _In_ PVOID DpcStack,
+    _In_ PVOID DoubleFaultStack,
+    _In_ PVOID NmiStack,
+    _In_ PVOID MachineCheckStack);
 
 DECLSPEC_NORETURN VOID KiSwitchToBootStack(IN ULONG_PTR InitialStack);
 VOID KiDivideErrorFault(VOID);
@@ -506,8 +525,8 @@ KiExceptionExit(
 
 BOOLEAN
 KiProcessorFreezeHandler(
-    _In_ PKTRAP_FRAME TrapFrame,
-    _In_ PKEXCEPTION_FRAME ExceptionFrame);
+    _In_opt_ PKTRAP_FRAME TrapFrame,
+    _In_opt_ PKEXCEPTION_FRAME ExceptionFrame);
 
 VOID
 NTAPI

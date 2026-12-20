@@ -1976,7 +1976,7 @@ MiFlushTbAndCapture(IN PMMVAD FoundVad,
     // Flush the TLB
     //
     ASSERT(PreviousPte.u.Hard.Valid == 1);
-    KeFlushCurrentTb();
+    KeInvalidateTlbEntry(MiPteToAddress(PointerPte));
     ASSERT(PreviousPte.u.Hard.Valid == 1);
 
     if (UpdateDirty && MI_IS_PAGE_DIRTY(&PreviousPte))
@@ -2097,7 +2097,7 @@ MiRemoveMappedPtes(IN PVOID BaseAddress,
     }
 
     /* Flush the TLB */
-    KeFlushCurrentTb();
+    KeFlushEntireTb(TRUE, TRUE);
 
     /* Acquire the PFN lock */
     OldIrql = MiAcquirePfnLock();

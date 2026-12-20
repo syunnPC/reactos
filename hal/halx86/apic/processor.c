@@ -8,6 +8,7 @@
 /* INCLUDES ******************************************************************/
 
 #include <hal.h>
+#include <smp.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -34,7 +35,15 @@ BOOLEAN
 NTAPI
 HalAllProcessorsStarted(VOID)
 {
-    /* Do nothing */
+    ULONG Cpu;
+
+    /* Without interrupt remapping, I/O APIC destinations are only 8 bits.
+     * CPUs with larger x2APIC IDs can still receive IPIs and run threads. */
+    for (Cpu = 0; Cpu < KeNumberProcessors; ++Cpu)
+    {
+        if (HalpProcessorIdentity[Cpu].LapicId >= 0xFF)
+            InterlockedBitTestAndResetAffinity(&HalpDefaultInterruptAffinity, Cpu);
+    }
     return TRUE;
 }
 

@@ -594,37 +594,18 @@ VOID
 NTAPI
 KeFlushCurrentTb(VOID)
 {
+    ULONG_PTR Cr4 = __readcr4();
 
-#if !defined(_GLOBAL_PAGES_ARE_AWESOME_)
-
-    /* Flush the TLB by resetting CR3 */
-    __writecr3(__readcr3());
-
-#else
-
-    /* Check if global pages are enabled */
-    if (KeFeatureBits & KF_GLOBAL_PAGE)
+    /* Reloading CR3 alone preserves global kernel translations. */
+    if (Cr4 & CR4_PGE)
     {
-        ULONG Cr4;
-
-        /* Disable PGE (Note: may not have been enabled yet) */
-        Cr4 = __readcr4();
         __writecr4(Cr4 & ~CR4_PGE);
-
-        /* Flush everything */
-        __writecr3(__readcr3());
-
-        /* Re-enable PGE */
         __writecr4(Cr4);
     }
     else
     {
-        /* No global pages, resetting CR3 is enough */
         __writecr3(__readcr3());
     }
-
-#endif
-
 }
 
 VOID
@@ -1262,68 +1243,6 @@ KeGetRecommendedSharedDataAlignment(VOID)
 {
     /* Return the global variable */
     return KeLargestCacheLine;
-}
-
-#ifdef CONFIG_SMP
-static VOID
-NTAPI
-KiFlushTargetEntireTb(IN PKIPI_CONTEXT PacketContext,
-                      IN PVOID Ignored1,
-                      IN PVOID Ignored2,
-                      IN PVOID Ignored3)
-{
-    KeFlushCurrentTb();
-    KiIpiSignalPacketDone(PacketContext);
-}
-#endif
-
-/*
- * @implemented
- */
-VOID
-NTAPI
-KeFlushEntireTb(IN BOOLEAN Invalid,
-                IN BOOLEAN AllProcessors)
-{
-    KIRQL OldIrql;
-#ifdef CONFIG_SMP
-    KAFFINITY TargetAffinity;
-    PKPRCB Prcb;
-#endif
-
-    /* Raise the IRQL for the TB Flush */
-    OldIrql = KeRaiseIrqlToSynchLevel();
-
-#ifdef CONFIG_SMP
-    /* FIXME: Use KiTbFlushTimeStamp to synchronize TB flush */
-
-    /* Get the current processor affinity, and exclude ourselves */
-    Prcb = KeGetCurrentPrcb();
-    TargetAffinity = KeActiveProcessors;
-    TargetAffinity &= ~Prcb->SetMember;
-
-    /* Make sure this is MP */
-    if (TargetAffinity)
-    {
-        /* Send an IPI TB flush to the other processors */
-        KiIpiSendPacket(TargetAffinity,
-                        KiFlushTargetEntireTb,
-                        NULL,
-                        0,
-                        NULL);
-    }
-#endif
-
-    /* Flush the TB for the Current CPU, and update the flush stamp */
-    KeFlushCurrentTb();
-
-#ifdef CONFIG_SMP
-    KiIpiStallOnPacketTargets(Prcb);
-#endif
-
-    /* Update the flush stamp and return to original IRQL */
-    InterlockedExchangeAdd(&KiTbFlushTimeStamp, 1);
-    KeLowerIrql(OldIrql);
 }
 
 /*

@@ -360,8 +360,18 @@ VOID
 NTAPI
 KeFlushCurrentTb(VOID)
 {
-    /* Flush the TLB by resetting CR3 */
-    __writecr3(__readcr3());
+    ULONG_PTR Cr4 = __readcr4();
+
+    /* Reloading CR3 alone preserves global kernel translations. */
+    if (Cr4 & CR4_PGE)
+    {
+        __writecr4(Cr4 & ~CR4_PGE);
+        __writecr4(Cr4);
+    }
+    else
+    {
+        __writecr3(__readcr3());
+    }
 }
 
 VOID
@@ -480,26 +490,6 @@ KiRestoreProcessorState(
 
     /* Restore control registers */
     KiRestoreProcessorControlState(&Prcb->ProcessorState);
-}
-
-VOID
-NTAPI
-KeFlushEntireTb(IN BOOLEAN Invalid,
-                IN BOOLEAN AllProcessors)
-{
-    KIRQL OldIrql;
-
-    // FIXME: halfplemented
-    /* Raise the IRQL for the TB Flush */
-    OldIrql = KeRaiseIrqlToSynchLevel();
-
-    /* Flush the TB for the Current CPU, and update the flush stamp */
-    KeFlushCurrentTb();
-
-    /* Update the flush stamp and return to original IRQL */
-    InterlockedExchangeAdd(&KiTbFlushTimeStamp, 1);
-    KeLowerIrql(OldIrql);
-
 }
 
 NTSTATUS

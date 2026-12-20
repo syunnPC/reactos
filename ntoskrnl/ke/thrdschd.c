@@ -307,20 +307,19 @@ KiDeferredReadyThread(IN PKTHREAD Thread)
     Prcb = KiProcessorBlock[Processor];
     KiAcquirePrcbLock(Prcb);
 
-#ifndef CONFIG_SMP
-    /* Check if we have an idle summary */
-    if (KiIdleSummary)
+    /* Claim an idle CPU under its PRCB lock, including for priority zero. */
+    if ((KiIdleSummary & Prcb->SetMember) && !Prcb->NextThread)
     {
-        /* Clear it and set this thread as the next one */
-        KiIdleSummary = 0;
+        InterlockedBitTestAndResetAffinity(&KiIdleSummary, Processor);
         Thread->State = Standby;
         Prcb->NextThread = Thread;
-
-        /* Unlock the PRCB and return */
         KiReleasePrcbLock(Prcb);
+#ifdef CONFIG_SMP
+        if (Processor != KeGetCurrentProcessorNumber())
+            KiIpiSend(AFFINITY_MASK(Processor), IPI_DPC);
+#endif
         return;
     }
-#endif // !CONFIG_SMP
 
     /* Get the next scheduled thread */
     NextThread = Prcb->NextThread;
@@ -423,6 +422,42 @@ KiSelectNextThread(IN PKPRCB Prcb)
     return Thread;
 }
 
+#if defined(_M_AMD64) || defined(_M_IX86)
+VOID
+KiDispatchReadyThread(_In_ PKPRCB Prcb)
+{
+    PKTHREAD OldThread, NewThread;
+    KIRQL OldIrql = KeRaiseIrqlToSynchLevel();
+
+    /* A remote processor can replace the standby thread before we lock. */
+    KiAcquirePrcbLock(Prcb);
+    NewThread = Prcb->NextThread;
+    if (NewThread)
+    {
+        OldThread = Prcb->CurrentThread;
+        KiSetThreadSwapBusy(OldThread);
+        Prcb->NextThread = NULL;
+        Prcb->CurrentThread = NewThread;
+        NewThread->State = Running;
+        if (OldThread != Prcb->IdleThread)
+        {
+            OldThread->WaitReason = WrDispatchInt;
+            KxQueueReadyThread(OldThread, Prcb);
+        }
+        else
+        {
+            KiReleasePrcbLock(Prcb);
+        }
+        KiSwapContext(APC_LEVEL, OldThread);
+    }
+    else
+    {
+        KiReleasePrcbLock(Prcb);
+    }
+    KeLowerIrql(OldIrql);
+}
+#endif
+
 LONG_PTR
 FASTCALL
 KiSwapThread(IN PKTHREAD CurrentThread,
@@ -475,8 +510,26 @@ KiSwapThread(IN PKTHREAD CurrentThread,
     /* Save the wait IRQL */
     WaitIrql = CurrentThread->WaitIrql;
 
-    /* Swap contexts */
-    ApcState = KiSwapContext(WaitIrql, CurrentThread);
+#ifdef CONFIG_SMP
+    /* A remote wakeup may have selected the waiter again on this CPU. */
+    if (NextThread == CurrentThread)
+    {
+        ASSERT(!Prcb->DpcRoutineActive);
+        KeMemoryBarrier();
+        CurrentThread->SwapBusy = FALSE;
+        if (CurrentThread->ApcState.KernelApcPending)
+        {
+            if (CurrentThread->SpecialApcDisable == 0 && WaitIrql == PASSIVE_LEVEL)
+                ApcState = TRUE;
+            else
+                HalRequestSoftwareInterrupt(APC_LEVEL);
+        }
+    }
+    else
+#endif
+    {
+        ApcState = KiSwapContext(WaitIrql, CurrentThread);
+    }
 
     /* Get the wait status */
     WaitStatus = CurrentThread->WaitStatus;

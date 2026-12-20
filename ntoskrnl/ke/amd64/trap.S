@@ -20,6 +20,7 @@ EXTERN KiGeneralProtectionFaultHandler:PROC
 EXTERN KiXmmExceptionHandler:PROC
 EXTERN KiDeliverApc:PROC
 EXTERN KiDpcInterruptHandler:PROC
+EXTERN KiSendEOI:PROC
 #ifdef CONFIG_SMP
 EXTERN KiIpiServiceRoutine:PROC
 #endif
@@ -611,7 +612,7 @@ PUBLIC KiApcInterrupt
     mov cr8, rax
 
     /* End the interrupt */
-    mov dword ptr [APIC_EOI], 0
+    call KiSendEOI
 
     /* Enable interrupts  */
     sti
@@ -693,7 +694,7 @@ PUBLIC KiIpiInterrupt
     mov cr8, rax
 
     /* End the interrupt */
-    mov dword ptr [APIC_EOI], 0
+    call KiSendEOI
 
 #ifdef CONFIG_SMP
     mov rcx, rbp
@@ -790,7 +791,7 @@ FUNC KiInterruptDispatch
 
 .Done:
     /* Acknowledge the vector before restoring the interrupted IRQL */
-    mov dword ptr [APIC_EOI], 0
+    call KiSendEOI
     movzx rax, byte ptr [rbp + KTRAP_FRAME_PreviousIrql]
     mov cr8, rax
 
@@ -902,6 +903,13 @@ GLOBAL_LABEL KiSystemCall64Again
 GLOBAL_LABEL KiSystemServiceExit
 
     ASSERT_TRAP_FRAME_INTS_ENABLED rsp + MAX_SYSCALL_PARAM_SIZE
+#if DBG
+    mov rcx, cr8
+    test rcx, rcx
+    jz KiSystemServiceExitIrqlOk
+    int HEX(2C)
+KiSystemServiceExitIrqlOk:
+#endif
 
     /* Check for pending user APCs */
     mov rcx, gs:[PcCurrentThread]

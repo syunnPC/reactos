@@ -380,20 +380,43 @@ KeQueryInterruptHandler(IN ULONG Vector)
 //
 // Invalidates the TLB entry for a specified address
 //
+#define IPI_FROZEN_STATE_RUNNING 0
+#define IPI_FROZEN_STATE_FROZEN 2
+#define IPI_FROZEN_STATE_THAW 3
+#define IPI_FROZEN_STATE_OWNER 4
+#define IPI_FROZEN_STATE_TARGET_FREEZE 5
+#define IPI_FROZEN_FLAG_ACTIVE 0x20
+
+BOOLEAN
+KiProcessorFreezeHandler(
+    _In_opt_ PKTRAP_FRAME TrapFrame,
+    _In_opt_ PKEXCEPTION_FRAME ExceptionFrame);
+
+VOID
+NTAPI
+KeFlushSingleTb(_In_ PVOID Address, _In_ BOOLEAN AllProcessors);
+
 FORCEINLINE
 VOID
 KeInvalidateTlbEntry(IN PVOID Address)
 {
-    /* Invalidate the TLB entry for this address */
+#ifdef CONFIG_SMP
+    KeFlushSingleTb(Address, TRUE);
+#else
     __invlpg(Address);
+#endif
 }
 
 FORCEINLINE
 VOID
 KeFlushProcessTb(VOID)
 {
-    /* Flush the TLB by resetting CR3 */
+#ifdef CONFIG_SMP
+    /* System mappings can also be invalidated through this interface. */
+    KeFlushEntireTb(TRUE, TRUE);
+#else
     __writecr3(__readcr3());
+#endif
 }
 
 FORCEINLINE

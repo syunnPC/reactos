@@ -30,6 +30,8 @@ PHYSICAL_ADDRESS HalpLowStubPhysicalAddress;
 PHARDWARE_PTE HalpPteForFlush;
 PVOID HalpVirtAddrForFlush;
 PVOID HalpLowStub;
+PVOID HalpApPageTables;
+PHYSICAL_ADDRESS HalpApPageTablesPhysicalAddress;
 
 PACPI_BIOS_MULTI_NODE HalpAcpiMultiNode;
 
@@ -799,6 +801,19 @@ HalpSetupAcpiPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     /* Only do this once */
     if (HalpProcessedACPIPhase0) return STATUS_SUCCESS;
 
+    /* Reserve the SIPI vector before the ACPI cache consumes low memory.
+     * Only the trampoline needs to be below 1 MB. The temporary CR3 and
+     * subordinate tables can use any RAM addressable in protected mode. */
+    HalpLowStubPhysicalAddress.QuadPart = HalpAllocPhysicalMemory(LoaderBlock, 0x100000, 1, FALSE);
+    if (HalpLowStubPhysicalAddress.QuadPart)
+    {
+        HalpLowStub = HalpMapPhysicalMemory64(HalpLowStubPhysicalAddress, 1);
+        HalpApPageTablesPhysicalAddress.QuadPart =
+            HalpAllocPhysicalMemory(LoaderBlock, 0x100000000ULL, HALP_AP_TABLE_PAGES, FALSE);
+        if (HalpApPageTablesPhysicalAddress.QuadPart)
+            HalpApPageTables = HalpMapPhysicalMemory64(HalpApPageTablesPhysicalAddress, HALP_AP_TABLE_PAGES);
+    }
+
     /* Setup the ACPI table cache */
     Status = HalpAcpiTableCacheInit(LoaderBlock);
     if (!NT_SUCCESS(Status)) return Status;
@@ -844,21 +859,6 @@ HalpSetupAcpiPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     /* Setup the ACPI timer */
     HaliAcpiTimerInit(0, 0);
-
-    /* Do we have a low stub address yet? */
-    if (!HalpLowStubPhysicalAddress.QuadPart)
-    {
-        /* Allocate it */
-        HalpLowStubPhysicalAddress.QuadPart = HalpAllocPhysicalMemory(LoaderBlock,
-                                                                      0x100000,
-                                                                      HALP_LOW_STUB_SIZE_IN_PAGES,
-                                                                      FALSE);
-        if (HalpLowStubPhysicalAddress.QuadPart)
-        {
-            /* Map it */
-            HalpLowStub = HalpMapPhysicalMemory64(HalpLowStubPhysicalAddress, HALP_LOW_STUB_SIZE_IN_PAGES);
-        }
-    }
 
     /* Grab a page for flushes */
     PhysicalAddress.QuadPart = 0x100000;

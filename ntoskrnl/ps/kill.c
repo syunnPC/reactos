@@ -184,6 +184,13 @@ PspReapRoutine(IN PVOID Context)
             /* Get the first Thread Entry */
             Thread = CONTAINING_RECORD(NextEntry, ETHREAD, ReaperLink);
 
+#ifdef CONFIG_SMP
+            /* The terminating CPU may still be executing on this stack. */
+            while (*(volatile BOOLEAN *)&Thread->Tcb.SwapBusy)
+                YieldProcessor();
+            KeMemoryBarrier();
+#endif
+
             /* Delete this entry's kernel stack */
             MmDeleteKernelStack((PVOID)Thread->Tcb.StackBase,
                                 Thread->Tcb.LargeStack);

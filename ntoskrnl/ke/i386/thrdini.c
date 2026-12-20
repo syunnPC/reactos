@@ -260,7 +260,6 @@ VOID
 KiIdleLoop(VOID)
 {
     PKPRCB Prcb = KeGetCurrentPrcb();
-    PKTHREAD OldThread, NewThread;
 
     /* Now loop forever */
     while (TRUE)
@@ -289,29 +288,7 @@ KiIdleLoop(VOID)
             /* Enable interrupts */
             _enable();
 
-            /* Capture current thread data */
-            OldThread = Prcb->CurrentThread;
-            NewThread = Prcb->NextThread;
-
-            /* Set new thread data */
-            Prcb->NextThread = NULL;
-            Prcb->CurrentThread = NewThread;
-
-            /* The thread is now running */
-            NewThread->State = Running;
-
-#ifdef CONFIG_SMP
-            /* Do the swap at SYNCH_LEVEL */
-            KfRaiseIrql(SYNCH_LEVEL);
-#endif
-
-            /* Switch away from the idle thread */
-            KiSwapContext(APC_LEVEL, OldThread);
-
-#ifdef CONFIG_SMP
-            /* Go back to DISPATCH_LEVEL */
-            KeLowerIrql(DISPATCH_LEVEL);
-#endif
+            KiDispatchReadyThread(Prcb);
         }
         else
         {
@@ -408,6 +385,11 @@ KiSwapContextExit(IN PKTHREAD OldThread,
                      0);
     }
 
+#ifdef CONFIG_SMP
+    KeMemoryBarrier();
+    OldThread->SwapBusy = FALSE;
+#endif
+
     /* Kernel APCs may be pending */
     if (NewThread->ApcState.KernelApcPending)
     {
@@ -459,8 +441,12 @@ KiSwapContextEntry(IN PKSWITCHFRAME SwitchFrame,
     /* Get the old thread and set its kernel stack */
     OldThread->KernelStack = SwitchFrame;
 
-    /* Set swapbusy to false for the new thread */
-    NewThread->SwapBusy = FALSE;
+#ifdef CONFIG_SMP
+    /* Wait for the previous processor to finish saving this thread. */
+    while (*(volatile BOOLEAN *)&NewThread->SwapBusy)
+        YieldProcessor();
+    KeMemoryBarrier();
+#endif
 
     /* ISRs can change FPU state, so disable interrupts while checking */
     _disable();
@@ -510,7 +496,6 @@ KiDispatchInterrupt(VOID)
     PKIPCR Pcr = (PKIPCR)KeGetPcr();
     PKPRCB Prcb = &Pcr->PrcbData;
     PVOID OldHandler;
-    PKTHREAD NewThread, OldThread;
 
     /* Disable interrupts */
     _disable();
@@ -543,26 +528,7 @@ KiDispatchInterrupt(VOID)
     }
     else if (Prcb->NextThread)
     {
-        /* Acquire the PRCB lock */
-        KiAcquirePrcbLock(Prcb);
-
-        /* Capture current thread data */
-        OldThread = Prcb->CurrentThread;
-        NewThread = Prcb->NextThread;
-
-        /* Set new thread data */
-        Prcb->NextThread = NULL;
-        Prcb->CurrentThread = NewThread;
-
-        /* The thread is now running */
-        NewThread->State = Running;
-        OldThread->WaitReason = WrDispatchInt;
-
-        /* Make the old thread ready */
-        KxQueueReadyThread(OldThread, Prcb);
-
-        /* Swap to the new thread */
-        KiSwapContext(APC_LEVEL, OldThread);
+        KiDispatchReadyThread(Prcb);
     }
 }
 
