@@ -35,6 +35,7 @@ list(APPEND SOURCE
     dbg/dbgui.c
     ldr/ldrapi.c
     ldr/ldrelf.c
+    ldr/ldremu.c
     ldr/ldrinit.c
     ldr/ldrpe.c
     ldr/ldrutils.c

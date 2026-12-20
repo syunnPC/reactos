@@ -35,7 +35,10 @@ static PUNICODE_STRING ExpectedOptions;
 static WCHAR Environment[] = L"IMAGE_TEST=\x74b0\x5883\0";
 static UNICODE_STRING Guest, Emulator;
 static OBJECT_ATTRIBUTES FileAttributes;
-static HANDLE RootKey, Rule, Child;
+static HANDLE RootKey, Rule, Child, Alternate;
+static BOOLEAN InProcess, Direct;
+static WCHAR DllPath[MAX_PATH];
+static const CHAR Message[] = "ntimageexec: RV32I\r\n";
 static BOOLEAN CreatedRoot, CreatedFile;
 
 static VOID
@@ -43,7 +46,9 @@ Cleanup(VOID)
 {
     if (Child)
         NtTerminateProcess(Child, STATUS_UNSUCCESSFUL);
-    if (Rule)
+    if (Alternate)
+        NtDeleteKey(Alternate);
+    if (Rule && Rule != Alternate)
         NtDeleteKey(Rule);
     if (CreatedRoot)
         NtDeleteKey(RootKey);
@@ -92,7 +97,6 @@ RunEmulator(PRTL_USER_PROCESS_PARAMETERS Params)
     HANDLE File;
     IO_STATUS_BLOCK Io;
     OBJECT_ATTRIBUTES Attributes;
-    static CHAR Message[] = "ntimageexec: RV32I\r\n";
 
     Check(*Text++ == L'"');
     Check(!wcsncmp(Text, Params->ImagePathName.Buffer, Params->ImagePathName.Length / sizeof(WCHAR)));
@@ -109,13 +113,17 @@ RunEmulator(PRTL_USER_PROCESS_PARAMETERS Params)
     Text = wcschr(Path.Buffer, L'"');
     Check(Text && !wcscmp(Text + 1, ARGUMENTS));
     Path.MaximumLength = Path.Length = (Text - Path.Buffer) * sizeof(WCHAR);
+#ifndef TEST_WIN32
     Check(RtlEqualUnicodeString(&Path, &Params->WindowTitle, FALSE));
+    Check(RtlEqualUnicodeString(&Params->CurrentDirectories[2].DosPath, &Params->WindowTitle, FALSE));
     Check(RtlEqualUnicodeString(&Params->CurrentDirectory.DosPath, &Params->ShellInfo, FALSE));
     Check(Params->EnvironmentSize == sizeof(Environment));
     Check(RtlEqualMemory(Params->Environment, Environment, sizeof(Environment)));
     Check(NtWaitForSingleObject(Params->StandardInput, FALSE, &Zero) == STATUS_SUCCESS);
     Check(NT_SUCCESS(NtSetEvent(Params->StandardError, NULL)));
-
+#else
+    (void)Zero;
+#endif
     InitializeObjectAttributes(&Attributes, &Path, OBJ_CASE_INSENSITIVE, NULL, NULL);
     Check(NT_SUCCESS(NtOpenFile(
         &File, FILE_READ_DATA | SYNCHRONIZE, &Attributes, &Io, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT)));
@@ -124,7 +132,7 @@ RunEmulator(PRTL_USER_PROCESS_PARAMETERS Params)
     Check(Io.Information == sizeof(Code));
     NtClose(File);
     Check(NT_SUCCESS(
-        NtWriteFile(Params->StandardOutput, NULL, NULL, NULL, &Io, Message, sizeof(Message) - 1, NULL, NULL)));
+        NtWriteFile(Params->StandardOutput, NULL, NULL, NULL, &Io, (PVOID)Message, sizeof(Message) - 1, NULL, NULL)));
     NtTerminateProcess(NtCurrentProcess(), Execute(Code, RTL_NUMBER_OF(Code)));
 }
 
@@ -154,7 +162,14 @@ Register(VOID)
     Check(NT_SUCCESS(NtCreateKey(&Key, KEY_ALL_ACCESS, &Attributes, 0, NULL, REG_OPTION_VOLATILE, &Disposition)));
     Check(Disposition == REG_CREATED_NEW_KEY);
     Rule = Key;
-    SetValue(L"Emulator", REG_SZ, Emulator.Buffer, Emulator.Length + sizeof(WCHAR));
+    if (InProcess)
+    {
+        SetValue(L"EmulatorDll", REG_SZ, DllPath, (wcslen(DllPath) + 1) * sizeof(WCHAR));
+        SetValue(L"Arguments", REG_SZ, L"--rv32i", sizeof(L"--rv32i"));
+        SetNumber(L"Flags", 123);
+    }
+    else
+        SetValue(L"Emulator", REG_SZ, Emulator.Buffer, Emulator.Length + sizeof(WCHAR));
 }
 
 static VOID
@@ -188,13 +203,13 @@ WriteGuest(ULONG Format, ULONG Result, BOOLEAN BigEndian)
         Nt->FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_32BIT_MACHINE;
         Nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR32_MAGIC;
         Nt->OptionalHeader.ImageBase = 0x400000;
-        Nt->OptionalHeader.AddressOfEntryPoint = 4096;
-        Nt->OptionalHeader.SectionAlignment = 4096;
+        Nt->OptionalHeader.AddressOfEntryPoint = PAGE_SIZE;
+        Nt->OptionalHeader.SectionAlignment = PAGE_SIZE;
         Nt->OptionalHeader.FileAlignment = CODE_OFFSET;
         Nt->OptionalHeader.SizeOfHeaders = CODE_OFFSET;
-        Nt->OptionalHeader.SizeOfImage = 8192;
+        Nt->OptionalHeader.SizeOfImage = PAGE_SIZE * 2;
         Nt->OptionalHeader.Subsystem = IMAGE_SUBSYSTEM_NATIVE;
-        Text->VirtualAddress = 4096;
+        Text->VirtualAddress = PAGE_SIZE;
         Text->PointerToRawData = CODE_OFFSET;
         Text->Misc.VirtualSize = Text->SizeOfRawData = CODE_OFFSET;
         Text->Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE;
@@ -247,6 +262,28 @@ WriteGuest(ULONG Format, ULONG Result, BOOLEAN BigEndian)
     Code[2] = 0x05d00893; /* addi a7, zero, 93 */
     Code[3] = 0x00000073; /* ecall */
 
+    if (InProcess)
+    {
+        /* getpid(), write(1, &pid, 4), write(1, message, length), exit(result) */
+        Code[0] = 0x0ac00893;
+        Code[1] = 0x00000073;
+        Code[2] = 0xfea12e23; /* sw a0, -4(sp) */
+        Code[3] = 0xffc10593; /* addi a1, sp, -4 */
+        Code[4] = 0x00100513;
+        Code[5] = 0x00400613;
+        Code[6] = 0x04000893;
+        Code[7] = 0x00000073;
+        Code[8] = 0x00000597; /* auipc a1, 0 */
+        Code[9] = 0x02058593; /* addi a1, a1, 32 */
+        Code[10] = 0x00100513;
+        Code[11] = ((sizeof(Message) - 1) << 20) | 0x613;
+        Code[12] = 0x00000073;
+        Code[13] = (Result << 20) | 0x513;
+        Code[14] = 0x05d00893;
+        Code[15] = 0x00000073;
+        RtlCopyMemory(Code + 16, Message, sizeof(Message) - 1);
+    }
+
     Check(NT_SUCCESS(NtCreateFile(
         &File, FILE_WRITE_DATA | SYNCHRONIZE, &FileAttributes, &Io, NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_CREATE,
         FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0)));
@@ -272,6 +309,7 @@ HandleCount(VOID)
     return Count;
 }
 
+#ifndef TEST_WIN32
 static NTSTATUS
 CheckDirectCreate(PS_CREATE_STATE Expected)
 {
@@ -294,6 +332,8 @@ CheckDirectCreate(PS_CREATE_STATE Expected)
     return Status;
 }
 
+#endif
+
 static LUID
 AuthenticationId(HANDLE Process)
 {
@@ -307,6 +347,28 @@ AuthenticationId(HANDLE Process)
     return Statistics.AuthenticationId;
 }
 
+static VOID
+CreateOutputPipe(PHANDLE Reader, PHANDLE Writer)
+{
+    WCHAR Buffer[80];
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK Io;
+    LARGE_INTEGER Timeout;
+
+    _snwprintf(Buffer, RTL_NUMBER_OF(Buffer), L"\\Device\\NamedPipe\\ntimageexec.%p", NtCurrentTeb()->ClientId.UniqueProcess);
+    RtlInitUnicodeString(&Name, Buffer);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Timeout.QuadPart = -100000000;
+    Check(NT_SUCCESS(NtCreateNamedPipeFile(
+        Reader, FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES, &Attributes, &Io, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_CREATE, FILE_SYNCHRONOUS_IO_NONALERT, FILE_PIPE_BYTE_STREAM_TYPE, FILE_PIPE_BYTE_STREAM_MODE,
+        FILE_PIPE_QUEUE_OPERATION, 1, 4096, 4096, &Timeout)));
+    Attributes.Attributes |= OBJ_INHERIT;
+    Check(NT_SUCCESS(NtOpenFile(Writer, FILE_GENERIC_WRITE, &Attributes, &Io, FILE_SHARE_READ,
+                                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE)));
+}
+
 static NTSTATUS
 Launch(BOOLEAN Normalize, ULONG Expected)
 {
@@ -314,35 +376,89 @@ Launch(BOOLEAN Normalize, ULONG Expected)
     PROCESS_BASIC_INFORMATION Basic;
     PRTL_USER_PROCESS_PARAMETERS Params;
     PRTL_USER_PROCESS_PARAMETERS Parent = NtCurrentPeb()->ProcessParameters;
-    HANDLE Input, Error;
+    HANDLE Input, Error, Reader, Writer;
     LARGE_INTEGER Timeout, Zero = {0};
     ULONG Count = HandleCount(), Suspended;
     PVOID Snapshot;
     NTSTATUS Status;
+    IO_STATUS_BLOCK Io;
+    CHAR Output[sizeof(Message)];
+    ULONG Pid;
 
+    CreateOutputPipe(&Reader, &Writer);
     Check(NT_SUCCESS(RtlCreateProcessParameters(
         &Params, &Guest, NULL, NULL, &Command, Environment, &Guest, NULL, &Parent->CurrentDirectory.DosPath,
         ExpectedOptions)));
     Check(NT_SUCCESS(NtCreateEvent(&Input, EVENT_ALL_ACCESS, NULL, NotificationEvent, TRUE)));
     Check(NT_SUCCESS(NtCreateEvent(&Error, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE)));
     Params->StandardInput = Input;
-    Params->StandardOutput = Parent->StandardOutput;
+    Params->StandardOutput = Writer;
     Params->StandardError = Error;
     if (Normalize)
         RtlNormalizeProcessParams(Params);
+    Params->CurrentDirectories[2].DosPath = Params->WindowTitle;
     Snapshot = RtlAllocateHeap(RtlGetProcessHeap(), 0, Params->Length);
     Check(Snapshot);
     RtlCopyMemory(Snapshot, Params, Params->Length);
-    Status = RtlCreateUserProcess(&Guest, OBJ_CASE_INSENSITIVE, Params, NULL, NULL, NULL, FALSE, NULL, NULL, &Info);
+#ifdef TEST_WIN32
+    {
+        STARTUPINFOW Startup = {sizeof(Startup)};
+        PROCESS_INFORMATION Process;
+        WCHAR Line[] = L"\"guest program\"" ARGUMENTS;
+        Startup.dwFlags = STARTF_USESTDHANDLES;
+        Startup.hStdOutput = Writer;
+        if (!CreateProcessW(Guest.Buffer + 4, Line, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &Startup, &Process))
+        {
+            DbgPrint("ntimageexec: CreateProcessW error %lu\n", GetLastError());
+            Status = STATUS_UNSUCCESSFUL;
+        }
+        else
+        {
+            Status = STATUS_SUCCESS;
+            Info.ProcessHandle = Process.hProcess;
+            Info.ThreadHandle = Process.hThread;
+            Info.ClientId.UniqueProcess = UlongToHandle(Process.dwProcessId);
+        }
+    }
+#else
+    if (Direct)
+    {
+        struct { SIZE_T TotalLength; PS_ATTRIBUTE Attributes[3]; } List = {sizeof(List)};
+        PS_CREATE_INFO Create = {sizeof(Create), PsCreateInitialState};
+        List.Attributes[0].Attribute = PS_ATTRIBUTE_IMAGE_NAME;
+        List.Attributes[0].Size = Guest.Length;
+        List.Attributes[0].ValuePtr = Guest.Buffer;
+        List.Attributes[1].Attribute = PS_ATTRIBUTE_CLIENT_ID;
+        List.Attributes[1].Size = sizeof(Info.ClientId);
+        List.Attributes[1].ValuePtr = &Info.ClientId;
+        List.Attributes[2].Attribute = PS_ATTRIBUTE_IMAGE_INFO;
+        List.Attributes[2].Size = sizeof(Info.ImageInformation);
+        List.Attributes[2].ValuePtr = &Info.ImageInformation;
+        Status = NtCreateUserProcess(
+            &Info.ProcessHandle, &Info.ThreadHandle, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0,
+            THREAD_CREATE_FLAGS_CREATE_SUSPENDED, Params, &Create, (PPS_ATTRIBUTE_LIST)&List);
+        if (NT_SUCCESS(Status))
+        {
+            NtClose(Create.SuccessState.FileHandle);
+            NtClose(Create.SuccessState.SectionHandle);
+        }
+    }
+    else
+        Status = RtlCreateUserProcess(&Guest, OBJ_CASE_INSENSITIVE, Params, NULL, NULL, NULL, FALSE, NULL, NULL, &Info);
+#endif
+    NtClose(Writer);
     if (NT_SUCCESS(Status))
         Child = Info.ProcessHandle;
     if (Expected)
     {
         if (!NT_SUCCESS(Status))
-            DbgPrint("ntimageexec: launch failed %lx\n", Status);
+            DbgPrint("ntimageexec: launch failed %lx expected %lu direct %d dll %d\n", Status, Expected, Direct, InProcess);
         Check(NT_SUCCESS(Status));
         Check(RtlEqualMemory(Snapshot, Params, Params->Length));
-        Check(Info.ImageInformation.Machine == IMAGE_FILE_MACHINE_NATIVE);
+#ifndef TEST_WIN32
+        if (!InProcess)
+            Check(Info.ImageInformation.Machine == IMAGE_FILE_MACHINE_NATIVE);
+#endif
     }
     else
         Check(!NT_SUCCESS(Status));
@@ -360,12 +476,31 @@ Launch(BOOLEAN Normalize, ULONG Expected)
         Timeout.QuadPart = -100000000;
         Check(NtWaitForSingleObject(Child, FALSE, &Timeout) == STATUS_SUCCESS);
         Check(NT_SUCCESS(NtQueryInformationProcess(Child, ProcessBasicInformation, &Basic, sizeof(Basic), NULL)));
+        if (Basic.ExitStatus != Expected)
+            DbgPrint("ntimageexec: exit %lx expected %lx\n", Basic.ExitStatus, Expected);
         Check(Basic.ExitStatus == Expected);
-        Check(NtWaitForSingleObject(Error, FALSE, &Zero) == STATUS_SUCCESS);
+        Check(Basic.UniqueProcessId == (ULONG_PTR)Info.ClientId.UniqueProcess);
+        if (InProcess && Expected != 97)
+        {
+            Check(NT_SUCCESS(NtReadFile(Reader, NULL, NULL, NULL, &Io, &Pid, sizeof(Pid), NULL, NULL)));
+            Check(Io.Information == sizeof(Pid) && Pid == Basic.UniqueProcessId);
+        }
+        if (Expected != 97)
+        {
+            Check(NT_SUCCESS(NtReadFile(Reader, NULL, NULL, NULL, &Io, Output, sizeof(Output), NULL, NULL)));
+            Check(Io.Information == sizeof(Message) - 1 && RtlEqualMemory(Output, Message, sizeof(Message) - 1));
+        }
+#ifndef TEST_WIN32
+        if (!InProcess)
+            Check(NtWaitForSingleObject(Error, FALSE, &Zero) == STATUS_SUCCESS);
+#else
+        (void)Zero;
+#endif
         NtClose(Info.ThreadHandle);
         NtClose(Child);
         Child = NULL;
     }
+    NtClose(Reader);
     NtClose(Error);
     Check(Count == HandleCount());
     return Status;
@@ -374,18 +509,36 @@ Launch(BOOLEAN Normalize, ULONG Expected)
 VOID NTAPI
 NtProcessStartup(PPEB Peb)
 {
-    PRTL_USER_PROCESS_PARAMETERS Params = Peb->ProcessParameters;
+    PRTL_USER_PROCESS_PARAMETERS Params = NtCurrentPeb()->ProcessParameters;
     OBJECT_ATTRIBUTES Attributes;
     WCHAR Dll[] = L"\\SystemRoot\\System32\\ntdll.dll";
     WCHAR Missing[] = L"\\SystemRoot\\System32\\ntimageexec-missing.exe";
     ULONG Disposition, Magic = 0x123400cd, Mask = 0xffff00ff;
     ULONGLONG Offset = 17 * sizeof(ULONG);
+    UNICODE_STRING OtherName = RTL_CONSTANT_STRING(L"ANtImageExecTest");
+    UNICODE_STRING MainName = RuleName;
+    HANDLE Main;
+    ULONG i;
+#ifndef TEST_WIN32
     NTSTATUS Original;
+#else
+    UNICODE_STRING NtPath;
+#endif
 
     if (Params->CommandLine.Length && wcsstr(Params->CommandLine.Buffer, ARGUMENTS))
         RunEmulator(Params);
 
     Emulator = Params->ImagePathName;
+#ifdef TEST_WIN32
+    if (Emulator.Buffer[0] != L'\\')
+    {
+        Check(RtlDosPathNameToNtPathName_U(Emulator.Buffer, &NtPath, NULL, NULL));
+        Emulator = NtPath;
+    }
+#endif
+    Check(Emulator.Length + sizeof(L"ntemudll.dll") < sizeof(DllPath));
+    RtlCopyMemory(DllPath, Emulator.Buffer, Emulator.Length);
+    wcscpy(wcsrchr(DllPath, L'\\') + 1, L"ntemudll.dll");
     Guest.MaximumLength = UNICODE_STRING_MAX_BYTES;
     Guest.Buffer = RtlAllocateHeap(RtlGetProcessHeap(), 0, Guest.MaximumLength);
     Check(Guest.Buffer);
@@ -396,8 +549,10 @@ NtProcessStartup(PPEB Peb)
     Check(NT_SUCCESS(NtCreateKey(&RootKey, KEY_ALL_ACCESS, &Attributes, 0, NULL, REG_OPTION_VOLATILE, &Disposition)));
     CreatedRoot = Disposition == REG_CREATED_NEW_KEY;
 
+#ifndef TEST_WIN32
     WriteGuest(0, 42, FALSE);
     Original = Launch(FALSE, 0);
+    Check(CheckDirectCreate(PsCreateFailOnSectionCreate) == Original);
     Register();
     SetValue(L"Offset", REG_QWORD, &Offset, sizeof(Offset));
     SetValue(L"Magic", REG_BINARY, &Magic, sizeof(Magic));
@@ -412,32 +567,48 @@ NtProcessStartup(PPEB Peb)
     SetValue(L"Emulator", REG_SZ, Guest.Buffer, Guest.Length + sizeof(WCHAR));
     Check(Launch(FALSE, 0) == Original);
     SetValue(L"Emulator", REG_SZ, Emulator.Buffer, Emulator.Length + sizeof(WCHAR));
-    Check(CheckDirectCreate(PsCreateFailOnSectionCreate) == Original);
+    Direct = TRUE;
     Launch(TRUE, 42);
+    Direct = FALSE;
+    Launch(FALSE, 42);
     Unregister();
     Check(Launch(FALSE, 0) == Original);
     RemoveGuest();
-
+#endif
     WriteGuest(ELF_RISCV, 63, FALSE);
+#ifndef TEST_WIN32
     Original = Launch(FALSE, 0);
+    Check(CheckDirectCreate(PsCreateFailMachineMismatch) == Original);
+#endif
     Register();
     SetNumber(L"ElfMachine", ELF_RISCV);
+#ifndef TEST_WIN32
     SetNumber(L"ElfClass", ELFCLASS64);
     SetNumber(L"ElfData", ELFDATA2LSB);
     Check(Launch(TRUE, 0) == Original);
     SetNumber(L"ElfClass", ELFCLASS32);
     SetNumber(L"ElfData", ELFDATA2MSB);
     Check(Launch(FALSE, 0) == Original);
+#else
+    SetNumber(L"ElfClass", ELFCLASS32);
+#endif
     SetNumber(L"ElfData", ELFDATA2LSB);
+#ifndef TEST_WIN32
     SetValue(L"Emulator", REG_SZ, Guest.Buffer, Guest.Length + sizeof(WCHAR));
     Check(Launch(TRUE, 0) == STATUS_INVALID_IMAGE_FORMAT);
     SetValue(L"Emulator", REG_SZ, Emulator.Buffer, Emulator.Length + sizeof(WCHAR));
-    Check(CheckDirectCreate(PsCreateFailMachineMismatch) == STATUS_INVALID_IMAGE_FORMAT);
+    Direct = TRUE;
     Launch(FALSE, 63);
+    Direct = FALSE;
+#endif
+    Launch(TRUE, 63);
     Unregister();
+#ifndef TEST_WIN32
     Check(Launch(TRUE, 0) == Original);
+#endif
     RemoveGuest();
 
+#ifndef TEST_WIN32
     WriteGuest(ELF_RISCV, 74, TRUE);
     Register();
     SetNumber(L"ElfMachine", ELF_RISCV);
@@ -449,20 +620,87 @@ NtProcessStartup(PPEB Peb)
     ExpectedOptions = NULL;
     Unregister();
     RemoveGuest();
-
+#endif
     WriteGuest(PE_RISCV32, 87, FALSE);
+#ifndef TEST_WIN32
+    Check(CheckDirectCreate(PsCreateFailMachineMismatch) == STATUS_INVALID_IMAGE_FORMAT);
+#endif
     Register();
     SetNumber(L"PeMachine", PE_RISCV32);
     SetValue(L"Arguments", REG_SZ, L"", sizeof(WCHAR));
-    Check(CheckDirectCreate(PsCreateFailMachineMismatch) == STATUS_INVALID_IMAGE_FORMAT);
+    Main = Rule;
+    RuleName = OtherName;
+    Register();
+    Alternate = Rule;
+    SetNumber(L"PeMachine", PE_RISCV32);
+    SetValue(L"Arguments", REG_SZ, Options.Buffer, Options.Length + sizeof(WCHAR));
+    ExpectedOptions = &Options;
+#ifndef TEST_WIN32
+    Launch(FALSE, 87); /* Name tie-break */
+#endif
+    ExpectedOptions = NULL;
+    Rule = Main;
+    RuleName = MainName;
+    SetNumber(L"Priority", 10);
+    Launch(TRUE, 87);
+    Rule = Alternate;
+    SetNumber(L"Priority", 1);
+    SetValue(L"Emulator", REG_SZ, Missing, sizeof(Missing));
+    Direct = TRUE;
+    Launch(TRUE, 87);
+    SetValue(L"Emulator", REG_SZ, Dll, sizeof(Dll));
+    Launch(FALSE, 87);
+    SetValue(L"EmulatorDll", REG_SZ, Dll, sizeof(Dll)); /* No NtEmulatorEntry */
     Launch(TRUE, 87);
     Unregister();
+    Alternate = NULL;
+    Rule = Main;
+    Direct = FALSE;
+    Unregister();
     RemoveGuest();
+
+    InProcess = TRUE;
+    for (i = 0; i < 3; ++i)
+    {
+        WriteGuest(i == 0 ? ELF_RISCV : i == 1 ? PE_RISCV32 : 0, 95 + i, FALSE);
+        Register();
+        if (i == 0)
+        {
+            SetNumber(L"ElfMachine", ELF_RISCV);
+            SetNumber(L"ElfClass", ELFCLASS32);
+            SetNumber(L"ElfData", ELFDATA2LSB);
+        }
+        else if (i == 1)
+        {
+            SetNumber(L"PeMachine", PE_RISCV32);
+            /* Exercise the DOS spelling as well as the native file name. */
+            if (!wcsncmp(DllPath, L"\\??\\", 4))
+                SetValue(L"EmulatorDll", REG_SZ, DllPath + 4, (wcslen(DllPath + 4) + 1) * sizeof(WCHAR));
+        }
+        else
+        {
+            SetValue(L"Offset", REG_QWORD, &Offset, sizeof(Offset));
+            SetValue(L"Magic", REG_BINARY, &Magic, sizeof(Magic));
+            SetValue(L"Mask", REG_BINARY, &Mask, sizeof(Mask));
+        }
+        Launch(TRUE, 95 + i);
+#ifndef TEST_WIN32
+        Direct = TRUE;
+        Launch(FALSE, 95 + i);
+        Direct = FALSE;
+#endif
+        Unregister();
+        RemoveGuest();
+    }
 
     if (CreatedRoot)
         Check(NT_SUCCESS(NtDeleteKey(RootKey)));
     NtClose(RootKey);
     RtlFreeHeap(RtlGetProcessHeap(), 0, Guest.Buffer);
+#ifdef TEST_WIN32
+    DbgPrint("ntimageexec: CreateProcessW passed\n");
+#else
     DbgPrint("ntimageexec: passed\n");
+#endif
     NtTerminateProcess(NtCurrentProcess(), STATUS_SUCCESS);
 }

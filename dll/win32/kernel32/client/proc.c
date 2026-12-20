@@ -480,6 +480,55 @@ BaseProcessStartup(
     _SEH2_END;
 }
 
+static BOOL
+BasepPrepareProcessStrings(
+    LPCWSTR Directory,
+    LPCWSTR Command,
+    LPCWSTR EndOfName,
+    LPWSTR *CurrentDirectory,
+    LPWSTR *QuotedCommand)
+{
+    ULONG Length, Attributes;
+    SIZE_T Prefix, Count;
+    PWSTR Buffer;
+
+    if (Directory && !*CurrentDirectory)
+    {
+        Buffer = RtlAllocateHeap(RtlGetProcessHeap(), 0, (MAX_PATH + 1) * sizeof(WCHAR));
+        if (!Buffer)
+        {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        *CurrentDirectory = Buffer;
+        Length = GetFullPathNameW(Directory, MAX_PATH, Buffer, NULL);
+        Attributes = Length && Length < MAX_PATH ? GetFileAttributesW(Buffer) : INVALID_FILE_ATTRIBUTES;
+        if (Attributes == INVALID_FILE_ATTRIBUTES || !(Attributes & FILE_ATTRIBUTE_DIRECTORY))
+        {
+            SetLastError(ERROR_DIRECTORY);
+            return FALSE;
+        }
+    }
+
+    if (EndOfName)
+    {
+        Prefix = EndOfName - Command;
+        Count = wcslen(Command);
+        Buffer = RtlAllocateHeap(RtlGetProcessHeap(), 0, (Count + 3) * sizeof(WCHAR));
+        if (!Buffer)
+        {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        Buffer[0] = L'"';
+        RtlCopyMemory(Buffer + 1, Command, Prefix * sizeof(WCHAR));
+        Buffer[Prefix + 1] = L'"';
+        RtlCopyMemory(Buffer + Prefix + 2, EndOfName, (Count - Prefix + 1) * sizeof(WCHAR));
+        *QuotedCommand = Buffer;
+    }
+    return TRUE;
+}
+
 BOOLEAN
 WINAPI
 BasePushProcessParameters(IN ULONG ParameterFlags,
@@ -494,7 +543,8 @@ BasePushProcessParameters(IN ULONG ParameterFlags,
                           IN BOOL InheritHandles,
                           IN ULONG ImageSubsystem,
                           IN PVOID AppCompatData,
-                          IN ULONG AppCompatDataSize)
+                          IN ULONG AppCompatDataSize,
+                          OUT PRTL_USER_PROCESS_PARAMETERS *LocalParameters OPTIONAL)
 {
     WCHAR FullPath[MAX_PATH + 5];
     PWCHAR Remaining, DllPathString, ScanChar;
@@ -608,58 +658,6 @@ BasePushProcessParameters(IN ULONG ParameterFlags,
     /* Clear the current directory handle if not inheriting */
     if (!InheritHandles) ProcessParameters->CurrentDirectory.Handle = NULL;
 
-    /* Check if the user passed in an environment */
-    if (lpEnvironment)
-    {
-        /* We should've made it part of the parameters block, enforce this */
-        lpEnvironment = ProcessParameters->Environment;
-    }
-    else
-    {
-        /* The user did not, so use the one from the current PEB */
-        HavePebLock = TRUE;
-        RtlAcquirePebLock();
-        lpEnvironment = Peb->ProcessParameters->Environment;
-    }
-
-    /* Save pointer and start lookup */
-    ScanChar = lpEnvironment;
-    if (lpEnvironment)
-    {
-        /* Find the environment size */
-        while (*ScanChar++) while (*ScanChar++);
-        EnviroSize = (ULONG)((ULONG_PTR)ScanChar - (ULONG_PTR)lpEnvironment);
-
-        /* Allocate and Initialize new Environment Block */
-        Size = EnviroSize;
-        ProcessParameters->Environment = NULL;
-        Status = NtAllocateVirtualMemory(ProcessHandle,
-                                         (PVOID*)&ProcessParameters->Environment,
-                                         0,
-                                         &Size,
-                                         MEM_COMMIT,
-                                         PAGE_READWRITE);
-        if (!NT_SUCCESS(Status)) goto FailPath;
-
-        /* Write the Environment Block */
-        Status = NtWriteVirtualMemory(ProcessHandle,
-                                      ProcessParameters->Environment,
-                                      lpEnvironment,
-                                      EnviroSize,
-                                      NULL);
-
-        /* No longer need the PEB lock anymore */
-        if (HavePebLock)
-        {
-            /* Release it */
-            RtlReleasePebLock();
-            HavePebLock = FALSE;
-        }
-
-        /* Check if the write failed */
-        if (!NT_SUCCESS(Status)) goto FailPath;
-    }
-
     /* Write new parameters */
     ProcessParameters->StartingX = StartupInfo->dwX;
     ProcessParameters->StartingY = StartupInfo->dwY;
@@ -740,6 +738,76 @@ BasePushProcessParameters(IN ULONG ParameterFlags,
         ProcessParameters->Flags |= RTL_USER_PROCESS_PARAMETERS_IMAGE_KEY_MISSING;
     }
 
+    /* Handle some Parameter Flags */
+    ProcessParameters->Flags |= (CreationFlags & PROFILE_USER) ?
+                                 RTL_USER_PROCESS_PARAMETERS_PROFILE_USER : 0;
+    ProcessParameters->Flags |= (CreationFlags & PROFILE_KERNEL) ?
+                                 RTL_USER_PROCESS_PARAMETERS_PROFILE_KERNEL : 0;
+    ProcessParameters->Flags |= (CreationFlags & PROFILE_SERVER) ?
+                                 RTL_USER_PROCESS_PARAMETERS_PROFILE_SERVER : 0;
+    ProcessParameters->Flags |= (Peb->ProcessParameters->Flags &
+                                 RTL_USER_PROCESS_PARAMETERS_DISABLE_HEAP_CHECKS);
+
+    if (LocalParameters)
+    {
+        *LocalParameters = ProcessParameters;
+        ProcessParameters = NULL;
+        Result = TRUE;
+        goto Quickie;
+    }
+
+    /* Check if the user passed in an environment */
+    if (lpEnvironment)
+    {
+        /* We should've made it part of the parameters block, enforce this */
+        lpEnvironment = ProcessParameters->Environment;
+    }
+    else
+    {
+        /* The user did not, so use the one from the current PEB */
+        HavePebLock = TRUE;
+        RtlAcquirePebLock();
+        lpEnvironment = Peb->ProcessParameters->Environment;
+    }
+
+    /* Save pointer and start lookup */
+    ScanChar = lpEnvironment;
+    if (lpEnvironment)
+    {
+        /* Find the environment size */
+        while (*ScanChar++) while (*ScanChar++);
+        EnviroSize = (ULONG)((ULONG_PTR)ScanChar - (ULONG_PTR)lpEnvironment);
+
+        /* Allocate and Initialize new Environment Block */
+        Size = EnviroSize;
+        ProcessParameters->Environment = NULL;
+        Status = NtAllocateVirtualMemory(ProcessHandle,
+                                         (PVOID*)&ProcessParameters->Environment,
+                                         0,
+                                         &Size,
+                                         MEM_COMMIT,
+                                         PAGE_READWRITE);
+        if (!NT_SUCCESS(Status)) goto FailPath;
+
+        /* Write the Environment Block */
+        Status = NtWriteVirtualMemory(ProcessHandle,
+                                      ProcessParameters->Environment,
+                                      lpEnvironment,
+                                      EnviroSize,
+                                      NULL);
+
+        /* No longer need the PEB lock anymore */
+        if (HavePebLock)
+        {
+            /* Release it */
+            RtlReleasePebLock();
+            HavePebLock = FALSE;
+        }
+
+        /* Check if the write failed */
+        if (!NT_SUCCESS(Status)) goto FailPath;
+    }
+
     /* Allocate memory for the parameter block */
     Size = ProcessParameters->Length;
     RemoteParameters = NULL;
@@ -753,16 +821,6 @@ BasePushProcessParameters(IN ULONG ParameterFlags,
 
     /* Set the allocated size */
     ProcessParameters->MaximumLength = Size;
-
-    /* Handle some Parameter Flags */
-    ProcessParameters->Flags |= (CreationFlags & PROFILE_USER) ?
-                                 RTL_USER_PROCESS_PARAMETERS_PROFILE_USER : 0;
-    ProcessParameters->Flags |= (CreationFlags & PROFILE_KERNEL) ?
-                                 RTL_USER_PROCESS_PARAMETERS_PROFILE_KERNEL : 0;
-    ProcessParameters->Flags |= (CreationFlags & PROFILE_SERVER) ?
-                                 RTL_USER_PROCESS_PARAMETERS_PROFILE_SERVER : 0;
-    ProcessParameters->Flags |= (Peb->ProcessParameters->Flags &
-                                 RTL_USER_PROCESS_PARAMETERS_DISABLE_HEAP_CHECKS);
 
     /* Write the Parameter Block */
     Status = NtWriteVirtualMemory(ProcessHandle,
@@ -2220,7 +2278,7 @@ CreateProcessInternalW(IN HANDLE hUserToken,
     //
     // Variables used for path conversion (and partially Fusion/SxS)
     //
-    PWCHAR FilePart, PathBuffer, FreeBuffer;
+    PWCHAR PathBuffer, FreeBuffer;
     BOOLEAN TranslationStatus;
     RTL_RELATIVE_NAME_U SxsWin32RelativePath;
     UNICODE_STRING PathBufferString, SxsWin32ExePath;
@@ -2277,7 +2335,6 @@ CreateProcessInternalW(IN HANDLE hUserToken,
     FreeBuffer = NULL;
     NameBuffer = NULL;
     CurrentDirectory = NULL;
-    FilePart = NULL;
     DebuggerString.Buffer = NULL;
     HasQuotes = FALSE;
     QuotedCmdLine = NULL;
@@ -3054,6 +3111,112 @@ StartScan:
         }
     }
 
+    /* Give ImageEmulators the first opportunity to handle foreign and
+     * non-image files. Keep the legacy DOS and batch fallback on a miss. */
+    if (NT_SUCCESS(Status) && !QuerySection && SectionHandle)
+    {
+        QuerySection = NT_SUCCESS(NtQuerySection(SectionHandle, SectionImageInformation,
+                                                &ImageInformation, sizeof(ImageInformation), NULL));
+    }
+    if ((QuerySection && ImageInformation.Machine != IMAGE_FILE_MACHINE_NATIVE) ||
+        Status == STATUS_INVALID_IMAGE_FORMAT || Status == STATUS_INVALID_IMAGE_NOT_MZ ||
+        Status == STATUS_INVALID_IMAGE_PROTECT || Status == STATUS_INVALID_IMAGE_WIN_32 ||
+        Status == STATUS_INVALID_IMAGE_WIN_64)
+    {
+        NTSTATUS ImageStatus = Status;
+        OBJECT_ATTRIBUTES ThreadAttributes;
+        PS_CREATE_INFO Create = {sizeof(Create), PsCreateInitialState};
+        struct
+        {
+            SIZE_T TotalLength;
+            PS_ATTRIBUTE Attributes[5];
+        } List = {0};
+        PS_STD_HANDLE_INFO StdHandles = {0};
+        ULONG Count = 3;
+        ULONG ProcessFlags = bInheritHandles ? PROCESS_CREATE_FLAGS_INHERIT_HANDLES : 0;
+
+        if (dwCreationFlags & CREATE_BREAKAWAY_FROM_JOB)
+            ProcessFlags |= PROCESS_CREATE_FLAGS_BREAKAWAY;
+        if (dwCreationFlags & (DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS))
+        {
+            Status = DbgUiConnectToDbg();
+            if (!NT_SUCCESS(Status))
+            {
+                BaseSetLastNTError(Status);
+                Result = FALSE;
+                goto Quickie;
+            }
+            if (dwCreationFlags & DEBUG_ONLY_THIS_PROCESS)
+                ProcessFlags |= PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT;
+            List.Attributes[Count].Attribute = PS_ATTRIBUTE_DEBUG_OBJECT;
+            List.Attributes[Count].ValuePtr = DbgUiGetThreadDebugObject();
+            List.Attributes[Count++].Size = sizeof(HANDLE);
+        }
+
+        Result = BasepPrepareProcessStrings(lpCurrentDirectory, lpCommandLine,
+                                            QuotesNeeded ? NullBuffer : CmdLineIsAppName ?
+                                            lpCommandLine + wcslen(lpCommandLine) : NULL,
+                                            &CurrentDirectory, &QuotedCmdLine);
+        if (!Result)
+            goto Quickie;
+
+        Result = BasePushProcessParameters(
+            ParameterFlags, NULL, NULL, lpApplicationName, CurrentDirectory,
+            QuotedCmdLine ? QuotedCmdLine : lpCommandLine, lpEnvironment, &StartupInfo,
+            dwCreationFlags | NoWindow, bInheritHandles, 0, NULL, 0, &ProcessParameters);
+        RtlFreeHeap(RtlGetProcessHeap(), 0, QuotedCmdLine);
+        QuotedCmdLine = NULL;
+        if (!Result)
+            goto Quickie;
+
+        /* Console handles are not NT handles. Duplicate ordinary inherited
+         * streams through the same path as a native console application. */
+        if (!bInheritHandles && !(StartupInfo.dwFlags & STARTF_USESTDHANDLES))
+        {
+            StdHandles.StdHandleState = PsNeverDuplicate;
+            List.Attributes[Count].Attribute = PS_ATTRIBUTE_STD_HANDLE_INFO;
+            List.Attributes[Count].ValuePtr = &StdHandles;
+            List.Attributes[Count++].Size = sizeof(StdHandles);
+        }
+        List.Attributes[0].Attribute = PS_ATTRIBUTE_IMAGE_NAME;
+        List.Attributes[0].ValuePtr = FreeBuffer;
+        List.Attributes[0].Size = wcslen(FreeBuffer) * sizeof(WCHAR);
+        List.Attributes[1].Attribute = PS_ATTRIBUTE_CLIENT_ID;
+        List.Attributes[1].ValuePtr = &ClientId;
+        List.Attributes[1].Size = sizeof(ClientId);
+        List.Attributes[2].Attribute = PS_ATTRIBUTE_IMAGE_INFO;
+        List.Attributes[2].ValuePtr = &ImageInformation;
+        List.Attributes[2].Size = sizeof(ImageInformation);
+        List.TotalLength = FIELD_OFFSET(PS_ATTRIBUTE_LIST, Attributes) + Count * sizeof(PS_ATTRIBUTE);
+        Status = NtCreateUserProcess(&ProcessHandle, &ThreadHandle, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS_NT6,
+                                     BaseFormatObjectAttributes(&LocalObjectAttributes, lpProcessAttributes, NULL),
+                                     BaseFormatObjectAttributes(&ThreadAttributes, lpThreadAttributes, NULL),
+                                     ProcessFlags, THREAD_CREATE_FLAGS_CREATE_SUSPENDED, ProcessParameters,
+                                     &Create, (PPS_ATTRIBUTE_LIST)&List);
+        RtlDestroyProcessParameters(ProcessParameters);
+        if (NT_SUCCESS(Status))
+        {
+            NtClose(Create.SuccessState.FileHandle);
+            NtClose(Create.SuccessState.SectionHandle);
+            RemotePeb = (PPEB)(ULONG_PTR)Create.SuccessState.PebAddressNative;
+            ElfImage = ImageInformation.Machine != IMAGE_FILE_MACHINE_NATIVE ||
+                       (ImageInformation.ImageCharacteristics & IMAGE_FILE_DLL) ||
+                       ImageInformation.SubSystemType == IMAGE_SUBSYSTEM_NATIVE ||
+                       ImageInformation.SubSystemType == IMAGE_SUBSYSTEM_ELF;
+            goto ProcessCreated;
+        }
+        if (Create.State == PsCreateFailOnSectionCreate && Create.FailSection.FileHandle)
+            NtClose(Create.FailSection.FileHandle);
+        else if (Create.State == PsCreateFailExeName && Create.ExeName.IFEOKey)
+            NtClose(Create.ExeName.IFEOKey);
+        if (NT_SUCCESS(ImageStatus) || ImageStatus != Status)
+        {
+            BaseSetLastNTError(Status);
+            Result = FALSE;
+            goto Quickie;
+        }
+    }
+
     /* The last step is to figure out why the section object was not created */
     switch (Status)
     {
@@ -3800,6 +3963,7 @@ StartScan:
         goto Quickie;
     }
 
+ProcessCreated:
     /* Check if there is a priority class to set */
     if (PriorityClass.PriorityClass)
     {
@@ -3841,6 +4005,9 @@ StartScan:
                                 &HardErrorMode,
                                 sizeof(ULONG));
     }
+
+    if (ThreadHandle)
+        goto ParametersPushed;
 
     /* Check if this was a VDM binary */
     if (VdmBinaryType)
@@ -3919,87 +4086,12 @@ StartScan:
     /* There's some SxS flag that we need to set if fusion flags have 1 set */
     if (!ElfImage && (FusionFlags & 1)) CreateProcessMsg->Sxs.Flags |= 0x10;
 
-    /* Check if we have a current directory */
-    if (lpCurrentDirectory)
-    {
-        /* Allocate a buffer so we can keep a Unicode copy */
-        DPRINT("Current directory: %S\n", lpCurrentDirectory);
-        CurrentDirectory = RtlAllocateHeap(RtlGetProcessHeap(),
-                                           0,
-                                           (MAX_PATH * sizeof(WCHAR)) +
-                                           sizeof(UNICODE_NULL));
-        if (!CurrentDirectory)
-        {
-            /* Bail out if this failed */
-            BaseSetLastNTError(STATUS_NO_MEMORY);
-            Result = FALSE;
-            goto Quickie;
-        }
-
-        /* Get the length in Unicode */
-        Length = GetFullPathNameW(lpCurrentDirectory,
-                                  MAX_PATH,
-                                  CurrentDirectory,
-                                  &FilePart);
-        if (Length > MAX_PATH)
-        {
-            /* The directory is too long, so bail out */
-            SetLastError(ERROR_DIRECTORY);
-            Result = FALSE;
-            goto Quickie;
-        }
-
-        /* Make sure the directory is actually valid */
-        FileAttribs = GetFileAttributesW(CurrentDirectory);
-        if ((FileAttribs == INVALID_FILE_ATTRIBUTES) ||
-           !(FileAttribs & FILE_ATTRIBUTE_DIRECTORY))
-        {
-            /* It isn't, so bail out */
-            DPRINT1("Current directory is invalid\n");
-            SetLastError(ERROR_DIRECTORY);
-            Result = FALSE;
-            goto Quickie;
-        }
-    }
-
-    /* Insert quotes if needed */
-    if ((QuotesNeeded) || (CmdLineIsAppName))
-    {
-        /* Allocate our buffer, plus enough space for quotes and a NULL */
-        QuotedCmdLine = RtlAllocateHeap(RtlGetProcessHeap(),
-                                        0,
-                                        (wcslen(lpCommandLine) * sizeof(WCHAR)) +
-                                        (2 * sizeof(L'\"') + sizeof(UNICODE_NULL)));
-        if (QuotedCmdLine)
-        {
-            /* Copy the first quote */
-            wcscpy(QuotedCmdLine, L"\"");
-
-            /* Save the current null-character */
-            if (QuotesNeeded)
-            {
-                SaveChar = *NullBuffer;
-                *NullBuffer = UNICODE_NULL;
-            }
-
-            /* Copy the command line and the final quote */
-            wcscat(QuotedCmdLine, lpCommandLine);
-            wcscat(QuotedCmdLine, L"\"");
-
-            /* Copy the null-char back */
-            if (QuotesNeeded)
-            {
-                *NullBuffer = SaveChar;
-                wcscat(QuotedCmdLine, NullBuffer);
-            }
-        }
-        else
-        {
-            /* We can't put quotes around the thing, so try it anyway */
-            if (QuotesNeeded) QuotesNeeded = FALSE;
-            if (CmdLineIsAppName) CmdLineIsAppName = FALSE;
-        }
-    }
+    Result = BasepPrepareProcessStrings(lpCurrentDirectory, lpCommandLine,
+                                        QuotesNeeded ? NullBuffer : CmdLineIsAppName ?
+                                        lpCommandLine + wcslen(lpCommandLine) : NULL,
+                                        &CurrentDirectory, &QuotedCmdLine);
+    if (!Result)
+        goto Quickie;
 
     /* Use isolation if needed */
     if (CreateProcessMsg->Sxs.Flags & 1) ParameterFlags |= 1;
@@ -4020,7 +4112,8 @@ StartScan:
                                        bInheritHandles,
                                        IsWowApp ? IMAGE_SUBSYSTEM_WINDOWS_GUI: 0,
                                        AppCompatData,
-                                       AppCompatDataSize);
+                                       AppCompatDataSize,
+                                       NULL);
     if (!Result)
     {
         /* The remote process would have an undefined state, so fail the call */
@@ -4028,6 +4121,7 @@ StartScan:
         goto Quickie;
     }
 
+ParametersPushed:
     /* Free the VDM command line string as it's no longer needed */
     RtlFreeUnicodeString(&VdmString);
     VdmString.Buffer = NULL;
@@ -4074,6 +4168,9 @@ StartScan:
             }
         }
     }
+
+    if (ThreadHandle)
+        goto ThreadCreated;
 
     /* Create the Thread's Stack */
     StackSize = max(256 * 1024, ImageInformation.MaximumStackSize);
@@ -4132,8 +4229,8 @@ StartScan:
         goto Quickie;
     }
 
-    /* NTDLL starts ELF images directly. The ELF session server would
-     * consume the initial suspend count before the caller can resume it. */
+ThreadCreated:
+    /* Native and emulated guests are started directly by NTDLL. */
     if (ElfImage)
         goto FinishProcess;
 

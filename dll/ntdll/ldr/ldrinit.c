@@ -1293,7 +1293,7 @@ FreeTls:
 }
 
 static NTSTATUS
-LdrpInitializeTls(BOOLEAN ElfImage)
+LdrpInitializeTls(BOOLEAN SkipImage)
 {
     PLIST_ENTRY NextEntry, ListHead;
     PLDR_DATA_TABLE_ENTRY LdrEntry;
@@ -1313,7 +1313,7 @@ LdrpInitializeTls(BOOLEAN ElfImage)
         LdrEntry = CONTAINING_RECORD(NextEntry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
         NextEntry = NextEntry->Flink;
 
-        if (ElfImage && LdrEntry == LdrpImageEntry)
+        if (SkipImage && LdrEntry == LdrpImageEntry)
             continue;
 
         /* Get the TLS directory */
@@ -1805,7 +1805,8 @@ LdrpInitializeDotLocalSupport(PRTL_USER_PROCESS_PARAMETERS ProcessParameters)
 static NTSTATUS
 LdrpInitializeProcess(IN PCONTEXT Context,
                       IN PVOID SystemArgument1,
-                      IN PELF_IMAGE_INFORMATION Elf OPTIONAL)
+                      IN PELF_IMAGE_INFORMATION Elf OPTIONAL,
+                      IN PNT_EMULATOR_STARTUP Emulator OPTIONAL)
 {
     RTL_HEAP_PARAMETERS HeapParameters;
     ULONG ComSectionSize;
@@ -1862,8 +1863,8 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     ImagePathName.Buffer = ImagePath;
 
     /* Get the NT Headers */
-    NtHeader = Elf ? NULL : RtlImageNtHeader(Peb->ImageBaseAddress);
-    if (!Elf && !NtHeader)
+    NtHeader = (Elf || Emulator) ? NULL : RtlImageNtHeader(Peb->ImageBaseAddress);
+    if (!Elf && !Emulator && (!NtHeader || NtHeader->FileHeader.Machine != IMAGE_FILE_MACHINE_NATIVE))
         return STATUS_INVALID_IMAGE_FORMAT;
 
     /* Get the execution options */
@@ -1881,7 +1882,7 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     NtDllBase = SystemArgument1;
 
     /* If this is a Native Image */
-    if (Elf || NtHeader->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE)
+    if (!NtHeader || NtHeader->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE)
     {
         /* Then do DLL Validation */
         LdrpDllValidation = TRUE;
@@ -1923,7 +1924,7 @@ LdrpInitializeProcess(IN PCONTEXT Context,
 
     /* Get the Image Config Directory */
     LoadConfig =
-        Elf ? NULL
+        !NtHeader ? NULL
             : RtlImageDirectoryEntryToData(Peb->ImageBaseAddress, TRUE, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &ConfigSize);
 
     /* Setup the Heap Parameters */
@@ -2061,8 +2062,8 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     RtlInitializeHeapManager();
     Peb->ProcessHeap = RtlCreateHeap(HeapFlags,
                                      NULL,
-                                     Elf ? 0 : NtHeader->OptionalHeader.SizeOfHeapReserve,
-                                     Elf ? 0 : NtHeader->OptionalHeader.SizeOfHeapCommit,
+                                     !NtHeader ? 0 : NtHeader->OptionalHeader.SizeOfHeapReserve,
+                                     !NtHeader ? 0 : NtHeader->OptionalHeader.SizeOfHeapCommit,
                                      NULL,
                                      &HeapParameters);
 
@@ -2181,7 +2182,7 @@ LdrpInitializeProcess(IN PCONTEXT Context,
             /* Get the path */
             LdrpDefaultPath = *(PUNICODE_STRING)&ProcessParameters->DllPath;
         }
-        else if (Elf)
+        else if (!NtHeader)
         {
             LdrpDefaultPath = LdrpKnownDllPath;
         }
@@ -2238,14 +2239,22 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     PebLdr.Initialized = TRUE;
 
     /* Allocate a data entry for the Image */
-    if (Elf)
+    if (!NtHeader)
     {
         LdrpImageEntry = RtlAllocateHeap(LdrpHeap, HEAP_ZERO_MEMORY, sizeof(*LdrpImageEntry));
         if (!LdrpImageEntry)
             return STATUS_NO_MEMORY;
         LdrpImageEntry->DllBase = Peb->ImageBaseAddress;
-        LdrpImageEntry->SizeOfImage = (ULONG)min(Elf->ImageSize, MAXULONG);
-        LdrpImageEntry->EntryPoint = (PUCHAR)Peb->ImageBaseAddress + (ULONG_PTR)(Elf->EntryPoint - Elf->ImageBase);
+        if (Emulator)
+        {
+            LdrpImageEntry->SizeOfImage = (ULONG)min(Emulator->Info.GuestImageSize, MAXULONG);
+            LdrpImageEntry->EntryPoint = Emulator->Info.GuestEntryPoint;
+        }
+        else
+        {
+            LdrpImageEntry->SizeOfImage = (ULONG)min(Elf->ImageSize, MAXULONG);
+            LdrpImageEntry->EntryPoint = (PUCHAR)Peb->ImageBaseAddress + (ULONG_PTR)(Elf->EntryPoint - Elf->ImageBase);
+        }
     }
     else
     {
@@ -2425,7 +2434,7 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     }
 
     /* Walk the IAT and load all the DLLs */
-    ImportStatus = Elf ? STATUS_SUCCESS : LdrpWalkImportDescriptor(LdrpDefaultPath.Buffer, LdrpImageEntry);
+    ImportStatus = !NtHeader ? STATUS_SUCCESS : LdrpWalkImportDescriptor(LdrpDefaultPath.Buffer, LdrpImageEntry);
 
     /* Check if relocation is needed */
     if (NtHeader && Peb->ImageBaseAddress != (PVOID)NtHeader->OptionalHeader.ImageBase)
@@ -2477,7 +2486,7 @@ LdrpInitializeProcess(IN PCONTEXT Context,
     RtlpInitializeThreadPooling();
 
     /* Initialize TLS */
-    Status = LdrpInitializeTls(Elf != NULL);
+    Status = LdrpInitializeTls(!NtHeader);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("LDR: LdrpProcessInitialization failed to initialize TLS slots; status %x\n",
@@ -2705,6 +2714,7 @@ LdrpInit(PCONTEXT Context,
     {
         ELF_IMAGE_INFORMATION Image;
         PELF_IMAGE_INFORMATION Elf = NULL;
+        PNT_EMULATOR_STARTUP Emulator = Peb->SubSystemData;
         LDRP_ELF_STARTUP Startup;
         PVOID Stack;
 
@@ -2717,6 +2727,13 @@ LdrpInit(PCONTEXT Context,
         /* Protect with SEH */
         _SEH2_TRY
         {
+            if (Emulator && (Emulator->Info.Size != sizeof(Emulator->Info) ||
+                             Emulator->Info.Version != NT_EMULATOR_VERSION || Emulator->Info.Peb != Peb))
+            {
+                LoaderStatus = STATUS_INVALID_PARAMETER;
+                _SEH2_LEAVE;
+            }
+
             /* ELF headers need not be mapped into the process. */
             LoaderStatus =
                 NtQueryInformationProcess(NtCurrentProcess(), ProcessElfImageInformation, &Image, sizeof(Image), NULL);
@@ -2726,9 +2743,9 @@ LdrpInit(PCONTEXT Context,
                 LoaderStatus = STATUS_SUCCESS;
 
             if (NT_SUCCESS(LoaderStatus))
-                LoaderStatus = LdrpInitializeProcess(Context, SystemArgument1, Elf);
+                LoaderStatus = LdrpInitializeProcess(Context, SystemArgument1, Elf, Emulator);
 
-            if (Elf && NT_SUCCESS(LoaderStatus))
+            if (Elf && !Emulator && NT_SUCCESS(LoaderStatus))
             {
                 LoaderStatus = LdrpPrepareElfStack(Peb->ProcessParameters, &Startup);
                 if (NT_SUCCESS(LoaderStatus))
@@ -2762,11 +2779,19 @@ LdrpInit(PCONTEXT Context,
         {
             /* Set the process as Initialized */
             _InterlockedIncrement(&LdrpProcessInitialized);
+            if (Emulator)
+            {
+                /* Publish loader initialization before calling arbitrary DLL
+                 * code, which can start threads and load more modules. */
+                LoaderStatus = LdrpRunEmulator(Emulator);
+                NtTerminateProcess(NtCurrentProcess(), LoaderStatus);
+                RtlRaiseStatus(LoaderStatus);
+            }
         }
-        else if (Elf)
+        else if (Elf || Emulator)
         {
             DPRINT1(
-                "LDR: ELF process initialization failed for %wZ (0x%08lx)\n", &Peb->ProcessParameters->ImagePathName,
+                "LDR: Image initialization failed for %wZ (0x%08lx)\n", &Peb->ProcessParameters->ImagePathName,
                 LoaderStatus);
             NtTerminateProcess(NtCurrentProcess(), LoaderStatus);
         }

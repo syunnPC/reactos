@@ -724,7 +724,7 @@ MmCreatePeb(IN PEPROCESS Process,
     _SEH2_END;
 
     /* Only PE images have a load configuration and version overrides. */
-    if (Image.SubSystemType != IMAGE_SUBSYSTEM_ELF)
+    if (Image.Machine == IMAGE_FILE_MACHINE_NATIVE && Image.SubSystemType != IMAGE_SUBSYSTEM_ELF)
     {
         _SEH2_TRY
         {

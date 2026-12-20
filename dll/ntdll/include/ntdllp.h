@@ -8,6 +8,12 @@
 
 #pragma once
 
+#define NT_EMULATOR_INTERNAL
+#include <reactos/emulator.h>
+
+NTSTATUS
+LdrpRunEmulator(PNT_EMULATOR_STARTUP Startup);
+
 #define LDR_HASH_TABLE_ENTRIES 32
 #define LDR_GET_HASH_ENTRY(x) (RtlUpcaseUnicodeChar((x)) & (LDR_HASH_TABLE_ENTRIES - 1))
 

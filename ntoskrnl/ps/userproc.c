@@ -5,6 +5,8 @@
  */
 
 #include <ntoskrnl.h>
+#define NT_EMULATOR_INTERNAL
+#include <reactos/emulator.h>
 
 #define TAG_USER_PROCESS 'cUsP'
 #define RT_MANIFEST 24
@@ -13,6 +15,8 @@
 typedef struct _PSP_CREATE_DATA
 {
     PSP_USER_PROCESS_CONTEXT Context;
+    RTL_IMAGE_EMULATOR Emulator;
+    BOOLEAN FileOnly;
     PS_ATTRIBUTE Attributes[PsAttributeMax];
     PS_CREATE_INFO Info;
     SECTION_IMAGE_INFORMATION Image;
@@ -312,6 +316,55 @@ PspDuplicateStandardHandles(
     return STATUS_SUCCESS;
 }
 
+/* The validated parameter header stays in kernel memory. Append replacement
+ * strings beyond the caller's data so drive directories and runtime data
+ * retain their original offsets. */
+static VOID
+PspCopyImageString(PUNICODE_STRING Destination, PUNICODE_STRING Source, PWSTR *Buffer)
+{
+    RtlInitEmptyUnicodeString(Destination, *Buffer, Source->Length + sizeof(WCHAR));
+    RtlCopyUnicodeString(Destination, Source);
+    *Buffer += Destination->MaximumLength / sizeof(WCHAR);
+}
+
+static NTSTATUS
+PspInitializeEmulator(PPSP_CREATE_DATA Data)
+{
+    PEPROCESS Process = Data->Context.Process;
+    NT_EMULATOR_STARTUP Startup = Data->Emulator.Startup;
+    PNT_EMULATOR_INFO Info = &Startup.Info;
+    PNT_EMULATOR_STARTUP Remote = NULL;
+    ELF_IMAGE_INFORMATION Elf;
+    PWSTR Buffer;
+    SIZE_T Size;
+    NTSTATUS Status;
+
+    Info->Size = sizeof(*Info);
+    Info->Version = NT_EMULATOR_VERSION;
+    Info->Peb = Process->Peb;
+    if (!Data->FileOnly)
+    {
+        Info->GuestImageBase = Process->SectionBaseAddress;
+        Info->GuestImageSize = Data->Image.ImageFileSize;
+        Info->GuestEntryPoint = Data->Image.TransferAddress;
+        if (NT_SUCCESS(MmGetElfImageInformation(Process->SectionObject, &Elf)))
+            Info->GuestImageSize = (SIZE_T)Elf.ImageSize;
+    }
+    Size = sizeof(Startup) + Startup.DllPath.Length + Info->RuleName.Length +
+           Info->EmulatorArguments.Length + 3 * sizeof(WCHAR);
+    Status = ZwAllocateVirtualMemory(NtCurrentProcess(), (PVOID *)&Remote, 0, &Size,
+                                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Buffer = (PWSTR)(Remote + 1);
+    PspCopyImageString(&Startup.DllPath, &Data->Emulator.Startup.DllPath, &Buffer);
+    PspCopyImageString(&Info->RuleName, &Data->Emulator.Startup.Info.RuleName, &Buffer);
+    PspCopyImageString(&Info->EmulatorArguments, &Data->Emulator.Startup.Info.EmulatorArguments, &Buffer);
+    *Remote = Startup;
+    Process->Peb->SubSystemData = Remote;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS
 DECLSPEC_NOINLINE
 PspInitializeProcessPeb(
@@ -324,6 +377,10 @@ PspInitializeProcessPeb(
     PRTL_USER_PROCESS_PARAMETERS Params = &Data->Parameters;
     PRTL_USER_PROCESS_PARAMETERS Remote = NULL;
     ULONG_PTR EntryOffset;
+    PRTL_IMAGE_EMULATOR Emulator = &Data->Emulator;
+    UNICODE_STRING DllPath = RTL_CONSTANT_STRING(L"\\SystemRoot\\System32");
+    ULONG Extra = 0;
+    PWSTR Buffer;
     SIZE_T Size;
     NTSTATUS Status;
 
@@ -331,7 +388,14 @@ PspInitializeProcessPeb(
     if (!NT_SUCCESS(Status))
         return Status;
 
-    if (Data->Image.SubSystemType != IMAGE_SUBSYSTEM_ELF)
+    if (Emulator->Startup.DllPath.Buffer)
+    {
+        Status = PspInitializeEmulator(Data);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        DetectManifest = FALSE;
+    }
+    else if (Data->Image.SubSystemType != IMAGE_SUBSYSTEM_ELF)
     {
         EntryOffset = (ULONG_PTR)Data->Image.TransferAddress - (ULONG_PTR)Process->SectionBaseAddress;
         if (!EntryOffset || EntryOffset >= Data->Image.ImageFileSize)
@@ -373,7 +437,16 @@ PspInitializeProcessPeb(
             return Status;
     }
 
-    Size = Params->MaximumLength;
+    if (Emulator->Wrapper.Buffer)
+    {
+        ULONG Pad = ALIGN_UP_BY(Params->Length, sizeof(WCHAR)) - Params->Length;
+        Extra = Pad + Emulator->Wrapper.Length + Emulator->CommandLine.Length + 2 * sizeof(WCHAR);
+        if (!Source)
+            Extra += DllPath.MaximumLength;
+        if (Params->MaximumLength > MAXULONG - Extra)
+            return STATUS_NAME_TOO_LONG;
+    }
+    Size = Params->MaximumLength + Extra;
     Status = ZwAllocateVirtualMemory(
         NtCurrentProcess(), (PVOID *)&Remote, 0, &Size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!NT_SUCCESS(Status))
@@ -382,9 +455,19 @@ PspInitializeProcessPeb(
     Status = PspRelocateProcessParameters(Params, Source, Remote);
     if (!NT_SUCCESS(Status))
         return Status;
-    *Remote = *Params;
-    if (!Source)
+    if (Extra)
+    {
+        Buffer = (PWSTR)((PUCHAR)Remote + ALIGN_UP_BY(Params->Length, sizeof(WCHAR)));
+        PspCopyImageString(&Params->ImagePathName, &Emulator->Wrapper, &Buffer);
+        PspCopyImageString(&Params->CommandLine, &Emulator->CommandLine, &Buffer);
+        if (!Source)
+            PspCopyImageString(&Params->DllPath, &DllPath, &Buffer);
+        Params->MaximumLength += Extra;
+    }
+    else if (!Source)
         RtlCopyMemory(Params->ImagePathName.Buffer, Data->ImageName.Buffer, Data->ImageName.Length);
+    *Remote = *Params;
+    Remote->Length = Params->Length + Extra;
     Process->Peb->ProcessParameters = Remote;
     *RemoteParameters = Remote;
     return STATUS_SUCCESS;
@@ -461,7 +544,7 @@ PspCheckImageOptions(
     UNICODE_STRING Options = RTL_CONSTANT_STRING(
         L"\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options");
     UNICODE_STRING Debugger = RTL_CONSTANT_STRING(L"Debugger");
-    UNICODE_STRING Name = Data->ImageName;
+    UNICODE_STRING Name = Data->Emulator.Wrapper.Buffer ? Data->Emulator.Wrapper : Data->ImageName;
     OBJECT_ATTRIBUTES Attributes;
     ULONG Length, Flags;
     HANDLE Root, Key;
@@ -596,6 +679,69 @@ PspReturnUserProcess(
 /*
  * @implemented
  */
+static NTSTATUS
+PspResolveImageEmulator(
+    PPSP_CREATE_DATA Data,
+    PRTL_USER_PROCESS_PARAMETERS Source,
+    PHANDLE File,
+    PHANDLE Section,
+    ACCESS_MASK Access,
+    KPROCESSOR_MODE Mode,
+    NTSTATUS ImageStatus)
+{
+    PRTL_IMAGE_EMULATOR Emulator = &Data->Emulator;
+    ULONG Attributes = OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE;
+    NTSTATUS Status;
+
+    if (Mode == UserMode)
+        Attributes |= OBJ_FORCE_ACCESS_CHECK;
+    Status = RtlpFindImageEmulator(*File, Attributes, Access, Emulator);
+    if (Status == STATUS_NOT_FOUND)
+        return ImageStatus;
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (Emulator->Wrapper.Buffer)
+    {
+        if (Source)
+        {
+            Status = PspRelocateProcessParameters(&Data->Parameters, Source, Source);
+            if (!NT_SUCCESS(Status))
+                return Status;
+        }
+        _SEH2_TRY
+        {
+            Status = RtlpEmulatorParameters(Source ? &Data->Parameters : NULL, &Data->ImageName, Emulator);
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+            Status = _SEH2_GetExceptionCode();
+        }
+        _SEH2_END;
+        if (!NT_SUCCESS(Status))
+            return Status;
+        ZwClose(*File);
+        *File = Emulator->File;
+        Emulator->File = NULL;
+        if (*Section)
+            ZwClose(*Section);
+    }
+    else if (*Section)
+    {
+        /* The native loader will open the DLL after its own initialization. */
+        return STATUS_SUCCESS;
+    }
+    else
+    {
+        /* A file with no SEC_IMAGE view needs a native image to establish
+         * the address space. Only the normal LdrLoadDll view is executed. */
+        Data->FileOnly = TRUE;
+    }
+    *Section = Emulator->Section;
+    Emulator->Section = NULL;
+    return ZwQuerySection(*Section, SectionImageInformation, &Data->Image, sizeof(Data->Image), NULL);
+}
+
 NTSTATUS
 NTAPI
 NtCreateUserProcess(
@@ -620,6 +766,8 @@ NtCreateUserProcess(
     HANDLE File = NULL, Section = NULL, Process = NULL, Thread = NULL;
     HANDLE UserFile = NULL, UserSection = NULL, Parent;
     PETHREAD InitialThread = NULL;
+    PVOID StartRoutine;
+    BOOLEAN Emulated;
     _SEH2_VOLATILE NTSTATUS ExceptionCode;
     NTSTATUS Status;
     PAGED_CODE();
@@ -665,9 +813,24 @@ NtCreateUserProcess(
     Status = ZwCreateSection(
         &Section, SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_EXECUTE, &ObjectAttributes, NULL, PAGE_EXECUTE,
         SEC_IMAGE, File);
+    if (NT_SUCCESS(Status))
+    {
+        Status = ZwQuerySection(Section, SectionImageInformation, &Data->Image, sizeof(Data->Image), NULL);
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
+        if (Data->Image.Machine != IMAGE_FILE_MACHINE_NATIVE)
+            Status = STATUS_INVALID_IMAGE_FORMAT;
+    }
+    if (Status == STATUS_INVALID_IMAGE_FORMAT || Status == STATUS_INVALID_IMAGE_NOT_MZ ||
+        Status == STATUS_INVALID_IMAGE_PROTECT || Status == STATUS_INVALID_IMAGE_WIN_32 ||
+        Status == STATUS_INVALID_IMAGE_WIN_64)
+    {
+        Status = PspResolveImageEmulator(Data, ProcessParameters, &File, &Section,
+                                         Input.InitState.AdditionalFileAccess, Mode, Status);
+    }
     if (!NT_SUCCESS(Status))
     {
-        if (Status == STATUS_INVALID_IMAGE_WIN_64 || Status == STATUS_INVALID_IMAGE_WIN_32)
+        if (Section || Status == STATUS_INVALID_IMAGE_WIN_64 || Status == STATUS_INVALID_IMAGE_WIN_32)
         {
             Data->Info.State = PsCreateFailMachineMismatch;
             goto ReturnInfo;
@@ -678,17 +841,11 @@ NtCreateUserProcess(
         goto ReturnInfo;
     }
 
-    Status = ZwQuerySection(Section, SectionImageInformation, &Data->Image, sizeof(Data->Image), NULL);
-    if (!NT_SUCCESS(Status))
-        goto Cleanup;
-    if (Data->Image.Machine != IMAGE_FILE_MACHINE_NATIVE)
-    {
-        Data->Info.State = PsCreateFailMachineMismatch;
-        Status = STATUS_INVALID_IMAGE_FORMAT;
-        goto ReturnInfo;
-    }
-    if (!Data->Image.TransferAddress || !(Data->Image.ImageCharacteristics & IMAGE_FILE_EXECUTABLE_IMAGE) ||
-        (Data->Image.ImageCharacteristics & (IMAGE_FILE_DLL | Input.InitState.ProhibitedImageCharacteristics)))
+    Emulated = Data->Emulator.Startup.DllPath.Buffer != NULL;
+    if ((!Data->FileOnly && (!Data->Image.TransferAddress ||
+         !(Data->Image.ImageCharacteristics & IMAGE_FILE_EXECUTABLE_IMAGE) ||
+         (Data->Image.ImageCharacteristics & IMAGE_FILE_DLL))) ||
+        (Data->Image.ImageCharacteristics & Input.InitState.ProhibitedImageCharacteristics))
     {
         Data->Info.State = PsCreateFailExeFormat;
         Data->Info.ExeFormat.DllCharacteristics = Data->Image.DllCharacteristics;
@@ -715,6 +872,15 @@ NtCreateUserProcess(
         KeSetAutoAlignmentProcess(&Data->Context.Process->Pcb, BooleanFlagOn(ErrorMode, SEM_NOALIGNMENTFAULTEXCEPT));
     }
 
+    if (Emulated)
+    {
+        Status = ObDuplicateObject(PsGetCurrentProcess(), File, Data->Context.Process,
+                                   &Data->Emulator.Startup.Info.GuestFileHandle,
+                                   FILE_READ_DATA | FILE_EXECUTE | SYNCHRONIZE, 0, 0, KernelMode);
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
+    }
+
     Status = PspDuplicateStandardHandles(Data, ProcessFlags, Mode);
     if (!NT_SUCCESS(Status))
         goto Cleanup;
@@ -735,11 +901,21 @@ NtCreateUserProcess(
     if (!NT_SUCCESS(Status))
         goto Cleanup;
 
+    StartRoutine = Data->Image.TransferAddress;
+    if (Emulated)
+    {
+        /* Never install a guest PC as a native thread start routine. */
+        Status = RtlpFindExportedRoutineByName(PspSystemDllBase, "RtlExitUserThread", &StartRoutine,
+                                               NULL, STATUS_PROCEDURE_NOT_FOUND);
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
+    }
+
     /* Publish the results before allowing the initial thread to run. */
     Status = PspCreateUserThread(
-        &Thread, ThreadDesiredAccess, ThreadObjectAttributes, Data->Context.Process, Data->Image.TransferAddress,
-        Data->Context.Process->Peb, THREAD_CREATE_FLAGS_CREATE_SUSPENDED, Data->Image.ZeroBits,
-        Data->Image.CommittedStackSize, Data->Image.MaximumStackSize, &Data->ClientId, &Data->Teb, Data->Affinity.Mask,
+        &Thread, ThreadDesiredAccess, ThreadObjectAttributes, Data->Context.Process, StartRoutine,
+        Data->Context.Process->Peb, THREAD_CREATE_FLAGS_CREATE_SUSPENDED, Emulated ? 0 : Data->Image.ZeroBits,
+        Emulated ? PAGE_SIZE : Data->Image.CommittedStackSize, Emulated ? 0x100000 : Data->Image.MaximumStackSize, &Data->ClientId, &Data->Teb, Data->Affinity.Mask,
         Data->IdealProcessor.Number);
     if (!NT_SUCCESS(Status))
     {
@@ -807,6 +983,7 @@ Cleanup:
         ZwClose(Section);
     if (File)
         ZwClose(File);
+    RtlpFreeImageEmulator(&Data->Emulator);
     if (Data->Context.HandleList)
         ExFreePoolWithTag(Data->Context.HandleList, TAG_USER_PROCESS);
     if (Data->ImageName.Buffer)

@@ -344,19 +344,77 @@ RtlCreateUserProcess(
 {
     NTSTATUS Status;
     HANDLE hSection;
-    PRTL_USER_PROCESS_PARAMETERS Params = ProcessParameters;
+    BOOLEAN Foreign;
+    OBJECT_ATTRIBUTES ProcessAttributes, ThreadAttributes;
+    PS_CREATE_INFO Create = {sizeof(Create), PsCreateInitialState};
+    struct
+    {
+        SIZE_T TotalLength;
+        PS_ATTRIBUTE Attributes[5];
+    } List = {0};
+    ULONG Count = 3;
 
-    Status = RtlpMapFile(ImageFileName, Attributes, &hSection, &Params);
-    if (!NT_SUCCESS(Status))
-        return Status;
+    Status = RtlpMapFile(ImageFileName, Attributes, &hSection, &Foreign);
+    if (!Foreign)
+    {
+        if (!NT_SUCCESS(Status))
+            return Status;
+        return RtlpCreateUserProcess(ImageFileName, hSection, ProcessParameters, ProcessSecurityDescriptor,
+                                     ThreadSecurityDescriptor, ParentProcess, InheritHandles, DebugPort,
+                                     ExceptionPort, ProcessInfo);
+    }
 
-    if (Params != ProcessParameters)
-        ImageFileName = &Params->ImagePathName;
-    Status = RtlpCreateUserProcess(
-        ImageFileName, hSection, Params, ProcessSecurityDescriptor, ThreadSecurityDescriptor, ParentProcess,
-        InheritHandles, DebugPort, ExceptionPort, ProcessInfo);
-    if (Params != ProcessParameters)
-        RtlDestroyProcessParameters(Params);
+    /* Resolve registered interpreters in the same transaction as the guest
+     * file open, section creation and parameter capture. */
+    InitializeObjectAttributes(&ProcessAttributes, NULL, 0, NULL, ProcessSecurityDescriptor);
+    InitializeObjectAttributes(&ThreadAttributes, NULL, 0, NULL, ThreadSecurityDescriptor);
+    List.Attributes[0].Attribute = PS_ATTRIBUTE_IMAGE_NAME;
+    List.Attributes[0].ValuePtr = ImageFileName->Buffer;
+    List.Attributes[0].Size = ImageFileName->Length;
+    List.Attributes[1].Attribute = PS_ATTRIBUTE_CLIENT_ID;
+    List.Attributes[1].ValuePtr = &ProcessInfo->ClientId;
+    List.Attributes[1].Size = sizeof(ProcessInfo->ClientId);
+    List.Attributes[2].Attribute = PS_ATTRIBUTE_IMAGE_INFO;
+    List.Attributes[2].ValuePtr = &ProcessInfo->ImageInformation;
+    List.Attributes[2].Size = sizeof(ProcessInfo->ImageInformation);
+    if (ParentProcess)
+    {
+        List.Attributes[Count].Attribute = PS_ATTRIBUTE_PARENT_PROCESS;
+        List.Attributes[Count].ValuePtr = ParentProcess;
+        List.Attributes[Count++].Size = sizeof(HANDLE);
+    }
+    if (DebugPort)
+    {
+        List.Attributes[Count].Attribute = PS_ATTRIBUTE_DEBUG_OBJECT;
+        List.Attributes[Count].ValuePtr = DebugPort;
+        List.Attributes[Count++].Size = sizeof(HANDLE);
+    }
+    List.TotalLength = FIELD_OFFSET(PS_ATTRIBUTE_LIST, Attributes) + Count * sizeof(PS_ATTRIBUTE);
+    Status = ZwCreateUserProcess(&ProcessInfo->ProcessHandle, &ProcessInfo->ThreadHandle,
+                                 PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, &ProcessAttributes, &ThreadAttributes,
+                                 InheritHandles ? PROCESS_CREATE_FLAGS_INHERIT_HANDLES : 0,
+                                 THREAD_CREATE_FLAGS_CREATE_SUSPENDED, ProcessParameters,
+                                 &Create, (PPS_ATTRIBUTE_LIST)&List);
+    if (NT_SUCCESS(Status))
+    {
+        ZwClose(Create.SuccessState.FileHandle);
+        ZwClose(Create.SuccessState.SectionHandle);
+        if (ExceptionPort)
+        {
+            Status = ZwSetInformationProcess(ProcessInfo->ProcessHandle, ProcessExceptionPort,
+                                             &ExceptionPort, sizeof(ExceptionPort));
+            if (!NT_SUCCESS(Status))
+            {
+                ZwTerminateProcess(ProcessInfo->ProcessHandle, Status);
+                ZwClose(ProcessInfo->ThreadHandle);
+                ZwClose(ProcessInfo->ProcessHandle);
+            }
+        }
+    }
+    else if (Create.State == PsCreateFailOnSectionCreate && Create.FailSection.FileHandle)
+        ZwClose(Create.FailSection.FileHandle);
+    else if (Create.State == PsCreateFailExeName && Create.ExeName.IFEOKey)
+        ZwClose(Create.ExeName.IFEOKey);
     return Status;
 }
 

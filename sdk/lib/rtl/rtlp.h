@@ -125,7 +125,7 @@ RtlpMapFile(
     _In_ PUNICODE_STRING Path,
     _In_ ULONG Attributes,
     _Out_ PHANDLE Section,
-    _Inout_ PRTL_USER_PROCESS_PARAMETERS *Parameters);
+    _Out_ PBOOLEAN Foreign);
 
 BOOLEAN
 NTAPI

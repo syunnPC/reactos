@@ -526,7 +526,7 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
             goto CleanupWithRef;
 
         if (Image.SubSystemType == IMAGE_SUBSYSTEM_ELF &&
-            (Image.Machine != IMAGE_FILE_MACHINE_NATIVE || !Image.TransferAddress ||
+            ((!UserContext && Image.Machine != IMAGE_FILE_MACHINE_NATIVE) || !Image.TransferAddress ||
              !(Image.ImageCharacteristics & IMAGE_FILE_EXECUTABLE_IMAGE) ||
              (Image.ImageCharacteristics & IMAGE_FILE_DLL)))
         {

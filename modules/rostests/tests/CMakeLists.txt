@@ -19,10 +19,22 @@ set_module_type(ntelfprocess_test nativecui)
 add_importlibs(ntelfprocess_test ntdll)
 add_dependencies(ntelfprocess_test psdk)
 
+spec2def(ntemudll.dll ntemudll.spec)
+add_library(ntemudll MODULE EXCLUDE_FROM_ALL ntemudll.c ${CMAKE_CURRENT_BINARY_DIR}/ntemudll.def)
+set_module_type(ntemudll win32dll ENTRYPOINT 0)
+add_importlibs(ntemudll ntdll)
+add_dependencies(ntemudll psdk)
+
+add_executable(ntimageexec_win32 WIN32 EXCLUDE_FROM_ALL ntimageexec.c)
+target_compile_definitions(ntimageexec_win32 PRIVATE TEST_WIN32)
+set_module_type(ntimageexec_win32 win32cui ENTRYPOINT NtProcessStartup 4)
+add_importlibs(ntimageexec_win32 kernel32 ntdll)
+add_dependencies(ntimageexec_win32 psdk ntemudll)
+
 add_executable(ntimageexec_test WIN32 EXCLUDE_FROM_ALL ntimageexec.c)
 set_module_type(ntimageexec_test nativecui)
 add_importlibs(ntimageexec_test ntdll)
-add_dependencies(ntimageexec_test psdk)
+add_dependencies(ntimageexec_test psdk ntemudll)
 
 add_executable(ntuserprocess_test WIN32 EXCLUDE_FROM_ALL ntuserprocess.c ntuserprocess.rc)
 set_module_type(ntuserprocess_test nativecui)
