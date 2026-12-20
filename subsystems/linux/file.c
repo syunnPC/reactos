@@ -11,9 +11,11 @@
 #include "fileabi.h"
 #include "file.h"
 #include <ndk/kefuncs.h>
+#include <ndk/cmfuncs.h>
 #include <reactos/unix.h>
 #include <reactos/libs/ntcon.h>
 #include <wincon.h>
+#include <winreg.h>
 #include <winioctl.h>
 #include <reactos/drivers/ksecdd/ksecioctl.h>
 #undef IOCTL_SERIAL_LSRMST_INSERT
@@ -64,6 +66,34 @@ ULONG
 LxDescriptorCount(VOID)
 {
     return Capacity;
+}
+
+/* A volatile per-logon key keeps metadata available between Linux process
+ * lifetimes, including on volumes without persistent extended attributes. */
+static HANDLE ModeKey;
+
+static VOID
+OpenModeKey(VOID)
+{
+    OBJECT_ATTRIBUTES Attributes;
+    HANDLE User;
+    WCHAR Buffer[48];
+    UNICODE_STRING Name;
+
+    if (!NT_SUCCESS(RtlOpenCurrentUser(KEY_CREATE_SUB_KEY, &User)))
+        return;
+    _snwprintf(Buffer, RTL_NUMBER_OF(Buffer), L"LxFileModes-%08lx%08lx", LxLogon.HighPart, LxLogon.LowPart);
+    RtlInitUnicodeString(&Name, Buffer);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_INHERIT | OBJ_CASE_INSENSITIVE, User, NULL);
+    NtCreateKey(&ModeKey, KEY_QUERY_VALUE | KEY_SET_VALUE, &Attributes, 0, NULL, REG_OPTION_VOLATILE, NULL);
+    NtClose(User);
+}
+
+static VOID
+ModeName(LX_FILE_KEY *Key, PUNICODE_STRING Name, PWSTR Buffer)
+{
+    _snwprintf(Buffer, 32, L"%08lx-%08lx%08lx", Key->Volume, (ULONG)(Key->Inode >> 32), (ULONG)Key->Inode);
+    RtlInitUnicodeString(Name, Buffer);
 }
 
 static ULONG CreationMask = 0022;
@@ -194,8 +224,14 @@ LxRelease(LX_FILE *File)
             LxPtyClose(File);
         if (File->State)
             NtUnmapViewOfSection(NtCurrentProcess(), File->State);
+        if (File->Shared && File->Type == LxEpoll)
+            LxCloseEpoll(File);
         if (File->Shared)
+        {
             NtClose(File->Shared);
+            if ((File->Type == LxRegular || File->Type == LxDirectory) && LxSessionFiles->Locks)
+                LxNotify();
+        }
         if (File->Handle)
             NtClose(File->Handle);
         RtlDeleteCriticalSection(&File->Lock);
@@ -705,6 +741,7 @@ LxInitializeFiles(VOID)
     Status = LxInitializeIpc();
     if (!NT_SUCCESS(Status))
         return Status;
+    OpenModeKey();
     Status = RtlQueryUnixRoot(L"Linux", &UnixRoot);
     if (!NT_SUCCESS(Status))
         return Status;
@@ -1204,8 +1241,241 @@ LxResolvePath(LONG Dir, PCSTR User, PUNICODE_STRING NtName)
     return Error(Status);
 }
 
+static ULONG VolumeId(HANDLE Handle);
+
 static NTSTATUS
-OpenRaw(PHANDLE Handle, PCWSTR Path, ACCESS_MASK Access, ULONG Disposition, ULONG Options, ULONG Attributes)
+FileKey(HANDLE Handle, LX_FILE_KEY *Key)
+{
+    FILE_INTERNAL_INFORMATION Internal;
+    IO_STATUS_BLOCK Io;
+    NTSTATUS Status;
+
+    Status = NtQueryInformationFile(Handle, &Io, &Internal, sizeof(Internal), FileInternalInformation);
+    if (NT_SUCCESS(Status))
+    {
+        Key->Inode = Internal.IndexNumber.QuadPart;
+        Key->Volume = VolumeId(Handle);
+    }
+    return Status;
+}
+
+static BOOLEAN
+SameKey(LX_FILE_KEY *Left, LX_FILE_KEY *Right)
+{
+    return Left->Inode == Right->Inode && Left->Volume == Right->Volume;
+}
+
+/* File IDs survive aliases and open handles. Include the creation time
+ * because directory slots on FAT can be reused after an unlink. */
+static LX_FILE_MODE *
+FindMode(LX_FILE_KEY *Key, LONGLONG Created)
+{
+    ULONG i;
+    for (i = 0; i < LxSessionFiles->Modes; ++i)
+    {
+        LX_FILE_MODE *Entry = &LxSessionFiles->Mode[i];
+        if (SameKey(Key, &Entry->Key) && Entry->Created == Created)
+            return Entry;
+    }
+    if (ModeKey && LxSessionFiles->Modes < RTL_NUMBER_OF(LxSessionFiles->Mode))
+    {
+        WCHAR Buffer[32];
+        UNICODE_STRING Name;
+        ULONG Bytes;
+        ULONG Data[(sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(LX_FILE_MODE)) / sizeof(ULONG)];
+        PKEY_VALUE_PARTIAL_INFORMATION Value = (PKEY_VALUE_PARTIAL_INFORMATION)Data;
+        LX_FILE_MODE *Entry = &LxSessionFiles->Mode[LxSessionFiles->Modes];
+
+        ModeName(Key, &Name, Buffer);
+        if (NT_SUCCESS(NtQueryValueKey(ModeKey, &Name, KeyValuePartialInformation, Data, sizeof(Data), &Bytes)) &&
+            Value->Type == REG_BINARY && Value->DataLength == sizeof(*Entry))
+        {
+            RtlCopyMemory(Entry, Value->Data, sizeof(*Entry));
+            if (SameKey(Key, &Entry->Key) && Entry->Created == Created && !(Entry->Mode & ~07777))
+            {
+                ++LxSessionFiles->Modes;
+                return Entry;
+            }
+        }
+    }
+    return NULL;
+}
+
+static NTSTATUS
+SetMode(HANDLE Handle, ULONG Mode, ULONG Uid, ULONG Gid, BOOLEAN Create)
+{
+    FILE_BASIC_INFORMATION Basic;
+    LX_FILE_KEY Key = {0};
+    IO_STATUS_BLOCK Io;
+    LX_FILE_MODE *Entry;
+    NTSTATUS Status = FileKey(Handle, &Key);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = NtQueryInformationFile(Handle, &Io, &Basic, sizeof(Basic), FileBasicInformation);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    LxIpcLock();
+    Entry = FindMode(&Key, Basic.CreationTime.QuadPart);
+    if (!Entry && LxSessionFiles->Modes < RTL_NUMBER_OF(LxSessionFiles->Mode))
+    {
+        Entry = &LxSessionFiles->Mode[LxSessionFiles->Modes++];
+        Entry->Key = Key;
+        Entry->Created = Basic.CreationTime.QuadPart;
+        Entry->Mode = Basic.FileAttributes & FILE_ATTRIBUTE_READONLY ? 0555 : 0777;
+        Entry->Uid = LxUserId;
+        Entry->Gid = LxGroupId;
+    }
+    if (!Entry)
+        Status = STATUS_DISK_FULL;
+    else
+    {
+        if (Mode != MAXULONG)
+            Entry->Mode = Mode & (Create ? ~CreationMask : MAXULONG) & 07777;
+        if (Uid != MAXULONG)
+            Entry->Uid = Uid;
+        if (Gid != MAXULONG)
+            Entry->Gid = Gid;
+        if (ModeKey)
+        {
+            WCHAR Buffer[32];
+            UNICODE_STRING Name;
+            ModeName(&Key, &Name, Buffer);
+            NtSetValueKey(ModeKey, &Name, 0, REG_BINARY, Entry, sizeof(*Entry));
+        }
+    }
+    LxIpcUnlock();
+    return Status;
+}
+
+static VOID
+ForgetMode(HANDLE Handle)
+{
+    LX_FILE_KEY Key;
+    ULONG i;
+
+    if (!NT_SUCCESS(FileKey(Handle, &Key)))
+        return;
+    LxIpcLock();
+    if (ModeKey)
+    {
+        WCHAR Buffer[32];
+        UNICODE_STRING Name;
+        ModeName(&Key, &Name, Buffer);
+        NtDeleteValueKey(ModeKey, &Name);
+    }
+    for (i = LxSessionFiles->Modes; i--;)
+        if (SameKey(&Key, &LxSessionFiles->Mode[i].Key))
+            LxSessionFiles->Mode[i] = LxSessionFiles->Mode[--LxSessionFiles->Modes];
+    LxIpcUnlock();
+}
+
+/* A named object tracks the open description independently of native file
+ * handles held by mappings. Fork, exec and descriptor passing duplicate it. */
+static NTSTATUS
+Description(ULONGLONG Id, PHANDLE Handle, BOOLEAN Create)
+{
+    WCHAR Buffer[64];
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+
+    _snwprintf(Buffer, RTL_NUMBER_OF(Buffer), L"\\RPC Control\\LxFile-%08lx%08lx", (ULONG)(Id >> 32), (ULONG)Id);
+    RtlInitUnicodeString(&Name, Buffer);
+    InitializeObjectAttributes(&Attributes, &Name, Create ? OBJ_INHERIT : 0, NULL, NULL);
+    if (Create)
+        return NtCreateEvent(Handle, SYNCHRONIZE, &Attributes, NotificationEvent, FALSE);
+    return NtOpenEvent(Handle, SYNCHRONIZE, &Attributes);
+}
+
+#define LX_LOCK_SH 1
+#define LX_LOCK_EX 2
+#define LX_LOCK_NB 4
+#define LX_LOCK_UN 8
+
+static LONG
+Flock(ULONG Fd, ULONG Operation)
+{
+    LX_FILE *File = LxLookup(Fd);
+    LX_FILE_KEY Key;
+    LX_FILE_LOCK *Lock;
+    LX_WAIT_SET Set;
+    ULONG i, Kind = Operation & ~LX_LOCK_NB;
+    HANDLE Reference;
+    BOOLEAN Conflict;
+    LONG Result;
+
+    if (!File)
+        return -9;
+    if (File->Flags & LX_O_PATH)
+        Result = -9;
+    else if (Kind != LX_LOCK_SH && Kind != LX_LOCK_EX && Kind != LX_LOCK_UN)
+        Result = -22;
+    else if ((File->Type != LxRegular && File->Type != LxDirectory) || !File->Shared)
+        Result = -95;
+    else
+        Result = LxError(FileKey(File->Handle, &Key));
+    while (!Result)
+    {
+        LxIpcLock();
+        Conflict = FALSE;
+        for (i = LxSessionFiles->Locks; i--;)
+        {
+            Lock = &LxSessionFiles->Lock[i];
+            if (Lock->Owner == File->Id)
+            {
+                if (Kind != LX_LOCK_UN && Lock->Exclusive == (Kind == LX_LOCK_EX))
+                    goto Done;
+                /* Conversion drops the old lock before waiting. */
+                *Lock = LxSessionFiles->Lock[--LxSessionFiles->Locks];
+                LxNotify();
+                continue;
+            }
+            Reference = NULL;
+            if (Description(Lock->Owner, &Reference, FALSE) == STATUS_OBJECT_NAME_NOT_FOUND)
+            {
+                *Lock = LxSessionFiles->Lock[--LxSessionFiles->Locks];
+                continue;
+            }
+            if (Reference)
+                NtClose(Reference);
+            if (SameKey(&Lock->Key, &Key) && (Lock->Exclusive || Kind == LX_LOCK_EX))
+                Conflict = TRUE;
+        }
+        if (Kind == LX_LOCK_UN)
+            goto Done;
+        if (!Conflict)
+        {
+            if (LxSessionFiles->Locks == RTL_NUMBER_OF(LxSessionFiles->Lock))
+                Result = -37;
+            else
+            {
+                Lock = &LxSessionFiles->Lock[LxSessionFiles->Locks++];
+                Lock->Owner = File->Id;
+                Lock->Key = Key;
+                Lock->Exclusive = Kind == LX_LOCK_EX;
+            }
+            goto Done;
+        }
+        if (Operation & LX_LOCK_NB)
+        {
+            Result = -11;
+            goto Done;
+        }
+        LxBeginWait(&Set, TRUE);
+        LxIpcUnlock();
+        /* An abnormal process exit closes handles without a notification. */
+        Result = LxWaitSet(&Set, 1000000);
+        continue;
+Done:
+        LxIpcUnlock();
+        break;
+    }
+    LxRelease(File);
+    return Result;
+}
+
+static NTSTATUS
+OpenRaw(PHANDLE Handle, PCWSTR Path, ACCESS_MASK Access, ULONG Disposition, ULONG Options, ULONG Attributes, PBOOLEAN Created)
 {
     UNICODE_STRING Name;
     OBJECT_ATTRIBUTES Object;
@@ -1218,6 +1488,8 @@ OpenRaw(PHANDLE Handle, PCWSTR Path, ACCESS_MASK Access, ULONG Disposition, ULON
     Status = NtCreateFile(
         Handle, Access | SYNCHRONIZE, &Object, &Io, NULL, Attributes, LX_SHARE, Disposition,
         Options | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (NT_SUCCESS(Status) && Created)
+        *Created = Io.Information == FILE_CREATED;
     Free(Name.Buffer);
     return Status;
 }
@@ -1251,7 +1523,7 @@ ExpandLink(PCWSTR Path, BOOLEAN Final, PWSTR *Result)
             break;
         Separator = *End;
         *End = 0;
-        Status = OpenRaw(&Handle, Copy, FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0);
+        Status = OpenRaw(&Handle, Copy, FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0, NULL);
         *End = Separator;
         if (NT_SUCCESS(Status))
         {
@@ -1300,7 +1572,7 @@ ExpandLink(PCWSTR Path, BOOLEAN Final, PWSTR *Result)
 }
 
 static NTSTATUS
-OpenNative(PHANDLE Handle, PCWSTR Path, ACCESS_MASK Access, ULONG Disposition, ULONG Options, ULONG Attributes)
+CreateNative(PHANDLE Handle, PCWSTR Path, ACCESS_MASK Access, ULONG Disposition, ULONG Options, ULONG Attributes, PBOOLEAN Created)
 {
     NTSTATUS Status;
     PWSTR Expanded = NULL, Next;
@@ -1308,7 +1580,7 @@ OpenNative(PHANDLE Handle, PCWSTR Path, ACCESS_MASK Access, ULONG Disposition, U
 
     for (Depth = 0; ; ++Depth)
     {
-        Status = OpenRaw(Handle, Path, Access, Disposition, Options, Attributes);
+        Status = OpenRaw(Handle, Path, Access, Disposition, Options, Attributes, Created);
         if (Status != STATUS_IO_REPARSE_TAG_NOT_HANDLED)
             break;
         if (Depth == 40)
@@ -1324,6 +1596,12 @@ OpenNative(PHANDLE Handle, PCWSTR Path, ACCESS_MASK Access, ULONG Disposition, U
     }
     Free(Expanded);
     return Status;
+}
+
+static NTSTATUS
+OpenNative(PHANDLE Handle, PCWSTR Path, ACCESS_MASK Access, ULONG Disposition, ULONG Options, ULONG Attributes)
+{
+    return CreateNative(Handle, Path, Access, Disposition, Options, Attributes, NULL);
 }
 
 static LONG
@@ -1399,6 +1677,7 @@ static LONG
 Open(LONG Dir, PCSTR User, ULONG Flags, ULONG Mode)
 {
     PWSTR Path;
+    BOOLEAN Created = FALSE;
     ULONG Disposition, Options = 0, Attributes = FILE_ATTRIBUTE_NORMAL;
     ACCESS_MASK Access = FILE_READ_ATTRIBUTES;
     LX_TYPE Type;
@@ -1489,9 +1768,9 @@ Open(LONG Dir, PCSTR User, ULONG Flags, ULONG Mode)
         else
             Disposition = (Flags & LX_O_TRUNC) ? FILE_OVERWRITE : FILE_OPEN;
 
-        Status = OpenNative(&Handle, Path, Access | READ_CONTROL, Disposition, Options, Attributes);
+        Status = CreateNative(&Handle, Path, Access | READ_CONTROL, Disposition, Options, Attributes, &Created);
         if (Status == STATUS_ACCESS_DENIED)
-            Status = OpenNative(&Handle, Path, Access, Disposition, Options, Attributes);
+            Status = CreateNative(&Handle, Path, Access, Disposition, Options, Attributes, &Created);
         if (!NT_SUCCESS(Status))
         {
             Free(Path);
@@ -1550,6 +1829,17 @@ Open(LONG Dir, PCSTR User, ULONG Flags, ULONG Mode)
         if (Handle)
             NtClose(Handle);
         return -12;
+    }
+    if ((Type == LxRegular || Type == LxDirectory) && Handle)
+    {
+        Status = Description(File->Id, &File->Shared, TRUE);
+        if (NT_SUCCESS(Status) && Created)
+            Status = SetMode(Handle, Mode & 07777, LxUserId, LxGroupId, TRUE);
+        if (!NT_SUCCESS(Status))
+        {
+            LxRelease(File);
+            return Error(Status);
+        }
     }
     if (Type == LxTerminal)
         File->Device = DeviceType(Handle);
@@ -2690,6 +2980,10 @@ LxReadyEvents(LONG Fd, SHORT Events, LX_WAIT_SET *Set, ULONGLONG Id, PULONG Sequ
         Result = LxPtyEvents(File, Sequence);
     else if (File->Type == LxSocket)
         Result = LxSocketEvents(File, &Available, Sequence);
+    else if (File->Type == LxSignal)
+        Result = LxSignalEvents(File, Sequence);
+    else if (File->Type == LxEpoll)
+        Result = LxEpollEvents(File, Set, Sequence);
     else if (File->Type == LxTimer || File->Type == LxEvent)
     {
         Result = LxIpcEvents(File, Sequence);
@@ -2999,7 +3293,7 @@ ChangeDirectory(LONG Dir, PCSTR User)
 }
 
 static LONG
-PathOperation(LONG Dir, PCSTR User, ULONG Disposition, ULONG Options, ACCESS_MASK Access)
+PathOperation(LONG Dir, PCSTR User, ULONG Disposition, ULONG Options, ACCESS_MASK Access, ULONG Mode)
 {
     PWSTR Path;
     HANDLE Handle;
@@ -3026,11 +3320,15 @@ PathOperation(LONG Dir, PCSTR User, ULONG Disposition, ULONG Options, ACCESS_MAS
     Free(Path);
     if (NT_SUCCESS(Status))
     {
+        if (Disposition == FILE_CREATE)
+            Status = SetMode(Handle, Mode & 07777, LxUserId, LxGroupId, TRUE);
         if (Access & DELETE)
         {
             FILE_DISPOSITION_INFORMATION Remove = {TRUE};
             IO_STATUS_BLOCK Io;
             Status = NtSetInformationFile(Handle, &Io, &Remove, sizeof(Remove), FileDispositionInformation);
+            if (NT_SUCCESS(Status))
+                ForgetMode(Handle);
         }
         NtClose(Handle);
     }
@@ -3050,7 +3348,7 @@ AccessPath(LONG Dir, PCSTR User, ULONG Mode, ULONG Flags)
         Access |= FILE_WRITE_DATA;
     if (Mode & 1)
         Access |= FILE_EXECUTE;
-    return PathOperation(Dir, User, FILE_OPEN, Flags & LX_AT_NOFOLLOW ? FILE_OPEN_REPARSE_POINT : 0, Access);
+    return PathOperation(Dir, User, FILE_OPEN, Flags & LX_AT_NOFOLLOW ? FILE_OPEN_REPARSE_POINT : 0, Access, 0);
 }
 
 static LONG
@@ -3060,7 +3358,7 @@ Unlink(LONG Dir, PCSTR User, ULONG Flags)
         return -22;
     return PathOperation(
         Dir, User, FILE_OPEN, FILE_OPEN_REPARSE_POINT | (Flags ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE),
-        DELETE);
+        DELETE | FILE_READ_ATTRIBUTES, 0);
 }
 
 static LONG
@@ -3630,7 +3928,7 @@ Metadata(HANDLE Handle, LX_TYPE Type, LX_STATX *Info)
 {
     FILE_BASIC_INFORMATION Basic;
     FILE_STANDARD_INFORMATION Standard;
-    FILE_INTERNAL_INFORMATION Internal;
+    LX_FILE_KEY Key;
     IO_STATUS_BLOCK Io;
     NTSTATUS Status;
 
@@ -3670,13 +3968,30 @@ Metadata(HANDLE Handle, LX_TYPE Type, LX_STATX *Info)
     Status = NtQueryInformationFile(Handle, &Io, &Basic, sizeof(Basic), FileBasicInformation);
     if (!NT_SUCCESS(Status))
         return Error(Status);
-    if (NT_SUCCESS(NtQueryInformationFile(Handle, &Io, &Internal, sizeof(Internal), FileInternalInformation)))
-        Info->Inode = Internal.IndexNumber.QuadPart ? Internal.IndexNumber.QuadPart : 1;
-    Info->Minor = VolumeId(Handle) & 0xfffff;
+    if (NT_SUCCESS(FileKey(Handle, &Key)))
+    {
+        Info->Inode = Key.Inode ? Key.Inode : 1;
+        Info->Minor = Key.Volume & 0xfffff;
+    }
+    else
+        Info->Minor = VolumeId(Handle) & 0xfffff;
     Info->Links = Standard.NumberOfLinks;
     Info->Mode = Standard.Directory ? LX_S_IFDIR | 0777 : LX_S_IFREG | 0777;
     if (Basic.FileAttributes & FILE_ATTRIBUTE_READONLY)
         Info->Mode &= ~0222;
+    if (Info->Inode)
+    {
+        LX_FILE_MODE *Entry;
+        LxIpcLock();
+        Entry = FindMode(&Key, Basic.CreationTime.QuadPart);
+        if (Entry)
+        {
+            Info->Mode = (Info->Mode & 0170000) | Entry->Mode;
+            Info->Uid = Entry->Uid;
+            Info->Gid = Entry->Gid;
+        }
+        LxIpcUnlock();
+    }
     Info->Size = Standard.Directory ? 0 : Standard.EndOfFile.QuadPart;
     if (Basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
     {
@@ -3945,7 +4260,7 @@ ChangeAttributes(LONG Dir, PCSTR User, ULONG Flags, BOOLEAN OwnerChange, ULONG M
         if (Result)
             return Result;
     }
-    Status = OpenNative(&Handle, Path, OwnerChange ? WRITE_OWNER : FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+    Status = OpenNative(&Handle, Path, FILE_READ_ATTRIBUTES | (OwnerChange ? WRITE_OWNER : FILE_WRITE_ATTRIBUTES),
                         FILE_OPEN, Flags & LX_AT_NOFOLLOW ? FILE_OPEN_REPARSE_POINT : 0, 0);
     Free(Path);
     if (!NT_SUCCESS(Status))
@@ -3965,6 +4280,9 @@ ChangeAttributes(LONG Dir, PCSTR User, ULONG Flags, BOOLEAN OwnerChange, ULONG M
             Status = NtSetInformationFile(Handle, &Io, &Basic, sizeof(Basic), FileBasicInformation);
         }
     }
+    if (NT_SUCCESS(Status))
+        Status = OwnerChange ? SetMode(Handle, MAXULONG, Mode, Gid, FALSE)
+                             : SetMode(Handle, Mode & 07777, MAXULONG, MAXULONG, FALSE);
     NtClose(Handle);
     return Error(Status);
 }
@@ -3974,6 +4292,8 @@ LxFileSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR 
 {
     switch (Number)
     {
+        case LX_NR(143, 73, 32, 1145):
+            return Flock(A, B);
         case LX_NR(3, 0, 63, 1026):
             return ReadWrite(A, (PVOID)B, C, FALSE, FALSE, FALSE, 0);
         case LX_NR(4, 1, 64, 1027):
@@ -4020,7 +4340,7 @@ LxFileSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR 
         case LX_NR(295, 257, 56, 1281):
             return Open(A, (PCSTR)B, C, D);
         case LX_NR(296, 258, 34, 1282):
-            return PathOperation(A, (PCSTR)B, FILE_CREATE, FILE_DIRECTORY_FILE, 0);
+            return PathOperation(A, (PCSTR)B, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_READ_ATTRIBUTES, C);
         case LX_NR(300, 262, 79, 1286):
             return StatAt(A, (PCSTR)B, (PVOID)C, D, 1);
         case LX_NR(301, 263, 35, 1287):
@@ -4106,7 +4426,7 @@ LxFileSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR 
         case LX_LEGACY_NR(38, 82, 1054):
             return Rename(LX_AT_FDCWD, (PCSTR)A, LX_AT_FDCWD, (PCSTR)B, 0, FALSE);
         case LX_LEGACY_NR(39, 83, 1055):
-            return PathOperation(LX_AT_FDCWD, (PCSTR)A, FILE_CREATE, FILE_DIRECTORY_FILE, 0);
+            return PathOperation(LX_AT_FDCWD, (PCSTR)A, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_READ_ATTRIBUTES, B);
         case LX_LEGACY_NR(40, 84, 1056):
             return Unlink(LX_AT_FDCWD, (PCSTR)A, LX_AT_REMOVEDIR);
         case LX_LEGACY_NR(8, 85, 1030):

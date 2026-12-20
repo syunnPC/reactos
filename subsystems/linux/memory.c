@@ -25,7 +25,8 @@ typedef struct _LX_VIEW
     PVOID Base;
     SIZE_T Length;
     LX_FUTEX_KEY Key;
-    HANDLE Writer;
+    HANDLE Writer, Backing;
+    ULONG Prot;
     BOOLEAN Sealed;
 } LX_VIEW;
 
@@ -169,6 +170,14 @@ MapShared(
     View = RtlAllocateHeap(RtlGetProcessHeap(), 0, sizeof(*View));
     if (!View)
         return STATUS_NO_MEMORY;
+    View->Backing = NULL;
+    if (File)
+    {
+        Status = NtDuplicateObject(NtCurrentProcess(), File, NtCurrentProcess(), &View->Backing,
+                                   0, OBJ_INHERIT, DUPLICATE_SAME_ACCESS);
+        if (!NT_SUCCESS(Status))
+            goto Failure;
+    }
     if (Id)
     {
         View->Key.Type = LxAnonymousKey;
@@ -218,6 +227,7 @@ MapShared(
     View->Base = *Address = (PUCHAR)Base + Prefix;
     View->Length = Length;
     View->Writer = Writer;
+    View->Prot = Prot;
     View->Sealed = Id && !Writer;
     RtlAcquireSRWLockExclusive(&ViewLock);
     View->Next = Views;
@@ -226,6 +236,8 @@ MapShared(
     return STATUS_SUCCESS;
 
 Failure:
+    if (View->Backing)
+        NtClose(View->Backing);
     RtlFreeHeap(RtlGetProcessHeap(), 0, View);
     return Status;
 }
@@ -253,6 +265,8 @@ UnmapShared(PVOID Address, SIZE_T *Size)
             *Link = View->Next;
             if (View->Writer)
                 NtClose(View->Writer);
+            if (View->Backing)
+                NtClose(View->Backing);
             RtlFreeHeap(RtlGetProcessHeap(), 0, View);
         }
         RtlReleaseSRWLockExclusive(&ViewLock);
@@ -497,6 +511,7 @@ ProtectMemory(PVOID Address, SIZE_T Length, ULONG Prot)
     if (Length > MAXULONG_PTR - (PAGE_SIZE - 1) || (ULONG_PTR)Address > MAXULONG_PTR - ROUND_TO_PAGES(Length))
         return -12;
 
+    PVOID Start = Address;
     /* PT_GNU_RELRO may cover parts of multiple NT section views. */
     Length = ROUND_TO_PAGES(Length);
     if (Prot & 2)
@@ -524,6 +539,9 @@ ProtectMemory(PVOID Address, SIZE_T Length, ULONG Prot)
         Address = (PUCHAR)Address + Size;
         Length -= Size;
     }
+    for (LX_VIEW *View = Views; View; View = View->Next)
+        if (Start <= View->Base && (PUCHAR)Address >= (PUCHAR)View->Base + View->Length)
+            View->Prot = Prot;
     return 0;
 }
 
@@ -803,6 +821,103 @@ LxMap(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGLONG 
     return Result;
 }
 
+/* Retain the backing object even when userspace has already closed its fd.
+ * Map the replacement before retiring a movable view. In particular, do
+ * not copy pages: other processes can be writing them during the move. */
+static LONG_PTR
+RemapShared(LX_VIEW *View, SIZE_T New, ULONG Flags, PVOID Target)
+{
+    PVOID Base = View->Base;
+    SIZE_T Old = View->Length;
+    ULONGLONG Offset = View->Key.Offset;
+    ULONGLONG Id = View->Key.Type == LxAnonymousKey ? View->Key.Object : 0;
+    ULONG Prot = View->Prot, Access = Protection[Prot];
+    LONG_PTR Result;
+    NTSTATUS Status;
+    HANDLE Writer = NULL;
+
+    if (!View->Backing)
+        return -95;
+    if (!(Flags & 2) && New == Old)
+        return (LONG_PTR)Base;
+    if (New > MAXLONGLONG - Offset)
+        return -22;
+    if (Flags & 2)
+    {
+        if (!Target || ((ULONG_PTR)Target & (MM_ALLOCATION_GRANULARITY - 1)) !=
+                       (Offset & (MM_ALLOCATION_GRANULARITY - 1)))
+            return -22;
+        Result = UnmapMemory(Target, New);
+        if (Result)
+            return Result;
+    }
+    else if (!(Flags & 1) || New < Old)
+    {
+        /* NT cannot resize a view in place. Reuse the original section
+         * offset and restore the original mapping if the tail is occupied. */
+        LARGE_INTEGER Start;
+        SIZE_T Prefix = Offset & (MM_ALLOCATION_GRANULARITY - 1);
+        SIZE_T Bytes = New + Prefix;
+        PVOID Address = (PUCHAR)Base - Prefix;
+        HANDLE Section = View->Backing;
+        ULONG Previous;
+
+        Start.QuadPart = Offset - Prefix;
+        if (!Id)
+        {
+            Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, NULL, NULL, Access, SEC_COMMIT, View->Backing);
+            if (!NT_SUCCESS(Status))
+                return LxError(Status);
+        }
+        Status = NtUnmapViewOfSection(NtCurrentProcess(), Base);
+        if (NT_SUCCESS(Status))
+        {
+            Status = NtMapViewOfSection(Section, NtCurrentProcess(), &Address, 0, 0, &Start, &Bytes,
+                                        ViewShare, 0, Access);
+            if (!NT_SUCCESS(Status))
+            {
+                Address = (PUCHAR)Base - Prefix;
+                Bytes = Old + Prefix;
+                Status = NtMapViewOfSection(Section, NtCurrentProcess(), &Address, 0, 0, &Start, &Bytes,
+                                            ViewShare, 0, Access);
+                Result = -12;
+            }
+            else
+            {
+                RtlAcquireSRWLockExclusive(&ViewLock);
+                View->Length = New;
+                RtlReleaseSRWLockExclusive(&ViewLock);
+                Result = (LONG_PTR)Base;
+            }
+            if (NT_SUCCESS(Status) && Prefix)
+                Status = NtProtectVirtualMemory(NtCurrentProcess(), &Address, &Prefix, PAGE_NOACCESS, &Previous);
+        }
+        if (!Id)
+            NtClose(Section);
+        return NT_SUCCESS(Status) ? Result : LxError(Status);
+    }
+    else
+        Target = NULL;
+    if (View->Writer)
+    {
+        Status = NtDuplicateObject(NtCurrentProcess(), View->Writer, NtCurrentProcess(), &Writer,
+                                   0, OBJ_INHERIT, DUPLICATE_SAME_ACCESS);
+        if (!NT_SUCCESS(Status))
+            return LxError(Status);
+    }
+    Status = MapShared(&Target, New, Prot, !!(Flags & 2), View->Backing, Offset, Id, MAXLONGLONG, Writer);
+    if (!NT_SUCCESS(Status))
+    {
+        if (Writer)
+            NtClose(Writer);
+        return LxError(Status);
+    }
+    Status = UnmapShared(Base, &Old);
+    if (!NT_SUCCESS(Status))
+        UnmapShared(Target, &New);
+    return NT_SUCCESS(Status) ? (LONG_PTR)Target : LxError(Status);
+}
+
 static LONG_PTR
 Remap(PUCHAR Base, SIZE_T Old, SIZE_T New, ULONG Flags, PUCHAR Target)
 {
@@ -823,6 +938,15 @@ Remap(PUCHAR Base, SIZE_T Old, SIZE_T New, ULONG Flags, PUCHAR Target)
     if ((Flags & 2) && (((ULONG_PTR)Target & (PAGE_SIZE - 1)) || (ULONG_PTR)Target > MAXULONG_PTR - New ||
                         (Base < Target + New && Target < Base + Old)))
         return -22;
+    /* A pagefile section can be reported as MEM_PRIVATE by NT. */
+    for (LX_VIEW *View = Views; View; View = View->Next)
+    {
+        if ((ULONG_PTR)Base - (ULONG_PTR)View->Base >= View->Length)
+            continue;
+        if (View->Base != Base || View->Length != Old)
+            return -14;
+        return RemapShared(View, New, Flags, Target);
+    }
     Copy = min(Old, New);
     if (!NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), Base, MemoryBasicInformation, &Info, sizeof(Info), NULL)) ||
         Info.State != MEM_COMMIT || Old > Info.RegionSize)

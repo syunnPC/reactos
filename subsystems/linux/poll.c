@@ -30,11 +30,12 @@ typedef struct
     ULONGLONG Id, Data;
     LONG Fd;
     ULONG Events, Last, Sequence;
-    BOOLEAN Disabled;
+    BOOLEAN Disabled, Nested;
 } LX_INTEREST;
 
 typedef struct
 {
+    ULONGLONG Id;
     ULONG Count, Cursor;
     LX_INTEREST Items[4096];
 } LX_EPOLL;
@@ -79,7 +80,7 @@ LxWaitSet(LX_WAIT_SET *Set, LONGLONG Remaining)
 VOID
 LxBeginWait(LX_WAIT_SET *Set, BOOLEAN Wait)
 {
-    Set->Count = 0;
+    Set->Count = Set->Depth = 0;
     Set->Rescan = FALSE;
     if (Wait)
     {
@@ -101,7 +102,126 @@ EpollCreate(ULONG Flags)
     Result = LxNewIpcFile(LxEpoll, 0, sizeof(LX_EPOLL), &File);
     if (Result)
         return Result;
+    ((LX_EPOLL *)(File->State + 1))->Id = File->Id;
     return LxInstall(File, 0, FALSE, !!Flags);
+}
+
+#define LX_MAX_NESTING 4
+
+/* The graph is shared because an inherited epoll instance can acquire
+ * parents and children in different processes. Serialize it with epoll_ctl. */
+static LONG
+GraphDepth(ULONGLONG Node, ULONGLONG Stop, BOOLEAN Reverse, ULONG Depth)
+{
+    ULONG i;
+    LONG Length = Depth, Next;
+
+    if (Node == Stop)
+        return -40;
+    if (Depth > LX_MAX_NESTING)
+        return -22;
+    for (i = 0; i < LxSessionFiles->Edges; ++i)
+    {
+        LX_EDGE *Edge = &LxSessionFiles->Graph[i];
+        if ((Reverse ? Edge->Child : Edge->Parent) != Node)
+            continue;
+        Next = GraphDepth(Reverse ? Edge->Parent : Edge->Child, Stop, Reverse, Depth + 1);
+        if (Next < 0)
+            return Next;
+        Length = max(Length, Next);
+    }
+    return Length;
+}
+
+static LONG
+AddEdge(ULONGLONG Parent, ULONGLONG Child)
+{
+    LONG Above, Below;
+    LX_EDGE *Edge;
+
+    Below = GraphDepth(Child, Parent, FALSE, 0);
+    if (Below < 0)
+        return Below;
+    Above = GraphDepth(Parent, Child, TRUE, 0);
+    if (Above < 0 || Above + Below + 1 > LX_MAX_NESTING)
+        return -22;
+    if (LxSessionFiles->Edges == RTL_NUMBER_OF(LxSessionFiles->Graph))
+        return -28;
+    Edge = &LxSessionFiles->Graph[LxSessionFiles->Edges++];
+    Edge->Parent = Parent;
+    Edge->Child = Child;
+    return 0;
+}
+
+static VOID
+RemoveEdge(ULONGLONG Parent, ULONGLONG Child)
+{
+    ULONG i;
+    LX_EDGE *Edge;
+
+    for (i = LxSessionFiles->Edges; i--;)
+    {
+        Edge = &LxSessionFiles->Graph[i];
+        if (Child ? (Parent == Edge->Parent && Child == Edge->Child)
+                  : (Parent == Edge->Parent || Parent == Edge->Child))
+        {
+            *Edge = LxSessionFiles->Graph[--LxSessionFiles->Edges];
+            if (Child)
+                break;
+        }
+    }
+}
+
+VOID
+LxCloseEpoll(LX_FILE *File)
+{
+    OBJECT_BASIC_INFORMATION Info;
+
+    LxIpcLock();
+    if (NT_SUCCESS(NtQueryObject(File->Shared, ObjectBasicInformation, &Info, sizeof(Info), NULL)) &&
+        Info.HandleCount == 1)
+        RemoveEdge(File->Id, 0);
+    NtClose(File->Shared);
+    File->Shared = NULL;
+    LxNotify();
+    LxIpcUnlock();
+}
+
+/* Probe an inner list without consuming edges, one-shot registrations or
+ * round-robin position. Add leaf waits to the caller's native wait set. */
+LONG
+LxEpollEvents(LX_FILE *File, LX_WAIT_SET *Set, PULONG Sequence)
+{
+    LX_EPOLL *Poll = (LX_EPOLL *)(File->State + 1);
+    ULONG i, Ready, Current, Generation = 0;
+    LONG Result = 0;
+
+    if (Set->Depth >= LX_MAX_NESTING + 1)
+        return 0;
+    ++Set->Depth;
+    LxIpcLock();
+    for (i = 0; i < Poll->Count; ++i)
+    {
+        LX_INTEREST *Item = &Poll->Items[i];
+        if (Item->Disabled)
+            continue;
+        Current = 0;
+        Ready = LxReadyEvents(Item->Fd, (SHORT)Item->Events, Set, Item->Id, &Current);
+        if (Ready & LX_POLLNVAL)
+            continue;
+        if ((Item->Events & LX_EPOLLET) && Current == Item->Sequence)
+            Ready &= ~Item->Last;
+        if (Ready)
+        {
+            Result = LX_POLLIN | LX_POLLRDNORM;
+            Generation += Current + (ULONG)Item->Id;
+        }
+    }
+    if (Sequence)
+        *Sequence = Generation;
+    LxIpcUnlock();
+    --Set->Depth;
+    return Result;
 }
 
 static LONG
@@ -124,12 +244,16 @@ EpollControl(LX_EPOLL *Poll, ULONG Op, LONG Fd, LX_EPOLL_EVENT *User)
     for (i = 0; i < Poll->Count; ++i)
         if (Poll->Items[i].Fd == Fd && Poll->Items[i].Id == File->Id)
             break;
-    if (File->Type == LxEpoll)
+    if (File->Id == Poll->Id)
         Result = -22;
     else if (i == Poll->Count && Op != 1)
         Result = -2;
     else if (Op == 2)
+    {
+        if (Poll->Items[i].Nested)
+            RemoveEdge(Poll->Id, File->Id);
         Poll->Items[i] = Poll->Items[--Poll->Count];
+    }
     else if (Op == 1 && i < Poll->Count)
         Result = -17;
     else if (i >= RTL_NUMBER_OF(Poll->Items))
@@ -137,14 +261,24 @@ EpollControl(LX_EPOLL *Poll, ULONG Op, LONG Fd, LX_EPOLL_EVENT *User)
     else
     {
         if (Op == 1)
+        {
+            if (File->Type == LxEpoll)
+            {
+                Result = AddEdge(Poll->Id, File->Id);
+                if (Result)
+                    goto Done;
+            }
             Poll->Count++;
+        }
         Item = &Poll->Items[i];
         RtlZeroMemory(Item, sizeof(*Item));
+        Item->Nested = File->Type == LxEpoll;
         Item->Fd = Fd;
         Item->Id = File->Id;
         Item->Events = Event.Events;
         Item->Data = Event.Data;
     }
+Done:
     if (!Result)
         LxNotify();
     LxIpcUnlock();
@@ -176,6 +310,8 @@ EpollWait(LX_EPOLL *Poll, LX_EPOLL_EVENT *User, LONG MaxEvents, LONGLONG Timeout
             Ready = LxReadyEvents(Item->Fd, (SHORT)Item->Events, &Set, Item->Id, &Sequence);
             if (Ready & LX_POLLNVAL)
             {
+                if (Item->Nested)
+                    RemoveEdge(Poll->Id, Item->Id);
                 *Item = Poll->Items[--Poll->Count];
                 continue;
             }

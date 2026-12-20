@@ -20,6 +20,7 @@ typedef enum
     LxEvent,
     LxTimer,
     LxMemfd,
+    LxSignal,
     LxEpoll,
     LxPtyMaster,
     LxPtySlave,
@@ -35,7 +36,7 @@ typedef struct _LX_STATE
     ULONGLONG Counter;
     LONGLONG Due, Interval;
     LONGLONG Size, Offset;
-    BOOLEAN Semaphore;
+    BOOLEAN Semaphore, Relative;
 } LX_STATE;
 
 /* dup shares the open file description. Only FD_CLOEXEC belongs to a slot. */
@@ -95,6 +96,7 @@ typedef struct
     HANDLE Handles[MAXIMUM_WAIT_OBJECTS];
     ULONG Count;
     BOOLEAN Rescan;
+    ULONG Depth;
 } LX_WAIT_SET;
 
 NTSTATUS LxInitializeIpc(VOID);
@@ -116,6 +118,10 @@ LONG
 LxMemTruncate(LX_FILE *File, LONGLONG Size);
 LONG_PTR
 LxMemSeek(LX_FILE *File, LONGLONG Offset, ULONG Whence, PLONGLONG Result);
+LONG LxSignalFd(LONG Fd, PVOID User, SIZE_T Size, ULONG Flags);
+LONG LxSignalRead(LX_FILE *File, LX_IOVEC *Vector, ULONG Count);
+LONG LxSignalEvents(LX_FILE *File, PULONG Sequence);
+LONG LxEpollEvents(LX_FILE *File, LX_WAIT_SET *Set, PULONG Sequence);
 LONG
 LxIpcEvents(LX_FILE *File, PULONG Sequence);
 LONG
@@ -140,6 +146,42 @@ LONG
 LxWaitSet(LX_WAIT_SET *Set, LONGLONG Remaining);
 VOID
 LxBeginWait(LX_WAIT_SET *Set, BOOLEAN Wait);
+
+typedef struct
+{
+    ULONGLONG Parent, Child;
+} LX_EDGE;
+
+typedef struct
+{
+    ULONGLONG Inode;
+    ULONG Volume;
+} LX_FILE_KEY;
+
+typedef struct
+{
+    LX_FILE_KEY Key;
+    LONGLONG Created;
+    ULONG Mode, Uid, Gid;
+} LX_FILE_MODE;
+
+typedef struct
+{
+    LX_FILE_KEY Key;
+    ULONGLONG Owner;
+    BOOLEAN Exclusive;
+} LX_FILE_LOCK;
+
+typedef struct
+{
+    ULONG Edges, Locks, Modes;
+    LX_EDGE Graph[4096];
+    LX_FILE_LOCK Lock[4096];
+    LX_FILE_MODE Mode[8192];
+} LX_SESSION_FILES;
+
+extern LX_SESSION_FILES *LxSessionFiles;
+VOID LxCloseEpoll(LX_FILE *File);
 
 extern LUID LxLogon;
 #define LX_PTY_COUNT 256

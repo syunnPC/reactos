@@ -338,9 +338,14 @@ TestAddress(int Type, Address *Addr)
         Check(!Sys(getsockopt, Peer, 1, 17, Cred, &Size, 0) && Cred[0] == Child);
         Check(Read(Peer, Data, 1) == 0);
         Check(Write(Peer, "d", 1) == 1);
-        Close(Peer);
     }
     Join(Child);
+    if (Type != 2)
+    {
+        Cred[0] = 0;
+        Check(!Sys(getsockopt, Peer, 1, 17, Cred, &Size, 0) && Cred[0] == Child);
+        Close(Peer);
+    }
     Close(Listener);
     if (Addr->Path[0])
         Check(!Sys(unlinkat, -100, Addr->Path, 0, 0, 0, 0));
@@ -497,7 +502,7 @@ TestExec(const char *Self)
 static void
 TestCredentials(void)
 {
-    int S[2], Enabled = 1, Size = 0;
+    int S[2], Enabled = 1, Size[2] = {0, 123};
     char Buffer[8];
     Control Credentials = {sizeof(word) + 20, 1, 2, {0}};
     Vector Io[2] = {{(word)"ab", 2}, {(word)"cd", 2}};
@@ -514,7 +519,7 @@ TestCredentials(void)
     Credentials.Fd[2] = Sys(getgid, 0, 0, 0, 0, 0, 0);
 #endif
     Check(Sys(sendmsg, S[0], &Msg, 0, 0, 0, 0) == 4);
-    Check(!Sys(ioctl, S[1], 0x541b, &Size, 0, 0, 0) && Size == 4);
+    Check(!Sys(ioctl, S[1], 0x541b, Size, 0, 0, 0) && Size[0] == 4 && Size[1] == 123);
     Io[0].Buffer = (word)Buffer;
     Io[1].Buffer = (word)Buffer + 4;
     Credentials.Fd[0] = 0;
@@ -527,6 +532,272 @@ TestCredentials(void)
     Close(S[1]);
 }
 
+static void
+TestRuntimeFiles(void)
+{
+    const char *Dir = "lx-runtime", *Name = "lx-runtime/wayland-0.lock";
+    unsigned Stat[64], Uid;
+    int Fd, Other, Copy, Child, Mask, Sync[2];
+    char Byte;
+
+#ifdef __i386__
+    Uid = Sys(getuid32, 0, 0, 0, 0, 0, 0);
+#else
+    Uid = Sys(getuid, 0, 0, 0, 0, 0, 0);
+#endif
+    Mask = Sys(umask, 0077, 0, 0, 0, 0, 0);
+    Check(!Sys(mkdirat, -100, Dir, 0700, 0, 0, 0));
+    Fd = Sys(openat, -100, Name, O_RDWR | O_CREAT, 0666, 0, 0);
+    Other = Sys(openat, -100, Name, O_RDWR | O_CREAT, 0777, 0, 0);
+    Copy = Sys(dup, Fd, 0, 0, 0, 0, 0);
+    Check(Fd >= 0 && Other >= 0 && Copy >= 0);
+    Check(!Sys(statx, Fd, "", 0x1000, 0x7ff, Stat, 0) && (Stat[7] & 07777) == 0600);
+    Check(!Sys(fchmod, Fd, 0640, 0, 0, 0, 0));
+    Check(!Sys(flock, Fd, LOCK_SH, 0, 0, 0, 0));
+    Check(!Sys(flock, Other, LOCK_SH | LOCK_NB, 0, 0, 0, 0));
+    Check(!Sys(flock, Other, LOCK_UN, 0, 0, 0, 0));
+    Check(!Sys(flock, Copy, LOCK_EX, 0, 0, 0, 0));
+    Close(Fd);
+    Child = Fork();
+    Check(Child >= 0);
+    if (!Child)
+    {
+        Check(!Sys(statx, -100, Dir, 0, 0x7ff, Stat, 0));
+        Check((Stat[7] & 07777) == 0700 && Stat[5] == Uid);
+        Check(!Sys(statx, -100, Name, 0, 0x7ff, Stat, 0) && (Stat[7] & 07777) == 0640);
+        Check(!Sys(fchmodat, -100, Name, 0600, 0, 0, 0));
+        Check(!Sys(flock, Copy, LOCK_EX | LOCK_NB, 0, 0, 0, 0));
+        Check(Sys(flock, Other, LOCK_SH | LOCK_NB, 0, 0, 0, 0) == -11);
+        Exit(0);
+    }
+    Join(Child);
+    Check(Sys(flock, Other, LOCK_EX | LOCK_NB, 0, 0, 0, 0) == -11);
+    Close(Copy);
+    Check(!Sys(flock, Other, LOCK_EX | LOCK_NB, 0, 0, 0, 0));
+    Check(!Sys(pipe2, Sync, 0, 0, 0, 0, 0));
+    Child = Fork();
+    Check(Child >= 0);
+    if (!Child)
+    {
+        Close(Other);
+        Fd = Sys(openat, -100, Name, O_RDONLY, 0, 0, 0);
+        Check(Fd >= 0 && Sys(flock, Fd, LOCK_SH | LOCK_NB, 0, 0, 0, 0) == -11);
+        Check(Write(Sync[1], "x", 1) == 1);
+        Check(!Sys(flock, Fd, LOCK_SH, 0, 0, 0, 0));
+        Exit(0);
+    }
+    Close(Sync[1]);
+    Check(Read(Sync[0], &Byte, 1) == 1);
+    Close(Sync[0]);
+    Close(Other);
+    Join(Child);
+    Check(!Sys(unlinkat, -100, Name, 0, 0, 0, 0));
+    Check(!Sys(unlinkat, -100, Dir, 0x200, 0, 0, 0));
+    Sys(umask, Mask, 0, 0, 0, 0, 0);
+    Print(1, "runtime file ABI passed\n");
+}
+
+static void
+TestNested(void)
+{
+    int Ep = Sys(epoll_create1, 0, 0, 0, 0, 0, 0);
+    int Inner = Sys(epoll_create1, 0, 0, 0, 0, 0, 0);
+    Event Interest = {1, 123}, Ready;
+    u64 Mask = 512, Old, Ticks;
+    unsigned Info[64], Queue[32] = {35, 0, -1};
+    int Chain[6], i;
+    struct { int Fd; short Events, Ready; } Watch;
+    word Bits, Zero[2] = {0};
+    word Time[4] = {0, 10000000}, Get[4];
+    int Signal, Timer, Clock, Self = Sys(getpid, 0, 0, 0, 0, 0, 0);
+
+    for (i = 0; i < 6; ++i)
+    {
+        Chain[i] = Sys(epoll_create1, 0, 0, 0, 0, 0, 0);
+        Check(Chain[i] >= 0);
+        if (i)
+        {
+            word Result = Sys(epoll_ctl, Chain[i - 1], 1, Chain[i], &Interest, 0, 0);
+            Check(i < 5 ? !Result : Result == -22 || Result == -40);
+        }
+    }
+    for (i = 0; i < 6; ++i)
+        Close(Chain[i]);
+    Check(Ep >= 0 && Inner >= 0 && !Ctl(1, Inner));
+    Check(Ctl(1, Ep) == -22);
+    Check(Sys(epoll_ctl, Inner, 1, Ep, &Interest, 0, 0) == -40);
+    Check(!Sys(rt_sigprocmask, 0, &Mask, &Old, 8, 0, 0));
+    Signal = Sys(signalfd4, -1, &Mask, 8, O_NONBLOCK | O_CLOEXEC, 0, 0);
+    Check(Signal >= 0 && Sys(fcntl, Signal, 1, 0, 0, 0, 0) == 1);
+    Check((Sys(fcntl, Signal, 3, 0, 0, 0, 0) & (O_NONBLOCK | O_ACCMODE)) == (O_NONBLOCK | O_RDWR));
+    Check(Write(Signal, "x", 1) == -22);
+    Check(!Sys(epoll_ctl, Inner, 1, Signal, &Interest, 0, 0));
+    Check(Read(Signal, Info, 128) == -11 && !Wait(0));
+    Mask = 0;
+    Check(Sys(signalfd4, Signal, &Mask, 8, 0, 0, 0) == Signal);
+    Check(!Sys(kill, Self, 10, 0, 0, 0, 0) && !Wait(0));
+    Mask = 512;
+    Check(Sys(signalfd4, Signal, &Mask, 8, 0, 0, 0) == Signal);
+    Check(Wait(1000) == 1 && Ready.Data == 123);
+    Check(Sys(epoll_pwait, Inner, &Ready, 1, 0, 0, 8) == 1);
+    Watch.Fd = Signal;
+    Watch.Events = 1;
+    Bits = 1UL << Signal;
+    Check(Sys(ppoll, &Watch, 1, Zero, 0, 8, 0) == 1 && Watch.Ready == 1);
+    Check(Sys(pselect6, Signal + 1, &Bits, 0, 0, Zero, 0) == 1 && Bits);
+    Check(Read(Signal, Info, 127) == -22);
+    Check(Read(Signal, Info, 128) == 128 && Info[0] == 10 && Info[3] == Self);
+#ifdef __NR_signalfd
+    Check(Sys(signalfd, Signal, &Mask, 8, 0, 0, 0) == Signal);
+#endif
+    Mask = 1ULL << 34;
+    Check(!Sys(rt_sigprocmask, 0, &Mask, 0, 8, 0, 0));
+    Check(Sys(signalfd4, Signal, &Mask, 8, 0, 0, 0) == Signal);
+    for (i = 0; i < 2; ++i)
+    {
+        unsigned Sender = sizeof(word) == 8 ? 4 : 3;
+        Queue[Sender] = Self;
+        Queue[Sender + 2] = 42 + i;
+        Check(!Sys(rt_sigqueueinfo, Self, 35, Queue, 0, 0, 0));
+    }
+    Check(Wait(1000) == 1 && Read(Signal, Info, sizeof(Info)) == sizeof(Info));
+    Check(Info[0] == 35 && Info[11] == 42 && Info[32] == 35 && Info[43] == 43);
+    Check(!Wait(0) && !Sys(rt_sigprocmask, 2, &Old, 0, 8, 0, 0));
+    Close(Signal);
+    for (Clock = 0; Clock <= 7; Clock += Clock ? 6 : 1)
+    {
+        Timer = Sys(timerfd_create, Clock, O_NONBLOCK, 0, 0, 0, 0);
+        Check(Timer >= 0 && !Sys(epoll_ctl, Inner, 1, Timer, &Interest, 0, 0));
+        Check(!Sys(clock_gettime, Clock, Time + 2, 0, 0, 0, 0));
+        if ((Time[3] += 30000000) >= 1000000000)
+        {
+            ++Time[2];
+            Time[3] -= 1000000000;
+        }
+        Check(!Sys(timerfd_settime, Timer, 1, Time, 0, 0, 0));
+        Check(!Sys(timerfd_gettime, Timer, Get, 0, 0, 0, 0) && !Get[0] && Get[1] == Time[1]);
+#ifdef __i386__
+        {
+            u64 Wide[5] = {0, 0, 0, 0, 123};
+            Check(!Sys(timerfd_gettime64, Timer, Wide, 0, 0, 0, 0));
+            Check(!Wide[0] && Wide[1] == Time[1] && Wide[4] == 123);
+        }
+#endif
+        Check(Wait(2000) == 1 && Read(Timer, &Ticks, 8) == 8 && Ticks);
+        Close(Timer);
+    }
+    Close(Inner);
+    Close(Ep);
+    Print(1, "nested event ABI passed\n");
+}
+
+static void
+TestResize(void)
+{
+    int Fd = Sys(memfd_create, "pool", 2, 0, 0, 0, 0);
+    int *Data, *Alias, *Target, Child;
+    unsigned Size = 16 << 20;
+
+    Check(Fd >= 0 && !Sys(ftruncate, Fd, 4096, 0, 0, 0, 0));
+    Data = Map(Fd, 4096, 0, 3, MAP_SHARED);
+    Data[0] = 123;
+    Child = Fork();
+    Check(Child >= 0);
+    if (!Child)
+    {
+        Check(!Sys(ftruncate, Fd, Size, 0, 0, 0, 0));
+        Alias = Map(Fd, Size, 0, 3, MAP_SHARED);
+        Alias[Size / 4 - 1] = 456;
+        Exit(0);
+    }
+    Join(Child);
+    Data = (int *)Sys(mremap, Data, 4096, Size, 1, 0, 0);
+    Check((__UINTPTR_TYPE__)Data < (__UINTPTR_TYPE__)-4095 && Data[0] == 123 && Data[Size / 4 - 1] == 456);
+    Target = Map(-1, Size, 0, 3, MAP_PRIVATE | MAP_ANONYMOUS);
+    Check(Sys(mremap, Data, Size, Size, 3, Target, 0) == (word)Target);
+    Alias = Map(Fd, Size, 0, 3, MAP_SHARED);
+    Target[1] = 789;
+    Check(Alias[1] == 789 && Target[0] == 123);
+    Check(!Sys(munmap, Alias, Size, 0, 0, 0, 0));
+    Check(!Sys(munmap, Target, Size, 0, 0, 0, 0));
+    Check(!Sys(ftruncate, Fd, 4096, 0, 0, 0, 0) && !Sys(ftruncate, Fd, Size, 0, 0, 0, 0));
+    Alias = Map(Fd, Size, 0, 3, MAP_SHARED);
+    Check(!Alias[Size / 4 - 1] && Alias[1] == 789);
+    Check(!Sys(munmap, Alias, Size, 0, 0, 0, 0));
+    Check(!Sys(fcntl, Fd, 1033, 15, 0, 0, 0));
+    Check(Sys(ftruncate, Fd, Size + 4096, 0, 0, 0, 0) == -1);
+    Check(Sys(ftruncate, Fd, 0, 0, 0, 0, 0) == -1);
+    Check(Sys(fcntl, Fd, 1033, 8, 0, 0, 0) == -1);
+    Close(Fd);
+
+    Fd = Sys(openat, -100, "lx-pool", O_CREAT | O_EXCL | O_RDWR, 0600, 0, 0);
+    Check(Fd >= 0 && !Sys(ftruncate, Fd, 131072, 0, 0, 0, 0));
+    Data = Map(Fd, 65536, 0, 3, MAP_SHARED);
+    Alias = Map(Fd, 131072, 0, 3, MAP_SHARED);
+    Close(Fd);
+    Data[0] = 11;
+    Alias[20000] = 22;
+    Data = (int *)Sys(mremap, Data, 65536, 131072, 1, 0, 0);
+    Check((__UINTPTR_TYPE__)Data < (__UINTPTR_TYPE__)-4095 && Data[0] == 11 && Data[20000] == 22);
+    Data[20000] = 33;
+    Check(Alias[20000] == 33);
+    Check(!Sys(munmap, Data, 131072, 0, 0, 0, 0));
+    Check(!Sys(munmap, Alias, 131072, 0, 0, 0, 0));
+    Check(!Sys(unlinkat, -100, "lx-pool", 0, 0, 0, 0));
+    Print(1, "shared resize ABI passed\n");
+}
+
+static void
+TestSenderExit(int Type)
+{
+    int S[2], Pipe[2], Other[2], Child, Size, Cred[3], Self;
+    char Byte = 'P';
+    Vector Io = {(word)&Byte, 1};
+    Control Rights = {sizeof(word) + 20, 1, 1, {0}};
+    Message Msg = {0, 0, &Io, 1, &Rights, sizeof(Rights), 0};
+
+    Pair(Type | O_NONBLOCK, S);
+    Pair(1, Other);
+    Check(!Sys(pipe2, Pipe, 0, 0, 0, 0, 0));
+    Self = Sys(getpid, 0, 0, 0, 0, 0, 0);
+    Check(Sys(recvmsg, S[0], &Msg, 64, 0, 0, 0) == -11);
+    Child = Fork();
+    Check(Child >= 0);
+    if (!Child)
+    {
+        Close(S[0]);
+        Rights.Fd[0] = Sys(memfd_create, "transfer", 0, 0, 0, 0, 0);
+        Rights.Fd[1] = Pipe[1];
+        Rights.Fd[2] = Other[1];
+        Msg.Size = Rights.Size;
+        Check(Write(Rights.Fd[0], "m", 1) == 1);
+        Check(Sys(sendmsg, S[1], &Msg, 64, 0, 0, 0) == 1);
+        Exit(0);
+    }
+    Close(S[1]);
+    Close(Pipe[1]);
+    Close(Other[1]);
+    Join(Child);
+    Size = sizeof(Cred);
+    Check(!Sys(getsockopt, S[0], 1, 17, Cred, &Size, 0) && Cred[0] == Self && Size == sizeof(Cred));
+#ifdef __i386__
+    Check(Cred[1] == Sys(getuid32, 0, 0, 0, 0, 0, 0) && Cred[2] == Sys(getgid32, 0, 0, 0, 0, 0, 0));
+#else
+    Check(Cred[1] == Sys(getuid, 0, 0, 0, 0, 0, 0) && Cred[2] == Sys(getgid, 0, 0, 0, 0, 0, 0));
+#endif
+    Check(Sys(recvmsg, S[0], &Msg, 0x40000040, 0, 0, 0) == 1 && !(Msg.Flags & 8));
+    Check(Sys(fcntl, Rights.Fd[0], 1, 0, 0, 0, 0) == 1);
+    Check(Sys(pread64, Rights.Fd[0], &Byte, 1, 0, 0, 0) == 1 && Byte == 'm');
+    Check(Write(Rights.Fd[1], "p", 1) == 1 && Read(Pipe[0], &Byte, 1) == 1 && Byte == 'p');
+    Check(Write(Rights.Fd[2], "s", 1) == 1 && Read(Other[0], &Byte, 1) == 1 && Byte == 's');
+    Close(Rights.Fd[0]);
+    Close(Rights.Fd[1]);
+    Close(Rights.Fd[2]);
+    Close(S[0]);
+    Close(Pipe[0]);
+    Close(Other[0]);
+}
+
 void
 TestIpc(word *StackBase)
 {
@@ -534,6 +805,13 @@ TestIpc(word *StackBase)
 
     if (StackBase[0] == 2)
         AfterExec();
+    TestRuntimeFiles();
+    TestNested();
+    TestResize();
+    TestSenderExit(1);
+    TestSenderExit(2);
+    TestSenderExit(5);
+    Print(1, "sender exit ABI passed\n");
     TestThreads();
     TestEvents();
     TestExec((const char *)StackBase[1]);

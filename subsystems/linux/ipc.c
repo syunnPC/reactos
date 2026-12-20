@@ -25,6 +25,8 @@ LxAttachState(LX_FILE *File, HANDLE Section)
     SIZE_T Bytes = 0;
 
     File->Shared = Section;
+    if (File->Type == LxRegular || File->Type == LxDirectory)
+        return STATUS_SUCCESS;
     return NtMapViewOfSection(
         Section, NtCurrentProcess(), (PVOID *)&File->State, 0, 0, NULL, &Bytes, ViewShare, 0, PAGE_READWRITE);
 }
@@ -202,7 +204,23 @@ LxMemTruncate(LX_FILE *File, LONGLONG Size)
         (Size > State->Size && (State->Seals & LX_SEAL_GROW)))
         Result = -1;
     else if (Size < State->Size)
-        Result = MemCopy(File, NULL, State->Size - Size, TRUE, Size);
+    {
+        /* Keep the section shared by existing mappings. Bound the temporary
+         * view so a large shrink also works in a fragmented 32-bit process. */
+        LONGLONG End = State->Size;
+        while (!Result && End > Size)
+        {
+            ULONG Bytes = min(End - Size, 1024 * 1024);
+            End -= Bytes;
+            Result = MemCopy(File, NULL, Bytes, TRUE, End);
+        }
+    }
+    else if (Size > State->Size && (State->Size & (PAGE_SIZE - 1)))
+    {
+        /* A shared writer can dirty the last page beyond the logical EOF. */
+        LONGLONG End = min(Size, (State->Size + PAGE_SIZE - 1) & ~(LONGLONG)(PAGE_SIZE - 1));
+        Result = MemCopy(File, NULL, End - State->Size, TRUE, State->Size);
+    }
     if (!Result)
         State->Size = Size;
     LxIpcUnlock();
@@ -309,7 +327,7 @@ static LONGLONG
 TimerNow(LX_STATE *State)
 {
     LARGE_INTEGER Now;
-    if (State->Clock)
+    if (State->Clock || State->Relative)
         return LxMonotonicTime();
     NtQuerySystemTime(&Now);
     return Now.QuadPart - LX_EPOCH;
@@ -330,7 +348,7 @@ ArmTimer(LX_FILE *File)
         NtSetTimer(File->Handle, &Due, NULL, NULL, FALSE, 0, NULL);
         return NtCancelTimer(File->Handle, NULL);
     }
-    if (State->Clock)
+    if (State->Clock || State->Relative)
     {
         Due.QuadPart = TimerNow(State) - State->Due;
         Due.QuadPart = min(-1, Due.QuadPart);
@@ -386,8 +404,13 @@ TimerControl(ULONG Fd, ULONG Flags, PUCHAR Set, PVOID Get, BOOLEAN Wide)
     }
     if (Set && !Result)
     {
-        if (Initial && !(Flags & 1))
+        /* Relative CLOCK_REALTIME timers must ignore wall clock changes. */
+        State->Relative = !(Flags & 1);
+        if (Initial && State->Relative)
+        {
+            Now = LxMonotonicTime();
             Initial = min(Initial, MAXLONGLONG - Now) + Now;
+        }
         State->Due = min(Initial, MAXLONGLONG - LX_EPOCH);
         State->Interval = Period;
         State->Sequence++;
@@ -455,7 +478,13 @@ CounterIo(LX_FILE *File, LX_IOVEC *Vector, ULONG Count, BOOLEAN Write)
                 Result = FileCopyOut(Io.Base, &Value, sizeof(Value));
                 if (!Result)
                 {
-                    State->Due = State->Interval ? State->Due + State->Interval * Value : 0;
+                    if (State->Interval)
+                    {
+                        LONGLONG Next = State->Interval - (Now - State->Due) % State->Interval;
+                        State->Due = Now + min(Next, MAXLONGLONG - LX_EPOCH - Now);
+                    }
+                    else
+                        State->Due = 0;
                     ArmTimer(File);
                 }
             }
@@ -512,6 +541,8 @@ LxIpcIo(LX_FILE *File, LX_IOVEC *Vector, ULONG Count, BOOLEAN Write, BOOLEAN Pos
         return -29;
     if (File->Type == LxSocket)
         return LxSocketIo(File, Vector, Count, Write);
+    if (File->Type == LxSignal)
+        return Write ? -22 : LxSignalRead(File, Vector, Count);
     if (File->Type == LxEpoll)
         return -22;
     return CounterIo(File, Vector, Count, Write);
@@ -523,6 +554,12 @@ LxIpcSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D
     LONG_PTR Result;
     switch (Number)
     {
+#ifndef _M_ARM64
+        case LX_LEGACY_NR(321, 282, 1307):
+            return LxSignalFd(A, (PVOID)B, C, 0);
+#endif
+        case LX_NR(327, 289, 74, 1313):
+            return LxSignalFd(A, (PVOID)B, C, D);
         case LX_NR(356, 319, 279, 1340):
             return MemCreate((PCSTR)A, B);
 #ifndef _M_ARM64

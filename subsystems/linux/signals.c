@@ -366,6 +366,136 @@ Take(LX_SIGNAL_THREAD *Thread, ULONGLONG Set, LX_SIGINFO *Info, BOOLEAN Waiting)
     return FALSE;
 }
 
+typedef struct
+{
+    LONG Signal, Error, Code;
+    ULONG Pid, Uid;
+    LONG Fd;
+    ULONG Tid, Band, Overrun, Trap;
+    LONG Status, Integer;
+    ULONGLONG Pointer, UserTime, SystemTime, Address;
+    USHORT AddressLsb, Pad;
+    LONG Syscall;
+    ULONGLONG CallAddress;
+    ULONG Architecture;
+    UCHAR Reserved[28];
+} LX_SIGNAL_RECORD;
+C_ASSERT(sizeof(LX_SIGNAL_RECORD) == 128);
+
+LONG
+LxSignalFd(LONG Fd, PVOID User, SIZE_T Size, ULONG Flags)
+{
+    LX_FILE *File;
+    ULONGLONG Mask;
+    LONG Result;
+
+    if (Size != sizeof(Mask) || (Flags & ~LX_FD_FLAGS))
+        return -22;
+    if (!FileCopyIn(&Mask, User, sizeof(Mask)))
+        return -14;
+    if (Fd == -1)
+    {
+        Result = LxNewIpcFile(LxSignal, Flags & LX_O_NONBLOCK, 0, &File);
+        if (Result)
+            return Result;
+    }
+    else
+    {
+        File = LxLookup(Fd);
+        if (!File)
+            return -9;
+        if (File->Type != LxSignal)
+        {
+            LxRelease(File);
+            return -22;
+        }
+    }
+    LxIpcLock();
+    File->State->Counter = Mask & ~LX_UNBLOCKABLE;
+    ++File->State->Sequence;
+    LxNotify();
+    LxIpcUnlock();
+    if (Fd == -1)
+        return LxInstall(File, 0, FALSE, !!(Flags & LX_O_CLOEXEC));
+    LxRelease(File);
+    return Fd;
+}
+
+LONG
+LxSignalEvents(LX_FILE *File, PULONG Sequence)
+{
+    BOOLEAN Ready;
+
+    LxIpcLock();
+    Ready = Take(LxCurrentSignals(), File->State->Counter, NULL, TRUE);
+    if (Sequence)
+        *Sequence = File->State->Sequence;
+    LxIpcUnlock();
+    return Ready ? LX_POLLIN | LX_POLLRDNORM : 0;
+}
+
+LONG
+LxSignalRead(LX_FILE *File, LX_IOVEC *Vector, ULONG Count)
+{
+    LX_SIGNAL_THREAD *Thread = LxCurrentSignals();
+    LX_SIGNAL_RECORD Record;
+    LX_SIGINFO Info;
+    LX_IOVEC Io;
+    LX_WAIT_SET Set;
+    LONG Total = 0, Result;
+    ULONG i;
+
+    for (i = 0; i < Count; ++i)
+    {
+        if (!FileCopyIn(&Io, &Vector[i], sizeof(Io)))
+            return Total ? Total : -14;
+        while (Io.Length >= sizeof(Record))
+        {
+            if (!LxAccessible(Io.Base, sizeof(Record), TRUE))
+                return Total ? Total : -14;
+            LxIpcLock();
+            if (!Take(Thread, File->State->Counter, &Info, TRUE))
+            {
+                if (Total || (File->State->Flags & LX_O_NONBLOCK))
+                {
+                    LxIpcUnlock();
+                    return Total ? Total : -11;
+                }
+                LxBeginWait(&Set, TRUE);
+                LxIpcUnlock();
+                Result = LxWaitSet(&Set, MAXLONGLONG);
+                if (Result)
+                    return Result;
+                continue;
+            }
+            ++File->State->Sequence;
+            LxNotify();
+            LxIpcUnlock();
+            RtlZeroMemory(&Record, sizeof(Record));
+            Record.Signal = Info.Signal;
+            Record.Error = Info.Error;
+            Record.Code = Info.Code;
+            Record.Pid = Info.Sender.Pid;
+            Record.Uid = Info.Sender.Uid;
+            if (Info.Code < 0)
+            {
+                ULONG_PTR Value;
+                RtlCopyMemory(&Value, Info.Data + 8, sizeof(Value));
+                Record.Integer = (LONG)Value;
+                Record.Pointer = Value;
+            }
+            else if (Info.Signal == LX_SIGCHLD)
+                Record.Status = Info.Sender.Status;
+            if (FileCopyOut(Io.Base, &Record, sizeof(Record)))
+                return Total ? Total : -14;
+            Io.Base = (PUCHAR)Io.Base + sizeof(Record);
+            Io.Length -= sizeof(Record);
+            Total += sizeof(Record);
+        }
+    }
+    return Total ? Total : -22;
+}
+
 BOOLEAN
 LxInterrupted(VOID)
 {

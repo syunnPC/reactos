@@ -89,11 +89,13 @@ typedef struct
     ULONG Generation, Free, Used;
     LX_ENDPOINT Sockets[4096];
     LX_BLOCK Blocks[4096];
+    LX_SESSION_FILES Files;
 } LX_TRANSPORT;
 
 static LX_TRANSPORT *Transport;
 static HANDLE Mutant, Arena;
 LUID LxLogon;
+LX_SESSION_FILES *LxSessionFiles;
 
 VOID
 LxIpcLock(VOID)
@@ -154,6 +156,8 @@ LxInitializeIpc(VOID)
     if (NT_SUCCESS(Status))
         Status = NtMapViewOfSection(
             Arena, NtCurrentProcess(), (PVOID *)&Transport, 0, 0, NULL, &Bytes, ViewShare, 0, PAGE_READWRITE);
+    if (NT_SUCCESS(Status))
+        LxSessionFiles = &Transport->Files;
     LxIpcUnlock();
     return Status;
 }
@@ -307,6 +311,14 @@ Peer(LX_ENDPOINT *Socket)
     return Endpoint(Socket->Peer, Socket->PeerId);
 }
 
+static VOID
+SocketCredentials(LX_ENDPOINT *Socket)
+{
+    Socket->Credentials.Pid = LxGetPid();
+    Socket->Credentials.Uid = LxUserId;
+    Socket->Credentials.Gid = LxGroupId;
+}
+
 static ULONG
 AllocateSocket(ULONG Type)
 {
@@ -326,9 +338,7 @@ AllocateSocket(ULONG Type)
         Socket->Local.Family = 1;
         Socket->Local.Length = 2;
         Socket->ReadLimit = Socket->WriteLimit = LX_BUFFER_SIZE;
-        Socket->Credentials.Pid = LxGetPid();
-        Socket->Credentials.Uid = LxUserId;
-        Socket->Credentials.Gid = LxGroupId;
+        SocketCredentials(Socket);
         return i;
     }
     return 0;
@@ -556,6 +566,7 @@ BindConnect(LX_FILE *File, LX_ENDPOINT *Socket, PVOID User, ULONG Size, BOOLEAN 
         Server->Owner = Other->Owner;
         Server->Credentials = Other->Credentials;
         Server->PassCred = Other->PassCred;
+        SocketCredentials(Socket);
         SetPeer(Socket, Server);
         SetPeer(Server, Socket);
         if (Other->Tail)
@@ -707,6 +718,15 @@ LoadRight(LX_RIGHT *Right, HANDLE Owner, BOOLEAN Peek, BOOLEAN Install, BOOLEAN 
     {
         LxRelease(File);
         return 0;
+    }
+    if (File->Type == LxSocket)
+    {
+        LX_ENDPOINT *Socket = Endpoint(File->Socket, File->Id);
+        if (Socket && Socket->Owner != ProcessId())
+        {
+            Socket->Alternate = Socket->Owner;
+            Socket->Owner = ProcessId();
+        }
     }
     return LxInstall(File, 0, FALSE, CloseOnExec);
 }
@@ -984,10 +1004,15 @@ SendPacket(LX_FILE *File, LX_ENDPOINT *Socket, LX_MESSAGE *Message, ULONG Flags,
         if (Packet.Owner == ProcessId() && Other->Alternate)
             Packet.Owner = Other->Alternate;
         Owner = OpenOwner(Packet.Owner);
+        if (!Owner && Other->Alternate)
+        {
+            Packet.Owner = Packet.Owner == Other->Owner ? Other->Alternate : Other->Owner;
+            Owner = OpenOwner(Packet.Owner);
+        }
         if (!Owner)
         {
-            Packet.Owner = ProcessId();
-            Owner = NtCurrentProcess();
+            FreeBlocks(Index);
+            return -32;
         }
         for (i = 0; i < Count; ++i)
         {
@@ -1335,6 +1360,7 @@ SocketOperation(ULONG Op, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, UL
                         Result = -95;
                     else if (Socket->Bound && !Socket->Peer)
                     {
+                        SocketCredentials(Socket);
                         Socket->Listening = TRUE;
                         Socket->Backlog = max(1, min((ULONG)B, 4096));
                         Socket->Owner = ProcessId();
