@@ -314,3 +314,10 @@ NtAlpcCreateSectionView 3
 NtAlpcDeleteSectionView 3
 NtAlpcCreateResourceReserve 4
 NtAlpcDeleteResourceReserve 3
+NtAlpcCreateSecurityContext 3
+NtAlpcDeleteSecurityContext 3
+NtAlpcRevokeSecurityContext 3
+NtAlpcImpersonateClientOfPort 3
+NtAlpcOpenSenderProcess 6
+NtAlpcOpenSenderThread 6
+NtRemoveIoCompletionEx 6

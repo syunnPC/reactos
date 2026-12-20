@@ -440,6 +440,33 @@ NtQueryIoCompletion(IN  HANDLE IoCompletionHandle,
     return Status;
 }
 
+static VOID
+IopConsumeCompletion(
+    _In_ PLIST_ENTRY Entry,
+    _Out_ PFILE_IO_COMPLETION_INFORMATION Info)
+{
+    PIOP_MINI_COMPLETION_PACKET Packet = CONTAINING_RECORD(Entry, IOP_MINI_COMPLETION_PACKET, ListEntry);
+    PIRP Irp;
+
+    if (Packet->PacketType == IopCompletionPacketIrp)
+    {
+        Irp = CONTAINING_RECORD(Entry, IRP, Tail.Overlay.ListEntry);
+        Info->KeyContext = Irp->Tail.CompletionKey;
+        Info->ApcContext = Irp->Overlay.AsynchronousParameters.UserApcContext;
+        Info->IoStatusBlock = Irp->IoStatus;
+        IoFreeIrp(Irp);
+    }
+    else
+    {
+        Info->KeyContext = Packet->KeyContext;
+        Info->ApcContext = Packet->ApcContext;
+        Info->IoStatusBlock.Pointer = NULL;
+        Info->IoStatusBlock.Status = Packet->IoStatus;
+        Info->IoStatusBlock.Information = Packet->IoStatusInformation;
+        IopFreeMiniPacket(Packet);
+    }
+}
+
 NTSTATUS
 NTAPI
 NtRemoveIoCompletion(IN HANDLE IoCompletionHandle,
@@ -450,16 +477,11 @@ NtRemoveIoCompletion(IN HANDLE IoCompletionHandle,
 {
     LARGE_INTEGER SafeTimeout;
     PKQUEUE Queue;
-    PIOP_MINI_COMPLETION_PACKET Packet;
     PLIST_ENTRY ListEntry;
     KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
     NTSTATUS Status;
-    PIRP Irp;
-    PVOID Apc, Key;
-    IO_STATUS_BLOCK IoStatus;
+    FILE_IO_COMPLETION_INFORMATION Info;
     PAGED_CODE();
-
-    RtlZeroMemory(&IoStatus, sizeof(IoStatus));
 
     /* Check if the call was from user mode */
     if (PreviousMode != KernelMode)
@@ -509,46 +531,15 @@ NtRemoveIoCompletion(IN HANDLE IoCompletionHandle,
         }
         else
         {
-            /* Get the Packet Data */
-            Packet = CONTAINING_RECORD(ListEntry,
-                                       IOP_MINI_COMPLETION_PACKET,
-                                       ListEntry);
-
-            /* Check if this is piggybacked on an IRP */
-            if (Packet->PacketType == IopCompletionPacketIrp)
-            {
-                /* Get the IRP */
-                Irp = CONTAINING_RECORD(ListEntry,
-                                        IRP,
-                                        Tail.Overlay.ListEntry);
-
-                /* Save values */
-                Key = Irp->Tail.CompletionKey;
-                Apc = Irp->Overlay.AsynchronousParameters.UserApcContext;
-                IoStatus = Irp->IoStatus;
-
-                /* Free the IRP */
-                IoFreeIrp(Irp);
-            }
-            else
-            {
-                /* Save values */
-                Key = Packet->KeyContext;
-                Apc = Packet->ApcContext;
-                IoStatus.Status = Packet->IoStatus;
-                IoStatus.Information = Packet->IoStatusInformation;
-
-                /* Free the packet */
-                IopFreeMiniPacket(Packet);
-            }
+            IopConsumeCompletion(ListEntry, &Info);
 
             /* Enter SEH to write back the values */
             _SEH2_TRY
             {
                 /* Write the values to caller */
-                *ApcContext = Apc;
-                *KeyContext = Key;
-                *IoStatusBlock = IoStatus;
+                *ApcContext = Info.ApcContext;
+                *KeyContext = Info.KeyContext;
+                *IoStatusBlock = Info.IoStatusBlock;
             }
             _SEH2_EXCEPT(ExSystemExceptionFilter())
             {
@@ -563,6 +554,92 @@ NtRemoveIoCompletion(IN HANDLE IoCompletionHandle,
     }
 
     /* Return status */
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+NtRemoveIoCompletionEx(
+    HANDLE IoCompletionHandle,
+    PFILE_IO_COMPLETION_INFORMATION IoCompletionInformation,
+    ULONG Count,
+    PULONG NumEntriesRemoved,
+    PLARGE_INTEGER Timeout,
+    BOOLEAN Alertable)
+{
+    KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
+    LARGE_INTEGER SafeTimeout, Poll = {{0}};
+    PLIST_ENTRY Entries[16];
+    FILE_IO_COMPLETION_INFORMATION Info[RTL_NUMBER_OF(Entries)];
+    PKQUEUE Queue;
+    ULONG Removed = 0, Batch, Requested, i;
+    NTSTATUS Status;
+    PAGED_CODE();
+
+    if (!Count || Count > MAXULONG_PTR / sizeof(*Info))
+        return STATUS_INVALID_PARAMETER;
+
+    if (PreviousMode != KernelMode)
+    {
+        _SEH2_TRY
+        {
+            ProbeForWrite(IoCompletionInformation, Count * sizeof(*Info), TYPE_ALIGNMENT(FILE_IO_COMPLETION_INFORMATION));
+            ProbeForWriteUlong(NumEntriesRemoved);
+            if (Timeout)
+            {
+                SafeTimeout = ProbeForReadLargeInteger(Timeout);
+                Timeout = &SafeTimeout;
+            }
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+            _SEH2_YIELD(return _SEH2_GetExceptionCode());
+        }
+        _SEH2_END;
+    }
+
+    Status = ObReferenceObjectByHandle(IoCompletionHandle,
+                                       IO_COMPLETION_MODIFY_STATE,
+                                       IoCompletionType,
+                                       PreviousMode,
+                                       (PVOID *)&Queue,
+                                       NULL);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    _SEH2_TRY
+    {
+        do
+        {
+            Requested = min(Count - Removed, RTL_NUMBER_OF(Entries));
+            Batch = KeRemoveQueueEx(Queue, PreviousMode, Alertable, Timeout, Entries, Requested);
+            if (!Batch)
+            {
+                if (!Removed)
+                    Status = (NTSTATUS)(ULONG_PTR)Entries[0];
+                break;
+            }
+
+            /* Release the entire batch before touching user memory. */
+            for (i = 0; i < Batch; ++i)
+                IopConsumeCompletion(Entries[i], &Info[i]);
+            RtlCopyMemory(IoCompletionInformation + Removed, Info, Batch * sizeof(*Info));
+            Removed += Batch;
+
+            /* Only the first dequeue may block. */
+            Timeout = &Poll;
+            Alertable = FALSE;
+        } while (Removed < Count && Batch == Requested);
+
+        *NumEntriesRemoved = Removed;
+    }
+    _SEH2_EXCEPT(ExSystemExceptionFilter())
+    {
+        Status = _SEH2_GetExceptionCode();
+    }
+    _SEH2_END;
+
+    ObDereferenceObject(Queue);
     return Status;
 }
 

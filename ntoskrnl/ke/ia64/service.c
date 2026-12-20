@@ -41,6 +41,8 @@ KiIa64SystemService(_Inout_ PKTRAP_FRAME Trap)
     KeGetCurrentPrcb()->KeSystemCalls++;
     if (Index >= NUMBER_SERVICE_TABLES)
         return STATUS_INVALID_SYSTEM_SERVICE;
+    if (Index == WIN32K_SERVICE_INDEX && !PsGetWin32Session())
+        return STATUS_ACCESS_DENIED;
     Table += Index;
     Service &= SERVICE_NUMBER_MASK;
     if (Service >= Table->Limit || !Table->Base[Service])

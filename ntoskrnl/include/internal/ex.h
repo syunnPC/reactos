@@ -1569,6 +1569,18 @@ XIPInit(
 #define ExfInterlockedCompareExchange64UL(Destination, Exchange, Comperand) \
    (ULONGLONG)ExfInterlockedCompareExchange64((PLONGLONG)(Destination), (PLONGLONG)(Exchange), (PLONGLONG)(Comperand))
 
+#if NTDDI_VERSION < NTDDI_VISTA
+ULONG
+NTAPI
+KeRemoveQueueEx(
+    _Inout_ PKQUEUE Queue,
+    _In_ KPROCESSOR_MODE WaitMode,
+    _In_ BOOLEAN Alertable,
+    _In_opt_ PLARGE_INTEGER Timeout,
+    _Out_writes_to_(Count, return) PLIST_ENTRY *EntryArray,
+    _In_ ULONG Count);
+#endif
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

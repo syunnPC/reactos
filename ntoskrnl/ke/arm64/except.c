@@ -29,6 +29,8 @@ KiSystemService(
     KeGetCurrentPrcb()->KeSystemCalls++;
     if (Index >= NUMBER_SERVICE_TABLES)
         return STATUS_INVALID_SYSTEM_SERVICE;
+    if (Index == WIN32K_SERVICE_INDEX && !PsGetWin32Session())
+        return STATUS_ACCESS_DENIED;
     Table += Index;
     Service &= SERVICE_NUMBER_MASK;
     if (Service >= Table->Limit || !Table->Base[Service])
@@ -347,7 +349,7 @@ KiArm64TrapDispatch(
         if (KeGetTrapFrameInterruptState(Trap))
             _enable();
         if (Service && Mode == UserMode && ((Trap->Esr & 0xFFFF) >> TABLE_OFFSET_BITS) == WIN32K_SERVICE_INDEX &&
-            Thread->ServiceTable == KeServiceDescriptorTable)
+            Thread->ServiceTable == KeServiceDescriptorTable && PsGetWin32Session())
         {
             /* Conversion may replace the stack containing both frames. */
             return TRUE;

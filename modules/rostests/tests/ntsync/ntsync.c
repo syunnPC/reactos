@@ -10,6 +10,7 @@
 #define NTOS_MODE_USER
 #include <ndk/exfuncs.h>
 #include <ndk/kefuncs.h>
+#include <ndk/iofuncs.h>
 #include <ndk/obfuncs.h>
 #include <ndk/psfuncs.h>
 #include <ndk/rtlfuncs.h>
@@ -327,6 +328,153 @@ TestCondition(VOID)
     Check(NT_SUCCESS(RtlDeleteCriticalSection(&Cs)));
 }
 
+static LONG WaitValue, Finished;
+
+static NTSTATUS NTAPI
+WaitWorker(PVOID Argument)
+{
+    LARGE_INTEGER Timeout;
+    ULONG i;
+    LONG Compare = 0;
+    NTSTATUS Status;
+
+    Check(NT_SUCCESS(NtSetEvent(ReadyEvent, NULL)));
+    for (i = 0; i < 64; ++i)
+    {
+        Timeout.QuadPart = (i & 1) ? -1 : -10000;
+        Status = RtlWaitOnAddress(&WaitValue, &Compare, sizeof(Compare), &Timeout);
+        Check(Status == STATUS_SUCCESS || Status == STATUS_TIMEOUT);
+        Acquire();
+        Status = SleepCondition(&Timeout);
+        Check(Status == STATUS_SUCCESS || Status == STATUS_TIMEOUT);
+        Release();
+    }
+    InterlockedIncrement(&Finished);
+    return STATUS_SUCCESS;
+}
+
+static VOID
+TestWaitReuse(VOID)
+{
+    HANDLE Threads[8];
+    ULONG i;
+    RTL_USER_PROCESS_INFORMATION Child;
+    PROCESS_BASIC_INFORMATION Info;
+    LARGE_INTEGER Timeout;
+    LONG Compare = 0;
+    NTSTATUS Status;
+
+    Check(NT_SUCCESS(RtlInitializeCriticalSection(&Cs)));
+    for (Mode = Critical; Mode <= Shared; ++Mode)
+    {
+        Finished = 0;
+        for (i = 0; i < RTL_NUMBER_OF(Threads); ++i)
+            Threads[i] = Start(WaitWorker, NULL);
+        while (InterlockedCompareExchange(&Finished, 0, 0) != RTL_NUMBER_OF(Threads))
+        {
+            RtlWakeAddressSingle(&WaitValue);
+            RtlWakeConditionVariable(&Condition);
+            RtlWakeAddressAll(&WaitValue);
+            RtlWakeAllConditionVariable(&Condition);
+            NtYieldExecution();
+        }
+        for (i = 0; i < RTL_NUMBER_OF(Threads); ++i)
+            Join(Threads[i]);
+        Timeout.QuadPart = -1;
+        Check(RtlWaitOnAddress(&WaitValue, &Compare, sizeof(Compare), &Timeout) == STATUS_TIMEOUT);
+        Acquire();
+        Check(SleepCondition(&Timeout) == STATUS_TIMEOUT);
+        Release();
+    }
+    Check(NT_SUCCESS(RtlDeleteCriticalSection(&Cs)));
+
+    /* The child must discard the parent's cached, non-inheritable events. */
+    Status = RtlCloneUserProcess(RTL_CLONE_PROCESS_FLAGS_INHERIT_HANDLES, NULL, NULL, NULL, &Child);
+    if (Status == STATUS_PROCESS_CLONED)
+    {
+        Check(RtlWaitOnAddress(&WaitValue, &Compare, sizeof(Compare), &Timeout) == STATUS_TIMEOUT);
+        NtTerminateProcess(NtCurrentProcess(), STATUS_SUCCESS);
+    }
+    Check(Status == STATUS_SUCCESS);
+    Wait(Child.ProcessHandle);
+    Check(NT_SUCCESS(NtQueryInformationProcess(Child.ProcessHandle, ProcessBasicInformation, &Info, sizeof(Info), NULL)));
+    Check(Info.ExitStatus == STATUS_SUCCESS);
+    NtClose(Child.ThreadHandle);
+    NtClose(Child.ProcessHandle);
+}
+
+static VOID NTAPI
+CompletionApc(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    *(PBOOLEAN)Context = TRUE;
+}
+
+static NTSTATUS NTAPI
+PostCompletion(PVOID Port)
+{
+    Check(NT_SUCCESS(NtSetEvent(ReadyEvent, NULL)));
+    Wait(Proceed);
+    return NtSetIoCompletion(Port, Port, NULL, STATUS_SUCCESS, 42);
+}
+
+static NTSTATUS NTAPI
+AlertableWorker(PVOID Port)
+{
+    FILE_IO_COMPLETION_INFORMATION Entry;
+    ULONG Count;
+
+    Check(NT_SUCCESS(NtSetEvent(ReadyEvent, NULL)));
+    Check(NtRemoveIoCompletionEx(Port, &Entry, 1, &Count, &Limit, TRUE) == STATUS_USER_APC);
+    Check(Count == 0);
+    return STATUS_SUCCESS;
+}
+
+static VOID
+TestCompletion(VOID)
+{
+    FILE_IO_COMPLETION_INFORMATION Entries[33];
+    LARGE_INTEGER Poll = {{0}};
+    HANDLE Port, Thread;
+    ULONG i, Count;
+    BOOLEAN Called = FALSE;
+
+    Check(NtCreateIoCompletion(&Port, IO_COMPLETION_ALL_ACCESS, NULL, 1) == STATUS_SUCCESS);
+    Check(NtRemoveIoCompletionEx(Port, Entries, 0, &Count, &Poll, FALSE) == STATUS_INVALID_PARAMETER);
+    for (i = 0; i < RTL_NUMBER_OF(Entries) + 1; ++i)
+        Check(NtSetIoCompletion(Port, UlongToPtr(i), Port, STATUS_CANCELLED, i + 10) == STATUS_SUCCESS);
+    Check(NtRemoveIoCompletionEx(Port, (PVOID)(ULONG_PTR)-1, 1, &Count, &Poll, FALSE) == STATUS_ACCESS_VIOLATION);
+    Check(NtRemoveIoCompletionEx(Port, Entries, RTL_NUMBER_OF(Entries), &Count, &Poll, FALSE) == STATUS_SUCCESS);
+    Check(Count == RTL_NUMBER_OF(Entries));
+    for (i = 0; i < Count; ++i)
+    {
+        Check(Entries[i].KeyContext == UlongToPtr(i) && Entries[i].ApcContext == Port);
+        Check(Entries[i].IoStatusBlock.Status == STATUS_CANCELLED && Entries[i].IoStatusBlock.Information == i + 10);
+    }
+    Check(ZwRemoveIoCompletionEx(Port, Entries, 3, &Count, NULL, TRUE) == STATUS_SUCCESS);
+    Check(Count == 1 && Entries[0].KeyContext == UlongToPtr(RTL_NUMBER_OF(Entries)));
+    Check(NtRemoveIoCompletionEx(Port, Entries, 3, &Count, &Poll, FALSE) == STATUS_TIMEOUT && Count == 0);
+    Thread = Start(PostCompletion, Port);
+    Check(NT_SUCCESS(NtSetEvent(Proceed, NULL)));
+    Check(NtRemoveIoCompletionEx(Port, Entries, 3, &Count, &Limit, TRUE) == STATUS_SUCCESS);
+    Check(Count == 1 && Entries[0].IoStatusBlock.Information == 42);
+    Join(Thread);
+    Check(NtQueueApcThread(NtCurrentThread(), CompletionApc, &Called, NULL, NULL) == STATUS_SUCCESS);
+    Check(NtRemoveIoCompletionEx(Port, Entries, 3, &Count, &Poll, FALSE) == STATUS_TIMEOUT && !Called);
+    Check(NtRemoveIoCompletionEx(Port, Entries, 3, &Count, &Limit, TRUE) == STATUS_USER_APC);
+    Check(Count == 0 && Called);
+
+    Called = FALSE;
+    Check(NT_SUCCESS(NtCreateThreadEx(
+        &Thread, SYNCHRONIZE | THREAD_QUERY_INFORMATION | THREAD_SET_CONTEXT, NULL, NtCurrentProcess(),
+        AlertableWorker, Port, 0, 0, 0, 0, NULL)));
+    Wait(ReadyEvent);
+    CheckBlocked(Thread);
+    Check(NtQueueApcThread(Thread, CompletionApc, &Called, NULL, NULL) == STATUS_SUCCESS);
+    Join(Thread);
+    Check(Called);
+    NtClose(Port);
+}
+
 static LONG Attempts;
 
 static ULONG NTAPI
@@ -402,6 +550,8 @@ NtProcessStartup(PPEB Peb)
     TestLock();
     TestCondition();
     TestOnce();
+    TestWaitReuse();
+    TestCompletion();
     Check(NT_SUCCESS(NtClose(ReadyEvent)));
     Check(NT_SUCCESS(NtClose(Proceed)));
     DbgPrint("ntsync_test passed\n");

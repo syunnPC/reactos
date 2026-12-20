@@ -16,6 +16,7 @@
 static POBJECT_TYPE AlpcpPortType;
 static LONG AlpcpSequence;
 static LONG AlpcpMessageId;
+static LONG AlpcpSecurityId;
 
 static ULONG
 AlpcpNextId(PLONG Counter)
@@ -77,18 +78,23 @@ AlpcpCaptureIdentity(PTOKEN Token, PSID Sid, PLUID ModifiedId)
 }
 
 static NTSTATUS
-AlpcpCheckSid(PSID Sid, PSID Expected)
+AlpcpCheckSid(PSID Sid, ULONG Length, PSID Expected)
 {
     ULONG Buffer[(SECURITY_MAX_SID_SIZE + 3) / 4];
     PISID Captured = (PISID)Buffer;
-    ULONG Size = RtlLengthSid(Expected);
+    ULONG Size;
     NTSTATUS Status;
 
+    if (Length < FIELD_OFFSET(SID, SubAuthority))
+        return STATUS_BUFFER_TOO_SMALL;
     Status = AlpcpRead(Captured, Sid, FIELD_OFFSET(SID, SubAuthority));
     if (!NT_SUCCESS(Status))
         return Status;
-    if (Captured->SubAuthorityCount != ((PISID)Expected)->SubAuthorityCount)
-        return STATUS_SERVER_SID_MISMATCH;
+    if (!RtlValidSid(Captured))
+        return STATUS_INVALID_SID;
+    Size = RtlLengthSid(Captured);
+    if (Length < Size)
+        return STATUS_BUFFER_TOO_SMALL;
     Status = AlpcpRead(Captured->SubAuthority, ((PISID)Sid)->SubAuthority, Size - FIELD_OFFSET(SID, SubAuthority));
     if (!NT_SUCCESS(Status))
         return Status;
@@ -96,12 +102,35 @@ AlpcpCheckSid(PSID Sid, PSID Expected)
 }
 
 static VOID
+AlpcpDereferenceSecurity(PALPCP_SECURITY Security)
+{
+    if (InterlockedDecrement(&Security->References) == 0)
+    {
+        SeDeleteClientSecurity(&Security->Client);
+        ExFreePoolWithTag(Security, TAG_ALPC);
+    }
+}
+
+static VOID
 AlpcpDereferenceMessage(PALPCP_MESSAGE Message)
 {
     if (InterlockedDecrement(&Message->References) == 0)
     {
-        if (Message->HandleObject)
-            ObDereferenceObjectDeferDelete(Message->HandleObject);
+        ULONG i;
+
+        if (Message->SenderThread)
+            ObDereferenceObjectDeferDelete(Message->SenderThread);
+        if (Message->Security)
+            AlpcpDereferenceSecurity(Message->Security);
+        if (Message->Handles)
+        {
+            for (i = 0; i < Message->HandleCount; ++i)
+            {
+                if (Message->Handles[i].Object)
+                    ObDereferenceObjectDeferDelete(Message->Handles[i].Object);
+            }
+            ExFreePoolWithTag(Message->Handles, TAG_ALPC);
+        }
         if (Message->Event)
             ExFreePoolWithTag(Message->Event, TAG_ALPC);
         if (Message->View)
@@ -200,7 +229,9 @@ AlpcpCaptureMessage(
         }
         KeInitializeEvent(Message->Event, NotificationEvent, FALSE);
     }
-    Token = PsReferenceEffectiveToken(PsGetCurrentThread(), &Type, &EffectiveOnly, &Level);
+    Message->SenderThread = PsGetCurrentThread();
+    ObReferenceObject(Message->SenderThread);
+    Token = PsReferenceEffectiveToken(Message->SenderThread, &Type, &EffectiveOnly, &Level);
     AlpcpCaptureIdentity(Token, Message->SenderSid, &Message->ModifiedId);
     *Captured = Message;
     return STATUS_SUCCESS;
@@ -231,8 +262,6 @@ AlpcpCaptureAttributes(PALPC_MESSAGE_ATTRIBUTES Attributes, BOOLEAN Sending, PAL
     {
         if (Header.ValidAttributes & ~Mask)
             return STATUS_INVALID_PARAMETER;
-        if (Header.ValidAttributes & ALPC_MESSAGE_SECURITY_ATTRIBUTE)
-            return STATUS_NOT_SUPPORTED;
         Mask = Header.ValidAttributes;
     }
 
@@ -291,10 +320,83 @@ AlpcpPrepareReceive(
 }
 
 static NTSTATUS
+AlpcpDeliverHandles(PALPCP_RECEIVE Receive, PALPCP_MESSAGE Message)
+{
+    ALPC_HANDLE_ATTR Attribute = {0};
+    PALPC_HANDLE_ATTR_ENTRY Entry;
+    PALPCP_HANDLE Source;
+    ULONG i, Capacity;
+    HANDLE Handle;
+    NTSTATUS Status;
+
+    if (Message->Indirect)
+    {
+        Status = AlpcpRead(&Attribute, Receive->Slots.Handle, sizeof(Attribute));
+        if (!NT_SUCCESS(Status))
+            return Status;
+        if (!(Attribute.Flags & ALPC_HANDLEFLG_INDIRECT))
+        {
+            /* Completion lists have no caller-provided array. The handles
+             * can also be retrieved by index on the delivered request. */
+            RtlZeroMemory(&Attribute, sizeof(Attribute));
+        }
+        Capacity = Attribute.HandleCount;
+        Attribute.Flags = ALPC_HANDLEFLG_INDIRECT;
+        Attribute.HandleCount = Message->HandleCount;
+        if (Attribute.HandleAttrArray && Capacity < Message->HandleCount)
+        {
+            Status = AlpcpWrite(Receive->Slots.Handle, &Attribute, sizeof(Attribute));
+            return NT_SUCCESS(Status) ? STATUS_BUFFER_TOO_SMALL : Status;
+        }
+        if (!Attribute.HandleAttrArray && Message->Header.u2.s2.Type != LPC_REQUEST &&
+            Message->Header.u2.s2.Type != LPC_CONNECTION_REQUEST)
+            return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    Receive->ReceivedHandles = ExAllocatePoolWithQuotaTag(
+        PagedPool | POOL_QUOTA_FAIL_INSTEAD_OF_RAISE, Message->HandleCount * sizeof(*Entry), TAG_ALPC);
+    if (!Receive->ReceivedHandles)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    for (i = 0; i < Message->HandleCount; ++i)
+    {
+        Source = &Message->Handles[i];
+        Entry = &Receive->ReceivedHandles[i];
+        /* The sender's granted access was checked before enqueueing. */
+        Status = ObOpenObjectByPointer(
+            Source->Object, Source->Attributes, NULL, Source->Info.GrantedAccess, NULL, KernelMode, &Handle);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        Entry->Flags = Source->Info.Flags;
+        Entry->DesiredAccess = Source->Info.GrantedAccess;
+        Entry->ObjectType = Source->Info.ObjectType;
+        Entry->Handle = HandleToUlong(Handle);
+        ++Receive->ReceivedCount;
+        Source->Info.Handle = Entry->Handle;
+    }
+
+    if (!Message->Indirect)
+    {
+        Entry = Receive->ReceivedHandles;
+        Attribute.Flags = Entry->Flags;
+        Attribute.Handle = UlongToHandle(Entry->Handle);
+        Attribute.ObjectType = Entry->ObjectType;
+        Attribute.DesiredAccess = Entry->DesiredAccess;
+    }
+    else if (Attribute.HandleAttrArray)
+    {
+        Status = AlpcpWrite(Attribute.HandleAttrArray, Receive->ReceivedHandles, Message->HandleCount * sizeof(*Entry));
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    return AlpcpWrite(Receive->Slots.Handle, &Attribute, sizeof(Attribute));
+}
+
+static NTSTATUS
 AlpcpCopyMessage(PALPCP_PORT Port, PALPCP_RECEIVE Receive, PALPCP_MESSAGE Message)
 {
     SIZE_T Size = (USHORT)Message->Header.u1.s1.TotalLength;
-    ALPC_HANDLE_ATTR Attribute = {0};
+    ALPC_SECURITY_ATTR Security = {0};
     ULONG Valid = 0;
     NTSTATUS Status;
 
@@ -326,19 +428,17 @@ AlpcpCopyMessage(PALPCP_PORT Port, PALPCP_RECEIVE Receive, PALPCP_MESSAGE Messag
             return Status;
         Valid |= ALPC_MESSAGE_VIEW_ATTRIBUTE;
     }
-    if (Receive->Slots.Handle && Message->HandleObject)
+    if (Receive->Slots.Security && Message->SecurityAttribute)
     {
-        Attribute.Flags = Message->HandleInfo.Flags;
-        Attribute.DesiredAccess = Message->HandleInfo.GrantedAccess;
-        Attribute.ObjectType = Message->HandleInfo.ObjectType;
-        /* The sender's granted access was captured before enqueueing. */
-        Status = ObOpenObjectByPointer(
-            Message->HandleObject, Message->HandleAttributes, NULL, Attribute.DesiredAccess, NULL, KernelMode,
-            &Attribute.Handle);
+        Security.ContextHandle = Message->Security->Handle;
+        Status = AlpcpWrite(Receive->Slots.Security, &Security, sizeof(Security));
         if (!NT_SUCCESS(Status))
             return Status;
-        Receive->ReceivedHandle = Attribute.Handle;
-        Status = AlpcpWrite(Receive->Slots.Handle, &Attribute, sizeof(Attribute));
+        Valid |= ALPC_MESSAGE_SECURITY_ATTRIBUTE;
+    }
+    if (Receive->Slots.Handle && Message->HandleCount)
+    {
+        Status = AlpcpDeliverHandles(Receive, Message);
         if (!NT_SUCCESS(Status))
             return Status;
         Valid |= ALPC_MESSAGE_HANDLE_ATTRIBUTE;
@@ -349,7 +449,6 @@ AlpcpCopyMessage(PALPCP_PORT Port, PALPCP_RECEIVE Receive, PALPCP_MESSAGE Messag
         if (!NT_SUCCESS(Status))
             return Status;
     }
-    Message->HandleInfo.Handle = HandleToUlong(Attribute.Handle);
     return STATUS_SUCCESS;
 }
 
@@ -361,9 +460,17 @@ AlpcpFinishReceive(PALPCP_RECEIVE Receive, NTSTATUS Status)
         AlpcpFinishView(Receive->MappedView, Status == STATUS_SUCCESS);
         Receive->MappedView = NULL;
     }
-    if (Receive->ReceivedHandle && Status != STATUS_SUCCESS)
-        ObCloseHandle(Receive->ReceivedHandle, KernelMode);
-    Receive->ReceivedHandle = NULL;
+    if (Receive->ReceivedHandles)
+    {
+        if (Status != STATUS_SUCCESS)
+        {
+            while (Receive->ReceivedCount)
+                ObCloseHandle(UlongToHandle(Receive->ReceivedHandles[--Receive->ReceivedCount].Handle), KernelMode);
+        }
+        ExFreePoolWithTag(Receive->ReceivedHandles, TAG_ALPC);
+        Receive->ReceivedHandles = NULL;
+        Receive->ReceivedCount = 0;
+    }
 }
 
 /* A server can dispatch all clients through the connection port or receive
@@ -447,13 +554,19 @@ AlpcpCheckTransfer(PALPCP_PORT Sender, PALPCP_PORT Target, PALPCP_MESSAGE Messag
 {
     PALPCP_PORT Connection = Target->ConnectionPort;
     SIZE_T Length = (USHORT)Message->Header.u1.s1.TotalLength;
-    ULONG ObjectType = Message->HandleInfo.ObjectType;
+    ULONG i, ObjectType;
 
     if (Target->Disconnected || Connection->Disconnected)
         return STATUS_PORT_DISCONNECTED;
-    if (Message->HandleObject && (!AlpcpAllowsHandle(Sender, ObjectType) || !AlpcpAllowsHandle(Target, ObjectType) ||
-                                  !AlpcpAllowsHandle(Connection, ObjectType)))
-        return STATUS_ACCESS_DENIED;
+    if (Message->Security && Message->Security->Revoked)
+        return STATUS_HANDLE_REVOKED;
+    for (i = 0; i < Message->HandleCount; ++i)
+    {
+        ObjectType = Message->Handles[i].Info.ObjectType;
+        if (!AlpcpAllowsHandle(Sender, ObjectType) || !AlpcpAllowsHandle(Target, ObjectType) ||
+            !AlpcpAllowsHandle(Connection, ObjectType))
+            return STATUS_ACCESS_DENIED;
+    }
     if (Length > Target->Attributes.MaxMessageLength || Length > Connection->Attributes.MaxMessageLength ||
         (Sender && Length > Sender->Attributes.MaxMessageLength))
         return STATUS_PORT_MESSAGE_TOO_LONG;
@@ -466,7 +579,7 @@ static NTSTATUS
 AlpcpQueueMessage(PALPCP_PORT Sender, PALPCP_PORT Target, PALPCP_MESSAGE Message)
 {
     PALPCP_PORT Connection = Target->ConnectionPort;
-    SIZE_T Charge = ALPC_MESSAGE_SIZE(Message);
+    SIZE_T Charge = ALPC_MESSAGE_SIZE(Message) + Message->HandleCount * sizeof(ALPCP_HANDLE);
     NTSTATUS Status;
 
     Status = AlpcpCheckTransfer(Sender, Target, Message);
@@ -501,7 +614,7 @@ AlpcpCompleteMessage(PALPCP_MESSAGE Message, NTSTATUS Status)
 {
     PALPCP_PORT Target = Message->Target;
     PALPCP_PORT Connection = Target->ConnectionPort;
-    SIZE_T Charge = ALPC_MESSAGE_SIZE(Message);
+    SIZE_T Charge = ALPC_MESSAGE_SIZE(Message) + Message->HandleCount * sizeof(ALPCP_HANDLE);
 
     AlpcpRemoveCompletion(Message);
     RemoveEntryList(&Message->Link);
@@ -644,6 +757,12 @@ AlpcpDisconnect(PALPCP_PORT Port)
 
     InitializeListHead(&Resources);
     KeAcquireGuardedMutex(&Connection->Lock);
+    while (!IsListEmpty(&Port->SecurityContexts))
+    {
+        PALPCP_SECURITY Security = CONTAINING_RECORD(RemoveHeadList(&Port->SecurityContexts), ALPCP_SECURITY, Link);
+        Security->Revoked = TRUE;
+        AlpcpDereferenceSecurity(Security);
+    }
     AlpcpDetachResources(Port, &Resources);
     if (Port->Disconnected)
     {
@@ -775,7 +894,8 @@ AlpcpCapturePortAttributes(PALPC_PORT_ATTRIBUTES Source, PALPC_PORT_ATTRIBUTES A
         Status = AlpcpRead(Attributes, Source, sizeof(*Attributes));
         if (!NT_SUCCESS(Status))
             return Status;
-        if (Attributes->Flags & ~(ALPC_PORFLG_WAITABLE_PORT | ALPC_PORFLG_ALLOW_DUP_OBJECT))
+        if (Attributes->Flags & ~(ALPC_PORFLG_WAITABLE_PORT | ALPC_PORFLG_ALLOW_DUP_OBJECT |
+                                  ALPC_PORFLG_ALLOW_IMPERSONATION))
             return STATUS_NOT_SUPPORTED;
         if (Attributes->MaxMessageLength > ALPC_MAXIMUM_MESSAGE_LENGTH ||
             (Attributes->MaxMessageLength && Attributes->MaxMessageLength < sizeof(PORT_MESSAGE)) ||
@@ -816,6 +936,7 @@ AlpcpCreatePort(
     RtlZeroMemory(Port, sizeof(*Port));
     KeInitializeEvent(&Port->Event, NotificationEvent, FALSE);
     InitializeListHead(&Port->Resources);
+    InitializeListHead(&Port->SecurityContexts);
     Port->Type = Type;
     Port->Attributes = Attributes;
     Port->Context = Context;
@@ -948,27 +1069,23 @@ AlpcpObjectType(POBJECT_TYPE Type)
 }
 
 static NTSTATUS
-AlpcpCaptureHandle(PALPCP_MESSAGE Message, PALPC_HANDLE_ATTR Address)
+AlpcpCaptureHandle(PALPCP_HANDLE Target, ALPC_HANDLE_ATTR Attribute)
 {
-    ALPC_HANDLE_ATTR Attribute;
     OBJECT_HANDLE_INFORMATION Info;
     POBJECT_TYPE Type;
     NTSTATUS Status;
 
-    Status = AlpcpRead(&Attribute, Address, sizeof(Attribute));
-    if (!NT_SUCCESS(Status))
-        return Status;
     if (Attribute.Flags & ~(ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS | ALPC_HANDLEFLG_DUPLICATE_SAME_ATTRIBUTES |
                             ALPC_HANDLEFLG_DUPLICATE_INHERIT))
         return STATUS_NOT_SUPPORTED;
 
-    Status = ObReferenceObjectByHandle(Attribute.Handle, 0, NULL, KeGetPreviousMode(), &Message->HandleObject, &Info);
+    Status = ObReferenceObjectByHandle(Attribute.Handle, 0, NULL, KeGetPreviousMode(), &Target->Object, &Info);
     if (!NT_SUCCESS(Status))
         return Status;
-    Type = OBJECT_TO_OBJECT_HEADER(Message->HandleObject)->Type;
-    Message->HandleInfo.ObjectType = AlpcpObjectType(Type);
-    if (!Message->HandleInfo.ObjectType ||
-        (Attribute.ObjectType && Attribute.ObjectType != Message->HandleInfo.ObjectType))
+    Type = OBJECT_TO_OBJECT_HEADER(Target->Object)->Type;
+    Target->Info.ObjectType = AlpcpObjectType(Type);
+    if (!Target->Info.ObjectType ||
+        (Attribute.ObjectType && Attribute.ObjectType != Target->Info.ObjectType))
         return STATUS_OBJECT_TYPE_MISMATCH;
 
     Info.GrantedAccess &= ~ObpAccessProtectCloseBit;
@@ -979,12 +1096,407 @@ AlpcpCaptureHandle(PALPCP_MESSAGE Message, PALPC_HANDLE_ATTR Address)
         return STATUS_ACCESS_DENIED;
 
     if (Attribute.Flags & ALPC_HANDLEFLG_DUPLICATE_SAME_ATTRIBUTES)
-        Message->HandleAttributes = Info.HandleAttributes & OBJ_INHERIT;
+        Target->Attributes = Info.HandleAttributes & OBJ_INHERIT;
     if (Attribute.Flags & ALPC_HANDLEFLG_DUPLICATE_INHERIT)
-        Message->HandleAttributes |= OBJ_INHERIT;
-    Message->HandleInfo.Flags = Attribute.Flags;
-    Message->HandleInfo.GrantedAccess = Attribute.DesiredAccess;
+        Target->Attributes |= OBJ_INHERIT;
+    Target->Info.Flags = Attribute.Flags;
+    Target->Info.GrantedAccess = Attribute.DesiredAccess;
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AlpcpCaptureHandles(PALPCP_MESSAGE Message, PALPC_HANDLE_ATTR Address)
+{
+    ALPC_HANDLE_ATTR Attribute;
+    ALPC_HANDLE_ATTR_ENTRY Entry;
+    PALPC_HANDLE_ATTR_ENTRY Array = NULL;
+    ULONG Count = 1, i;
+    NTSTATUS Status;
+
+    Status = AlpcpRead(&Attribute, Address, sizeof(Attribute));
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (Attribute.Flags & ALPC_HANDLEFLG_INDIRECT)
+    {
+        Count = Attribute.HandleCount;
+        Array = Attribute.HandleAttrArray;
+        if (!Array || !Count || Count > MAXULONG / sizeof(ALPCP_HANDLE))
+            return STATUS_INVALID_PARAMETER;
+        Message->Indirect = TRUE;
+    }
+
+    Message->Handles = ExAllocatePoolWithQuotaTag(
+        PagedPool | POOL_QUOTA_FAIL_INSTEAD_OF_RAISE, Count * sizeof(ALPCP_HANDLE), TAG_ALPC);
+    if (!Message->Handles)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(Message->Handles, Count * sizeof(ALPCP_HANDLE));
+    for (i = 0; i < Count; ++i)
+    {
+        if (Array)
+        {
+            Status = AlpcpRead(&Entry, &Array[i], sizeof(Entry));
+            if (!NT_SUCCESS(Status))
+                return Status;
+            Attribute.Flags = Entry.Flags;
+            Attribute.Handle = LongToHandle((LONG)Entry.Handle);
+            Attribute.ObjectType = Entry.ObjectType;
+            Attribute.DesiredAccess = Entry.DesiredAccess;
+        }
+        Message->Handles[i].Info.Index = i;
+        ++Message->HandleCount;
+        Status = AlpcpCaptureHandle(&Message->Handles[i], Attribute);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* Context handles are local to the creating endpoint. The connection lock
+ * serializes lookup and revocation with message submission and impersonation. */
+static PALPCP_SECURITY
+AlpcpFindSecurity(PALPCP_PORT Port, ALPC_HANDLE Handle)
+{
+    PLIST_ENTRY Entry;
+    PALPCP_SECURITY Security;
+
+    for (Entry = Port->SecurityContexts.Flink; Entry != &Port->SecurityContexts; Entry = Entry->Flink)
+    {
+        Security = CONTAINING_RECORD(Entry, ALPCP_SECURITY, Link);
+        if (Security->Handle == Handle)
+            return Security;
+    }
+    return NULL;
+}
+
+static NTSTATUS
+AlpcpCreateSecurity(PSECURITY_QUALITY_OF_SERVICE Qos, PALPCP_SECURITY *Result)
+{
+    PALPCP_SECURITY Security;
+    NTSTATUS Status;
+
+    if (Qos->ContextTrackingMode > SECURITY_DYNAMIC_TRACKING)
+        return STATUS_INVALID_PARAMETER;
+    Security = ExAllocatePoolWithQuotaTag(
+        PagedPool | POOL_QUOTA_FAIL_INSTEAD_OF_RAISE, sizeof(*Security), TAG_ALPC);
+    if (!Security)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(Security, sizeof(*Security));
+    Status = SeCreateClientSecurity(PsGetCurrentThread(), Qos, FALSE, &Security->Client);
+    if (!NT_SUCCESS(Status))
+    {
+        ExFreePoolWithTag(Security, TAG_ALPC);
+        return Status;
+    }
+    Security->References = 1;
+    *Result = Security;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AlpcpCaptureSecurity(
+    PALPCP_PORT Port,
+    PALPC_SECURITY_ATTR UserAttribute,
+    PALPCP_MESSAGE Message)
+{
+    ALPC_SECURITY_ATTR Attribute = {0};
+    SECURITY_QUALITY_OF_SERVICE Qos;
+    PALPCP_SECURITY Security;
+    PKGUARDED_MUTEX Lock = &Port->ConnectionPort->Lock;
+    NTSTATUS Status;
+
+    if (UserAttribute)
+    {
+        Status = AlpcpRead(&Attribute, UserAttribute, sizeof(Attribute));
+        if (!NT_SUCCESS(Status))
+            return Status;
+        if (Attribute.Flags & ~ALPC_SECFLG_CREATE_HANDLE)
+            return STATUS_INVALID_PARAMETER;
+    }
+
+    KeAcquireGuardedMutex(Lock);
+    if (Port->Disconnected)
+    {
+        KeReleaseGuardedMutex(Lock);
+        return STATUS_PORT_DISCONNECTED;
+    }
+    if (!(Port->Attributes.Flags & ALPC_PORFLG_ALLOW_IMPERSONATION))
+    {
+        KeReleaseGuardedMutex(Lock);
+        return UserAttribute ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
+    }
+    if (Message && Attribute.ContextHandle)
+    {
+        Security = AlpcpFindSecurity(Port, Attribute.ContextHandle);
+        if (!Security)
+            Status = STATUS_INVALID_HANDLE;
+        else if (Security->Revoked)
+            Status = STATUS_HANDLE_REVOKED;
+        else
+        {
+            InterlockedIncrement(&Security->References);
+            Message->Security = Security;
+            Status = STATUS_SUCCESS;
+        }
+        KeReleaseGuardedMutex(Lock);
+        return Status;
+    }
+    Qos = Port->Attributes.SecurityQos;
+    KeReleaseGuardedMutex(Lock);
+
+    if (Attribute.QoS)
+    {
+        Status = AlpcpRead(&Qos, Attribute.QoS, sizeof(Qos));
+        if (!NT_SUCCESS(Status))
+            return Status;
+        if (Qos.Length != sizeof(Qos))
+            return STATUS_INVALID_PARAMETER;
+    }
+    Status = AlpcpCreateSecurity(&Qos, &Security);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (!Message || (Attribute.Flags & ALPC_SECFLG_CREATE_HANDLE))
+    {
+        Security->Handle = UlongToHandle(AlpcpNextId(&AlpcpSecurityId));
+        Status = AlpcpWrite(&UserAttribute->ContextHandle, &Security->Handle, sizeof(Security->Handle));
+        if (NT_SUCCESS(Status))
+        {
+            KeAcquireGuardedMutex(Lock);
+            if (Port->Disconnected)
+                Status = STATUS_PORT_DISCONNECTED;
+            else
+            {
+                InterlockedIncrement(&Security->References);
+                InsertTailList(&Port->SecurityContexts, &Security->Link);
+            }
+            KeReleaseGuardedMutex(Lock);
+        }
+    }
+
+    if (Message && NT_SUCCESS(Status))
+        Message->Security = Security;
+    else
+        AlpcpDereferenceSecurity(Security);
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+NtAlpcCreateSecurityContext(HANDLE PortHandle, ULONG Flags, PALPC_SECURITY_ATTR SecurityAttribute)
+{
+    PALPCP_PORT Port;
+    NTSTATUS Status;
+
+    if (Flags || !SecurityAttribute)
+        return STATUS_INVALID_PARAMETER;
+    Status = AlpcpReferencePort(PortHandle, &Port);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = AlpcpCaptureSecurity(Port, SecurityAttribute, NULL);
+    ObDereferenceObject(Port);
+    return Status;
+}
+
+static NTSTATUS
+AlpcpRevokeSecurity(HANDLE PortHandle, ULONG Flags, ALPC_HANDLE ContextHandle, BOOLEAN Delete)
+{
+    PALPCP_PORT Port;
+    PALPCP_SECURITY Security;
+    NTSTATUS Status;
+
+    if (Flags)
+        return STATUS_INVALID_PARAMETER;
+    Status = AlpcpReferencePort(PortHandle, &Port);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    KeAcquireGuardedMutex(&Port->ConnectionPort->Lock);
+    Security = AlpcpFindSecurity(Port, ContextHandle);
+    if (Security)
+    {
+        Security->Revoked = TRUE;
+        if (Delete)
+            RemoveEntryList(&Security->Link);
+    }
+    else
+        Status = STATUS_INVALID_HANDLE;
+    KeReleaseGuardedMutex(&Port->ConnectionPort->Lock);
+    if (Delete && Security)
+        AlpcpDereferenceSecurity(Security);
+    ObDereferenceObject(Port);
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+NtAlpcDeleteSecurityContext(HANDLE PortHandle, ULONG Flags, ALPC_HANDLE ContextHandle)
+{
+    return AlpcpRevokeSecurity(PortHandle, Flags, ContextHandle, TRUE);
+}
+
+NTSTATUS
+NTAPI
+NtAlpcRevokeSecurityContext(HANDLE PortHandle, ULONG Flags, ALPC_HANDLE ContextHandle)
+{
+    return AlpcpRevokeSecurity(PortHandle, Flags, ContextHandle, FALSE);
+}
+
+static NTSTATUS
+AlpcpReferenceMessage(HANDLE PortHandle, PPORT_MESSAGE PortMessage, PALPCP_MESSAGE *Result)
+{
+    PALPCP_PORT Port;
+    PALPCP_MESSAGE Message;
+    PORT_MESSAGE Header;
+    NTSTATUS Status;
+
+    Status = AlpcpRead(&Header, PortMessage, sizeof(Header));
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = AlpcpReferencePort(PortHandle, &Port);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    KeAcquireGuardedMutex(&Port->ConnectionPort->Lock);
+    Message = AlpcpFindMessage(Port, &Header);
+    if (Message)
+    {
+        InterlockedIncrement(&Message->References);
+        *Result = Message;
+    }
+    else
+        Status = STATUS_MESSAGE_NOT_FOUND;
+    KeReleaseGuardedMutex(&Port->ConnectionPort->Lock);
+    ObDereferenceObject(Port);
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+NtAlpcImpersonateClientOfPort(HANDLE PortHandle, PPORT_MESSAGE PortMessage, ULONG Flags)
+{
+    PALPCP_PORT Port;
+    PALPCP_MESSAGE Message;
+    PALPCP_SECURITY Security = NULL;
+    SECURITY_CLIENT_CONTEXT Client;
+    SECURITY_IMPERSONATION_LEVEL Level;
+    PORT_MESSAGE Header;
+    NTSTATUS Status;
+
+    if (Flags & ~(ALPC_IMPERSONATEFLG_ANONYMOUS | ALPC_IMPERSONATEFLG_REQUIRE_IMPERSONATE |
+                  ALPC_IMPERSONATEFLG_LEVEL_DELEGATION))
+        return STATUS_INVALID_PARAMETER;
+    Status = AlpcpRead(&Header, PortMessage, sizeof(Header));
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = AlpcpReferencePort(PortHandle, &Port);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    KeAcquireGuardedMutex(&Port->ConnectionPort->Lock);
+    Message = AlpcpFindMessage(Port, &Header);
+    if (!Message)
+        Status = STATUS_MESSAGE_NOT_FOUND;
+    else if (!Message->Security || !(Message->Sender->Attributes.Flags & ALPC_PORFLG_ALLOW_IMPERSONATION))
+        Status = STATUS_ACCESS_DENIED;
+    else if (Message->Security->Revoked)
+        Status = STATUS_HANDLE_REVOKED;
+    else
+    {
+        Security = Message->Security;
+        InterlockedIncrement(&Security->References);
+    }
+    KeReleaseGuardedMutex(&Port->ConnectionPort->Lock);
+    ObDereferenceObject(Port);
+    if (!Security)
+        return Status;
+
+    /* A requested level may restrict, but never elevate, the captured QoS. */
+    Client = Security->Client;
+    Level = (Flags & ALPC_IMPERSONATEFLG_LEVEL_DELEGATION) >> 2;
+    if (Flags & ALPC_IMPERSONATEFLG_ANONYMOUS)
+        Level = SecurityAnonymous;
+    else if (!Level)
+        Level = Client.SecurityQos.ImpersonationLevel;
+    if (Level > Client.SecurityQos.ImpersonationLevel ||
+        ((Flags & ALPC_IMPERSONATEFLG_REQUIRE_IMPERSONATE) && Level < SecurityImpersonation))
+        Status = STATUS_BAD_IMPERSONATION_LEVEL;
+    else
+    {
+        Client.SecurityQos.ImpersonationLevel = Level;
+        Status = SeImpersonateClientEx(&Client, NULL);
+    }
+    AlpcpDereferenceSecurity(Security);
+    return Status;
+}
+
+static NTSTATUS
+AlpcpOpenSender(
+    PHANDLE SenderHandle,
+    HANDLE PortHandle,
+    PPORT_MESSAGE PortMessage,
+    ULONG Flags,
+    ACCESS_MASK DesiredAccess,
+    POBJECT_ATTRIBUTES ObjectAttributes,
+    BOOLEAN Thread)
+{
+    PALPCP_MESSAGE Message;
+    OBJECT_ATTRIBUTES Attributes = {0};
+    KPROCESSOR_MODE Mode = KeGetPreviousMode();
+    PVOID Object;
+    HANDLE Handle;
+    NTSTATUS Status;
+
+    if (Flags)
+        return STATUS_INVALID_PARAMETER;
+    Status = AlpcpProbeHandle(SenderHandle);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (ObjectAttributes)
+    {
+        Status = AlpcpRead(&Attributes, ObjectAttributes, sizeof(Attributes));
+        if (!NT_SUCCESS(Status))
+            return Status;
+        if (Attributes.Length != sizeof(Attributes) || Attributes.ObjectName || Attributes.RootDirectory ||
+            (Mode != KernelMode && (Attributes.Attributes & OBJ_KERNEL_HANDLE)))
+            return STATUS_INVALID_PARAMETER;
+    }
+
+    /* Pin the original sender across exit and ID reuse. */
+    Status = AlpcpReferenceMessage(PortHandle, PortMessage, &Message);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Object = Thread ? (PVOID)Message->SenderThread : (PVOID)PsGetThreadProcess(Message->SenderThread);
+    Status = ObOpenObjectByPointer(Object, Attributes.Attributes, NULL, DesiredAccess,
+                                   Thread ? PsThreadType : PsProcessType, Mode, &Handle);
+    AlpcpDereferenceMessage(Message);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    return AlpcpReturnHandle(SenderHandle, Handle);
+}
+
+NTSTATUS
+NTAPI
+NtAlpcOpenSenderProcess(
+    PHANDLE ProcessHandle,
+    HANDLE PortHandle,
+    PPORT_MESSAGE PortMessage,
+    ULONG Flags,
+    ACCESS_MASK DesiredAccess,
+    POBJECT_ATTRIBUTES ObjectAttributes)
+{
+    return AlpcpOpenSender(ProcessHandle, PortHandle, PortMessage, Flags, DesiredAccess, ObjectAttributes, FALSE);
+}
+
+NTSTATUS
+NTAPI
+NtAlpcOpenSenderThread(
+    PHANDLE ThreadHandle,
+    HANDLE PortHandle,
+    PPORT_MESSAGE PortMessage,
+    ULONG Flags,
+    ACCESS_MASK DesiredAccess,
+    POBJECT_ATTRIBUTES ObjectAttributes)
+{
+    return AlpcpOpenSender(ThreadHandle, PortHandle, PortMessage, Flags, DesiredAccess, ObjectAttributes, TRUE);
 }
 
 static NTSTATUS
@@ -997,6 +1509,14 @@ AlpcpSendContext(PALPCP_PORT Port, PALPCP_MESSAGE Message, PALPC_MESSAGE_ATTRIBU
     Status = AlpcpCaptureAttributes(Attributes, TRUE, &Slots);
     if (!NT_SUCCESS(Status))
         return Status;
+    if (Slots.Security || Message->Header.u2.s2.Type == LPC_REQUEST ||
+        Message->Header.u2.s2.Type == LPC_CONNECTION_REQUEST)
+    {
+        Message->SecurityAttribute = Slots.Security != NULL;
+        Status = AlpcpCaptureSecurity(Port, Slots.Security, Message);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
     if (Slots.View)
     {
         Status = AlpcpCaptureView(Port, Message, Slots.View);
@@ -1005,7 +1525,7 @@ AlpcpSendContext(PALPCP_PORT Port, PALPCP_MESSAGE Message, PALPC_MESSAGE_ATTRIBU
     }
     if (Slots.Handle)
     {
-        Status = AlpcpCaptureHandle(Message, Slots.Handle);
+        Status = AlpcpCaptureHandles(Message, Slots.Handle);
         if (!NT_SUCCESS(Status))
             return Status;
     }
@@ -1063,7 +1583,7 @@ NtAlpcConnectPort(
     }
     if (RequiredServerSid)
     {
-        Status = AlpcpCheckSid(RequiredServerSid, Connection->OwnerSid);
+        Status = AlpcpCheckSid(RequiredServerSid, SECURITY_MAX_SID_SIZE, Connection->OwnerSid);
         if (!NT_SUCCESS(Status))
             goto Exit;
     }
@@ -1322,7 +1842,8 @@ NtAlpcCancelMessage(HANDLE PortHandle, ULONG Flags, PALPC_CONTEXT_ATTR MessageCo
     PALPCP_PORT Port, Connection;
     PALPCP_MESSAGE Message;
     ALPC_CONTEXT_ATTR Context;
-    PLIST_ENTRY Entry;
+    PLIST_ENTRY Entry, Next;
+    BOOLEAN Flush = !!(Flags & ALPC_CANCELFLG_FLUSH);
     BOOLEAN Sending;
     NTSTATUS Status;
 
@@ -1337,27 +1858,33 @@ NtAlpcCancelMessage(HANDLE PortHandle, ULONG Flags, PALPC_CONTEXT_ATTR MessageCo
     Connection = Port->ConnectionPort;
     KeAcquireGuardedMutex(&Connection->Lock);
     Status = STATUS_MESSAGE_NOT_FOUND;
-    for (Entry = Connection->Messages.Flink; Entry != &Connection->Messages; Entry = Entry->Flink)
+    for (Entry = Connection->Messages.Flink; Entry != &Connection->Messages; Entry = Next)
     {
         Message = CONTAINING_RECORD(Entry, ALPCP_MESSAGE, Link);
+        Next = Entry->Flink;
         Sending = Message->Sender == Port;
-        if (Message->Header.MessageId != Context.MessageId || Message->Header.CallbackId != Context.CallbackId ||
-            (!Sending && (!Message->Delivered || !AlpcpIsTarget(Port, Message))))
+        if ((!Flush && Message->Header.MessageId != Context.MessageId) ||
+            Message->Header.CallbackId != Context.CallbackId ||
+            (!Sending && ((!Flush && !Message->Delivered) || !AlpcpIsTarget(Port, Message))))
             continue;
 
         if (!(Flags & ALPC_CANCELFLG_NO_CONTEXT_CHECK) &&
             (Context.Sequence != (Sending ? Port->Sequence : Message->Context.Sequence) ||
              Context.MessageContext != (Sending ? Message->SenderContext : Message->Context.MessageContext)))
-            break;
+            continue;
 
         if ((Flags & ALPC_CANCELFLG_TRY_CANCEL) && (Message->Busy || Message->Delivered))
-            Status = STATUS_MESSAGE_RETRIEVED;
+        {
+            if (Status != STATUS_SUCCESS)
+                Status = STATUS_MESSAGE_RETRIEVED;
+        }
         else
         {
             AlpcpCompleteMessage(Message, STATUS_CANCELLED);
             Status = STATUS_SUCCESS;
         }
-        break;
+        if (!Flush)
+            break;
     }
     KeReleaseGuardedMutex(&Connection->Lock);
     ObDereferenceObject(Port);
@@ -1429,12 +1956,7 @@ NtAlpcQueryInformation(
                 RtlCopySid(sizeof(Sid), Sid, Port->Peer->OwnerSid);
             KeReleaseGuardedMutex(&Connection->Lock);
             if (NT_SUCCESS(Status))
-            {
-                if (Length < RtlLengthSid(Sid))
-                    Status = STATUS_BUFFER_TOO_SMALL;
-                else
-                    Status = AlpcpCheckSid(PortInformation, Sid);
-            }
+                Status = AlpcpCheckSid(PortInformation, Length, Sid);
             break;
         default:
             Status = AlpcpQueryCompletionInformation(Port, PortInformationClass, PortInformation, Length, ReturnLength);
@@ -1491,25 +2013,12 @@ NtAlpcQueryInformationMessage(
     ULONG Length,
     PULONG ReturnLength)
 {
-    PALPCP_PORT Port;
     PALPCP_MESSAGE Message;
-    PORT_MESSAGE Header;
     NTSTATUS Status;
 
-    Status = AlpcpRead(&Header, PortMessage, sizeof(Header));
+    Status = AlpcpReferenceMessage(PortHandle, PortMessage, &Message);
     if (!NT_SUCCESS(Status))
         return Status;
-    Status = AlpcpReferencePort(PortHandle, &Port);
-    if (!NT_SUCCESS(Status))
-        return Status;
-    KeAcquireGuardedMutex(&Port->ConnectionPort->Lock);
-    Message = AlpcpFindMessage(Port, &Header);
-    if (Message)
-        InterlockedIncrement(&Message->References);
-    KeReleaseGuardedMutex(&Port->ConnectionPort->Lock);
-    ObDereferenceObject(Port);
-    if (!Message)
-        return STATUS_MESSAGE_NOT_FOUND;
 
     switch (MessageInformationClass)
     {
@@ -1524,13 +2033,13 @@ NtAlpcQueryInformationMessage(
             Status = AlpcpRead(&Index, MessageInformation, sizeof(Index));
             if (!NT_SUCCESS(Status))
                 break;
-            if (Index || !Message->HandleInfo.Handle)
+            if (Index >= Message->HandleCount || !Message->Handles[Index].Info.Handle)
             {
                 Status = STATUS_INVALID_PARAMETER;
                 break;
             }
             Status = AlpcpReturnInformation(
-                MessageInformation, Length, ReturnLength, &Message->HandleInfo, sizeof(Message->HandleInfo));
+                MessageInformation, Length, ReturnLength, &Message->Handles[Index].Info, sizeof(ALPC_MESSAGE_HANDLE_INFORMATION));
             break;
         }
         case AlpcMessageSidInformation:

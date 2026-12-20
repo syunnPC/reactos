@@ -318,4 +318,11 @@
     SVC_(AlpcDeleteSectionView, 3)
     SVC_(AlpcCreateResourceReserve, 4)
     SVC_(AlpcDeleteResourceReserve, 3)
+    SVC_(AlpcCreateSecurityContext, 3)
+    SVC_(AlpcDeleteSecurityContext, 3)
+    SVC_(AlpcRevokeSecurityContext, 3)
+    SVC_(AlpcImpersonateClientOfPort, 3)
+    SVC_(AlpcOpenSenderProcess, 6)
+    SVC_(AlpcOpenSenderThread, 6)
+    SVC_(RemoveIoCompletionEx, 6)
 #endif

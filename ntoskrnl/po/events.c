@@ -29,7 +29,6 @@ PopGetSysButton(
     IN PDEVICE_OBJECT DeviceObject,
     IN PVOID Context);
 
-PKWIN32_POWEREVENT_CALLOUT PopEventCallout;
 extern PCALLBACK_OBJECT SetSystemTimeCallback;
 
 /* FUNCTIONS *****************************************************************/
@@ -38,10 +37,11 @@ VOID
 NTAPI
 PoNotifySystemTimeSet(VOID)
 {
+    PWIN32_SESSION Session = PsGetWin32Session();
     KIRQL OldIrql;
 
     /* Check if Win32k registered a notification callback */
-    if (PopEventCallout)
+    if (Session && Session->Callouts.PowerEventCallout)
     {
         /* Raise to dispatch */
         KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);

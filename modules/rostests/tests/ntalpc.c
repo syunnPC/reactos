@@ -303,6 +303,122 @@ ConnectWorker(PVOID Client)
 }
 
 static VOID
+CheckSender(HANDLE Port, PPORT_MESSAGE Header)
+{
+    OBJECT_ATTRIBUTES Object;
+    PROCESS_BASIC_INFORMATION Process;
+    THREAD_BASIC_INFORMATION Thread;
+    HANDLE Handle;
+
+    InitializeObjectAttributes(&Object, NULL, 0, NULL, NULL);
+    Ok(NtAlpcOpenSenderProcess(&Handle, Port, Header, 0, PROCESS_QUERY_INFORMATION, &Object));
+    Ok(NtQueryInformationProcess(Handle, ProcessBasicInformation, &Process, sizeof(Process), NULL));
+    Check(Process.UniqueProcessId == (ULONG_PTR)Header->ClientId.UniqueProcess);
+    NtClose(Handle);
+    Ok(NtAlpcOpenSenderThread(&Handle, Port, Header, 0, THREAD_QUERY_INFORMATION, &Object));
+    Ok(NtQueryInformationThread(Handle, ThreadBasicInformation, &Thread, sizeof(Thread), NULL));
+    Check(Thread.ClientId.UniqueThread == Header->ClientId.UniqueThread);
+    NtClose(Handle);
+    Header->MessageId++;
+    Check(NtAlpcOpenSenderThread(&Handle, Port, Header, 0, SYNCHRONIZE, &Object) == STATUS_MESSAGE_NOT_FOUND);
+    Header->MessageId--;
+}
+
+static VOID
+CheckAttributes(HANDLE Client, HANDLE Server)
+{
+    ALL_ATTRIBUTES SendAttrs, ReceiveAttrs;
+    SECURITY_QUALITY_OF_SERVICE Qos = {sizeof(Qos), SecurityImpersonation, SECURITY_STATIC_TRACKING, TRUE};
+    ALPC_HANDLE_ATTR_ENTRY Handles[2] = {{0}}, Received[2] = {{0}};
+    ALPC_MESSAGE_HANDLE_INFORMATION Info = {0};
+    ALPC_PORT_ATTRIBUTES Settings = {0};
+    HANDLE Events[2], Token, Revert = NULL;
+    PACKET Packet;
+    SIZE_T Size;
+    ULONG i, Before, After;
+
+    Settings.Flags = ALPC_PORFLG_ALLOW_IMPERSONATION | ALPC_PORFLG_ALLOW_DUP_OBJECT;
+    Settings.SecurityQos = Qos;
+    Settings.DupObjectTypes = ALPC_PORFLG_OBJECT_TYPE_EVENT;
+    Ok(NtAlpcSetInformation(Client, AlpcPortInformation, &Settings, sizeof(Settings)));
+    Ok(AlpcInitializeMessageAttribute(ALPC_MESSAGE_ATTRIBUTES_ALL, &SendAttrs.Header, sizeof(SendAttrs), &Size));
+    Ok(AlpcInitializeMessageAttribute(ALPC_MESSAGE_ATTRIBUTES_ALL, &ReceiveAttrs.Header, sizeof(ReceiveAttrs), &Size));
+    SendAttrs.Security.QoS = &Qos;
+    Ok(NtAlpcCreateSecurityContext(Client, 0, &SendAttrs.Security));
+    Check(SendAttrs.Security.ContextHandle != NULL);
+    for (i = 0; i < 2; ++i)
+    {
+        Ok(NtCreateEvent(&Events[i], EVENT_ALL_ACCESS, NULL, SynchronizationEvent, FALSE));
+        Handles[i].Handle = HandleToUlong(Events[i]);
+        Handles[i].DesiredAccess = EVENT_MODIFY_STATE;
+    }
+    SendAttrs.Header.ValidAttributes = ALPC_MESSAGE_SECURITY_ATTRIBUTE | ALPC_MESSAGE_HANDLE_ATTRIBUTE;
+    SendAttrs.Handle.Flags = ALPC_HANDLEFLG_INDIRECT;
+    SendAttrs.Handle.HandleCount = 2;
+    SendAttrs.Handle.HandleAttrArray = Handles;
+    Prepare(&Packet, 42);
+    Handles[1].Handle = 0;
+    Check(NtAlpcSendWaitReceivePort(Client, 0, &Packet.Header, &SendAttrs.Header, NULL, NULL, NULL, NULL) ==
+          STATUS_INVALID_HANDLE);
+    Handles[1].Handle = HandleToUlong(Events[1]);
+    Ok(NtAlpcSendWaitReceivePort(Client, 0, &Packet.Header, &SendAttrs.Header, NULL, NULL, NULL, NULL));
+    ReceiveAttrs.Handle.Flags = ALPC_HANDLEFLG_INDIRECT;
+    ReceiveAttrs.Handle.HandleCount = 1;
+    ReceiveAttrs.Handle.HandleAttrArray = Received;
+    Size = sizeof(Packet);
+    Check(NtAlpcSendWaitReceivePort(Server, 0, NULL, NULL, &Packet.Header, &Size, &ReceiveAttrs.Header, &Poll) ==
+          STATUS_BUFFER_TOO_SMALL);
+    Check(ReceiveAttrs.Handle.HandleCount == 2);
+    Ok(NtQueryInformationProcess(NtCurrentProcess(), ProcessHandleCount, &Before, sizeof(Before), NULL));
+    ReceiveAttrs.Handle.HandleAttrArray = (PVOID)(ULONG_PTR)-1;
+    Check(NtAlpcSendWaitReceivePort(Server, 0, NULL, NULL, &Packet.Header, &Size, &ReceiveAttrs.Header, &Poll) ==
+          STATUS_ACCESS_VIOLATION);
+    Ok(NtQueryInformationProcess(NtCurrentProcess(), ProcessHandleCount, &After, sizeof(After), NULL));
+    Check(Before == After);
+    ReceiveAttrs.Handle.HandleAttrArray = Received;
+    Ok(NtAlpcSendWaitReceivePort(Server, 0, NULL, NULL, &Packet.Header, &Size, &ReceiveAttrs.Header, &Poll));
+    Check(ReceiveAttrs.Header.ValidAttributes == (SendAttrs.Header.ValidAttributes | ALPC_MESSAGE_CONTEXT_ATTRIBUTE));
+    Check(ReceiveAttrs.Security.ContextHandle == SendAttrs.Security.ContextHandle && !ReceiveAttrs.Security.QoS);
+    for (i = 0; i < 2; ++i)
+    {
+        Info.Index = i;
+        Ok(NtAlpcQueryInformationMessage(Server, &Packet.Header, AlpcMessageHandleInformation, &Info, sizeof(Info), NULL));
+        Check(Info.Index == i && Info.Handle == Received[i].Handle && Info.GrantedAccess == EVENT_MODIFY_STATE);
+        Ok(NtSetEvent(UlongToHandle(Info.Handle), NULL));
+        Ok(NtWaitForSingleObject(Events[i], FALSE, &Poll));
+        NtClose(UlongToHandle(Info.Handle));
+        NtClose(Events[i]);
+    }
+    Info.Index = 2;
+    Check(NtAlpcQueryInformationMessage(Server, &Packet.Header, AlpcMessageHandleInformation, &Info, sizeof(Info), NULL) ==
+          STATUS_INVALID_PARAMETER);
+    Check(NtAlpcImpersonateClientOfPort(Server, &Packet.Header, ALPC_IMPERSONATEFLG_LEVEL_DELEGATION) ==
+          STATUS_BAD_IMPERSONATION_LEVEL);
+    Ok(NtAlpcImpersonateClientOfPort(Server, &Packet.Header, 0));
+    Ok(NtOpenThreadToken(NtCurrentThread(), TOKEN_QUERY, TRUE, &Token));
+    NtClose(Token);
+    Ok(NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &Revert, sizeof(Revert)));
+    Ok(NtAlpcRevokeSecurityContext(Client, 0, SendAttrs.Security.ContextHandle));
+    Check(!NT_SUCCESS(NtAlpcImpersonateClientOfPort(Server, &Packet.Header, 0)));
+    Ok(NtAlpcDeleteSecurityContext(Client, 0, SendAttrs.Security.ContextHandle));
+    Check(NtAlpcDeleteSecurityContext(Client, 0, SendAttrs.Security.ContextHandle) == STATUS_INVALID_HANDLE);
+    Ok(NtAlpcCancelMessage(Server, 0, &ReceiveAttrs.Context));
+
+    SendAttrs.Header.ValidAttributes = ALPC_MESSAGE_CONTEXT_ATTRIBUTE;
+    SendAttrs.Context.MessageContext = &SendAttrs;
+    Ok(NtAlpcSendWaitReceivePort(Client, 0, &Packet.Header, &SendAttrs.Header, NULL, NULL, NULL, NULL));
+    SendAttrs.Context.MessageContext = &Packet;
+    for (i = 0; i < 4; ++i)
+        Ok(NtAlpcSendWaitReceivePort(Client, 0, &Packet.Header, &SendAttrs.Header, NULL, NULL, NULL, NULL));
+    Ok(NtAlpcCancelMessage(Client, ALPC_CANCELFLG_FLUSH, &SendAttrs.Context));
+    Ok(NtAlpcSendWaitReceivePort(Server, 0, NULL, NULL, &Packet.Header, &Size, &ReceiveAttrs.Header, &Poll));
+    Ok(NtAlpcImpersonateClientOfPort(Server, &Packet.Header, 0));
+    Ok(NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &Revert, sizeof(Revert)));
+    Ok(NtAlpcCancelMessage(Server, 0, &ReceiveAttrs.Context));
+    Check(NtAlpcSendWaitReceivePort(Server, 0, NULL, NULL, &Packet.Header, &Size, NULL, &Poll) == STATUS_TIMEOUT);
+}
+
+static VOID
 CheckConcurrentRequests(HANDLE Listener, PALPC_PORT_ATTRIBUTES Settings)
 {
     HANDLE Client, Server, Thread[2];
@@ -320,6 +436,7 @@ CheckConcurrentRequests(HANDLE Listener, PALPC_PORT_ATTRIBUTES Settings)
     Ok(NtWaitForSingleObject(Thread[0], FALSE, &Timeout));
     NtClose(Thread[0]);
 
+    CheckAttributes(Client, Server);
     Size = Settings->MaxMessageLength;
     Buffer = RtlAllocateHeap(NtCurrentPeb()->ProcessHeap, HEAP_ZERO_MEMORY, Size);
     Check(Buffer != NULL);
@@ -406,6 +523,8 @@ Server(PUNICODE_STRING Image)
     SIZE_T Size;
     ULONG i, Length, Id;
     UCHAR Sid[SECURITY_MAX_SID_SIZE];
+    SID Other;
+    SID_IDENTIFIER_AUTHORITY World = {SECURITY_WORLD_SID_AUTHORITY};
     LUID Modified;
 
     Check(AlpcGetHeaderSize(ALPC_MESSAGE_CONTEXT_ATTRIBUTE) == sizeof(Attributes));
@@ -415,7 +534,7 @@ Server(PUNICODE_STRING Image)
     Check(AlpcGetMessageAttribute(&Attributes.Header, ALPC_MESSAGE_CONTEXT_ATTRIBUTE) == &Attributes.Context);
     Check(!AlpcGetMessageAttribute(&Attributes.Header, ALPC_MESSAGE_VIEW_ATTRIBUTE));
     InitializeObjectAttributes(&Object, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
-    Settings.Flags = ALPC_PORFLG_WAITABLE_PORT | ALPC_PORFLG_ALLOW_DUP_OBJECT;
+    Settings.Flags = ALPC_PORFLG_WAITABLE_PORT | ALPC_PORFLG_ALLOW_DUP_OBJECT | ALPC_PORFLG_ALLOW_IMPERSONATION;
     Settings.DupObjectTypes = ALPC_PORFLG_OBJECT_TYPE_EVENT;
     Settings.MaxMessageLength = sizeof(Packet);
     Ok(NtAlpcCreatePort(&Listener, &Object, &Settings));
@@ -451,6 +570,13 @@ Server(PUNICODE_STRING Image)
         Ok(NtAlpcQueryInformationMessage(
             Port[i], &Request[i].Header, AlpcMessageSidInformation, Sid, sizeof(Sid), &Length));
         Check(RtlValidSid(Sid) && Length == RtlLengthSid(Sid));
+        Ok(NtAlpcQueryInformation(Port[i], AlpcConnectedSIDInformation, Sid, Length, NULL));
+        Check(NtAlpcQueryInformation(Port[i], AlpcConnectedSIDInformation, Sid, Length - 1, NULL) ==
+              STATUS_BUFFER_TOO_SMALL);
+        Ok(RtlInitializeSid(&Other, &World, 0));
+        Check(NtAlpcQueryInformation(Port[i], AlpcConnectedSIDInformation, &Other, RtlLengthSid(&Other), NULL) ==
+              STATUS_SERVER_SID_MISMATCH);
+        CheckSender(Port[i], &Request[i].Header);
         Ok(NtAlpcQueryInformationMessage(
             Listener, &Request[i].Header, AlpcMessageTokenModifiedIdInformation, &Modified, sizeof(Modified), NULL));
     }

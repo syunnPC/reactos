@@ -445,7 +445,13 @@ MiDereferenceSessionFinal(VOID)
     {
         /* Call it */
         SessionGlobal->Win32KDriverUnload(NULL);
+        SessionGlobal->Win32KDriverUnload = NULL;
     }
+
+    /* All attachments have drained and the driver has finished unloading. */
+    if (KeGetCurrentThread()->ServiceTable == SessionGlobal->Win32Session.ServiceTable)
+        KeGetCurrentThread()->ServiceTable = KeServiceDescriptorTable;
+    RtlZeroMemory(&SessionGlobal->Win32Session, sizeof(SessionGlobal->Win32Session));
 #ifdef MI_PRIVATE_SESSION_PXE
     MiDeleteSessionTables(&SessionGlobal->Session);
     if (PsGetCurrentProcess()->Vm.Flags.SessionLeader)

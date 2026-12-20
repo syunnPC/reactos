@@ -117,7 +117,7 @@ InternalSleep(
      * with the release. A keyed event alone cannot retain that signal. */
     if (TimeOut)
     {
-        Status = NtCreateEvent(&Waiter.Event, EVENT_MODIFY_STATE | SYNCHRONIZE, NULL, SynchronizationEvent, FALSE);
+        Status = RtlpAcquireWaitEvent(&Waiter.Event);
         if (!NT_SUCCESS(Status))
             return Status;
     }
@@ -155,7 +155,7 @@ InternalSleep(
             if (Waiter.Waking)
                 Status = NtWaitForSingleObject(Waiter.Event, FALSE, NULL);
         }
-        NtClose(Waiter.Event);
+        RtlpReleaseWaitEvent(Waiter.Event);
     }
     else
     {
@@ -177,6 +177,8 @@ NTAPI
 RtlpInitializeKeyedEvent(VOID)
 {
     /* A cloned address space still contains the parent's private handle. */
+    if (NtCurrentPeb()->InheritedAddressSpace)
+        RtlpResetAddressWaits();
     ASSERT(!CondVarKeyedEventHandle || NtCurrentPeb()->InheritedAddressSpace);
     CondVarKeyedEventHandle = NULL;
     NtCreateKeyedEvent(&CondVarKeyedEventHandle, KEYEDEVENT_ALL_ACCESS, NULL, 0);

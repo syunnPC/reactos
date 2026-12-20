@@ -1777,6 +1777,12 @@ KiSystemServiceHandler(IN PKTRAP_FRAME TrapFrame,
     Offset = (SystemCallNumber >> SERVICE_TABLE_SHIFT) & SERVICE_TABLE_MASK;
     Id = SystemCallNumber & SERVICE_NUMBER_MASK;
 
+    if ((Offset & SERVICE_TABLE_TEST) && !PsGetWin32Session())
+    {
+        Status = STATUS_ACCESS_DENIED;
+        goto ExitCall;
+    }
+
     /* Get descriptor table */
     DescriptorTable = (PVOID)((ULONG_PTR)Thread->ServiceTable + Offset);
 

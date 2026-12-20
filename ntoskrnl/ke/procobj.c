@@ -968,7 +968,10 @@ KeRemoveSystemServiceTable(IN ULONG Index)
     if (KeServiceDescriptorTable[Index].Base || Table[Index].Base)
     {
         if (Session)
+        {
             WriteBooleanRelease(&Session->Initialized, FALSE);
+            RtlZeroMemory(&Session->Callouts, sizeof(Session->Callouts));
+        }
         RtlZeroMemory(&Table[Index], sizeof(Table[Index]));
         if (!Session && Index == WIN32K_SERVICE_INDEX)
         {

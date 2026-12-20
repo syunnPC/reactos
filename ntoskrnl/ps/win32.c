@@ -16,7 +16,6 @@
 /* GLOBALS ******************************************************************/
 
 extern EX_PUSH_LOCK KiServiceTableLock;
-extern PKWIN32_POWEREVENT_CALLOUT PopEventCallout;
 
 /* PRIVATE FUNCTIONS *********************************************************/
 
@@ -121,7 +120,6 @@ PsEstablishWin32Callouts(IN PWIN32_CALLOUTS_FPNS CalloutData)
     if (Session->ServiceTable[WIN32K_SERVICE_INDEX].Base && !Session->Initialized)
     {
         Session->Callouts = *CalloutData;
-        PopEventCallout = CalloutData->PowerEventCallout;
 
         /* Publish the service table and the callouts together. */
         WriteBooleanRelease(&Session->Initialized, TRUE);

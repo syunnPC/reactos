@@ -28,7 +28,8 @@ typedef struct _ALPCP_RECEIVE
     BOOLEAN Alertable;
     KPROCESSOR_MODE Mode;
     ULONG ExpectedMessageId;
-    HANDLE ReceivedHandle;
+    PALPC_HANDLE_ATTR_ENTRY ReceivedHandles;
+    ULONG ReceivedCount;
     struct _ALPCP_VIEW *MappedView;
 } ALPCP_RECEIVE, *PALPCP_RECEIVE;
 
@@ -61,6 +62,7 @@ typedef struct _ALPCP_PORT
     PVOID CompletionPort;
     PVOID CompletionKey;
     LIST_ENTRY Resources;
+    LIST_ENTRY SecurityContexts;
     SIZE_T TotalSectionSize;
 
     /* The connection port lock protects both endpoints and all its queues. */
@@ -68,6 +70,22 @@ typedef struct _ALPCP_PORT
     LIST_ENTRY Connections;
     LIST_ENTRY Messages;
 } ALPCP_PORT, *PALPCP_PORT;
+
+typedef struct _ALPCP_HANDLE
+{
+    PVOID Object;
+    ULONG Attributes;
+    ALPC_MESSAGE_HANDLE_INFORMATION Info;
+} ALPCP_HANDLE, *PALPCP_HANDLE;
+
+typedef struct _ALPCP_SECURITY
+{
+    LIST_ENTRY Link;
+    LONG References;
+    ALPC_HANDLE Handle;
+    BOOLEAN Revoked;
+    SECURITY_CLIENT_CONTEXT Client;
+} ALPCP_SECURITY, *PALPCP_SECURITY;
 
 typedef struct _ALPCP_MESSAGE
 {
@@ -87,9 +105,12 @@ typedef struct _ALPCP_MESSAGE
     PALPCP_VIEW View;
     ULONG ViewFlags;
     PALPCP_RESERVE Reserve;
-    PVOID HandleObject;
-    ULONG HandleAttributes;
-    ALPC_MESSAGE_HANDLE_INFORMATION HandleInfo;
+    PETHREAD SenderThread;
+    PALPCP_SECURITY Security;
+    BOOLEAN SecurityAttribute;
+    BOOLEAN Indirect;
+    ULONG HandleCount;
+    PALPCP_HANDLE Handles;
     LUID ModifiedId;
     ULONG SenderSid[(SECURITY_MAX_SID_SIZE + 3) / 4];
     PORT_MESSAGE Header;

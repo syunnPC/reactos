@@ -37,6 +37,15 @@ extern VOID FASTCALL CHECK_PAGED_CODE_RTL(char *file, int line);
 extern PVOID MmHighestUserAddress;
 
 NTSTATUS
+RtlpAcquireWaitEvent(_Out_ PHANDLE Event);
+
+VOID
+RtlpReleaseWaitEvent(_In_ HANDLE Event);
+
+VOID
+RtlpResetAddressWaits(VOID);
+
+NTSTATUS
 NTAPI
 RtlpSafeCopyMemory(
    _Out_writes_bytes_all_(Length) VOID UNALIGNED *Destination,

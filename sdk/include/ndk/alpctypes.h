@@ -32,6 +32,14 @@
 #define ALPC_HANDLEFLG_INDIRECT                  0x00040000
 #define ALPC_HANDLEFLG_DUPLICATE_INHERIT         0x00080000
 
+#define ALPC_SECFLG_CREATE_HANDLE       0x00020000
+
+#define ALPC_IMPERSONATEFLG_ANONYMOUS            0x00000001
+#define ALPC_IMPERSONATEFLG_REQUIRE_IMPERSONATE  0x00000002
+#define ALPC_IMPERSONATEFLG_LEVEL_IDENTIFICATION 0x00000004
+#define ALPC_IMPERSONATEFLG_LEVEL_IMPERSONATION  0x00000008
+#define ALPC_IMPERSONATEFLG_LEVEL_DELEGATION     0x0000000C
+
 #define ALPC_CREATEPORTSECTIONFLG_SECURE 0x00040000
 
 #define ALPC_VIEWFLG_UNMAP_EXISTING     0x00010000
@@ -107,12 +115,31 @@ typedef struct _ALPC_CONTEXT_ATTR
     ULONG CallbackId;
 } ALPC_CONTEXT_ATTR, *PALPC_CONTEXT_ATTR;
 
+typedef struct _ALPC_HANDLE_ATTR32
+{
+    ULONG Flags;
+    ULONG Handle;
+    ULONG ObjectType;
+    ACCESS_MASK DesiredAccess;
+} ALPC_HANDLE_ATTR32, *PALPC_HANDLE_ATTR32, ALPC_HANDLE_ATTR_ENTRY, *PALPC_HANDLE_ATTR_ENTRY;
+
 typedef struct _ALPC_HANDLE_ATTR
 {
     ULONG Flags;
-    HANDLE Handle;
-    ULONG ObjectType;
-    ACCESS_MASK DesiredAccess;
+    union
+    {
+        struct
+        {
+            HANDLE Handle;
+            ULONG ObjectType;
+            ACCESS_MASK DesiredAccess;
+        };
+        struct
+        {
+            PALPC_HANDLE_ATTR32 HandleAttrArray;
+            ULONG HandleCount;
+        };
+    };
 } ALPC_HANDLE_ATTR, *PALPC_HANDLE_ATTR;
 
 typedef struct _ALPC_MESSAGE_HANDLE_INFORMATION

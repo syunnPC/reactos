@@ -239,7 +239,26 @@ KeRemoveQueue(IN PKQUEUE Queue,
               IN KPROCESSOR_MODE WaitMode,
               IN PLARGE_INTEGER Timeout OPTIONAL)
 {
+    PLIST_ENTRY Entry;
+
+    KeRemoveQueueEx(Queue, WaitMode, FALSE, Timeout, &Entry, 1);
+    return Entry;
+}
+
+/*
+ * @implemented
+ */
+ULONG
+NTAPI
+KeRemoveQueueEx(IN PKQUEUE Queue,
+                IN KPROCESSOR_MODE WaitMode,
+                IN BOOLEAN Alertable,
+                IN PLARGE_INTEGER Timeout OPTIONAL,
+                OUT PLIST_ENTRY *EntryArray,
+                IN ULONG Count)
+{
     PLIST_ENTRY QueueEntry;
+    ULONG Removed = 0;
     LONG_PTR Status;
     PKTHREAD Thread = KeGetCurrentThread();
     PKQUEUE PreviousQueue;
@@ -252,6 +271,8 @@ KeRemoveQueue(IN PKQUEUE Queue,
     ULONG Hand = 0;
     ASSERT_QUEUE(Queue);
     ASSERT_IRQL_LESS_OR_EQUAL(DISPATCH_LEVEL);
+
+    if (!Count) return 0;
 
     /* Check if the Lock is already held */
     if (Thread->WaitNext)
@@ -306,10 +327,7 @@ KeRemoveQueue(IN PKQUEUE Queue,
         if ((Queue->CurrentCount < Queue->MaximumCount) &&
             (QueueEntry != &Queue->EntryListHead))
         {
-            /* Decrease the number of entries */
-            Queue->Header.SignalState--;
-
-            /* Increase numbef of running threads */
+            /* A batch occupies one worker slot. */
             Queue->CurrentCount++;
 
             /* Check if the entry is valid. If not, bugcheck */
@@ -324,11 +342,6 @@ KeRemoveQueue(IN PKQUEUE Queue,
                                          WorkerRoutine);
             }
 
-            /* Remove the Entry */
-            RemoveEntryList(QueueEntry);
-            QueueEntry->Flink = NULL;
-
-            /* Nothing to wait on */
             break;
         }
         else
@@ -344,14 +357,12 @@ KeRemoveQueue(IN PKQUEUE Queue,
             }
             else
             {
-                /* Fail if there's a User APC Pending */
-                if ((WaitMode != KernelMode) &&
-                    (Thread->ApcState.UserApcPending))
+                Status = KiCheckAlertability(Thread, Alertable, WaitMode);
+                if (Status != STATUS_WAIT_0)
                 {
-                    /* Return the status and increase the pending threads */
-                    QueueEntry = (PLIST_ENTRY)STATUS_USER_APC;
+                    EntryArray[0] = (PLIST_ENTRY)Status;
                     Queue->CurrentCount++;
-                    break;
+                    goto Exit;
                 }
 
                 /* Enable the Timeout Timer if there was any specified */
@@ -362,9 +373,9 @@ KeRemoveQueue(IN PKQUEUE Queue,
                     if ((ULONG64)InterruptTime.QuadPart >= Timer->DueTime.QuadPart)
                     {
                         /* It did, so we don't need to wait */
-                        QueueEntry = (PLIST_ENTRY)STATUS_TIMEOUT;
+                        EntryArray[0] = (PLIST_ENTRY)STATUS_TIMEOUT;
                         Queue->CurrentCount++;
-                        break;
+                        goto Exit;
                     }
 
                     /* It didn't, so activate it */
@@ -376,6 +387,7 @@ KeRemoveQueue(IN PKQUEUE Queue,
                                &WaitBlock->WaitListEntry);
 
                 /* Setup the wait information */
+                Thread->Alertable = Alertable;
                 Thread->State = Waiting;
 
                 /* Add the thread to the wait list */
@@ -404,7 +416,20 @@ KeRemoveQueue(IN PKQUEUE Queue,
                 Thread->WaitReason = 0;
 
                 /* Check if we were executing an APC */
-                if (Status != STATUS_KERNEL_APC) return (PLIST_ENTRY)Status;
+                if (Status != STATUS_KERNEL_APC)
+                {
+                    EntryArray[0] = (PLIST_ENTRY)Status;
+                    if (Status == STATUS_TIMEOUT || Status == STATUS_USER_APC ||
+                        Status == STATUS_ALERTED || Status == STATUS_ABANDONED)
+                        return 0;
+
+                    /* The first packet was handed directly to the waiter. */
+                    Removed = 1;
+                    if (Removed == Count)
+                        return Removed;
+                    Thread->WaitIrql = KiAcquireDispatcherLock();
+                    break;
+                }
 
                 /* Check if we had a timeout */
                 if (Timeout)
@@ -424,10 +449,19 @@ KeRemoveQueue(IN PKQUEUE Queue,
         }
     }
 
-    /* Unlock Database and return */
+    while (Removed < Count && !IsListEmpty(&Queue->EntryListHead))
+    {
+        QueueEntry = RemoveHeadList(&Queue->EntryListHead);
+        QueueEntry->Flink = NULL;
+        Queue->Header.SignalState--;
+        EntryArray[Removed++] = QueueEntry;
+    }
+
+Exit:
+    /* On an interrupted wait the first slot holds the wait status. */
     KiReleaseDispatcherLockFromSynchLevel();
     KiExitDispatcher(Thread->WaitIrql);
-    return QueueEntry;
+    return Removed;
 }
 
 /*

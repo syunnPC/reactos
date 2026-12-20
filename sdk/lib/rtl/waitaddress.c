@@ -21,6 +21,52 @@ typedef struct _RTL_ADDRESS_BUCKET
 
 static RTL_ADDRESS_BUCKET RtlpAddressTable[128];
 
+/* A slot is either empty or owns one non-inheritable synchronization event.
+ * Exchanging the handle transfers exclusive ownership to the waiter. */
+static HANDLE RtlpWaitEvents[64];
+
+NTSTATUS
+RtlpAcquireWaitEvent(_Out_ PHANDLE Event)
+{
+    ULONG i;
+    HANDLE Cached;
+
+    for (i = 0; i < RTL_NUMBER_OF(RtlpWaitEvents); ++i)
+    {
+        if (!RtlpWaitEvents[i])
+            continue;
+        Cached = InterlockedExchangePointer(&RtlpWaitEvents[i], NULL);
+        if (Cached)
+        {
+            *Event = Cached;
+            return STATUS_SUCCESS;
+        }
+    }
+    return NtCreateEvent(Event, EVENT_MODIFY_STATE | SYNCHRONIZE, NULL, SynchronizationEvent, FALSE);
+}
+
+VOID
+RtlpReleaseWaitEvent(_In_ HANDLE Event)
+{
+    ULONG i;
+
+    /* A successful synchronization wait consumes its signal. */
+    for (i = 0; i < RTL_NUMBER_OF(RtlpWaitEvents); ++i)
+    {
+        if (!InterlockedCompareExchangePointer(&RtlpWaitEvents[i], Event, NULL))
+            return;
+    }
+    NtClose(Event);
+}
+
+VOID
+RtlpResetAddressWaits(VOID)
+{
+    /* The parent owns both the private handles and the stacked wait entries. */
+    RtlZeroMemory(RtlpWaitEvents, sizeof(RtlpWaitEvents));
+    RtlZeroMemory(RtlpAddressTable, sizeof(RtlpAddressTable));
+}
+
 static PRTL_ADDRESS_BUCKET
 RtlpAddressBucket(_In_ const volatile VOID *Address)
 {
@@ -68,7 +114,7 @@ RtlWaitOnAddress(
     if (Timeout && !Timeout->QuadPart)
         return STATUS_TIMEOUT;
 
-    Status = NtCreateEvent(&Waiter.Event, EVENT_MODIFY_STATE | SYNCHRONIZE, NULL, SynchronizationEvent, FALSE);
+    Status = RtlpAcquireWaitEvent(&Waiter.Event);
     if (!NT_SUCCESS(Status))
         return Status;
 
@@ -80,7 +126,7 @@ RtlWaitOnAddress(
     if (!RtlpAddressEqual(Address, CompareAddress, AddressSize))
     {
         RtlReleaseSRWLockExclusive(&Bucket->Lock);
-        NtClose(Waiter.Event);
+        RtlpReleaseWaitEvent(Waiter.Event);
         return STATUS_SUCCESS;
     }
 
@@ -96,11 +142,20 @@ RtlWaitOnAddress(
     RtlAcquireSRWLockExclusive(&Bucket->Lock);
     if (Waiter.Entry.Flink)
         RemoveEntryList(&Waiter.Entry);
-    else
-        Status = STATUS_SUCCESS;
+    else if (Status != STATUS_SUCCESS)
+    {
+        /* The waker signaled after our wait expired. Consume that signal
+         * before publishing the event to another waiter. */
+        RtlReleaseSRWLockExclusive(&Bucket->Lock);
+        if (NT_SUCCESS(NtClearEvent(Waiter.Event)))
+            RtlpReleaseWaitEvent(Waiter.Event);
+        else
+            NtClose(Waiter.Event);
+        return STATUS_SUCCESS;
+    }
     RtlReleaseSRWLockExclusive(&Bucket->Lock);
 
-    NtClose(Waiter.Event);
+    RtlpReleaseWaitEvent(Waiter.Event);
     return Status;
 }
 
