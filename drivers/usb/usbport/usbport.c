@@ -2228,6 +2228,14 @@ USBPORT_InvalidateEndpoint(IN PVOID MiniPortExtension,
     return 0;
 }
 
+static VOID NTAPI
+USBPORT_CompleteBounceTransfer(PVOID Context)
+{
+    PUSBPORT_TRANSFER Transfer = Context;
+
+    USBPORT_CompleteTransfer(Transfer->Urb, Transfer->USBDStatus);
+}
+
 VOID
 NTAPI
 USBPORT_CompleteTransfer(IN PURB Urb,
@@ -2257,6 +2265,15 @@ USBPORT_CompleteTransfer(IN PURB Urb,
     Transfer = UrbTransfer->hca.Reserved8[0];
 
     Transfer->USBDStatus = TransferStatus;
+    if (Transfer->BounceBuffer && KeGetCurrentIrql() != PASSIVE_LEVEL)
+    {
+        /* FreeCommonBuffer requires PASSIVE_LEVEL. Keep the URB and its
+         * MDL alive until the read data has been copied back. */
+        ExInitializeWorkItem(&Transfer->BounceWorkItem, USBPORT_CompleteBounceTransfer, Transfer);
+        ExQueueWorkItem(&Transfer->BounceWorkItem, CriticalWorkQueue);
+        return;
+    }
+
     Status = USBPORT_USBDStatusToNtStatus(Urb, TransferStatus);
 
     UrbTransfer->TransferBufferLength = Transfer->CompletedTransferLen;
@@ -2295,14 +2312,25 @@ USBPORT_CompleteTransfer(IN PURB Urb,
         KeLowerIrql(OldIrql);
     }
 
+    if (Transfer->BounceBuffer)
+    {
+        if (Transfer->Direction == USBPORT_DMA_DIRECTION_FROM_DEVICE && Transfer->CompletedTransferLen)
+        {
+            RtlCopyMemory(Transfer->SgList.MappedSystemVa,
+                          (PVOID)Transfer->BounceBuffer->VirtualAddress,
+                          Transfer->CompletedTransferLen);
+        }
+        USBPORT_FreeCommonBuffer(Transfer->Endpoint->FdoDevice, Transfer->BounceBuffer);
+    }
+
     if (Urb->UrbHeader.UsbdFlags & USBD_FLAG_ALLOCATED_MDL)
     {
         IoFreeMdl(Transfer->TransferBufferMDL);
-        Urb->UrbHeader.UsbdFlags |= ~USBD_FLAG_ALLOCATED_MDL;
+        Urb->UrbHeader.UsbdFlags &= ~USBD_FLAG_ALLOCATED_MDL;
     }
 
     Urb->UrbControlTransfer.hca.Reserved8[0] = NULL;
-    Urb->UrbHeader.UsbdFlags |= ~USBD_FLAG_ALLOCATED_TRANSFER;
+    Urb->UrbHeader.UsbdFlags &= ~USBD_FLAG_ALLOCATED_TRANSFER;
 
     Irp = Transfer->Irp;
 
@@ -2338,129 +2366,21 @@ USBPORT_CompleteTransfer(IN PURB Urb,
     DPRINT_CORE("USBPORT_CompleteTransfer: exit\n");
 }
 
-IO_ALLOCATION_ACTION
-NTAPI
-USBPORT_MapTransfer(IN PDEVICE_OBJECT FdoDevice,
-                    IN PIRP Irp,
-                    IN PVOID MapRegisterBase,
-                    IN PVOID Context)
+static VOID
+USBPORT_SubmitMappedTransfer(PUSBPORT_TRANSFER Transfer)
 {
-    PUSBPORT_DEVICE_EXTENSION FdoExtension;
-    PDMA_ADAPTER DmaAdapter;
-    PUSBPORT_TRANSFER Transfer;
-    PURB Urb;
-    PUSBPORT_ENDPOINT Endpoint;
-    PMDL Mdl;
-    ULONG_PTR CurrentVa;
-    PUSBPORT_SCATTER_GATHER_LIST sgList;
-    SIZE_T CurrentLength;
-    ULONG ix;
-    BOOLEAN WriteToDevice;
-    PHYSICAL_ADDRESS PhAddr = {{0, 0}};
-    PHYSICAL_ADDRESS PhAddress = {{0, 0}};
-    ULONG TransferLength;
-    SIZE_T SgCurrentLength;
-    SIZE_T ElementLength;
+    PUSBPORT_ENDPOINT Endpoint = Transfer->Endpoint;
+    PDEVICE_OBJECT FdoDevice = Endpoint->FdoDevice;
+    PURB Urb = Transfer->Urb;
     PUSBPORT_DEVICE_HANDLE DeviceHandle;
-    PDMA_OPERATIONS DmaOperations;
     USBD_STATUS USBDStatus;
     LIST_ENTRY List;
     PUSBPORT_TRANSFER transfer;
-
-    DPRINT_CORE("USBPORT_MapTransfer: ...\n");
-
-    FdoExtension = FdoDevice->DeviceExtension;
-    DmaAdapter = FdoExtension->DmaAdapter;
-    DmaOperations = DmaAdapter->DmaOperations;
-
-    Transfer = Context;
-
-    Urb = Transfer->Urb;
-    Endpoint = Transfer->Endpoint;
-    TransferLength = Transfer->TransferParameters.TransferBufferLength;
-
-    Mdl = Urb->UrbControlTransfer.TransferBufferMDL;
-    CurrentVa = (ULONG_PTR)MmGetMdlVirtualAddress(Mdl);
-
-    sgList = &Transfer->SgList;
-
-    sgList->Flags = 0;
-    sgList->CurrentVa = CurrentVa;
-    sgList->MappedSystemVa = MmGetSystemAddressForMdlSafe(Mdl,
-                                                          NormalPagePriority);
-    Transfer->MapRegisterBase = MapRegisterBase;
-
-    ix = 0;
-    CurrentLength = 0;
-
-    do
-    {
-        WriteToDevice = Transfer->Direction == USBPORT_DMA_DIRECTION_TO_DEVICE;
-        ASSERT(Transfer->Direction != 0);
-
-        PhAddress = DmaOperations->MapTransfer(DmaAdapter,
-                                               Mdl,
-                                               MapRegisterBase,
-                                               (PVOID)CurrentVa,
-                                               &TransferLength,
-                                               WriteToDevice);
-
-        DPRINT_CORE("USBPORT_MapTransfer: PhAddress.LowPart - %p, PhAddress.HighPart - %x, TransferLength - %x\n",
-               PhAddress.LowPart,
-               PhAddress.HighPart,
-               TransferLength);
-
-        PhAddress.HighPart = 0;
-        SgCurrentLength = TransferLength;
-
-        do
-        {
-            ElementLength = USBPORT_DMA_PAGE_SIZE - (PhAddress.LowPart & (USBPORT_DMA_PAGE_SIZE - 1));
-
-            if (ElementLength > SgCurrentLength)
-                ElementLength = SgCurrentLength;
-
-            DPRINT_CORE("USBPORT_MapTransfer: PhAddress.LowPart - %p, HighPart - %x, ElementLength - %x\n",
-                   PhAddress.LowPart,
-                   PhAddress.HighPart,
-                   ElementLength);
-
-            sgList->SgElement[ix].SgPhysicalAddress = PhAddress;
-            sgList->SgElement[ix].SgTransferLength = ElementLength;
-            sgList->SgElement[ix].SgOffset = CurrentLength +
-                                             (TransferLength - SgCurrentLength);
-
-            PhAddress.LowPart += ElementLength;
-            SgCurrentLength -= ElementLength;
-
-            ++ix;
-        }
-        while (SgCurrentLength);
-
-        if (PhAddr.QuadPart == PhAddress.QuadPart)
-        {
-            DPRINT1("USBPORT_MapTransfer: PhAddr == PhAddress\n");
-            ASSERT(FALSE);
-        }
-
-        PhAddr = PhAddress;
-
-        CurrentLength += TransferLength;
-        CurrentVa += TransferLength;
-
-        TransferLength = Transfer->TransferParameters.TransferBufferLength -
-                         CurrentLength;
-    }
-    while (CurrentLength != Transfer->TransferParameters.TransferBufferLength);
-
-    sgList->SgElementCount = ix;
 
     if (Endpoint->EndpointProperties.DeviceSpeed == UsbHighSpeed)
     {
         Transfer->Flags |= TRANSFER_FLAG_HIGH_SPEED;
     }
-
-    Transfer->Flags |= TRANSFER_FLAG_DMA_MAPPED;
 
     if ((Transfer->Flags & TRANSFER_FLAG_ISO) == 0)
     {
@@ -2509,7 +2429,173 @@ USBPORT_MapTransfer(IN PDEVICE_OBJECT FdoDevice,
                                           Endpoint,
                                           INVALIDATE_ENDPOINT_WORKER_THREAD);
     }
+}
 
+static VOID
+USBPORT_FailMapping(PUSBPORT_TRANSFER Transfer)
+{
+    PUSBPORT_DEVICE_HANDLE DeviceHandle = Transfer->Urb->UrbHeader.UsbdDeviceHandle;
+
+    InterlockedDecrement(&DeviceHandle->DeviceHandleLock);
+    USBPORT_QueueDoneTransfer(Transfer, USBD_STATUS_INSUFFICIENT_RESOURCES);
+}
+
+/* Common buffers must be allocated at PASSIVE_LEVEL. The device handle
+ * remains locked until the transfer is submitted or completed with error. */
+static VOID NTAPI
+USBPORT_MapBounceBuffer(PVOID Context)
+{
+    PUSBPORT_TRANSFER Transfer = Context;
+    PDEVICE_OBJECT FdoDevice = Transfer->Endpoint->FdoDevice;
+    PUSBPORT_SCATTER_GATHER_LIST List = &Transfer->SgList;
+    ULONG Length = Transfer->TransferParameters.TransferBufferLength;
+    ULONG Offset, Index;
+    KIRQL OldIrql;
+
+    if (List->MappedSystemVa)
+        Transfer->BounceBuffer = USBPORT_AllocateCommonBuffer(FdoDevice, Length);
+    if (!Transfer->BounceBuffer)
+    {
+        USBPORT_FailMapping(Transfer);
+        return;
+    }
+
+    if (Transfer->Direction == USBPORT_DMA_DIRECTION_TO_DEVICE)
+        RtlCopyMemory((PVOID)Transfer->BounceBuffer->VirtualAddress, List->MappedSystemVa, Length);
+
+    for (Offset = 0, Index = 0; Offset < Length; Offset += USBPORT_DMA_PAGE_SIZE, Index++)
+    {
+        List->SgElement[Index].SgPhysicalAddress.QuadPart = Transfer->BounceBuffer->LogicalAddress.QuadPart + Offset;
+        List->SgElement[Index].SgTransferLength = min(Length - Offset, USBPORT_DMA_PAGE_SIZE);
+        List->SgElement[Index].SgOffset = Offset;
+    }
+    List->SgElementCount = Index;
+
+    KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
+    USBPORT_SubmitMappedTransfer(Transfer);
+    KeLowerIrql(OldIrql);
+}
+
+IO_ALLOCATION_ACTION
+NTAPI
+USBPORT_MapTransfer(IN PDEVICE_OBJECT FdoDevice,
+                    IN PIRP Irp,
+                    IN PVOID MapRegisterBase,
+                    IN PVOID Context)
+{
+    PUSBPORT_DEVICE_EXTENSION FdoExtension;
+    PDMA_ADAPTER DmaAdapter;
+    PUSBPORT_TRANSFER Transfer;
+    PURB Urb;
+    PMDL Mdl;
+    ULONG_PTR CurrentVa;
+    PUSBPORT_SCATTER_GATHER_LIST sgList;
+    SIZE_T CurrentLength;
+    ULONG ix;
+    BOOLEAN WriteToDevice;
+    PHYSICAL_ADDRESS PhAddr = {{0, 0}};
+    PHYSICAL_ADDRESS PhAddress = {{0, 0}};
+    ULONG TransferLength;
+    SIZE_T SgCurrentLength;
+    SIZE_T ElementLength;
+    PDMA_OPERATIONS DmaOperations;
+
+    DPRINT_CORE("USBPORT_MapTransfer: ...\n");
+
+    FdoExtension = FdoDevice->DeviceExtension;
+    DmaAdapter = FdoExtension->DmaAdapter;
+    DmaOperations = DmaAdapter->DmaOperations;
+
+    Transfer = Context;
+
+    Urb = Transfer->Urb;
+    TransferLength = Transfer->TransferParameters.TransferBufferLength;
+
+    Mdl = Urb->UrbControlTransfer.TransferBufferMDL;
+    CurrentVa = (ULONG_PTR)MmGetMdlVirtualAddress(Mdl);
+
+    sgList = &Transfer->SgList;
+
+    sgList->Flags = 0;
+    sgList->CurrentVa = CurrentVa;
+    sgList->MappedSystemVa = MmGetSystemAddressForMdlSafe(Mdl,
+                                                          NormalPagePriority);
+    Transfer->MapRegisterBase = MapRegisterBase;
+
+    ix = 0;
+    CurrentLength = 0;
+
+    do
+    {
+        WriteToDevice = Transfer->Direction == USBPORT_DMA_DIRECTION_TO_DEVICE;
+        ASSERT(Transfer->Direction != 0);
+
+        PhAddress = DmaOperations->MapTransfer(DmaAdapter,
+                                               Mdl,
+                                               MapRegisterBase,
+                                               (PVOID)CurrentVa,
+                                               &TransferLength,
+                                               WriteToDevice);
+
+        DPRINT_CORE("USBPORT_MapTransfer: PhAddress.LowPart - %p, PhAddress.HighPart - %x, TransferLength - %x\n",
+               PhAddress.LowPart,
+               PhAddress.HighPart,
+               TransferLength);
+
+        /* Never truncate a DMA address to fit a 32-bit miniport. */
+        if (PhAddress.HighPart || ((ULONGLONG)PhAddress.LowPart + TransferLength > 0x100000000ULL))
+        {
+            ExInitializeWorkItem(&Transfer->BounceWorkItem, USBPORT_MapBounceBuffer, Transfer);
+            ExQueueWorkItem(&Transfer->BounceWorkItem, CriticalWorkQueue);
+            return DeallocateObject;
+        }
+
+        SgCurrentLength = TransferLength;
+
+        do
+        {
+            ElementLength = USBPORT_DMA_PAGE_SIZE - (PhAddress.LowPart & (USBPORT_DMA_PAGE_SIZE - 1));
+
+            if (ElementLength > SgCurrentLength)
+                ElementLength = SgCurrentLength;
+
+            DPRINT_CORE("USBPORT_MapTransfer: PhAddress.LowPart - %p, HighPart - %x, ElementLength - %x\n",
+                   PhAddress.LowPart,
+                   PhAddress.HighPart,
+                   ElementLength);
+
+            sgList->SgElement[ix].SgPhysicalAddress = PhAddress;
+            sgList->SgElement[ix].SgTransferLength = ElementLength;
+            sgList->SgElement[ix].SgOffset = CurrentLength +
+                                             (TransferLength - SgCurrentLength);
+
+            PhAddress.LowPart += ElementLength;
+            SgCurrentLength -= ElementLength;
+
+            ++ix;
+        }
+        while (SgCurrentLength);
+
+        if (PhAddr.QuadPart == PhAddress.QuadPart)
+        {
+            DPRINT1("USBPORT_MapTransfer: PhAddr == PhAddress\n");
+            ASSERT(FALSE);
+        }
+
+        PhAddr = PhAddress;
+
+        CurrentLength += TransferLength;
+        CurrentVa += TransferLength;
+
+        TransferLength = Transfer->TransferParameters.TransferBufferLength -
+                         CurrentLength;
+    }
+    while (CurrentLength != Transfer->TransferParameters.TransferBufferLength);
+
+    sgList->SgElementCount = ix;
+
+    Transfer->Flags |= TRANSFER_FLAG_DMA_MAPPED;
+    USBPORT_SubmitMappedTransfer(Transfer);
     return DeallocateObjectKeepRegisters;
 }
 
@@ -2518,7 +2604,7 @@ NTAPI
 USBPORT_FlushMapTransfers(IN PDEVICE_OBJECT FdoDevice)
 {
     PUSBPORT_DEVICE_EXTENSION FdoExtension;
-    PLIST_ENTRY MapTransferList;
+    PLIST_ENTRY Entry;
     PUSBPORT_TRANSFER Transfer;
     ULONG NumMapRegisters;
     PMDL Mdl;
@@ -2535,21 +2621,11 @@ USBPORT_FlushMapTransfers(IN PDEVICE_OBJECT FdoDevice)
 
     KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
 
-    while (TRUE)
+    while ((Entry = ExInterlockedRemoveHeadList(&FdoExtension->MapTransferList,
+                                                 &FdoExtension->MapTransferSpinLock)) != NULL)
     {
-        MapTransferList = &FdoExtension->MapTransferList;
-
-        if (IsListEmpty(&FdoExtension->MapTransferList))
-        {
-            KeLowerIrql(OldIrql);
-            return;
-        }
-
-        Transfer = CONTAINING_RECORD(MapTransferList->Flink,
-                                     USBPORT_TRANSFER,
-                                     TransferLink);
-
-        RemoveHeadList(MapTransferList);
+        Transfer = CONTAINING_RECORD(Entry, USBPORT_TRANSFER, TransferLink);
+        InitializeListHead(&Transfer->TransferLink);
 
         Mdl = Transfer->Urb->UrbControlTransfer.TransferBufferMDL;
         TransferBufferLength = Transfer->TransferParameters.TransferBufferLength;
@@ -2567,7 +2643,7 @@ USBPORT_FlushMapTransfers(IN PDEVICE_OBJECT FdoDevice)
                                                        Transfer);
 
         if (!NT_SUCCESS(Status))
-            ASSERT(FALSE);
+            USBPORT_FailMapping(Transfer);
     }
 
     KeLowerIrql(OldIrql);

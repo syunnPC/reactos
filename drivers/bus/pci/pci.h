@@ -17,6 +17,7 @@ typedef struct _PCI_DEVICE
     ULONG BusNumber;
     // PCI slot number
     PCI_SLOT_NUMBER SlotNumber;
+    ULONG Interrupt;
     // PCI configuration data
     PCI_COMMON_CONFIG PciConfig;
     // Enable memory space
@@ -94,6 +95,7 @@ typedef struct _FDO_DEVICE_EXTENSION
     ULONG DeviceListCount;
     // Lock for namespace device list
     KSPIN_LOCK DeviceListLock;
+    PPDO_DEVICE_EXTENSION Bridge;
     // Lower device object
     PDEVICE_OBJECT Ldo;
 } FDO_DEVICE_EXTENSION, *PFDO_DEVICE_EXTENSION;

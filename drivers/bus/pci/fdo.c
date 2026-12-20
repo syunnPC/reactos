@@ -8,6 +8,10 @@
  */
 
 #include "pci.h"
+#include <pci/acpiroute.h>
+#if defined(_M_ARM64) || defined(_M_IA64)
+#include <ndk/halfuncs.h>
+#endif
 
 #define NDEBUG
 #include <debug.h>
@@ -72,6 +76,110 @@ PciIsDebuggingDevice(
     }
 
     return FALSE;
+}
+
+/* Walk from the endpoint to its host bridge. The ACPI namespace is rooted
+ * at the host bridge PDO, even when intermediate bridges have no _ADR. */
+static
+ULONG
+PciGetInterrupt(
+    _In_ PFDO_DEVICE_EXTENSION Bus,
+    _In_ PPCI_DEVICE Device)
+{
+    ACPI_PCI_ROUTING_INTERFACE Routing;
+    UCHAR Pin = Device->PciConfig.u.type0.InterruptPin;
+    UCHAR Line = Device->PciConfig.u.type0.InterruptLine;
+    ULONG Interrupt = MAXULONG, Count = 1, Index;
+    PFDO_DEVICE_EXTENSION Root = Bus;
+    PCI_SLOT_NUMBER *Path;
+    KEVENT Event;
+    IO_STATUS_BLOCK IoStatus;
+    PIO_STACK_LOCATION Stack;
+    PIRP Irp;
+    NTSTATUS Status;
+
+    if (Pin == 0 || Pin > 4)
+        return MAXULONG;
+
+    if (Line != 0 && Line != 0xFF)
+        Interrupt = Line;
+
+#if defined(_M_ARM64) || defined(_M_IA64)
+    /* These HALs expose firmware routing via HalAdjustResourceList.
+     * A full interrupt number need not fit in InterruptLine. */
+    if (Line == 0xFF)
+    {
+        IO_RESOURCE_REQUIREMENTS_LIST Requirements = {0};
+        PIO_RESOURCE_REQUIREMENTS_LIST List = &Requirements;
+        PIO_RESOURCE_DESCRIPTOR Descriptor = List->List[0].Descriptors;
+
+        List->ListSize = sizeof(Requirements);
+        List->InterfaceType = PCIBus;
+        List->BusNumber = Device->BusNumber;
+        List->SlotNumber = Device->SlotNumber.u.AsULONG;
+        List->AlternativeLists = 1;
+        List->List[0].Version = 1;
+        List->List[0].Revision = 1;
+        List->List[0].Count = 1;
+        Descriptor->Type = CmResourceTypeInterrupt;
+        Descriptor->u.Interrupt.MaximumVector = MAXULONG;
+        if (NT_SUCCESS(HalAdjustResourceList(&List)) &&
+            Descriptor->u.Interrupt.MinimumVector == Descriptor->u.Interrupt.MaximumVector)
+        {
+            Interrupt = Descriptor->u.Interrupt.MinimumVector;
+        }
+    }
+#endif
+
+    while (Root->Bridge)
+    {
+        Root = Root->Bridge->Fdo->DeviceExtension;
+        Count++;
+    }
+
+    Path = ExAllocatePoolWithTag(PagedPool, Count * sizeof(*Path), TAG_PCI);
+    if (!Path)
+        return Interrupt;
+
+    Path[0] = Device->SlotNumber;
+    for (Index = 1; Index < Count; Index++)
+    {
+        Path[Index] = Bus->Bridge->PciDevice->SlotNumber;
+        Bus = Bus->Bridge->Fdo->DeviceExtension;
+    }
+
+    KeInitializeEvent(&Event, NotificationEvent, FALSE);
+    Irp = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, Root->Ldo, NULL, 0, NULL, &Event, &IoStatus);
+    if (Irp)
+    {
+        RtlZeroMemory(&Routing, sizeof(Routing));
+        Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+        Stack = IoGetNextIrpStackLocation(Irp);
+        Stack->MinorFunction = IRP_MN_QUERY_INTERFACE;
+        Stack->Parameters.QueryInterface.InterfaceType = &GUID_ACPI_PCI_ROUTING_INTERFACE;
+        Stack->Parameters.QueryInterface.Version = 1;
+        Stack->Parameters.QueryInterface.Size = sizeof(Routing);
+        Stack->Parameters.QueryInterface.Interface = &Routing.Interface;
+        Stack->Parameters.QueryInterface.InterfaceSpecificData = NULL;
+        Status = IoCallDriver(Root->Ldo, Irp);
+        if (Status == STATUS_PENDING)
+        {
+            KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+            Status = IoStatus.Status;
+        }
+        if (NT_SUCCESS(Status) && Routing.GetInterrupt)
+        {
+            ULONG Gsi;
+
+            Status = Routing.GetInterrupt(Routing.Interface.Context, Path, Count, Pin, Line, &Gsi);
+            if (NT_SUCCESS(Status))
+                Interrupt = Gsi;
+            Routing.Interface.InterfaceDereference(Routing.Interface.Context);
+        }
+    }
+
+    ExFreePoolWithTag(Path, TAG_PCI);
+    return Interrupt;
 }
 
 static NTSTATUS
@@ -180,6 +288,10 @@ FdoEnumerateDevices(
                 RtlCopyMemory(&Device->PciConfig,
                               &PciConfig,
                               sizeof(PCI_COMMON_CONFIG));
+
+                Device->Interrupt = MAXULONG;
+                if (PCI_CONFIGURATION_TYPE(&PciConfig) == PCI_DEVICE_TYPE)
+                    Device->Interrupt = PciGetInterrupt(DeviceExtension, Device);
 
                 ExInterlockedInsertTailList(
                     &DeviceExtension->DeviceListHead,
@@ -436,7 +548,6 @@ FdoStartDevice(
                     return STATUS_INVALID_PARAMETER;
 
                 /* Use this one instead */
-                ASSERT(AllocatedResources->List[0].BusNumber == ResourceDescriptor->u.BusNumber.Start);
                 DeviceExtension->BusNumber = ResourceDescriptor->u.BusNumber.Start;
                 DPRINT("Found bus number resource: %lu\n", DeviceExtension->BusNumber);
                 FoundBusNumber = TRUE;
@@ -556,6 +667,7 @@ FdoPnpControl(
             break;
 #endif
 
+        case IRP_MN_QUERY_INTERFACE:
         case IRP_MN_FILTER_RESOURCE_REQUIREMENTS:
             break;
 

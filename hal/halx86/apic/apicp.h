@@ -28,8 +28,8 @@
     #define APIC_PERF_VECTOR     0xFE // IRQL 15 (PROFILE_LEVEL) - HalpPerfInterrupt
     #define APIC_NMI_VECTOR      0xFF
 
-    #define IrqlToTpr(Irql) (Irql << 4)
-    #define IrqlToSoftVector(Irql) ((Irql << 4)|0xf)
+    #define IrqlToTpr(Irql) ((Irql) << 4)
+    #define IrqlToSoftVector(Irql) (((Irql) << 4)|0xf)
     #define TprToIrql(Tpr) ((KIRQL)(Tpr >> 4))
     #define CLOCK2_LEVEL CLOCK_LEVEL
     #define APIC_PROFILE_LEVEL PROFILE_LEVEL
@@ -59,11 +59,12 @@
 #endif
 
 #define APIC_FREE_VECTOR 0xFF
-#define APIC_RESERVED_VECTOR 0xFE
-#define APIC_MSI_VECTOR 0xFD
 
-/* Inputs are stored in HalpVectorToIndex, so they stay below the special values */
-#define HALP_MAX_INPUTS 0xFD
+/* The reverse map stores full GSIs, including inputs numbered 253-255. */
+#define APIC_FREE_INPUT MAXULONG
+#define APIC_RESERVED_INPUT (MAXULONG - 1)
+#define APIC_MSI_INPUT (MAXULONG - 2)
+
 #define HALP_MAX_IOAPICS 8
 #define HALP_IOAPIC_MAX_ENTRIES 120
 

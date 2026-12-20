@@ -1108,7 +1108,9 @@ HalpBuildAcpiResourceList(IN PIO_RESOURCE_REQUIREMENTS_LIST ResourceList)
         ResourceList->List[0].Descriptors[0].ShareDisposition = CmResourceShareShared;
 
         /* Get the interrupt number */
-        Interrupt = HalpIsaIrqToGsi[HalpFixedAcpiDescTable.sci_int_vector];
+        Interrupt = HalpFixedAcpiDescTable.sci_int_vector;
+        if (Interrupt < RTL_NUMBER_OF(HalpIsaIrqToGsi))
+            Interrupt = HalpIsaIrqToGsi[Interrupt];
         ResourceList->List[0].Descriptors[0].u.Interrupt.MinimumVector = Interrupt;
         ResourceList->List[0].Descriptors[0].u.Interrupt.MaximumVector = Interrupt;
 

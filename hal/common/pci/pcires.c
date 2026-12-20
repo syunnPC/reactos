@@ -446,7 +446,10 @@ HalpPciAdjustRange(PHALP_PCI_BUS Bus, PIO_RESOURCE_DESCRIPTOR Desc)
                            : (Desc->Flags & CM_RESOURCE_MEMORY_PREFETCHABLE) ? PciPrefetch
                                                                              : PciMemory;
 
-    if (!HalpPciFitRange(Bus, Space, Desc->u.Generic.Length, max(Desc->u.Generic.Alignment, 1), &Base, &Limit))
+    ULONG64 Alignment;
+    ULONG64 Length = RtlIoDecodeMemIoResource(Desc, &Alignment, NULL, NULL);
+
+    if (!HalpPciFitRange(Bus, Space, Length, max(Alignment, 1), &Base, &Limit))
         return FALSE;
 
     Desc->u.Generic.MinimumAddress.QuadPart = Base;
@@ -494,7 +497,7 @@ HalpPciFilterResources(
 
             Target = &Output->Descriptors[Output->Count];
             *Target = *Desc;
-            if (Desc->Type == CmResourceTypeInterrupt)
+            if (Desc->Type == CmResourceTypeInterrupt && !(Desc->Flags & CM_RESOURCE_INTERRUPT_MESSAGE))
             {
                 if (Interrupt == MAXULONG)
                 {
@@ -512,7 +515,8 @@ HalpPciFilterResources(
                 Target->Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE;
             }
             else if (
-                (Desc->Type == CmResourceTypePort || Desc->Type == CmResourceTypeMemory) &&
+                (Desc->Type == CmResourceTypePort || Desc->Type == CmResourceTypeMemory ||
+                 Desc->Type == CmResourceTypeMemoryLarge) &&
                 !HalpPciAdjustRange(Bus, Target))
             {
                 continue;

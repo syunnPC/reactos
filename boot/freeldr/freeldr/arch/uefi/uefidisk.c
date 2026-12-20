@@ -573,6 +573,14 @@ UefiDiskRead(ULONG FileId, VOID *Buffer, ULONG N, ULONG *Count)
             ReadSectors * Context->SectorSize,
             DiskReadBuffer);
 
+        /* Some ATAPI firmware cannot transfer a full 64 KiB packet.
+         * Retry the same LBA with a smaller block count. */
+        if ((Status == EFI_DEVICE_ERROR || Status == EFI_BAD_BUFFER_SIZE) && ReadSectors > 1)
+        {
+            MaxSectors = ReadSectors / 2;
+            continue;
+        }
+
         if (EFI_ERROR(Status))
         {
             ERR("ReadBlocks failed: Status = 0x%lx\n", (ULONG)Status);

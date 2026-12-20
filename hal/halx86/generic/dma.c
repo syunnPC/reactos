@@ -1188,7 +1188,7 @@ HalCalculateScatterGatherListSize(
 
     UNIMPLEMENTED_ONCE;
 
-    NumberOfMapRegisters = PAGE_ROUND_UP(Length) >> PAGE_SHIFT;
+    NumberOfMapRegisters = ADDRESS_AND_SIZE_TO_SPAN_PAGES(CurrentVa, Length);
     SgSize = sizeof(SCATTER_GATHER_CONTEXT);
 
     *ScatterGatherListSize = SgSize;
@@ -1257,6 +1257,23 @@ HalBuildScatterGatherList(
                                                &SgSize,
                                                &NumberOfMapRegisters);
     if (!NT_SUCCESS(Status)) return Status;
+
+    /* Without map registers a bus master receives the original PFNs.
+     * Allow the port driver to fall back to PIO instead of programming
+     * truncated addresses into a 32-bit descriptor table. */
+    if (AdapterObject->MasterDevice && AdapterObject->Dma32BitAddresses &&
+        !AdapterObject->Dma64BitAddresses && !AdapterObject->NeedsMapRegisters)
+    {
+        PPFN_NUMBER Pages = MmGetMdlPfnArray(Mdl);
+        ULONG Index;
+
+        Pages += ((ULONG_PTR)CurrentVa - (ULONG_PTR)Mdl->StartVa) >> PAGE_SHIFT;
+        for (Index = 0; Index < NumberOfMapRegisters; Index++)
+        {
+            if (Pages[Index] > (MAXULONG >> PAGE_SHIFT))
+                return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
 
     if (ScatterGatherBuffer)
     {

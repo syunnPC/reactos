@@ -544,6 +544,7 @@ IoInitSystem(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     LARGE_INTEGER ExpireTime;
     NTSTATUS Status;
     CHAR Buffer[256];
+    CHAR RootBuffer[RTL_NUMBER_OF(SharedUserData->NtSystemRoot)];
     ANSI_STRING NtBootPath, RootString;
 
     /* Initialize empty NT Boot Path */
@@ -687,11 +688,7 @@ IoInitSystem(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     }
 
     /* Set the ANSI_STRING for the root path */
-    RootString.MaximumLength = NtSystemRoot.MaximumLength / sizeof(WCHAR);
-    RootString.Length = 0;
-    RootString.Buffer = ExAllocatePoolWithTag(PagedPool,
-                                              RootString.MaximumLength,
-                                              TAG_IO);
+    RtlInitEmptyAnsiString(&RootString, RootBuffer, sizeof(RootBuffer));
 
     /* Convert the path into the ANSI_STRING */
     Status = RtlUnicodeStringToAnsiString(&RootString, &NtSystemRoot, FALSE);

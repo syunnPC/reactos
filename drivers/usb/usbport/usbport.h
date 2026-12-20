@@ -259,6 +259,8 @@ typedef struct _USBPORT_TRANSFER {
   ULONG CompletedTransferLen;
   ULONG NumberOfMapRegisters;
   PVOID MapRegisterBase;
+  PUSBPORT_COMMON_BUFFER_HEADER BounceBuffer;
+  WORK_QUEUE_ITEM BounceWorkItem;
   ULONG TimeOut;
   LARGE_INTEGER Time;
   struct _USBPORT_TRANSFER * ParentTransfer;

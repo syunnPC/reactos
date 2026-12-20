@@ -36,10 +36,11 @@ PciIdeXPdoGetDmaAdapter(
 
     PAGED_CODE();
 
-    DeviceDescription.Version = DEVICE_DESCRIPTION_VERSION;
+    DeviceDescription.Version = DEVICE_DESCRIPTION_VERSION1;
     DeviceDescription.Master = TRUE;
     DeviceDescription.ScatterGather = TRUE;
-    DeviceDescription.Dma32BitAddresses = !(ChanData->ChanInfo & CHANNEL_FLAG_64_BIT_DMA);
+    DeviceDescription.Dma64BitAddresses = !!(ChanData->ChanInfo & CHANNEL_FLAG_64_BIT_DMA);
+    DeviceDescription.Dma32BitAddresses = !DeviceDescription.Dma64BitAddresses;
     DeviceDescription.InterfaceType = PCIBus;
     DeviceDescription.MaximumLength = ChanData->MaximumTransferLength;
 

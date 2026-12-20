@@ -321,7 +321,24 @@ Bus_StartFdo (
         AcpiTerminate();
         return STATUS_UNSUCCESSFUL;
     }
-	status = ACPIEnumerateDevices(FdoData);
+
+#if defined(_M_IX86) || defined(_M_AMD64)
+    /* The APIC HAL supplies a range of system vectors. The PIC HAL
+     * supplies the SCI line alone. Select the matching _PRT tables. */
+    {
+        PCM_RESOURCE_LIST Resources = IoGetCurrentIrpStackLocation(Irp)->Parameters.StartDevice.AllocatedResources;
+        ACPI_OBJECT Model;
+        ACPI_OBJECT_LIST Arguments = {1, &Model};
+
+        Model.Type = ACPI_TYPE_INTEGER;
+        Model.Integer.Value = Resources && Resources->Count &&
+                              Resources->List[0].PartialResourceList.Count > 1;
+        AcpiStatus = AcpiEvaluateObject(NULL, "\\_PIC", &Arguments, NULL);
+        if (ACPI_FAILURE(AcpiStatus) && AcpiStatus != AE_NOT_FOUND)
+            DPRINT1("ACPI: _PIC failed: %s\n", AcpiFormatException(AcpiStatus));
+    }
+#endif
+    status = ACPIEnumerateDevices(FdoData);
 
     return status;
 }

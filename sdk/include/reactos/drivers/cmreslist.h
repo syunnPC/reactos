@@ -56,6 +56,9 @@ CmiGetNextResourceDescriptor(
 {
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *LastPartialDescriptor;
 
+    if (!ResourceDescriptor->PartialResourceList.Count)
+        return (PCM_FULL_RESOURCE_DESCRIPTOR)ResourceDescriptor->PartialResourceList.PartialDescriptors;
+
     /* Calculate the location of the last partial descriptor, which can have a
        variable size! */
     LastPartialDescriptor = &ResourceDescriptor->PartialResourceList.PartialDescriptors[

@@ -168,13 +168,13 @@ IopCreateArcNamesCd(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     LARGE_INTEGER StartingOffset;
     IO_STATUS_BLOCK IoStatusBlock;
     PULONG PartitionBuffer = NULL;
-    CHAR Buffer[128], ArcBuffer[128];
+    CHAR Buffer[128];
     BOOLEAN NotEnabledPresent = FALSE;
     STORAGE_DEVICE_NUMBER DeviceNumber;
-    ANSI_STRING DeviceStringA, ArcNameStringA;
+    ANSI_STRING DeviceStringA;
     PWSTR SymbolicLinkList, lSymbolicLinkList;
     PARC_DISK_SIGNATURE ArcDiskSignature = NULL;
-    UNICODE_STRING DeviceStringW, ArcNameStringW;
+    UNICODE_STRING DeviceStringW;
     ULONG DiskNumber, CdRomCount, CheckSum, i, EnabledDisks = 0;
     PARC_DISK_INFORMATION ArcDiskInformation = LoaderBlock->ArcDiskInformation;
 
@@ -214,7 +214,7 @@ IopCreateArcNamesCd(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
                                              ARC_DISK_SIGNATURE,
                                              ListEntry);
 
-        if (strcmp(LoaderBlock->ArcBootDeviceName, ArcDiskSignature->ArcName) == 0)
+        if (_stricmp(LoaderBlock->ArcBootDeviceName, ArcDiskSignature->ArcName) == 0)
         {
             break;
         }
@@ -233,28 +233,16 @@ IopCreateArcNamesCd(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     PartitionBuffer = ExAllocatePoolWithTag(NonPagedPoolCacheAligned, 2048, TAG_IO);
     if (!PartitionBuffer)
     {
-        DPRINT("Failed allocating resources!\n");
-        /* Here, we fail, BUT we return success, some Microsoft joke */
+        Status = STATUS_INSUFFICIENT_RESOURCES;
         goto Cleanup;
     }
 
-    /* If we have more enabled Cds, take that into account */
-    if (EnabledDisks > CdRomCount)
-    {
+    /* Probe numbered devices as well when the interface list is incomplete.
+     * Interface order need not match the device numbers. */
+    if (NotEnabledPresent)
+        CdRomCount += EnabledDisks + 5;
+    else
         CdRomCount = EnabledDisks;
-    }
-
-    /* If we'll have to browse for none enabled Cds, fix higher count */
-    if (NotEnabledPresent && !EnabledDisks)
-    {
-        CdRomCount += 5;
-    }
-
-    /* Finally, if in spite of all that work, we still don't have Cds, leave */
-    if (!CdRomCount)
-    {
-        goto Cleanup;
-    }
 
     /* Start browsing Cds */
     for (DiskNumber = 0, EnabledDisks = 0; DiskNumber < CdRomCount; DiskNumber++)
@@ -272,11 +260,8 @@ IopCreateArcNamesCd(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
                                               FILE_READ_ATTRIBUTES,
                                               &FileObject,
                                               &DeviceObject);
-            /* Failure? Good bye! */
             if (!NT_SUCCESS(Status))
-            {
-                goto Cleanup;
-            }
+                continue;
 
             /* Now, we'll ask the device its device number */
             Irp = IoBuildDeviceIoControlRequest(IOCTL_STORAGE_GET_DEVICE_NUMBER,
@@ -308,7 +293,7 @@ IopCreateArcNamesCd(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
             if (!NT_SUCCESS(Status))
             {
                 ObDereferenceObject(FileObject);
-                goto Cleanup;
+                continue;
             }
 
             /* Finally, build proper device name */
@@ -340,13 +325,14 @@ IopCreateArcNamesCd(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
             if (!NT_SUCCESS(Status))
             {
                 RtlFreeUnicodeString(&DeviceStringW);
-                goto Cleanup;
+                continue;
             }
         }
 
         /* Initiate data for reading cd and compute checksum */
         StartingOffset.QuadPart = 0x8000;
         CheckSum = 0;
+        KeInitializeEvent(&Event, NotificationEvent, FALSE);
         Irp = IoBuildSynchronousFsdRequest(IRP_MJ_READ,
                                            DeviceObject,
                                            PartitionBuffer,
@@ -354,46 +340,35 @@ IopCreateArcNamesCd(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
                                            &StartingOffset,
                                            &Event,
                                            &IoStatusBlock);
-        if (Irp)
+        if (!Irp)
         {
-            /* Call the driver, and wait for it if needed */
-            KeInitializeEvent(&Event, NotificationEvent, FALSE);
-            Status = IoCallDriver(DeviceObject, Irp);
-            if (Status == STATUS_PENDING)
-            {
-                KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
-                Status = IoStatusBlock.Status;
-            }
-
-            /* If reading succeeded, compute checksum by adding data, 2048 bytes checksum */
-            if (NT_SUCCESS(Status))
-            {
-                for (i = 0; i < 2048 / sizeof(ULONG); i++)
-                {
-                    CheckSum += PartitionBuffer[i];
-                }
-            }
+            ObDereferenceObject(FileObject);
+            RtlFreeUnicodeString(&DeviceStringW);
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto Cleanup;
         }
 
-        /* Dereference file object */
+        Status = IoCallDriver(DeviceObject, Irp);
+        if (Status == STATUS_PENDING)
+        {
+            KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+            Status = IoStatusBlock.Status;
+        }
         ObDereferenceObject(FileObject);
+
+        if (!NT_SUCCESS(Status) || IoStatusBlock.Information != 2048)
+        {
+            RtlFreeUnicodeString(&DeviceStringW);
+            continue;
+        }
+
+        for (i = 0; i < 2048 / sizeof(ULONG); i++)
+            CheckSum += PartitionBuffer[i];
 
         /* If checksums are matching, we have the proper cd */
         if (CheckSum + ArcDiskSignature->CheckSum == 0)
         {
-            /* Create ARC name */
-            sprintf(ArcBuffer, "\\ArcName\\%s", LoaderBlock->ArcBootDeviceName);
-            RtlInitAnsiString(&ArcNameStringA, ArcBuffer);
-            Status = RtlAnsiStringToUnicodeString(&ArcNameStringW, &ArcNameStringA, TRUE);
-            if (NT_SUCCESS(Status))
-            {
-                /* Create symbolic link */
-                IoAssignArcName(&ArcNameStringW, &DeviceStringW);
-                RtlFreeUnicodeString(&ArcNameStringW);
-                DPRINT("Boot device found\n");
-            }
-
-            /* And quit, whatever happens */
+            IoAssignArcName(&IoArcBootDeviceName, &DeviceStringW);
             RtlFreeUnicodeString(&DeviceStringW);
             goto Cleanup;
         }
@@ -401,6 +376,9 @@ IopCreateArcNamesCd(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         /* Free string before trying another disk */
         RtlFreeUnicodeString(&DeviceStringW);
     }
+
+    /* No matching medium yet. IopMarkBootPartition retries discovery. */
+    Status = STATUS_SUCCESS;
 
 Cleanup:
     if (PartitionBuffer)
@@ -482,6 +460,7 @@ IopCreateArcNamesDisk(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
     /* Finally, if in spite of all that work, we still don't have disks, leave */
     if (!DiskCount)
     {
+        Status = STATUS_SUCCESS;
         goto Cleanup;
     }
 
@@ -679,6 +658,9 @@ IopCreateArcNamesDisk(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
             Status = IoStatusBlock.Status;
         }
 
+        if (NT_SUCCESS(Status) && IoStatusBlock.Information < 512)
+            Status = STATUS_DEVICE_DATA_ERROR;
+
         /* If reading succeeded, calculate checksum by adding data */
         if (NT_SUCCESS(Status))
         {
@@ -715,6 +697,7 @@ IopCreateArcNamesDisk(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
              * Otherwise, verify whether the signatures and checksums match
              * before proceeding.
              */
+            Signature = 0;
             if ((SingleDisk && (DiskCount == 1) &&
                  (DriveLayout->PartitionStyle == PARTITION_STYLE_MBR)) ||
                 (IopVerifyDiskSignature(DriveLayout, ArcDiskSignature, &Signature) &&
@@ -849,106 +832,52 @@ IopReassignSystemRoot(IN PLOADER_PARAMETER_BLOCK LoaderBlock,
                       OUT PANSI_STRING NtBootPath)
 {
     OBJECT_ATTRIBUTES ObjectAttributes;
-    NTSTATUS Status;
-    CHAR Buffer[256], AnsiBuffer[256];
-    WCHAR ArcNameBuffer[64];
-    ANSI_STRING TargetString, ArcString, TempString;
-    UNICODE_STRING LinkName, TargetName, ArcName;
+    UNICODE_STRING LinkName = RTL_CONSTANT_STRING(L"\\SystemRoot");
+    WCHAR TargetBuffer[256];
+    UNICODE_STRING Target;
+    CHAR Buffer[256];
+    ANSI_STRING Path;
     HANDLE LinkHandle;
+    NTSTATUS Status;
 
-    /* Create the Unicode name for the current ARC boot device */
-    sprintf(Buffer, "\\ArcName\\%s", LoaderBlock->ArcBootDeviceName);
-    RtlInitAnsiString(&TargetString, Buffer);
-    Status = RtlAnsiStringToUnicodeString(&TargetName, &TargetString, TRUE);
-    if (!NT_SUCCESS(Status)) return FALSE;
-
-    /* Initialize the attributes and open the link */
     InitializeObjectAttributes(&ObjectAttributes,
-                               &TargetName,
-                               OBJ_CASE_INSENSITIVE,
+                               &IoArcBootDeviceName,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
                                NULL,
                                NULL);
-    Status = NtOpenSymbolicLinkObject(&LinkHandle,
-                                      SYMBOLIC_LINK_ALL_ACCESS,
-                                      &ObjectAttributes);
+    Status = ZwOpenSymbolicLinkObject(&LinkHandle, SYMBOLIC_LINK_QUERY, &ObjectAttributes);
     if (!NT_SUCCESS(Status))
-    {
-        /* We failed, free the string */
-        RtlFreeUnicodeString(&TargetName);
-        return FALSE;
-    }
+        return Status;
 
-    /* Query the current \\SystemRoot */
-    ArcName.Buffer = ArcNameBuffer;
-    ArcName.Length = 0;
-    ArcName.MaximumLength = sizeof(ArcNameBuffer);
-    Status = NtQuerySymbolicLinkObject(LinkHandle, &ArcName, NULL);
+    RtlInitEmptyUnicodeString(&Target, TargetBuffer, sizeof(TargetBuffer));
+    Status = ZwQuerySymbolicLinkObject(LinkHandle, &Target, NULL);
+    ZwClose(LinkHandle);
     if (!NT_SUCCESS(Status))
-    {
-        /* We failed, free the string */
-        RtlFreeUnicodeString(&TargetName);
-        return FALSE;
-    }
+        return Status;
 
-    /* Convert it to Ansi */
-    ArcString.Buffer = AnsiBuffer;
-    ArcString.Length = 0;
-    ArcString.MaximumLength = sizeof(AnsiBuffer);
-    Status = RtlUnicodeStringToAnsiString(&ArcString, &ArcName, FALSE);
-    AnsiBuffer[ArcString.Length] = ANSI_NULL;
+    Status = RtlUnicodeStringToAnsiString(NtBootPath, &Target, FALSE);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-    /* Close the link handle and free the name */
-    ObCloseHandle(LinkHandle, KernelMode);
-    RtlFreeUnicodeString(&TargetName);
+    /* Prepare the complete target before making the old link temporary. */
+    Status = RtlStringCbPrintfA(Buffer, sizeof(Buffer), "%s%s",
+                                NtBootPath->Buffer, LoaderBlock->NtBootPathName);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-    /* Setup the system root name again */
-    RtlInitAnsiString(&TempString, "\\SystemRoot");
-    Status = RtlAnsiStringToUnicodeString(&LinkName, &TempString, TRUE);
-    if (!NT_SUCCESS(Status)) return FALSE;
+    RtlInitAnsiString(&Path, Buffer);
+    if (Path.Length && Buffer[Path.Length - 1] == '\\')
+        Path.Length--;
 
-    /* Open the symbolic link for it */
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &LinkName,
-                               OBJ_CASE_INSENSITIVE,
-                               NULL,
-                               NULL);
-    Status = NtOpenSymbolicLinkObject(&LinkHandle,
-                                      SYMBOLIC_LINK_ALL_ACCESS,
-                                      &ObjectAttributes);
-    if (!NT_SUCCESS(Status)) return FALSE;
+    Status = RtlAnsiStringToUnicodeString(&Target, &Path, FALSE);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-    /* Destroy it */
-    NtMakeTemporaryObject(LinkHandle);
-    ObCloseHandle(LinkHandle, KernelMode);
+    Status = IoDeleteSymbolicLink(&LinkName);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-    /* Now create the new name for it */
-    sprintf(Buffer, "%s%s", ArcString.Buffer, LoaderBlock->NtBootPathName);
-
-    /* Copy it into the passed parameter and null-terminate it */
-    RtlCopyString(NtBootPath, &ArcString);
-    Buffer[strlen(Buffer) - 1] = ANSI_NULL;
-
-    /* Setup the Unicode-name for the new symbolic link value */
-    RtlInitAnsiString(&TargetString, Buffer);
-    InitializeObjectAttributes(&ObjectAttributes,
-                               &LinkName,
-                               OBJ_CASE_INSENSITIVE | OBJ_PERMANENT,
-                               NULL,
-                               NULL);
-    Status = RtlAnsiStringToUnicodeString(&ArcName, &TargetString, TRUE);
-    if (!NT_SUCCESS(Status)) return FALSE;
-
-    /* Create it */
-    Status = NtCreateSymbolicLinkObject(&LinkHandle,
-                                        SYMBOLIC_LINK_ALL_ACCESS,
-                                        &ObjectAttributes,
-                                        &ArcName);
-
-    /* Free all the strings and close the handle and return success */
-    RtlFreeUnicodeString(&ArcName);
-    RtlFreeUnicodeString(&LinkName);
-    ObCloseHandle(LinkHandle, KernelMode);
-    return TRUE;
+    return IoCreateSymbolicLink(&LinkName, &Target);
 }
 
 BOOLEAN

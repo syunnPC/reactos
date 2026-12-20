@@ -802,6 +802,24 @@ Bus_PDO_QueryDeviceText(
 
 }
 
+static
+ACPI_STATUS
+Bus_GetRootBusNumber(
+    _In_ ACPI_RESOURCE *Resource,
+    _Out_ PVOID Context)
+{
+    ACPI_RESOURCE_ADDRESS64 Address;
+
+    if (ACPI_SUCCESS(AcpiResourceToAddress64(Resource, &Address)) &&
+        Address.ResourceType == ACPI_BUS_NUMBER_RANGE)
+    {
+        *(PULONGLONG)Context = Address.Address.Minimum;
+        return AE_CTRL_TERMINATE;
+    }
+
+    return AE_OK;
+}
+
 NTSTATUS
 Bus_PDO_QueryResources(
      PPDO_DEVICE_DATA     DeviceData,
@@ -816,51 +834,33 @@ Bus_PDO_QueryResources(
     ULONG ResourceListSize;
     ULONG i;
     ULONGLONG BusNumber;
-    struct acpi_device *device;
 
     if (!DeviceData->AcpiHandle)
     {
         return Irp->IoStatus.Status;
     }
 
-    /* A bus number resource is not included in the list of current resources
-     * for the root PCI bus so we manually query one here and if we find it
-     * we create a resource list and add a bus number descriptor to it */
+    /* A host bridge may describe its base bus in _BBN or in the
+     * bus number range of _CRS. Bus zero is the ACPI default. */
     if (wcsstr(DeviceData->HardwareIDs, L"PNP0A03") != 0 ||
         wcsstr(DeviceData->HardwareIDs, L"PNP0A08") != 0)
     {
-        acpi_bus_get_device(DeviceData->AcpiHandle, &device);
-
         AcpiStatus = acpi_evaluate_integer(DeviceData->AcpiHandle, "_BBN", NULL, &BusNumber);
-        if (AcpiStatus != AE_OK)
+        if (ACPI_FAILURE(AcpiStatus))
         {
-#if 0
-            if (device->flags.unique_id)
-            {
-                /* FIXME: Try the unique ID */
-            }
-            else
-#endif
-            {
-                BusNumber = 0;
-                DPRINT1("Failed to find a bus number\n");
-            }
+            BusNumber = 0;
+            AcpiWalkResources(DeviceData->AcpiHandle, "_CRS", Bus_GetRootBusNumber, &BusNumber);
         }
-        else
-        {
-            DPRINT("Using _BBN for bus number\n");
-        }
-
-        DPRINT("Found PCI root hub: %d\n", BusNumber);
 
         ResourceListSize = sizeof(CM_RESOURCE_LIST);
         ResourceList = ExAllocatePoolWithTag(PagedPool, ResourceListSize, 'RpcA');
         if (!ResourceList)
             return STATUS_INSUFFICIENT_RESOURCES;
 
+        RtlZeroMemory(ResourceList, ResourceListSize);
         ResourceList->Count = 1;
         ResourceList->List[0].InterfaceType = Internal;
-        ResourceList->List[0].BusNumber = 0;
+        ResourceList->List[0].BusNumber = (ULONG)BusNumber;
         ResourceList->List[0].PartialResourceList.Version = 1;
         ResourceList->List[0].PartialResourceList.Revision = 1;
         ResourceList->List[0].PartialResourceList.Count = 1;
@@ -960,6 +960,7 @@ Bus_PDO_QueryResources(
         ExFreePoolWithTag(Buffer.Pointer, 'BpcA');
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    RtlZeroMemory(ResourceList, ResourceListSize);
     ResourceList->Count = 1;
     ResourceList->List[0].InterfaceType = Internal; /* FIXME */
     ResourceList->List[0].BusNumber = 0; /* We're the only ACPI bus device in the system */
@@ -1444,6 +1445,7 @@ Bus_PDO_QueryResourceRequirements(
         ExFreePoolWithTag(Buffer.Pointer, 'BpcA');
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    RtlZeroMemory(RequirementsList, RequirementsListSize);
     RequirementsList->ListSize = RequirementsListSize;
     RequirementsList->InterfaceType = Internal;
     RequirementsList->BusNumber = 0;

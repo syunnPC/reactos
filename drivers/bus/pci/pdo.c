@@ -194,184 +194,110 @@ PdoQueryCapabilities(
     return STATUS_SUCCESS;
 }
 
-static BOOLEAN
-PdoReadPciBar(PPDO_DEVICE_EXTENSION DeviceExtension,
-              ULONG Offset,
-              PULONG OriginalValue,
-              PULONG NewValue)
+typedef struct _PCI_BAR_RANGE
 {
-    ULONG Size;
-    ULONG AllOnes;
+    ULONGLONG Base;
+    ULONGLONG Length;
+    ULONGLONG Maximum;
+    UCHAR Type;
+    USHORT Flags;
+} PCI_BAR_RANGE, *PPCI_BAR_RANGE;
 
-    /* Read the original value */
-    Size = HalGetBusDataByOffset(PCIConfiguration,
-                                 DeviceExtension->PciDevice->BusNumber,
-                                 DeviceExtension->PciDevice->SlotNumber.u.AsULONG,
-                                 OriginalValue,
-                                 Offset,
-                                 sizeof(ULONG));
-    if (Size != sizeof(ULONG))
-    {
-        DPRINT1("Wrong size %lu\n", Size);
-        return FALSE;
-    }
-
-    /* Write all ones to determine which bits are held to zero */
-    AllOnes = MAXULONG;
-    Size = HalSetBusDataByOffset(PCIConfiguration,
-                                 DeviceExtension->PciDevice->BusNumber,
-                                 DeviceExtension->PciDevice->SlotNumber.u.AsULONG,
-                                 &AllOnes,
-                                 Offset,
-                                 sizeof(ULONG));
-    if (Size != sizeof(ULONG))
-    {
-        DPRINT1("Wrong size %lu\n", Size);
-        return FALSE;
-    }
-
-    /* Get the range length */
-    Size = HalGetBusDataByOffset(PCIConfiguration,
-                                 DeviceExtension->PciDevice->BusNumber,
-                                 DeviceExtension->PciDevice->SlotNumber.u.AsULONG,
-                                 NewValue,
-                                 Offset,
-                                 sizeof(ULONG));
-    if (Size != sizeof(ULONG))
-    {
-        DPRINT1("Wrong size %lu\n", Size);
-        return FALSE;
-    }
-
-    /* Restore original value */
-    Size = HalSetBusDataByOffset(PCIConfiguration,
-                                 DeviceExtension->PciDevice->BusNumber,
-                                 DeviceExtension->PciDevice->SlotNumber.u.AsULONG,
-                                 OriginalValue,
-                                 Offset,
-                                 sizeof(ULONG));
-    if (Size != sizeof(ULONG))
-    {
-        DPRINT1("Wrong size %lu\n", Size);
-        return FALSE;
-    }
-
-    return TRUE;
-}
-
-static BOOLEAN
-PdoGetRangeLength(PPDO_DEVICE_EXTENSION DeviceExtension,
-                  UCHAR Bar,
-                  PULONGLONG Base,
-                  PULONGLONG Length,
-                  PULONG Flags,
-                  PUCHAR NextBar,
-                  PULONGLONG MaximumAddress)
+/* Probe both halves of a 64-bit BAR together, with address decoding off.
+ * Restore configuration space even when a probe fails part way through. */
+static NTSTATUS
+PdoGetBarRanges(
+    _In_ PPCI_DEVICE Device,
+    _Out_writes_(PCI_TYPE0_ADDRESSES) PPCI_BAR_RANGE Ranges,
+    _Out_ PULONG Count)
 {
-    union {
-        struct {
-            ULONG Bar0;
-            ULONG Bar1;
-        } Bars;
-        ULONGLONG Bar;
-    } OriginalValue;
-    union {
-        struct {
-            ULONG Bar0;
-            ULONG Bar1;
-        } Bars;
-        ULONGLONG Bar;
-    } NewValue;
-    ULONG Offset;
-    ULONGLONG Size;
+    ULONG Bus = Device->BusNumber, Slot = Device->SlotNumber.u.AsULONG;
+    PCI_COMMON_CONFIG Config;
+    ULONG Index, Limit, Offset, Size, Low;
+    USHORT Command;
+    ULONGLONG Original, Probe, Mask;
+    BOOLEAN Io, Wide, Success;
+    PPCI_BAR_RANGE Range;
+    NTSTATUS Status = STATUS_SUCCESS;
 
-    /* Compute the offset of this BAR in PCI config space */
-    Offset = 0x10 + Bar * 4;
+    *Count = 0;
+    if (HalGetBusData(PCIConfiguration, Bus, Slot, &Config, PCI_COMMON_HDR_LENGTH) != PCI_COMMON_HDR_LENGTH)
+        return STATUS_DEVICE_DATA_ERROR;
 
-    /* Assume this is a 32-bit BAR until we find wrong */
-    *NextBar = Bar + 1;
-
-    /* Initialize BAR values to zero */
-    OriginalValue.Bar = 0ULL;
-    NewValue.Bar = 0ULL;
-
-    /* Read the first BAR */
-    if (!PdoReadPciBar(DeviceExtension, Offset,
-                       &OriginalValue.Bars.Bar0,
-                       &NewValue.Bars.Bar0))
-    {
-        return FALSE;
-    }
-
-    /* Check if this is a memory BAR */
-    if (!(OriginalValue.Bars.Bar0 & PCI_ADDRESS_IO_SPACE))
-    {
-        /* Write the maximum address if the caller asked for it */
-        if (MaximumAddress != NULL)
-        {
-            if ((OriginalValue.Bars.Bar0 & PCI_ADDRESS_MEMORY_TYPE_MASK) == PCI_TYPE_32BIT)
-            {
-                *MaximumAddress = 0x00000000FFFFFFFFULL;
-            }
-            else if ((OriginalValue.Bars.Bar0 & PCI_ADDRESS_MEMORY_TYPE_MASK) == PCI_TYPE_20BIT)
-            {
-                *MaximumAddress = 0x00000000000FFFFFULL;
-            }
-            else if ((OriginalValue.Bars.Bar0 & PCI_ADDRESS_MEMORY_TYPE_MASK) == PCI_TYPE_64BIT)
-            {
-                *MaximumAddress = 0xFFFFFFFFFFFFFFFFULL;
-            }
-        }
-
-        /* Check if this is a 64-bit BAR */
-        if ((OriginalValue.Bars.Bar0 & PCI_ADDRESS_MEMORY_TYPE_MASK) == PCI_TYPE_64BIT)
-        {
-            /* We've now consumed the next BAR too */
-            *NextBar = Bar + 2;
-
-            /* Read the next BAR */
-            if (!PdoReadPciBar(DeviceExtension, Offset + 4,
-                               &OriginalValue.Bars.Bar1,
-                               &NewValue.Bars.Bar1))
-            {
-                return FALSE;
-            }
-        }
-    }
+    if (PCI_CONFIGURATION_TYPE(&Config) == PCI_DEVICE_TYPE)
+        Limit = PCI_TYPE0_ADDRESSES;
+    else if (PCI_CONFIGURATION_TYPE(&Config) == PCI_BRIDGE_TYPE)
+        Limit = PCI_TYPE1_ADDRESSES;
     else
+        return STATUS_SUCCESS;
+
+    Command = Config.Command & ~(PCI_ENABLE_MEMORY_SPACE | PCI_ENABLE_IO_SPACE);
+    if (HalSetBusDataByOffset(PCIConfiguration, Bus, Slot, &Command,
+                              FIELD_OFFSET(PCI_COMMON_CONFIG, Command), sizeof(Command)) != sizeof(Command))
     {
-        /* Write the maximum I/O port address */
-        if (MaximumAddress != NULL)
+        /* Firmware-managed bridges may prohibit configuration writes.
+         * Their secondary bus can still be enumerated without probing BARs. */
+        return PCI_CONFIGURATION_TYPE(&Config) == PCI_BRIDGE_TYPE ? STATUS_SUCCESS : STATUS_DEVICE_DATA_ERROR;
+    }
+
+    for (Index = 0; Index < Limit; Index++)
+    {
+        Offset = FIELD_OFFSET(PCI_COMMON_CONFIG, u.type0.BaseAddresses[Index]);
+        Low = Config.u.type0.BaseAddresses[Index];
+        Io = (Low & PCI_ADDRESS_IO_SPACE) != 0;
+        Wide = !Io && (Low & PCI_ADDRESS_MEMORY_TYPE_MASK) == PCI_TYPE_64BIT;
+        if (Wide && ++Index == Limit)
         {
-            *MaximumAddress = 0x00000000FFFFFFFFULL;
+            Status = STATUS_DEVICE_DATA_ERROR;
+            break;
+        }
+
+        Size = Wide ? sizeof(ULONGLONG) : sizeof(ULONG);
+        Original = 0;
+        RtlCopyMemory(&Original, (PUCHAR)&Config + Offset, Size);
+        Probe = Wide ? (ULONGLONG)-1 : MAXULONG;
+        Success = HalSetBusDataByOffset(PCIConfiguration, Bus, Slot, &Probe, Offset, Size) == Size &&
+                  HalGetBusDataByOffset(PCIConfiguration, Bus, Slot, &Probe, Offset, Size) == Size;
+        if (HalSetBusDataByOffset(PCIConfiguration, Bus, Slot, &Original, Offset, Size) != Size || !Success)
+        {
+            Status = STATUS_DEVICE_DATA_ERROR;
+            break;
+        }
+
+        Mask = Io ? PCI_ADDRESS_IO_ADDRESS_MASK_64 : PCI_ADDRESS_MEMORY_ADDRESS_MASK_64;
+        Probe &= Mask;
+        if (!Probe)
+            continue;
+
+        Range = &Ranges[(*Count)++];
+        Range->Base = Original & Mask;
+        Range->Length = Probe & ~(Probe - 1);
+        Range->Maximum = Wide ? (ULONGLONG)-1 : MAXULONG;
+        if (Io)
+        {
+            Range->Type = CmResourceTypePort;
+            Range->Flags = CM_RESOURCE_PORT_IO | CM_RESOURCE_PORT_POSITIVE_DECODE;
+            if (!(Probe & 0xFFFF0000))
+            {
+                Range->Flags |= CM_RESOURCE_PORT_16_BIT_DECODE;
+                Range->Maximum = MAXUSHORT;
+            }
+        }
+        else
+        {
+            Range->Type = CmResourceTypeMemory;
+            Range->Flags = (Low & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0;
+            if ((Low & PCI_ADDRESS_MEMORY_TYPE_MASK) == PCI_TYPE_20BIT)
+                Range->Maximum = 0xFFFFF;
         }
     }
 
-    if (NewValue.Bar == 0)
-    {
-        DPRINT("Unused address register\n");
-        *Base = 0;
-        *Length = 0;
-        *Flags = 0;
-        return TRUE;
-    }
+    if (HalSetBusDataByOffset(PCIConfiguration, Bus, Slot, &Config.Command,
+                              FIELD_OFFSET(PCI_COMMON_CONFIG, Command), sizeof(Command)) != sizeof(Command))
+        return STATUS_DEVICE_DATA_ERROR;
 
-    *Base = ((OriginalValue.Bar & PCI_ADDRESS_IO_SPACE)
-             ? (OriginalValue.Bar & PCI_ADDRESS_IO_ADDRESS_MASK_64)
-             : (OriginalValue.Bar & PCI_ADDRESS_MEMORY_ADDRESS_MASK_64));
-
-    Size = (NewValue.Bar & PCI_ADDRESS_IO_SPACE)
-           ? (NewValue.Bar & PCI_ADDRESS_IO_ADDRESS_MASK_64)
-           : (NewValue.Bar & PCI_ADDRESS_MEMORY_ADDRESS_MASK_64);
-    *Length = Size & ~(Size - 1);
-
-    *Flags = (NewValue.Bar & PCI_ADDRESS_IO_SPACE)
-             ? (NewValue.Bar & ~PCI_ADDRESS_IO_ADDRESS_MASK_64)
-             : (NewValue.Bar & ~PCI_ADDRESS_MEMORY_ADDRESS_MASK_64);
-
-    return TRUE;
+    return Status;
 }
-
 
 static NTSTATUS
 PdoQueryResourceRequirements(
@@ -379,324 +305,83 @@ PdoQueryResourceRequirements(
     IN PIRP Irp,
     PIO_STACK_LOCATION IrpSp)
 {
-    PPDO_DEVICE_EXTENSION DeviceExtension;
-    PCI_COMMON_CONFIG PciConfig;
-    PIO_RESOURCE_REQUIREMENTS_LIST ResourceList;
+    PPDO_DEVICE_EXTENSION Extension = DeviceObject->DeviceExtension;
+    PPCI_DEVICE Device = Extension->PciDevice;
+    PCI_BAR_RANGE Ranges[PCI_TYPE0_ADDRESSES];
+    PIO_RESOURCE_REQUIREMENTS_LIST List;
     PIO_RESOURCE_DESCRIPTOR Descriptor;
-    ULONG Size;
-    ULONG ResCount = 0;
-    ULONG ListSize;
-    UCHAR Bar;
-    ULONGLONG Base;
-    ULONGLONG Length;
-    ULONG Flags;
-    ULONGLONG MaximumAddress;
+    ULONG Count, Index, Size, Descriptors;
+    BOOLEAN Bridge = PCI_CONFIGURATION_TYPE(&Device->PciConfig) == PCI_BRIDGE_TYPE;
+    NTSTATUS Status;
 
-    UNREFERENCED_PARAMETER(IrpSp);
-    DPRINT("PdoQueryResourceRequirements() called\n");
+    Irp->IoStatus.Information = 0;
+    Status = PdoGetBarRanges(Device, Ranges, &Count);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-    DeviceExtension = (PPDO_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
-
-    /* Get PCI configuration space */
-    Size= HalGetBusData(PCIConfiguration,
-                        DeviceExtension->PciDevice->BusNumber,
-                        DeviceExtension->PciDevice->SlotNumber.u.AsULONG,
-                        &PciConfig,
-                        PCI_COMMON_HDR_LENGTH);
-    DPRINT("Size %lu\n", Size);
-    if (Size < PCI_COMMON_HDR_LENGTH)
-    {
-        Irp->IoStatus.Information = 0;
-        return STATUS_UNSUCCESSFUL;
-    }
-
-    DPRINT("Command register: 0x%04hx\n", PciConfig.Command);
-
-    /* Count required resource descriptors */
-    ResCount = 0;
-    if (PCI_CONFIGURATION_TYPE(&PciConfig) == PCI_DEVICE_TYPE)
-    {
-        for (Bar = 0; Bar < PCI_TYPE0_ADDRESSES;)
-        {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   NULL))
-                break;
-
-            if (Length != 0)
-                ResCount += 2;
-        }
-
-        /* FIXME: Check ROM address */
-
-        if (PciConfig.u.type0.InterruptPin != 0)
-            ResCount++;
-    }
-    else if (PCI_CONFIGURATION_TYPE(&PciConfig) == PCI_BRIDGE_TYPE)
-    {
-        for (Bar = 0; Bar < PCI_TYPE1_ADDRESSES;)
-        {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   NULL))
-                break;
-
-            if (Length != 0)
-                ResCount += 2;
-        }
-
-        if (DeviceExtension->PciDevice->PciConfig.BaseClass == PCI_CLASS_BRIDGE_DEV)
-            ResCount++;
-    }
-    else if (PCI_CONFIGURATION_TYPE(&PciConfig) == PCI_CARDBUS_BRIDGE_TYPE)
-    {
-        /* FIXME: Count Cardbus bridge resources */
-    }
-    else
-    {
-        DPRINT1("Unsupported header type %d\n", PCI_CONFIGURATION_TYPE(&PciConfig));
-    }
-
-    if (ResCount == 0)
-    {
-        Irp->IoStatus.Information = 0;
+    Descriptors = Count * 2 + (Bridge || Device->Interrupt != MAXULONG);
+    if (!Descriptors)
         return STATUS_SUCCESS;
-    }
 
-    /* Calculate the resource list size */
-    ListSize = FIELD_OFFSET(IO_RESOURCE_REQUIREMENTS_LIST, List[0].Descriptors) +
-               ResCount * sizeof(IO_RESOURCE_DESCRIPTOR);
-
-    DPRINT("ListSize %lu (0x%lx)\n", ListSize, ListSize);
-
-    /* Allocate the resource requirements list */
-    ResourceList = ExAllocatePoolWithTag(PagedPool,
-                                         ListSize,
-                                         TAG_PCI);
-    if (ResourceList == NULL)
-    {
-        Irp->IoStatus.Information = 0;
+    Size = FIELD_OFFSET(IO_RESOURCE_REQUIREMENTS_LIST, List[0].Descriptors) +
+           Descriptors * sizeof(*Descriptor);
+    List = ExAllocatePoolWithTag(PagedPool, Size, TAG_PCI);
+    if (!List)
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
 
-    RtlZeroMemory(ResourceList, ListSize);
-    ResourceList->ListSize = ListSize;
-    ResourceList->InterfaceType = PCIBus;
-    ResourceList->BusNumber = DeviceExtension->PciDevice->BusNumber;
-    ResourceList->SlotNumber = DeviceExtension->PciDevice->SlotNumber.u.AsULONG;
-    ResourceList->AlternativeLists = 1;
+    RtlZeroMemory(List, Size);
+    List->ListSize = Size;
+    List->InterfaceType = PCIBus;
+    List->BusNumber = Device->BusNumber;
+    List->SlotNumber = Device->SlotNumber.u.AsULONG;
+    List->AlternativeLists = 1;
+    List->List[0].Version = 1;
+    List->List[0].Revision = 1;
+    List->List[0].Count = Descriptors;
 
-    ResourceList->List[0].Version = 1;
-    ResourceList->List[0].Revision = 1;
-    ResourceList->List[0].Count = ResCount;
-
-    Descriptor = &ResourceList->List[0].Descriptors[0];
-    if (PCI_CONFIGURATION_TYPE(&PciConfig) == PCI_DEVICE_TYPE)
+    Descriptor = List->List[0].Descriptors;
+    for (Index = 0; Index < Count; Index++)
     {
-        for (Bar = 0; Bar < PCI_TYPE0_ADDRESSES;)
+        PPCI_BAR_RANGE Range = &Ranges[Index];
+
+        Descriptor->Option = IO_RESOURCE_PREFERRED;
+        Descriptor->Flags = Range->Flags;
+        Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
+        Status = RtlIoEncodeMemIoResource(Descriptor, Range->Type, Range->Length, Range->Length,
+                                          Range->Base, Range->Base + Range->Length - 1);
+        if (!NT_SUCCESS(Status))
         {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   &MaximumAddress))
-            {
-                DPRINT1("PdoGetRangeLength() failed\n");
-                break;
-            }
-
-            if (Length == 0)
-            {
-                DPRINT("Unused address register\n");
-                continue;
-            }
-
-            /* Set preferred descriptor */
-            Descriptor->Option = IO_RESOURCE_PREFERRED;
-            if (Flags & PCI_ADDRESS_IO_SPACE)
-            {
-                Descriptor->Type = CmResourceTypePort;
-                Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
-                Descriptor->Flags = CM_RESOURCE_PORT_IO |
-                                    CM_RESOURCE_PORT_16_BIT_DECODE |
-                                    CM_RESOURCE_PORT_POSITIVE_DECODE;
-
-                Descriptor->u.Port.Length = Length;
-                Descriptor->u.Port.Alignment = 1;
-                Descriptor->u.Port.MinimumAddress.QuadPart = Base;
-                Descriptor->u.Port.MaximumAddress.QuadPart = Base + Length - 1;
-            }
-            else
-            {
-                Descriptor->Type = CmResourceTypeMemory;
-                Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
-                Descriptor->Flags = CM_RESOURCE_MEMORY_READ_WRITE |
-                    (Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0;
-
-                Descriptor->u.Memory.Length = Length;
-                Descriptor->u.Memory.Alignment = 1;
-                Descriptor->u.Memory.MinimumAddress.QuadPart = Base;
-                Descriptor->u.Memory.MaximumAddress.QuadPart = Base + Length - 1;
-            }
-            Descriptor++;
-
-            /* Set alternative descriptor */
-            Descriptor->Option = IO_RESOURCE_ALTERNATIVE;
-            if (Flags & PCI_ADDRESS_IO_SPACE)
-            {
-                Descriptor->Type = CmResourceTypePort;
-                Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
-                Descriptor->Flags = CM_RESOURCE_PORT_IO |
-                                    CM_RESOURCE_PORT_16_BIT_DECODE |
-                                    CM_RESOURCE_PORT_POSITIVE_DECODE;
-
-                Descriptor->u.Port.Length = Length;
-                Descriptor->u.Port.Alignment = Length;
-                Descriptor->u.Port.MinimumAddress.QuadPart = 0;
-                Descriptor->u.Port.MaximumAddress.QuadPart = MaximumAddress;
-            }
-            else
-            {
-                Descriptor->Type = CmResourceTypeMemory;
-                Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
-                Descriptor->Flags = CM_RESOURCE_MEMORY_READ_WRITE |
-                    (Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0;
-
-                Descriptor->u.Memory.Length = Length;
-                Descriptor->u.Memory.Alignment = Length;
-                Descriptor->u.Port.MinimumAddress.QuadPart = 0;
-                Descriptor->u.Port.MaximumAddress.QuadPart = MaximumAddress;
-            }
-            Descriptor++;
+            ExFreePoolWithTag(List, TAG_PCI);
+            return Status;
         }
 
-        /* FIXME: Check ROM address */
-
-        if (PciConfig.u.type0.InterruptPin != 0)
-        {
-            Descriptor->Option = 0; /* Required */
-            Descriptor->Type = CmResourceTypeInterrupt;
-            Descriptor->ShareDisposition = CmResourceShareShared;
-            Descriptor->Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE;
-
-            Descriptor->u.Interrupt.MinimumVector = 0;
-            Descriptor->u.Interrupt.MaximumVector = 0xFF;
-        }
+        Descriptor[1] = Descriptor[0];
+        Descriptor[1].Option = IO_RESOURCE_ALTERNATIVE;
+        Descriptor[1].u.Generic.MinimumAddress.QuadPart = 0;
+        Descriptor[1].u.Generic.MaximumAddress.QuadPart = Range->Maximum;
+        Descriptor += 2;
     }
-    else if (PCI_CONFIGURATION_TYPE(&PciConfig) == PCI_BRIDGE_TYPE)
+
+    if (Bridge)
     {
-        for (Bar = 0; Bar < PCI_TYPE1_ADDRESSES;)
-        {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   &MaximumAddress))
-            {
-                DPRINT1("PdoGetRangeLength() failed\n");
-                break;
-            }
-
-            if (Length == 0)
-            {
-                DPRINT("Unused address register\n");
-                continue;
-            }
-
-            /* Set preferred descriptor */
-            Descriptor->Option = IO_RESOURCE_PREFERRED;
-            if (Flags & PCI_ADDRESS_IO_SPACE)
-            {
-                Descriptor->Type = CmResourceTypePort;
-                Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
-                Descriptor->Flags = CM_RESOURCE_PORT_IO |
-                                    CM_RESOURCE_PORT_16_BIT_DECODE |
-                                    CM_RESOURCE_PORT_POSITIVE_DECODE;
-
-                Descriptor->u.Port.Length = Length;
-                Descriptor->u.Port.Alignment = 1;
-                Descriptor->u.Port.MinimumAddress.QuadPart = Base;
-                Descriptor->u.Port.MaximumAddress.QuadPart = Base + Length - 1;
-            }
-            else
-            {
-                Descriptor->Type = CmResourceTypeMemory;
-                Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
-                Descriptor->Flags = CM_RESOURCE_MEMORY_READ_WRITE |
-                    (Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0;
-
-                Descriptor->u.Memory.Length = Length;
-                Descriptor->u.Memory.Alignment = 1;
-                Descriptor->u.Memory.MinimumAddress.QuadPart = Base;
-                Descriptor->u.Memory.MaximumAddress.QuadPart = Base + Length - 1;
-            }
-            Descriptor++;
-
-            /* Set alternative descriptor */
-            Descriptor->Option = IO_RESOURCE_ALTERNATIVE;
-            if (Flags & PCI_ADDRESS_IO_SPACE)
-            {
-                Descriptor->Type = CmResourceTypePort;
-                Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
-                Descriptor->Flags = CM_RESOURCE_PORT_IO |
-                                    CM_RESOURCE_PORT_16_BIT_DECODE |
-                                    CM_RESOURCE_PORT_POSITIVE_DECODE;
-
-                Descriptor->u.Port.Length = Length;
-                Descriptor->u.Port.Alignment = Length;
-                Descriptor->u.Port.MinimumAddress.QuadPart = 0;
-                Descriptor->u.Port.MaximumAddress.QuadPart = MaximumAddress;
-            }
-            else
-            {
-                Descriptor->Type = CmResourceTypeMemory;
-                Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
-                Descriptor->Flags = CM_RESOURCE_MEMORY_READ_WRITE |
-                    (Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0;
-
-                Descriptor->u.Memory.Length = Length;
-                Descriptor->u.Memory.Alignment = Length;
-                Descriptor->u.Port.MinimumAddress.QuadPart = 0;
-                Descriptor->u.Port.MaximumAddress.QuadPart = MaximumAddress;
-            }
-            Descriptor++;
-        }
-
-        if (DeviceExtension->PciDevice->PciConfig.BaseClass == PCI_CLASS_BRIDGE_DEV)
-        {
-            Descriptor->Option = 0; /* Required */
-            Descriptor->Type = CmResourceTypeBusNumber;
-            Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
-
-            ResourceList->BusNumber =
-            Descriptor->u.BusNumber.MinBusNumber =
-            Descriptor->u.BusNumber.MaxBusNumber = DeviceExtension->PciDevice->PciConfig.u.type1.SecondaryBus;
-            Descriptor->u.BusNumber.Length = 1;
-            Descriptor->u.BusNumber.Reserved = 0;
-        }
+        Descriptor->Type = CmResourceTypeBusNumber;
+        Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
+        Descriptor->u.BusNumber.MinBusNumber =
+        Descriptor->u.BusNumber.MaxBusNumber = Device->PciConfig.u.type1.SecondaryBus;
+        Descriptor->u.BusNumber.Length = 1;
     }
-    else if (PCI_CONFIGURATION_TYPE(&PciConfig) == PCI_CARDBUS_BRIDGE_TYPE)
+    else if (Device->Interrupt != MAXULONG)
     {
-        /* FIXME: Add Cardbus bridge resources */
+        Descriptor->Type = CmResourceTypeInterrupt;
+        Descriptor->ShareDisposition = CmResourceShareShared;
+        Descriptor->Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE;
+        Descriptor->u.Interrupt.MinimumVector =
+        Descriptor->u.Interrupt.MaximumVector = Device->Interrupt;
     }
 
-    Irp->IoStatus.Information = (ULONG_PTR)ResourceList;
-
+    Irp->IoStatus.Information = (ULONG_PTR)List;
     return STATUS_SUCCESS;
 }
-
 
 static NTSTATUS
 PdoQueryResources(
@@ -704,253 +389,79 @@ PdoQueryResources(
     IN PIRP Irp,
     PIO_STACK_LOCATION IrpSp)
 {
-    PPDO_DEVICE_EXTENSION DeviceExtension;
-    PCI_COMMON_CONFIG PciConfig;
-    PCM_RESOURCE_LIST ResourceList;
-    PCM_PARTIAL_RESOURCE_LIST PartialList;
+    PPDO_DEVICE_EXTENSION Extension = DeviceObject->DeviceExtension;
+    PPCI_DEVICE Device = Extension->PciDevice;
+    PCI_BAR_RANGE Ranges[PCI_TYPE0_ADDRESSES];
+    PCM_RESOURCE_LIST List;
     PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor;
-    ULONG Size;
-    ULONG ResCount = 0;
-    ULONG ListSize;
-    UCHAR Bar;
-    ULONGLONG Base;
-    ULONGLONG Length;
-    ULONG Flags;
+    ULONG Count, Index, Size, Descriptors;
+    BOOLEAN Bridge = PCI_CONFIGURATION_TYPE(&Device->PciConfig) == PCI_BRIDGE_TYPE;
+    NTSTATUS Status;
 
-    DPRINT("PdoQueryResources() called\n");
+    Irp->IoStatus.Information = 0;
+    Status = PdoGetBarRanges(Device, Ranges, &Count);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-    UNREFERENCED_PARAMETER(IrpSp);
-    DeviceExtension = (PPDO_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
-
-    /* Get PCI configuration space */
-    Size= HalGetBusData(PCIConfiguration,
-                        DeviceExtension->PciDevice->BusNumber,
-                        DeviceExtension->PciDevice->SlotNumber.u.AsULONG,
-                        &PciConfig,
-                        PCI_COMMON_HDR_LENGTH);
-    DPRINT("Size %lu\n", Size);
-    if (Size < PCI_COMMON_HDR_LENGTH)
-    {
-        Irp->IoStatus.Information = 0;
-        return STATUS_UNSUCCESSFUL;
-    }
-
-    DPRINT("Command register: 0x%04hx\n", PciConfig.Command);
-
-    /* Count required resource descriptors */
-    ResCount = 0;
-    if (PCI_CONFIGURATION_TYPE(&PciConfig) == PCI_DEVICE_TYPE)
-    {
-        for (Bar = 0; Bar < PCI_TYPE0_ADDRESSES;)
-        {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   NULL))
-                break;
-
-            if (Length)
-                ResCount++;
-        }
-
-        if ((PciConfig.u.type0.InterruptPin != 0) &&
-            (PciConfig.u.type0.InterruptLine != 0) &&
-            (PciConfig.u.type0.InterruptLine != 0xFF))
-            ResCount++;
-    }
-    else if (PCI_CONFIGURATION_TYPE(&PciConfig) == PCI_BRIDGE_TYPE)
-    {
-        for (Bar = 0; Bar < PCI_TYPE1_ADDRESSES;)
-        {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   NULL))
-                break;
-
-            if (Length != 0)
-                ResCount++;
-        }
-
-        if (DeviceExtension->PciDevice->PciConfig.BaseClass == PCI_CLASS_BRIDGE_DEV)
-            ResCount++;
-    }
-    else if (PCI_CONFIGURATION_TYPE(&PciConfig) == PCI_CARDBUS_BRIDGE_TYPE)
-    {
-        /* FIXME: Count Cardbus bridge resources */
-    }
-    else
-    {
-        DPRINT1("Unsupported header type %d\n", PCI_CONFIGURATION_TYPE(&PciConfig));
-    }
-
-    if (ResCount == 0)
-    {
-        Irp->IoStatus.Information = 0;
+    Descriptors = Count + (Bridge || Device->Interrupt != MAXULONG);
+    if (!Descriptors)
         return STATUS_SUCCESS;
-    }
 
-    /* Calculate the resource list size */
-    ListSize = FIELD_OFFSET(CM_RESOURCE_LIST, List[0].PartialResourceList.PartialDescriptors) +
-               ResCount * sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR);
-
-    /* Allocate the resource list */
-    ResourceList = ExAllocatePoolWithTag(PagedPool,
-                                         ListSize,
-                                         TAG_PCI);
-    if (ResourceList == NULL)
+    Size = FIELD_OFFSET(CM_RESOURCE_LIST, List[0].PartialResourceList.PartialDescriptors) +
+           Descriptors * sizeof(*Descriptor);
+    List = ExAllocatePoolWithTag(PagedPool, Size, TAG_PCI);
+    if (!List)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    RtlZeroMemory(ResourceList, ListSize);
-    ResourceList->Count = 1;
-    ResourceList->List[0].InterfaceType = PCIBus;
-    ResourceList->List[0].BusNumber = DeviceExtension->PciDevice->BusNumber;
+    RtlZeroMemory(List, Size);
+    List->Count = 1;
+    List->List[0].InterfaceType = PCIBus;
+    List->List[0].BusNumber = Device->BusNumber;
+    List->List[0].PartialResourceList.Version = 1;
+    List->List[0].PartialResourceList.Revision = 1;
+    List->List[0].PartialResourceList.Count = Descriptors;
 
-    PartialList = &ResourceList->List[0].PartialResourceList;
-    PartialList->Version = 1;
-    PartialList->Revision = 1;
-    PartialList->Count = ResCount;
-
-    Descriptor = &PartialList->PartialDescriptors[0];
-    if (PCI_CONFIGURATION_TYPE(&PciConfig) == PCI_DEVICE_TYPE)
+    Descriptor = List->List[0].PartialResourceList.PartialDescriptors;
+    for (Index = 0; Index < Count; Index++, Descriptor++)
     {
-        for (Bar = 0; Bar < PCI_TYPE0_ADDRESSES;)
+        PPCI_BAR_RANGE Range = &Ranges[Index];
+
+        Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
+        Descriptor->Flags = Range->Flags;
+        Status = RtlCmEncodeMemIoResource(Descriptor, Range->Type, Range->Length, Range->Base);
+        if (!NT_SUCCESS(Status))
         {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   NULL))
-                break;
-
-            if (Length == 0)
-            {
-                DPRINT("Unused address register\n");
-                continue;
-            }
-
-            if (Flags & PCI_ADDRESS_IO_SPACE)
-            {
-                Descriptor->Type = CmResourceTypePort;
-                Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
-                Descriptor->Flags = CM_RESOURCE_PORT_IO |
-                                    CM_RESOURCE_PORT_16_BIT_DECODE |
-                                    CM_RESOURCE_PORT_POSITIVE_DECODE;
-                Descriptor->u.Port.Start.QuadPart = (ULONGLONG)Base;
-                Descriptor->u.Port.Length = Length;
-
-                /* Enable IO space access */
-                DeviceExtension->PciDevice->EnableIoSpace = TRUE;
-            }
-            else
-            {
-                Descriptor->Type = CmResourceTypeMemory;
-                Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
-                Descriptor->Flags = CM_RESOURCE_MEMORY_READ_WRITE |
-                    (Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0;
-                Descriptor->u.Memory.Start.QuadPart = (ULONGLONG)Base;
-                Descriptor->u.Memory.Length = Length;
-
-                /* Enable memory space access */
-                DeviceExtension->PciDevice->EnableMemorySpace = TRUE;
-            }
-
-            Descriptor++;
+            ExFreePoolWithTag(List, TAG_PCI);
+            return Status;
         }
 
-        /* Add interrupt resource */
-        if ((PciConfig.u.type0.InterruptPin != 0) &&
-            (PciConfig.u.type0.InterruptLine != 0) &&
-            (PciConfig.u.type0.InterruptLine != 0xFF))
-        {
-            Descriptor->Type = CmResourceTypeInterrupt;
-            Descriptor->ShareDisposition = CmResourceShareShared;
-            Descriptor->Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE;
-            Descriptor->u.Interrupt.Level = PciConfig.u.type0.InterruptLine;
-            Descriptor->u.Interrupt.Vector = PciConfig.u.type0.InterruptLine;
-            Descriptor->u.Interrupt.Affinity = 0xFFFFFFFF;
-        }
-
-        /* Allow bus master mode */
-       DeviceExtension->PciDevice->EnableBusMaster = TRUE;
-    }
-    else if (PCI_CONFIGURATION_TYPE(&PciConfig) == PCI_BRIDGE_TYPE)
-    {
-        for (Bar = 0; Bar < PCI_TYPE1_ADDRESSES;)
-        {
-            if (!PdoGetRangeLength(DeviceExtension,
-                                   Bar,
-                                   &Base,
-                                   &Length,
-                                   &Flags,
-                                   &Bar,
-                                   NULL))
-                break;
-
-            if (Length == 0)
-            {
-                DPRINT("Unused address register\n");
-                continue;
-            }
-
-            if (Flags & PCI_ADDRESS_IO_SPACE)
-            {
-                Descriptor->Type = CmResourceTypePort;
-                Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
-                Descriptor->Flags = CM_RESOURCE_PORT_IO |
-                                    CM_RESOURCE_PORT_16_BIT_DECODE |
-                                    CM_RESOURCE_PORT_POSITIVE_DECODE;
-                Descriptor->u.Port.Start.QuadPart = (ULONGLONG)Base;
-                Descriptor->u.Port.Length = Length;
-
-                /* Enable IO space access */
-                DeviceExtension->PciDevice->EnableIoSpace = TRUE;
-            }
-            else
-            {
-                Descriptor->Type = CmResourceTypeMemory;
-                Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
-                Descriptor->Flags = CM_RESOURCE_MEMORY_READ_WRITE |
-                    (Flags & PCI_ADDRESS_MEMORY_PREFETCHABLE) ? CM_RESOURCE_MEMORY_PREFETCHABLE : 0;
-                Descriptor->u.Memory.Start.QuadPart = (ULONGLONG)Base;
-                Descriptor->u.Memory.Length = Length;
-
-                /* Enable memory space access */
-                DeviceExtension->PciDevice->EnableMemorySpace = TRUE;
-            }
-
-            Descriptor++;
-        }
-
-        if (DeviceExtension->PciDevice->PciConfig.BaseClass == PCI_CLASS_BRIDGE_DEV)
-        {
-            Descriptor->Type = CmResourceTypeBusNumber;
-            Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
-
-            ResourceList->List[0].BusNumber =
-            Descriptor->u.BusNumber.Start = DeviceExtension->PciDevice->PciConfig.u.type1.SecondaryBus;
-            Descriptor->u.BusNumber.Length = 1;
-            Descriptor->u.BusNumber.Reserved = 0;
-        }
-    }
-    else if (PCI_CONFIGURATION_TYPE(&PciConfig) == PCI_CARDBUS_BRIDGE_TYPE)
-    {
-        /* FIXME: Add Cardbus bridge resources */
+        if (Range->Type == CmResourceTypePort)
+            Device->EnableIoSpace = TRUE;
+        else
+            Device->EnableMemorySpace = TRUE;
     }
 
-    Irp->IoStatus.Information = (ULONG_PTR)ResourceList;
+    if (Bridge)
+    {
+        Descriptor->Type = CmResourceTypeBusNumber;
+        Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
+        Descriptor->u.BusNumber.Start = Device->PciConfig.u.type1.SecondaryBus;
+        Descriptor->u.BusNumber.Length = 1;
+    }
+    else if (Device->Interrupt != MAXULONG)
+    {
+        Descriptor->Type = CmResourceTypeInterrupt;
+        Descriptor->ShareDisposition = CmResourceShareShared;
+        Descriptor->Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE;
+        Descriptor->u.Interrupt.Level = Device->Interrupt;
+        Descriptor->u.Interrupt.Vector = Device->Interrupt;
+        Descriptor->u.Interrupt.Affinity = (KAFFINITY)-1;
+    }
 
+    Device->EnableBusMaster = TRUE;
+    Irp->IoStatus.Information = (ULONG_PTR)List;
     return STATUS_SUCCESS;
 }
-
 
 static VOID NTAPI
 InterfaceReference(
@@ -1346,7 +857,9 @@ PdoStartDevice(
                but only one is allowed and it must be the last one in the list! */
             RawPartialDesc = &RawFullDesc->PartialResourceList.PartialDescriptors[ii];
 
-            if (RawPartialDesc->Type == CmResourceTypeInterrupt)
+            if (RawPartialDesc->Type == CmResourceTypeInterrupt &&
+                !(RawPartialDesc->Flags & CM_RESOURCE_INTERRUPT_MESSAGE) &&
+                RawPartialDesc->u.Interrupt.Vector < 0xFF)
             {
                 DPRINT("Assigning IRQ %u to PCI device 0x%x on bus 0x%x\n",
                         RawPartialDesc->u.Interrupt.Vector,

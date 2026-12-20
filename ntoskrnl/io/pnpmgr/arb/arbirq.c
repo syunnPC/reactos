@@ -95,7 +95,7 @@ IopArbIrqTranslateOrdering(
 
     *OutIoDescriptor = *IoDescriptor;
 
-    if (IoDescriptor->Type != CmResourceTypeInterrupt)
+    if (IoDescriptor->Type != CmResourceTypeInterrupt || (IoDescriptor->Flags & CM_RESOURCE_INTERRUPT_MESSAGE))
         return STATUS_SUCCESS;
 
     OutIoDescriptor->u.Interrupt.MinimumVector =

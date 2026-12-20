@@ -171,6 +171,9 @@ PciAddDevice(
 
     DeviceExtension->Common.IsFDO = TRUE;
 
+    if (PhysicalDeviceObject->DriverObject == DriverObject)
+        DeviceExtension->Bridge = PhysicalDeviceObject->DeviceExtension;
+
     DeviceExtension->Ldo = IoAttachDeviceToDeviceStack(Fdo,
                                                        PhysicalDeviceObject);
 

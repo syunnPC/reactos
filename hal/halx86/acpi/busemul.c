@@ -242,6 +242,16 @@ HalGetInterruptVector(IN INTERFACE_TYPE InterfaceType,
                       OUT PKIRQL Irql,
                       OUT PKAFFINITY Affinity)
 {
+    /* The ACPI PDO reports system vectors, with their IRQL in Level.
+     * Feeding those levels to the I/O APIC would allocate unrelated pins. */
+    if (InterfaceType == PNPBus && BusNumber == MAXULONG &&
+        HalpInterruptControllerType == HALP_INTERRUPT_CONTROLLER_APIC)
+    {
+        *Irql = HalConvertDeviceIdtToIrql(BusInterruptVector);
+        *Affinity = HalpDefaultInterruptAffinity;
+        return BusInterruptVector;
+    }
+
     /* Call the system bus translator */
     return HalpGetRootInterruptVector(BusInterruptLevel,
                                       BusInterruptVector,

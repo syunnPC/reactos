@@ -27,9 +27,8 @@
 
 ULONG ApicVersion;
 
-/* Always updated together. */
-UCHAR HalpVectorToIndex[256];
-UCHAR HalpGsivToVector[256];
+/* The reverse map holds a GSI or an APIC_*_INPUT marker. */
+ULONG HalpVectorToIndex[256];
 
 extern HALP_APIC_INFO_TABLE HalpApicInfoTable;
 
@@ -38,22 +37,13 @@ typedef struct _HALP_IOAPIC_UNIT
     ULONG_PTR Base;
     ULONG InputBase;
     ULONG InputCount;
+    UCHAR Vectors[HALP_IOAPIC_MAX_ENTRIES];
+    IOAPIC_REDIRECTION_REGISTER Shadow[HALP_IOAPIC_MAX_ENTRIES];
 } HALP_IOAPIC_UNIT, *PHALP_IOAPIC_UNIT;
 
 /* I/O APICs in use, the first one is mapped at IOAPIC_BASE */
 HALP_IOAPIC_UNIT HalpIoApics[HALP_MAX_IOAPICS];
 ULONG HalpIoApicCount;
-
-/* One past the highest input served by an I/O APIC */
-ULONG HalpMaxGsi;
-
-/*
- * Last value written to each redirection entry
- * This is done for a few reasons but the biggest benefit
- * is preperation for ACPI Sleep. Which we need to cache the last
- * known state to restore. IOAPIC data lost during ACPI Sleep!
- */
-IOAPIC_REDIRECTION_REGISTER HalpIoApicShadow[HALP_MAX_INPUTS];
 
 #ifndef _M_AMD64
 const UCHAR
@@ -197,7 +187,7 @@ ApicWriteIORedirectionEntry(
         return;
     }
 
-    HalpIoApicShadow[Input] = ReDirReg;
+    Unit->Shadow[Input - Unit->InputBase] = ReDirReg;
 
     /* The destination has to be in place before the low half unmasks the
        entry, so that an asserted input cannot reach a stale processor */
@@ -216,8 +206,12 @@ IOAPIC_REDIRECTION_REGISTER
 ApicReadIORedirectionEntry(
     _In_ ULONG Input)
 {
-    ASSERT(Input < HalpMaxGsi);
-    return HalpIoApicShadow[Input];
+    PHALP_IOAPIC_UNIT Unit;
+    IOAPIC_REDIRECTION_REGISTER Empty = {0};
+
+    if (!HalpFindIoApicInput(Input, &Unit))
+        return Empty;
+    return Unit->Shadow[Input - Unit->InputBase];
 }
 
 /**
@@ -358,7 +352,11 @@ HalpIrqToVector(
     _In_ UCHAR Irq)
 {
     /* Firmware can leave a vector in an entry, so use the allocation table */
-    return HalpGsivToVector[Irq];
+    PHALP_IOAPIC_UNIT Unit;
+
+    if (!HalpFindIoApicInput(Irq, &Unit))
+        return APIC_FREE_VECTOR;
+    return Unit->Vectors[Irq - Unit->InputBase];
 }
 
 KIRQL
@@ -372,7 +370,9 @@ UCHAR
 FASTCALL
 HalpVectorToIrq(UCHAR Vector)
 {
-    return HalpVectorToIndex[Vector];
+    ULONG Input = HalpVectorToIndex[Vector];
+
+    return (Input < MAXUCHAR) ? (UCHAR)Input : APIC_FREE_VECTOR;
 }
 
 VOID
@@ -485,13 +485,15 @@ ApicInitializeLocalApic(
 UCHAR
 NTAPI
 HalpAllocateSystemInterrupt(
-    _In_ UCHAR Irq,
+    _In_ ULONG Irq,
     _In_ UCHAR Vector)
 {
+    PHALP_IOAPIC_UNIT Unit;
     IOAPIC_REDIRECTION_REGISTER ReDirReg;
 
-    ASSERT(Irq < HalpMaxGsi);
-    ASSERT(HalpVectorToIndex[Vector] == APIC_FREE_VECTOR);
+    if (!HalpFindIoApicInput(Irq, &Unit))
+        return 0;
+    ASSERT(HalpVectorToIndex[Vector] == APIC_FREE_INPUT);
 
     /* Setup a redirection entry */
     ReDirReg.Vector = Vector;
@@ -510,7 +512,7 @@ HalpAllocateSystemInterrupt(
 
     /* Record the allocation in both tables */
     HalpVectorToIndex[Vector] = Irq;
-    HalpGsivToVector[Irq] = Vector;
+    Unit->Vectors[Irq - Unit->InputBase] = Vector;
 
     return Vector;
 }
@@ -527,7 +529,6 @@ HalpGetRootInterruptVector(
     UCHAR Vector;
     KIRQL Irql;
 
-    /* Resources that already hold a system vector are translated here too, so stay quiet */
     if (!HalpFindIoApicInput(BusInterruptLevel, &Unit))
     {
         DPRINT("No I/O APIC serves input %lu\n", BusInterruptLevel);
@@ -537,7 +538,7 @@ HalpGetRootInterruptVector(
     }
 
     /* Get the vector currently registered */
-    Vector = HalpIrqToVector(BusInterruptLevel);
+    Vector = Unit->Vectors[BusInterruptLevel - Unit->InputBase];
 
     /* Check if it's used */
     if (Vector != APIC_FREE_VECTOR)
@@ -564,11 +565,11 @@ HalpGetRootInterruptVector(
                     continue;
                 }
 
-                /* Calculate the vactor */
+                /* Calculate the vector */
                 Vector = IrqlToTpr(Irql) + Offset;
 
                 /* Check if the vector is free */
-                if (HalpVectorToIrq(Vector) == APIC_FREE_VECTOR)
+                if (HalpVectorToIndex[Vector] == APIC_FREE_INPUT)
                 {
                     /* Found one, allocate the interrupt. The IRQL is the one
                        the vector's priority maps to, as later lookups report */
@@ -626,7 +627,7 @@ HalpMapIoApic(
     PHARDWARE_PTE Pte;
     ULONG Version;
 
-    if ((HalpIoApicCount == HALP_MAX_IOAPICS) || (InputBase >= HALP_MAX_INPUTS))
+    if (HalpIoApicCount == HALP_MAX_IOAPICS)
     {
         DPRINT1("I/O APIC at 0x%lx with input base %lu ignored\n", PhysicalBase, InputBase);
         return;
@@ -656,8 +657,7 @@ HalpMapIoApic(
     /* Bits 23:16 hold the index of the last redirection entry, the register index caps the count */
     Unit->InputBase = InputBase;
     Unit->InputCount = min(((Version >> 16) & 0xFF) + 1, HALP_IOAPIC_MAX_ENTRIES);
-    Unit->InputCount = min(Unit->InputCount, HALP_MAX_INPUTS - InputBase);
-    HalpMaxGsi = max(HalpMaxGsi, InputBase + Unit->InputCount);
+    RtlFillMemory(Unit->Vectors, sizeof(Unit->Vectors), APIC_FREE_VECTOR);
     HalpIoApicCount++;
 }
 
@@ -704,7 +704,7 @@ ApicInitializeIOApic(VOID)
             if (Current.MessageType == APIC_MT_SMI)
             {
                 Current.Long1 = IOApicRead(Unit->Base, Register + 1);
-                HalpIoApicShadow[Input] = Current;
+                Unit->Shadow[Input - Unit->InputBase] = Current;
                 continue;
             }
 
@@ -715,8 +715,7 @@ ApicInitializeIOApic(VOID)
     /* Init the vector and input tables */
     for (Vector = 0; Vector <= 255; Vector++)
     {
-        HalpVectorToIndex[Vector] = APIC_FREE_VECTOR;
-        HalpGsivToVector[Vector] = APIC_FREE_VECTOR;
+        HalpVectorToIndex[Vector] = APIC_FREE_INPUT;
     }
 
     /* Enable the timer interrupt (but keep it masked) */
@@ -726,7 +725,11 @@ ApicInitializeIOApic(VOID)
     ReDirReg.TriggerMode = APIC_TGM_Level;
     ReDirReg.Mask = 1;
     ReDirReg.Destination = ApicRead(APIC_ID) >> 24;
-    ApicWriteIORedirectionEntry(APIC_CLOCK_INDEX, ReDirReg);
+    if (HalpFindIoApicInput(APIC_CLOCK_INDEX, &Unit))
+    {
+        Unit->Vectors[APIC_CLOCK_INDEX - Unit->InputBase] = APIC_CLOCK_VECTOR;
+        ApicWriteIORedirectionEntry(APIC_CLOCK_INDEX, ReDirReg);
+    }
 }
 
 VOID
@@ -747,18 +750,17 @@ HalpInitializePICs(
     ApicInitializeIOApic();
 
     /* Manually reserve some vectors */
-    HalpVectorToIndex[APC_VECTOR] = APIC_RESERVED_VECTOR;
-    HalpVectorToIndex[DISPATCH_VECTOR] = APIC_RESERVED_VECTOR;
+    HalpVectorToIndex[APC_VECTOR] = APIC_RESERVED_INPUT;
+    HalpVectorToIndex[DISPATCH_VECTOR] = APIC_RESERVED_INPUT;
     HalpVectorToIndex[APIC_CLOCK_VECTOR] = APIC_CLOCK_INDEX;
-    HalpGsivToVector[APIC_CLOCK_INDEX] = APIC_CLOCK_VECTOR;
-    HalpVectorToIndex[CLOCK_IPI_VECTOR] = APIC_RESERVED_VECTOR;
-    HalpVectorToIndex[APIC_SPURIOUS_VECTOR] = APIC_RESERVED_VECTOR;
+    HalpVectorToIndex[CLOCK_IPI_VECTOR] = APIC_RESERVED_INPUT;
+    HalpVectorToIndex[APIC_SPURIOUS_VECTOR] = APIC_RESERVED_INPUT;
 
     /* Local APIC sources, all above the device vector range */
-    HalpVectorToIndex[APIC_PROFILE_VECTOR] = APIC_RESERVED_VECTOR;
-    HalpVectorToIndex[APIC_ERROR_VECTOR] = APIC_RESERVED_VECTOR;
-    HalpVectorToIndex[APIC_IPI_VECTOR] = APIC_RESERVED_VECTOR;
-    HalpVectorToIndex[APIC_NMI_VECTOR] = APIC_RESERVED_VECTOR;
+    HalpVectorToIndex[APIC_PROFILE_VECTOR] = APIC_RESERVED_INPUT;
+    HalpVectorToIndex[APIC_ERROR_VECTOR] = APIC_RESERVED_INPUT;
+    HalpVectorToIndex[APIC_IPI_VECTOR] = APIC_RESERVED_INPUT;
+    HalpVectorToIndex[APIC_NMI_VECTOR] = APIC_RESERVED_INPUT;
 
     /* Set interrupt handlers in the IDT */
     KeRegisterInterruptHandler(APIC_CLOCK_VECTOR, HalpClockInterrupt);
@@ -993,7 +995,7 @@ HalEnableSystemInterrupt(
     KINTERRUPT_POLARITY Polarity;
     NTSTATUS Status;
     ULONG Input;
-    UCHAR Index;
+    ULONG Index;
     ASSERT(Irql <= HIGH_LEVEL);
     ASSERT((IrqlToTpr(Irql) & 0xF0) == (Vector & 0xF0));
 
@@ -1001,35 +1003,38 @@ HalEnableSystemInterrupt(
     Index = HalpVectorToIndex[Vector];
 
     /* Message-signaled interrupts have no input to unmask */
-    if (Index == APIC_MSI_VECTOR)
+    if (Index == APIC_MSI_INPUT)
     {
         return TRUE;
     }
 
     /* The ACPI driver allocates vectors itself when it arbitrates interrupts */
     Polarity = InterruptPolarityUnknown;
-    if (Index == APIC_FREE_VECTOR)
+    if (Index == APIC_FREE_INPUT)
     {
+        PHALP_IOAPIC_UNIT Unit;
+
         Status = HalpQueryVectorInput(Vector, &Input, &Polarity);
         if (Status == STATUS_INVALID_PARAMETER)
         {
-            HalpVectorToIndex[Vector] = APIC_MSI_VECTOR;
+            HalpVectorToIndex[Vector] = APIC_MSI_INPUT;
             return TRUE;
         }
 
         /* Don't take over an input that belongs to another vector */
-        if (!NT_SUCCESS(Status) || (HalpGsivToVector[Input] != APIC_FREE_VECTOR))
+        if (!NT_SUCCESS(Status) || !HalpFindIoApicInput(Input, &Unit) ||
+            Unit->Vectors[Input - Unit->InputBase] != APIC_FREE_VECTOR)
         {
             DPRINT1("No free input for vector 0x%lx, status 0x%lx\n", Vector, Status);
             return FALSE;
         }
 
-        HalpAllocateSystemInterrupt((UCHAR)Input, (UCHAR)Vector);
-        Index = (UCHAR)Input;
+        HalpAllocateSystemInterrupt(Input, (UCHAR)Vector);
+        Index = Input;
     }
 
     /* Check if its valid */
-    if (Index >= HalpMaxGsi)
+    if (Index >= APIC_MSI_INPUT)
     {
         /* Interrupt is not in use */
         return FALSE;
@@ -1070,14 +1075,14 @@ HalDisableSystemInterrupt(
     _In_ KIRQL Irql)
 {
     IOAPIC_REDIRECTION_REGISTER ReDirReg;
-    UCHAR Index;
+    ULONG Index;
     ASSERT(Irql <= HIGH_LEVEL);
     ASSERT(Vector < RTL_NUMBER_OF(HalpVectorToIndex));
 
     Index = HalpVectorToIndex[Vector];
 
     /* Message-signaled and reserved vectors have no entry to mask */
-    if (Index >= HalpMaxGsi)
+    if (Index >= APIC_MSI_INPUT)
         return;
 
     /* Mask the redirection entry */
@@ -1112,9 +1117,9 @@ HalBeginSystemInterrupt(
         ApicSendEOI();
 
         /* This is an input of a controller, a reserved source or a message */
-        ASSERT((HalpVectorToIndex[Vector] < HalpMaxGsi) ||
-               (HalpVectorToIndex[Vector] == APIC_RESERVED_VECTOR) ||
-               (HalpVectorToIndex[Vector] == APIC_MSI_VECTOR));
+        ASSERT((HalpVectorToIndex[Vector] < APIC_MSI_INPUT) ||
+               (HalpVectorToIndex[Vector] == APIC_RESERVED_INPUT) ||
+               (HalpVectorToIndex[Vector] == APIC_MSI_INPUT));
 
         /* The EOI above already released the input, so re-request the vector
            here to be handled once the Irql allows it */

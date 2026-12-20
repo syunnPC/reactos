@@ -17,7 +17,6 @@ PIO_RESOURCE_LIST
 IopGetNextResourceList(
     _In_ const IO_RESOURCE_LIST *ResourceList)
 {
-    ASSERT((ResourceList->Count > 0) && (ResourceList->Count < 1000));
     return (PIO_RESOURCE_LIST)(
         &ResourceList->Descriptors[ResourceList->Count]);
 }
@@ -67,7 +66,7 @@ IopFindBusNumberResource(
 
         if (IopCheckDescriptorForConflict(CmDesc, &ConflictingDesc))
         {
-            Start += ConflictingDesc.u.BusNumber.Start + ConflictingDesc.u.BusNumber.Length;
+            Start = ConflictingDesc.u.BusNumber.Start + ConflictingDesc.u.BusNumber.Length - 1;
         }
         else
         {
@@ -81,77 +80,38 @@ IopFindBusNumberResource(
 
 static
 BOOLEAN
-IopFindMemoryResource(
+IopFindAddressResource(
     IN PIO_RESOURCE_DESCRIPTOR IoDesc,
     OUT PCM_PARTIAL_RESOURCE_DESCRIPTOR CmDesc)
 {
-    ULONGLONG Start;
-    CM_PARTIAL_RESOURCE_DESCRIPTOR ConflictingDesc;
+    ULONGLONG Start, Maximum, Alignment, Length, Padding, ConflictStart, ConflictLength;
+    CM_PARTIAL_RESOURCE_DESCRIPTOR Conflict;
 
-    ASSERT(IoDesc->Type == CmDesc->Type);
-    ASSERT(IoDesc->Type == CmResourceTypeMemory);
+    Length = RtlIoDecodeMemIoResource(IoDesc, &Alignment, &Start, &Maximum);
+    if (!Length)
+        return FALSE;
+    if (!Alignment)
+        Alignment = 1;
 
-    /* HACK */
-    if (IoDesc->u.Memory.Alignment == 0)
-        IoDesc->u.Memory.Alignment = 1;
-
-    for (Start = (ULONGLONG)IoDesc->u.Memory.MinimumAddress.QuadPart;
-         Start <= (ULONGLONG)IoDesc->u.Memory.MaximumAddress.QuadPart - IoDesc->u.Memory.Length + 1;
-         Start += IoDesc->u.Memory.Alignment)
+    CmDesc->u.Generic.Length = IoDesc->u.Generic.Length;
+    while (Start <= Maximum)
     {
-        CmDesc->u.Memory.Length = IoDesc->u.Memory.Length;
-        CmDesc->u.Memory.Start.QuadPart = (LONGLONG)Start;
+        Padding = Start % Alignment;
+        if (Padding)
+            Padding = Alignment - Padding;
+        if (Padding > Maximum - Start || Length - 1 > Maximum - Start - Padding)
+            break;
 
-        if (IopCheckDescriptorForConflict(CmDesc, &ConflictingDesc))
-        {
-            Start += (ULONGLONG)ConflictingDesc.u.Memory.Start.QuadPart +
-                     ConflictingDesc.u.Memory.Length;
-        }
-        else
-        {
-            DPRINT1("Satisfying memory requirement with 0x%I64x (length: 0x%x)\n", Start, CmDesc->u.Memory.Length);
+        Start += Padding;
+        CmDesc->u.Generic.Start.QuadPart = Start;
+        if (!IopCheckDescriptorForConflict(CmDesc, &Conflict))
             return TRUE;
-        }
+
+        ConflictLength = RtlCmDecodeMemIoResource(&Conflict, &ConflictStart);
+        if (ConflictLength > (ULONGLONG)-1 - ConflictStart)
+            break;
+        Start = ConflictStart + ConflictLength;
     }
-
-    return FALSE;
-}
-
-static
-BOOLEAN
-IopFindPortResource(
-    IN PIO_RESOURCE_DESCRIPTOR IoDesc,
-    OUT PCM_PARTIAL_RESOURCE_DESCRIPTOR CmDesc)
-{
-    ULONGLONG Start;
-    CM_PARTIAL_RESOURCE_DESCRIPTOR ConflictingDesc;
-
-    ASSERT(IoDesc->Type == CmDesc->Type);
-    ASSERT(IoDesc->Type == CmResourceTypePort);
-
-    /* HACK */
-    if (IoDesc->u.Port.Alignment == 0)
-        IoDesc->u.Port.Alignment = 1;
-
-    for (Start = (ULONGLONG)IoDesc->u.Port.MinimumAddress.QuadPart;
-         Start <= (ULONGLONG)IoDesc->u.Port.MaximumAddress.QuadPart - IoDesc->u.Port.Length + 1;
-         Start += IoDesc->u.Port.Alignment)
-    {
-        CmDesc->u.Port.Length = IoDesc->u.Port.Length;
-        CmDesc->u.Port.Start.QuadPart = (LONGLONG)Start;
-
-        if (IopCheckDescriptorForConflict(CmDesc, &ConflictingDesc))
-        {
-            Start += (ULONGLONG)ConflictingDesc.u.Port.Start.QuadPart + ConflictingDesc.u.Port.Length;
-        }
-        else
-        {
-            DPRINT("Satisfying port requirement with 0x%I64x (length: 0x%x)\n", Start, CmDesc->u.Port.Length);
-            return TRUE;
-        }
-    }
-
-    DPRINT1("IopFindPortResource failed!\n");
     return FALSE;
 }
 
@@ -194,6 +154,19 @@ IopFindInterruptResource(
     ASSERT(IoDesc->Type == CmDesc->Type);
     ASSERT(IoDesc->Type == CmResourceTypeInterrupt);
 
+    if (IoDesc->Flags & CM_RESOURCE_INTERRUPT_MESSAGE)
+    {
+        /* Leave message allocation to the bus. The raw message count
+         * occupies the high half of the line-based Level field. */
+        ULONG Count = IoDesc->u.Interrupt.MaximumVector - IoDesc->u.Interrupt.MinimumVector + 1;
+        if (!Count || Count > MAXUSHORT)
+            return FALSE;
+        CmDesc->u.Interrupt.Level = Count << 16;
+        CmDesc->u.Interrupt.Vector = IoDesc->u.Interrupt.MaximumVector;
+        CmDesc->u.Interrupt.Affinity = (KAFFINITY)-1;
+        return TRUE;
+    }
+
     for (Vector = IoDesc->u.Interrupt.MinimumVector;
          Vector <= IoDesc->u.Interrupt.MaximumVector;
          Vector++)
@@ -203,10 +176,9 @@ IopFindInterruptResource(
         CmDesc->u.Interrupt.Affinity = (KAFFINITY)-1;
 
         if (!IopCheckDescriptorForConflict(CmDesc, NULL))
-        {
-            DPRINT1("Satisfying interrupt requirement with IRQ 0x%x\n", Vector);
             return TRUE;
-        }
+        if (Vector == IoDesc->u.Interrupt.MaximumVector)
+            break;
     }
 
     DPRINT1("Failed to satisfy interrupt requirement with IRQ 0x%x-0x%x\n",
@@ -215,342 +187,171 @@ IopFindInterruptResource(
     return FALSE;
 }
 
+static
+BOOLEAN
+IopResourceMatches(
+    _In_ PIO_RESOURCE_DESCRIPTOR Requirement,
+    _In_ PCM_PARTIAL_RESOURCE_DESCRIPTOR Resource)
+{
+    ULONGLONG Start, Length, Minimum, Maximum;
+
+    if (Requirement->Type != Resource->Type)
+        return FALSE;
+
+    switch (Requirement->Type)
+    {
+        case CmResourceTypeInterrupt:
+            return !((Resource->Flags ^ Requirement->Flags) & CM_RESOURCE_INTERRUPT_MESSAGE) &&
+                   Resource->u.Interrupt.Vector >= Requirement->u.Interrupt.MinimumVector &&
+                   Resource->u.Interrupt.Vector <= Requirement->u.Interrupt.MaximumVector;
+
+        case CmResourceTypeMemory:
+        case CmResourceTypeMemoryLarge:
+        case CmResourceTypePort:
+            Length = RtlIoDecodeMemIoResource(Requirement, NULL, &Minimum, &Maximum);
+            return Length == RtlCmDecodeMemIoResource(Resource, &Start) &&
+                   Length && Start >= Minimum && Start <= Maximum && Length - 1 <= Maximum - Start;
+
+        case CmResourceTypeBusNumber:
+            return Resource->u.BusNumber.Length == Requirement->u.BusNumber.Length &&
+                   Resource->u.BusNumber.Start >= Requirement->u.BusNumber.MinBusNumber &&
+                   Resource->u.BusNumber.Start + Resource->u.BusNumber.Length - 1 <= Requirement->u.BusNumber.MaxBusNumber;
+
+        case CmResourceTypeDma:
+            return Resource->u.Dma.Channel >= Requirement->u.Dma.MinimumChannel &&
+                   Resource->u.Dma.Channel <= Requirement->u.Dma.MaximumChannel;
+
+        default:
+            return TRUE;
+    }
+}
+
+static
+BOOLEAN
+IopFindResource(
+    _In_ PIO_RESOURCE_DESCRIPTOR Requirement,
+    _Out_ PCM_PARTIAL_RESOURCE_DESCRIPTOR Resource)
+{
+    RtlZeroMemory(Resource, sizeof(*Resource));
+    Resource->Type = Requirement->Type;
+    Resource->Flags = Requirement->Flags;
+    Resource->ShareDisposition = Requirement->ShareDisposition;
+
+    switch (Requirement->Type)
+    {
+        case CmResourceTypeInterrupt:
+            return IopFindInterruptResource(Requirement, Resource);
+        case CmResourceTypePort:
+        case CmResourceTypeMemory:
+        case CmResourceTypeMemoryLarge:
+            return IopFindAddressResource(Requirement, Resource);
+        case CmResourceTypeBusNumber:
+            return IopFindBusNumberResource(Requirement, Resource);
+        case CmResourceTypeDma:
+            return IopFindDmaResource(Requirement, Resource);
+        default:
+            return FALSE;
+    }
+}
+
 NTSTATUS NTAPI
 IopFixupResourceListWithRequirements(
     IN PIO_RESOURCE_REQUIREMENTS_LIST RequirementsList,
-    OUT PCM_RESOURCE_LIST *ResourceList)
+    IN OUT PCM_RESOURCE_LIST *ResourceList)
 {
-    ULONG i, OldCount;
-    BOOLEAN AlternateRequired = FALSE;
-    PIO_RESOURCE_LIST ResList;
+    PIO_RESOURCE_LIST List = RequirementsList->List;
+    PCM_RESOURCE_LIST Candidate;
+    PCM_FULL_RESOURCE_DESCRIPTOR Full;
+    PCM_PARTIAL_RESOURCE_LIST Partial;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR Insert;
+    CM_PARTIAL_RESOURCE_DESCRIPTOR Resource;
+    ULONG i, j, k, Size, OriginalSize;
+    BOOLEAN Found;
 
-    /* Save the initial resource count when we got here so we can restore if an alternate fails */
-    if (*ResourceList != NULL)
-        OldCount = (*ResourceList)->List[0].PartialResourceList.Count;
-    else
-        OldCount = 0;
+    OriginalSize = PnpDetermineResourceListSize(*ResourceList);
+    if (!*ResourceList || !(*ResourceList)->Count)
+        OriginalSize = FIELD_OFFSET(CM_RESOURCE_LIST, List[0].PartialResourceList.PartialDescriptors);
 
-    ResList = &RequirementsList->List[0];
-    for (i = 0; i < RequirementsList->AlternativeLists; i++, ResList = IopGetNextResourceList(ResList))
+    /* Each alternative starts from the same firmware assignments. Reserve
+     * room for all missing descriptors without disturbing following lists. */
+    for (i = 0; i < RequirementsList->AlternativeLists; i++, List = IopGetNextResourceList(List))
     {
-        ULONG ii;
+        Size = OriginalSize;
+        Candidate = ExAllocatePool(PagedPool, Size + List->Count * sizeof(Resource));
+        if (!Candidate)
+            return STATUS_NO_MEMORY;
 
-        /* We need to get back to where we were before processing the last alternative list */
-        if (OldCount == 0 && *ResourceList != NULL)
+        Full = Candidate->List;
+        if (*ResourceList && (*ResourceList)->Count)
         {
-            /* Just free it and kill the pointer */
-            ExFreePool(*ResourceList);
-            *ResourceList = NULL;
-        }
-        else if (OldCount != 0)
-        {
-            PCM_RESOURCE_LIST NewList;
-
-            /* Let's resize it */
-            (*ResourceList)->List[0].PartialResourceList.Count = OldCount;
-
-            /* Allocate the new smaller list */
-            NewList = ExAllocatePool(PagedPool, PnpDetermineResourceListSize(*ResourceList));
-            if (!NewList)
-                return STATUS_NO_MEMORY;
-
-            /* Copy the old stuff back */
-            RtlCopyMemory(NewList, *ResourceList, PnpDetermineResourceListSize(*ResourceList));
-
-            /* Free the old one */
-            ExFreePool(*ResourceList);
-
-            /* Store the pointer to the new one */
-            *ResourceList = NewList;
-        }
-
-        for (ii = 0; ii < ResList->Count; ii++)
-        {
-            ULONG iii;
-            PCM_PARTIAL_RESOURCE_LIST PartialList = (*ResourceList) ? &(*ResourceList)->List[0].PartialResourceList : NULL;
-            PIO_RESOURCE_DESCRIPTOR IoDesc = &ResList->Descriptors[ii];
-            BOOLEAN Matched = FALSE;
-
-            /* Skip alternates if we don't need one */
-            if (!AlternateRequired && (IoDesc->Option & IO_RESOURCE_ALTERNATIVE))
+            RtlCopyMemory(Candidate, *ResourceList, Size);
+            for (j = 0; j < Candidate->Count; j++, Full = CmiGetNextResourceDescriptor(Full))
             {
-                DPRINT("Skipping unneeded alternate\n");
-                continue;
-            }
-
-            /* Check if we couldn't satsify a requirement or its alternates */
-            if (AlternateRequired && !(IoDesc->Option & IO_RESOURCE_ALTERNATIVE))
-            {
-                DPRINT1("Unable to satisfy preferred resource or alternates in list %lu\n", i);
-
-                /* Break out of this loop and try the next list */
-                break;
-            }
-
-            for (iii = 0; PartialList && iii < PartialList->Count && !Matched; iii++)
-            {
-                /* Partial resource descriptors can be of variable size (CmResourceTypeDeviceSpecific),
-                   but only one is allowed and it must be the last one in the list! */
-                PCM_PARTIAL_RESOURCE_DESCRIPTOR CmDesc = &PartialList->PartialDescriptors[iii];
-
-                /* First check types */
-                if (IoDesc->Type != CmDesc->Type)
-                    continue;
-
-                switch (IoDesc->Type)
-                {
-                    case CmResourceTypeInterrupt:
-                        /* Make sure it satisfies our vector range */
-                        if (CmDesc->u.Interrupt.Vector >= IoDesc->u.Interrupt.MinimumVector &&
-                            CmDesc->u.Interrupt.Vector <= IoDesc->u.Interrupt.MaximumVector)
-                        {
-                            /* Found it */
-                            Matched = TRUE;
-                        }
-                        else
-                        {
-                            DPRINT("Interrupt - Not a match! 0x%x not inside 0x%x to 0x%x\n",
-                                   CmDesc->u.Interrupt.Vector,
-                                   IoDesc->u.Interrupt.MinimumVector,
-                                   IoDesc->u.Interrupt.MaximumVector);
-                        }
-                        break;
-
-                    case CmResourceTypeMemory:
-                    case CmResourceTypePort:
-                        /* Make sure the length matches and it satisfies our address range */
-                        if (CmDesc->u.Memory.Length == IoDesc->u.Memory.Length &&
-                            (ULONGLONG)CmDesc->u.Memory.Start.QuadPart >= (ULONGLONG)IoDesc->u.Memory.MinimumAddress.QuadPart &&
-                            (ULONGLONG)CmDesc->u.Memory.Start.QuadPart + CmDesc->u.Memory.Length - 1 <= (ULONGLONG)IoDesc->u.Memory.MaximumAddress.QuadPart)
-                        {
-                            /* Found it */
-                            Matched = TRUE;
-                        }
-                        else
-                        {
-                            DPRINT("Memory/Port - Not a match! 0x%I64x with length 0x%x not inside 0x%I64x to 0x%I64x with length 0x%x\n",
-                                   CmDesc->u.Memory.Start.QuadPart,
-                                   CmDesc->u.Memory.Length,
-                                   IoDesc->u.Memory.MinimumAddress.QuadPart,
-                                   IoDesc->u.Memory.MaximumAddress.QuadPart,
-                                   IoDesc->u.Memory.Length);
-                        }
-                        break;
-
-                    case CmResourceTypeBusNumber:
-                        /* Make sure the length matches and it satisfies our bus number range */
-                        if (CmDesc->u.BusNumber.Length == IoDesc->u.BusNumber.Length &&
-                            CmDesc->u.BusNumber.Start >= IoDesc->u.BusNumber.MinBusNumber &&
-                            CmDesc->u.BusNumber.Start + CmDesc->u.BusNumber.Length - 1 <= IoDesc->u.BusNumber.MaxBusNumber)
-                        {
-                            /* Found it */
-                            Matched = TRUE;
-                        }
-                        else
-                        {
-                            DPRINT("Bus Number - Not a match! 0x%x with length 0x%x not inside 0x%x to 0x%x with length 0x%x\n",
-                                   CmDesc->u.BusNumber.Start,
-                                   CmDesc->u.BusNumber.Length,
-                                   IoDesc->u.BusNumber.MinBusNumber,
-                                   IoDesc->u.BusNumber.MaxBusNumber,
-                                   IoDesc->u.BusNumber.Length);
-                        }
-                        break;
-
-                    case CmResourceTypeDma:
-                        /* Make sure it fits in our channel range */
-                        if (CmDesc->u.Dma.Channel >= IoDesc->u.Dma.MinimumChannel &&
-                            CmDesc->u.Dma.Channel <= IoDesc->u.Dma.MaximumChannel)
-                        {
-                            /* Found it */
-                            Matched = TRUE;
-                        }
-                        else
-                        {
-                            DPRINT("DMA - Not a match! 0x%x not inside 0x%x to 0x%x\n",
-                                   CmDesc->u.Dma.Channel,
-                                   IoDesc->u.Dma.MinimumChannel,
-                                   IoDesc->u.Dma.MaximumChannel);
-                        }
-                        break;
-
-                    default:
-                        /* Other stuff is fine */
-                        Matched = TRUE;
-                        break;
-                }
-            }
-
-            /* Check if we found a matching descriptor */
-            if (!Matched)
-            {
-                PCM_RESOURCE_LIST NewList;
-                CM_PARTIAL_RESOURCE_DESCRIPTOR NewDesc;
-                PCM_PARTIAL_RESOURCE_DESCRIPTOR DescPtr;
-                BOOLEAN FoundResource = TRUE;
-
-                /* Setup the new CM descriptor */
-                NewDesc.Type = IoDesc->Type;
-                NewDesc.Flags = IoDesc->Flags;
-                NewDesc.ShareDisposition = IoDesc->ShareDisposition;
-
-                /* Let'se see if we can find a resource to satisfy this */
-                switch (IoDesc->Type)
-                {
-                    case CmResourceTypeInterrupt:
-                        /* Find an available interrupt */
-                        if (!IopFindInterruptResource(IoDesc, &NewDesc))
-                        {
-                            DPRINT1("Failed to find an available interrupt resource (0x%x to 0x%x)\n",
-                                    IoDesc->u.Interrupt.MinimumVector, IoDesc->u.Interrupt.MaximumVector);
-
-                            FoundResource = FALSE;
-                        }
-                        break;
-
-                    case CmResourceTypePort:
-                        /* Find an available port range */
-                        if (!IopFindPortResource(IoDesc, &NewDesc))
-                        {
-                            DPRINT1("Failed to find an available port resource (0x%I64x to 0x%I64x length: 0x%x)\n",
-                                    IoDesc->u.Port.MinimumAddress.QuadPart, IoDesc->u.Port.MaximumAddress.QuadPart,
-                                    IoDesc->u.Port.Length);
-
-                            FoundResource = FALSE;
-                        }
-                        break;
-
-                    case CmResourceTypeMemory:
-                        /* Find an available memory range */
-                        if (!IopFindMemoryResource(IoDesc, &NewDesc))
-                        {
-                            DPRINT1("Failed to find an available memory resource (0x%I64x to 0x%I64x length: 0x%x)\n",
-                                    IoDesc->u.Memory.MinimumAddress.QuadPart, IoDesc->u.Memory.MaximumAddress.QuadPart,
-                                    IoDesc->u.Memory.Length);
-
-                            FoundResource = FALSE;
-                        }
-                        break;
-
-                    case CmResourceTypeBusNumber:
-                        /* Find an available bus address range */
-                        if (!IopFindBusNumberResource(IoDesc, &NewDesc))
-                        {
-                            DPRINT1("Failed to find an available bus number resource (0x%x to 0x%x length: 0x%x)\n",
-                                    IoDesc->u.BusNumber.MinBusNumber, IoDesc->u.BusNumber.MaxBusNumber,
-                                    IoDesc->u.BusNumber.Length);
-
-                            FoundResource = FALSE;
-                        }
-                        break;
-
-                    case CmResourceTypeDma:
-                        /* Find an available DMA channel */
-                        if (!IopFindDmaResource(IoDesc, &NewDesc))
-                        {
-                            DPRINT1("Failed to find an available dma resource (0x%x to 0x%x)\n",
-                                    IoDesc->u.Dma.MinimumChannel, IoDesc->u.Dma.MaximumChannel);
-
-                            FoundResource = FALSE;
-                        }
-                        break;
-
-                    default:
-                        DPRINT1("Unsupported resource type: %x\n", IoDesc->Type);
-                        FoundResource = FALSE;
-                        break;
-                }
-
-                /* Check if it's missing and required */
-                if (!FoundResource && IoDesc->Option == 0)
-                {
-                    /* Break out of this loop and try the next list */
-                    DPRINT1("Unable to satisfy required resource in list %lu\n", i);
+                if (Full->InterfaceType == RequirementsList->InterfaceType &&
+                    Full->BusNumber == RequirementsList->BusNumber)
                     break;
-                }
-                else if (!FoundResource)
-                {
-                    /* Try an alternate for this preferred descriptor */
-                    AlternateRequired = TRUE;
-                    continue;
-                }
-                else
-                {
-                    /* Move on to the next preferred or required descriptor after this one */
-                    AlternateRequired = FALSE;
-                }
-
-                /* Figure out what we need */
-                if (PartialList == NULL)
-                {
-                    /* We need a new list */
-                    NewList = ExAllocatePool(PagedPool, sizeof(CM_RESOURCE_LIST));
-                    if (!NewList)
-                        return STATUS_NO_MEMORY;
-
-                    /* Set it up */
-                    NewList->Count = 1;
-                    NewList->List[0].InterfaceType = RequirementsList->InterfaceType;
-                    NewList->List[0].BusNumber = RequirementsList->BusNumber;
-                    NewList->List[0].PartialResourceList.Version = 1;
-                    NewList->List[0].PartialResourceList.Revision = 1;
-                    NewList->List[0].PartialResourceList.Count = 1;
-
-                    /* Set our pointer */
-                    DescPtr = &NewList->List[0].PartialResourceList.PartialDescriptors[0];
-                }
-                else
-                {
-                    /* Allocate the new larger list */
-                    NewList = ExAllocatePool(PagedPool, PnpDetermineResourceListSize(*ResourceList) + sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR));
-                    if (!NewList)
-                        return STATUS_NO_MEMORY;
-
-                    /* Copy the old stuff back */
-                    RtlCopyMemory(NewList, *ResourceList, PnpDetermineResourceListSize(*ResourceList));
-
-                    /* Set our pointer */
-                    DescPtr = &NewList->List[0].PartialResourceList.PartialDescriptors[NewList->List[0].PartialResourceList.Count];
-
-                    /* Increment the descriptor count */
-                    NewList->List[0].PartialResourceList.Count++;
-
-                    /* Free the old list */
-                    ExFreePool(*ResourceList);
-                }
-
-                /* Copy the descriptor in */
-                *DescPtr = NewDesc;
-
-                /* Store the new list */
-                *ResourceList = NewList;
             }
+            if (j == Candidate->Count)
+                Full = Candidate->List;
         }
-
-        /* Check if we need an alternate with no resources left */
-        if (AlternateRequired)
+        else
         {
-            DPRINT1("Unable to satisfy preferred resource or alternates in list %lu\n", i);
+            Candidate->Count = 1;
+            Full->InterfaceType = RequirementsList->InterfaceType;
+            Full->BusNumber = RequirementsList->BusNumber;
+            Full->PartialResourceList.Version = 1;
+            Full->PartialResourceList.Revision = 1;
+            Full->PartialResourceList.Count = 0;
+        }
+        Partial = &Full->PartialResourceList;
 
-            /* Try the next alternate list */
-            continue;
+        Found = TRUE;
+        for (j = 0; j < List->Count; j++)
+        {
+            PIO_RESOURCE_DESCRIPTOR Requirement = &List->Descriptors[j];
+
+            if (Requirement->Option & IO_RESOURCE_ALTERNATIVE)
+            {
+                if (Found)
+                    continue;
+            }
+            else if (!Found)
+                break;
+
+            for (k = 0; k < Partial->Count; k++)
+            {
+                if (IopResourceMatches(Requirement, &Partial->PartialDescriptors[k]))
+                    break;
+            }
+            Found = (k < Partial->Count);
+            if (Found)
+                continue;
+
+            Found = IopFindResource(Requirement, &Resource);
+            if (!Found)
+                continue;
+
+            /* A variable-length device-specific descriptor must stay last. */
+            Insert = &Partial->PartialDescriptors[Partial->Count];
+            if (Partial->Count && Insert[-1].Type == CmResourceTypeDeviceSpecific)
+                Insert--;
+            RtlMoveMemory(Insert + 1, Insert, (PUCHAR)Candidate + Size - (PUCHAR)Insert);
+            *Insert = Resource;
+            Partial->Count++;
+            Size += sizeof(Resource);
         }
 
-        /* We're done because we satisfied one of the alternate lists */
-        return STATUS_SUCCESS;
+        if (Found)
+        {
+            if (*ResourceList)
+                ExFreePool(*ResourceList);
+            *ResourceList = Candidate;
+            return STATUS_SUCCESS;
+        }
+
+        ExFreePool(Candidate);
     }
 
-    /* We ran out of alternates */
-    DPRINT1("Out of alternate lists!\n");
-
-    /* Free the list */
-    if (*ResourceList)
-    {
-        ExFreePool(*ResourceList);
-        *ResourceList = NULL;
-    }
-
-    /* Fail */
     return STATUS_CONFLICTING_ADDRESSES;
 }
 
@@ -584,62 +385,36 @@ IopCheckResourceDescriptor(
                 continue;
 
             /* Make sure we're comparing the same types */
-            if (ResDesc->Type != ResDesc2->Type)
+            if (ResDesc->Type != ResDesc2->Type &&
+                !((ResDesc->Type == CmResourceTypeMemory && ResDesc2->Type == CmResourceTypeMemoryLarge) ||
+                  (ResDesc->Type == CmResourceTypeMemoryLarge && ResDesc2->Type == CmResourceTypeMemory)))
                 continue;
 
             switch (ResDesc->Type)
             {
                 case CmResourceTypeMemory:
-                {
-                    /* NOTE: ranges are in a form [x1;x2) */
-                    UINT64 rStart = (UINT64)ResDesc->u.Memory.Start.QuadPart;
-                    UINT64 rEnd = (UINT64)ResDesc->u.Memory.Start.QuadPart
-                                  + ResDesc->u.Memory.Length;
-                    UINT64 r2Start = (UINT64)ResDesc2->u.Memory.Start.QuadPart;
-                    UINT64 r2End = (UINT64)ResDesc2->u.Memory.Start.QuadPart
-                                   + ResDesc2->u.Memory.Length;
-
-                    if (rStart < r2End && r2Start < rEnd)
-                    {
-                        if (!Silent)
-                        {
-                            DPRINT1("Resource conflict: Memory (0x%I64x to 0x%I64x vs. 0x%I64x to 0x%I64x)\n",
-                                    rStart, rEnd, r2Start, r2End);
-                        }
-
-                        Result = TRUE;
-
-                        goto ByeBye;
-                    }
-                    break;
-                }
+                case CmResourceTypeMemoryLarge:
                 case CmResourceTypePort:
                 {
-                    /* NOTE: ranges are in a form [x1;x2) */
-                    UINT64 rStart = (UINT64)ResDesc->u.Port.Start.QuadPart;
-                    UINT64 rEnd = (UINT64)ResDesc->u.Port.Start.QuadPart
-                                  + ResDesc->u.Port.Length;
-                    UINT64 r2Start = (UINT64)ResDesc2->u.Port.Start.QuadPart;
-                    UINT64 r2End = (UINT64)ResDesc2->u.Port.Start.QuadPart
-                                   + ResDesc2->u.Port.Length;
+                    ULONGLONG Start, OtherStart;
+                    ULONGLONG Length = RtlCmDecodeMemIoResource(ResDesc, &Start);
+                    ULONGLONG OtherLength = RtlCmDecodeMemIoResource(ResDesc2, &OtherStart);
 
-                    if (rStart < r2End && r2Start < rEnd)
+                    if (Length && OtherLength &&
+                        (Start <= OtherStart ? OtherStart - Start < Length : Start - OtherStart < OtherLength))
                     {
                         if (!Silent)
-                        {
-                            DPRINT1("Resource conflict: Port (0x%I64x to 0x%I64x vs. 0x%I64x to 0x%I64x)\n",
-                                    rStart, rEnd, r2Start, r2End);
-                        }
-
+                            DPRINT1("Resource conflict: type %u at 0x%I64x and 0x%I64x\n",
+                                    ResDesc->Type, Start, OtherStart);
                         Result = TRUE;
-
                         goto ByeBye;
                     }
                     break;
                 }
                 case CmResourceTypeInterrupt:
                 {
-                    if (ResDesc->u.Interrupt.Vector == ResDesc2->u.Interrupt.Vector)
+                    if (!((ResDesc->Flags | ResDesc2->Flags) & CM_RESOURCE_INTERRUPT_MESSAGE) &&
+                        ResDesc->u.Interrupt.Vector == ResDesc2->u.Interrupt.Vector)
                     {
                         if (!Silent)
                         {
@@ -773,7 +548,7 @@ NTSTATUS
 IopFilterResourceRequirements(
     IN PDEVICE_NODE DeviceNode)
 {
-    IO_STACK_LOCATION Stack;
+    IO_STACK_LOCATION Stack = {0};
     IO_STATUS_BLOCK IoStatusBlock;
     NTSTATUS Status;
 
@@ -966,6 +741,76 @@ IopUpdateResourceMapForPnPDevice(
 
 static
 NTSTATUS
+IopTranslateInterrupt(
+    _In_ PDEVICE_NODE DeviceNode,
+    _In_ PCM_FULL_RESOURCE_DESCRIPTOR Full,
+    _In_ PCM_PARTIAL_RESOURCE_DESCRIPTOR Raw,
+    _Out_ PCM_PARTIAL_RESOURCE_DESCRIPTOR Translated)
+{
+    TRANSLATOR_INTERFACE Translator = {0};
+    IO_STACK_LOCATION Stack = {0};
+    IO_STATUS_BLOCK IoStatus;
+    CM_PARTIAL_RESOURCE_DESCRIPTOR Parent = {0};
+    NTSTATUS Status;
+    KAFFINITY Affinity;
+    KIRQL Irql;
+    ULONG Vector;
+
+    /* A bus translator can either return a parent interrupt (for example
+     * an ISA override to a GSI) or complete the translation itself. */
+    if (DeviceNode->Parent && DeviceNode->Parent != IopRootDeviceNode)
+    {
+        Stack.Parameters.QueryInterface.InterfaceType = &GUID_TRANSLATOR_INTERFACE_STANDARD;
+        Stack.Parameters.QueryInterface.Size = sizeof(Translator);
+        Stack.Parameters.QueryInterface.Version = HAL_IRQ_TRANSLATOR_VERSION;
+        Stack.Parameters.QueryInterface.Interface = (PINTERFACE)&Translator;
+        Stack.Parameters.QueryInterface.InterfaceSpecificData = UlongToPtr(CmResourceTypeInterrupt);
+        Status = IopInitiatePnpIrp(DeviceNode->Parent->PhysicalDeviceObject,
+                                   &IoStatus,
+                                   IRP_MN_QUERY_INTERFACE,
+                                   &Stack);
+        if (NT_SUCCESS(Status) && Translator.TranslateResources)
+        {
+            Status = Translator.TranslateResources(Translator.Context,
+                                                   Raw,
+                                                   TranslateChildToParent,
+                                                   0,
+                                                   NULL,
+                                                   DeviceNode->PhysicalDeviceObject,
+                                                   &Parent);
+            if (Translator.InterfaceDereference)
+                Translator.InterfaceDereference(Translator.Context);
+            if (!NT_SUCCESS(Status))
+                return Status;
+
+            *Translated = Parent;
+            if (Status == STATUS_TRANSLATION_COMPLETE)
+                return STATUS_SUCCESS;
+        }
+    }
+
+    /* Message descriptors carry a message count in place of the line
+     * level. Only a message translator can supply the system vector. */
+    if (Translated->Flags & CM_RESOURCE_INTERRUPT_MESSAGE)
+        return STATUS_NOT_SUPPORTED;
+
+    Vector = HalGetInterruptVector(Full->InterfaceType,
+                                   Full->BusNumber,
+                                   Translated->u.Interrupt.Level,
+                                   Translated->u.Interrupt.Vector,
+                                   &Irql,
+                                   &Affinity);
+    if (!Vector)
+        return STATUS_UNSUCCESSFUL;
+
+    Translated->u.Interrupt.Vector = Vector;
+    Translated->u.Interrupt.Level = Irql;
+    Translated->u.Interrupt.Affinity = Affinity;
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
 IopTranslateDeviceResources(
    IN PDEVICE_NODE DeviceNode)
 {
@@ -995,10 +840,9 @@ IopTranslateDeviceResources(
    RtlCopyMemory(DeviceNode->ResourceListTranslated, DeviceNode->ResourceList, ListSize);
 
    FullDescriptor = &DeviceNode->ResourceList->List[0];
-   for (i = 0; i < DeviceNode->ResourceList->Count; i++)
+   for (i = 0; i < DeviceNode->ResourceList->Count; i++, FullDescriptor = CmiGetNextResourceDescriptor(FullDescriptor))
    {
       pPartialResourceList = &FullDescriptor->PartialResourceList;
-      FullDescriptor = CmiGetNextResourceDescriptor(FullDescriptor);
 
       for (j = 0; j < pPartialResourceList->Count; j++)
       {
@@ -1018,10 +862,10 @@ IopTranslateDeviceResources(
             case CmResourceTypePort:
             {
                PHYSICAL_ADDRESS TranslatedAddress;
-               ULONG AddressSpace = 1; /* IO space */
+               ULONG AddressSpace = DescriptorRaw->Flags & CM_RESOURCE_PORT_IO;
                if (!HalTranslateBusAddress(
-                  DeviceNode->ResourceList->List[i].InterfaceType,
-                  DeviceNode->ResourceList->List[i].BusNumber,
+                  FullDescriptor->InterfaceType,
+                  FullDescriptor->BusNumber,
                   DescriptorRaw->u.Port.Start,
                   &AddressSpace,
                   &TranslatedAddress))
@@ -1034,44 +878,29 @@ IopTranslateDeviceResources(
                DescriptorTranslated->u.Port.Start = TranslatedAddress;
                if (AddressSpace == 0)
                {
-                   DPRINT1("Guessed incorrect address space: 1 -> 0\n");
-
-                   /* FIXME: I think all other CM_RESOURCE_PORT_XXX flags are
-                    * invalid for this state but I'm not 100% sure */
-                   DescriptorRaw->Flags =
-                   DescriptorTranslated->Flags = CM_RESOURCE_PORT_MEMORY;
+                   DescriptorTranslated->Flags &= ~CM_RESOURCE_PORT_IO;
                }
                break;
             }
             case CmResourceTypeInterrupt:
             {
-               KAFFINITY Affinity;
-               KIRQL Irql;
-               DescriptorTranslated->u.Interrupt.Vector = HalGetInterruptVector(
-                  DeviceNode->ResourceList->List[i].InterfaceType,
-                  DeviceNode->ResourceList->List[i].BusNumber,
-                  DescriptorRaw->u.Interrupt.Level,
-                  DescriptorRaw->u.Interrupt.Vector,
-                  &Irql,
-                  &Affinity);
-               if (!DescriptorTranslated->u.Interrupt.Vector)
+               Status = IopTranslateInterrupt(DeviceNode, FullDescriptor, DescriptorRaw, DescriptorTranslated);
+               if (!NT_SUCCESS(Status))
                {
-                   Status = STATUS_UNSUCCESSFUL;
-                   DPRINT1("Failed to translate interrupt resource (Vector: 0x%x | Level: 0x%x)\n", DescriptorRaw->u.Interrupt.Vector,
-                                                                                                   DescriptorRaw->u.Interrupt.Level);
+                   DPRINT1("Failed to translate bus %lu interrupt %lu (status 0x%lx)\n",
+                           FullDescriptor->BusNumber, DescriptorRaw->u.Interrupt.Vector, Status);
                    goto cleanup;
                }
-               DescriptorTranslated->u.Interrupt.Level = Irql;
-               DescriptorTranslated->u.Interrupt.Affinity = Affinity;
                break;
             }
             case CmResourceTypeMemory:
+            case CmResourceTypeMemoryLarge:
             {
                PHYSICAL_ADDRESS TranslatedAddress;
                ULONG AddressSpace = 0; /* Memory space */
                if (!HalTranslateBusAddress(
-                  DeviceNode->ResourceList->List[i].InterfaceType,
-                  DeviceNode->ResourceList->List[i].BusNumber,
+                  FullDescriptor->InterfaceType,
+                  FullDescriptor->BusNumber,
                   DescriptorRaw->u.Memory.Start,
                   &AddressSpace,
                   &TranslatedAddress))
@@ -1107,15 +936,6 @@ IopTranslateDeviceResources(
    return STATUS_SUCCESS;
 
 cleanup:
-   /* Yes! Also delete ResourceList because ResourceList and
-    * ResourceListTranslated should be a pair! */
-   ExFreePool(DeviceNode->ResourceList);
-   DeviceNode->ResourceList = NULL;
-   if (DeviceNode->ResourceListTranslated)
-   {
-      ExFreePool(DeviceNode->ResourceListTranslated);
-      DeviceNode->ResourceList = NULL;
-   }
    return Status;
 }
 
@@ -1217,7 +1037,11 @@ ByeBye:
       DeviceNode->ResourceList = NULL;
    }
 
-   DeviceNode->ResourceListTranslated = NULL;
+   if (DeviceNode->ResourceListTranslated)
+   {
+      ExFreePool(DeviceNode->ResourceListTranslated);
+      DeviceNode->ResourceListTranslated = NULL;
+   }
 
    return Status;
 }

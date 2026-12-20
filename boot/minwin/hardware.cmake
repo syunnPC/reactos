@@ -47,7 +47,7 @@ foreach(entry IN LISTS entries)
                 continue()
             endif()
         endif()
-    elseif(NOT entry MATCHES [[\\Control\\(PnP|HAL|IDConfigDB|DeviceClasses|Video|ServiceGroupOrder|GroupOrderList|Session Manager\\AppCompatCache|ProductOptions|Windows)(\\|")]] AND
+    elseif(NOT entry MATCHES [[\\Control\\(Arbiters|PnP|HAL|IDConfigDB|DeviceClasses|Video|ServiceGroupOrder|GroupOrderList|Session Manager\\AppCompatCache|ProductOptions|Windows)(\\|")]] AND
            NOT entry MATCHES [[\\Select"]])
         continue()
     endif()
