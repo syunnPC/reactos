@@ -241,6 +241,68 @@ MiInsertVad(IN PMMVAD Vad,
 }
 
 NTSTATUS
+MiFindSectionAddress(
+    _In_ PMEM_ADDRESS_REQUIREMENTS Requirements,
+    _In_ SIZE_T Length,
+    _In_ BOOLEAN TopDown,
+    _In_ ULONG_PTR Bias,
+    _Inout_ PULONG_PTR Base)
+{
+    PMM_AVL_TABLE Table = &PsGetCurrentProcess()->VadRoot;
+    PMMADDRESS_NODE Conflict;
+    ULONG_PTR Low = (ULONG_PTR)Requirements->LowestStartingAddress;
+    ULONG_PTR High = min((ULONG_PTR)Requirements->HighestEndingAddress, (ULONG_PTR)MM_HIGHEST_VAD_ADDRESS);
+    ULONG_PTR Mask = Requirements->Alignment - 1;
+    ULONG_PTR Start, Last;
+
+    ASSERT_LOCKED_FOR_READ(Table);
+    if (!Length || High < Low || Length - 1 > High - Low)
+        return STATUS_CONFLICTING_ADDRESSES;
+
+    Length = PAGE_ROUND_UP(Length);
+    Last = High - (Length - 1);
+    if (*Base)
+    {
+        if (*Base < Low || *Base > Last || ((*Base - Bias) & Mask))
+            return STATUS_CONFLICTING_ADDRESSES;
+        return STATUS_SUCCESS;
+    }
+
+    /* Skip the whole conflicting VAD while holding the address creation lock. */
+    while (Low <= Last)
+    {
+        if (TopDown)
+            Start = Last - ((Last - Bias) & Mask);
+        else
+            Start = Low + ((Bias - Low) & Mask);
+        if (Start < Low || Start > Last)
+            break;
+
+        if (MiCheckForConflictingNode(Start >> PAGE_SHIFT,
+                                      (Start + Length - 1) >> PAGE_SHIFT,
+                                      Table,
+                                      &Conflict) != TableFoundNode)
+        {
+            *Base = Start;
+            return STATUS_SUCCESS;
+        }
+
+        if (TopDown)
+        {
+            High = Conflict->StartingVpn << PAGE_SHIFT;
+            if (High < Length)
+                break;
+            Last = High - Length;
+        }
+        else
+        {
+            Low = (Conflict->EndingVpn + 1) << PAGE_SHIFT;
+        }
+    }
+    return STATUS_CONFLICTING_ADDRESSES;
+}
+
+NTSTATUS
 NTAPI
 MiInsertVadEx(
     _Inout_ PMMVAD Vad,
@@ -249,6 +311,21 @@ MiInsertVadEx(
     _In_ ULONG_PTR HighestAddress,
     _In_ ULONG_PTR Alignment,
     _In_ ULONG AllocationType)
+{
+    return MiInsertVadWithRequirements(Vad, BaseAddress, ViewSize, HighestAddress,
+                                       Alignment, AllocationType, NULL);
+}
+
+NTSTATUS
+NTAPI
+MiInsertVadWithRequirements(
+    _Inout_ PMMVAD Vad,
+    _In_ ULONG_PTR *BaseAddress,
+    _In_ SIZE_T ViewSize,
+    _In_ ULONG_PTR HighestAddress,
+    _In_ ULONG_PTR Alignment,
+    _In_ ULONG AllocationType,
+    _In_opt_ PMEM_ADDRESS_REQUIREMENTS Requirements)
 {
     ULONG_PTR StartingAddress, EndingAddress;
     PEPROCESS CurrentProcess;
@@ -269,6 +346,20 @@ MiInsertVadEx(
         KeReleaseGuardedMutex(&CurrentProcess->AddressCreationLock);
         DPRINT1("The process is dying\n");
         return STATUS_PROCESS_IS_TERMINATING;
+    }
+
+    if (Requirements)
+    {
+        NTSTATUS Status = MiFindSectionAddress(Requirements,
+                                                ViewSize,
+                                                (AllocationType & MEM_TOP_DOWN) || CurrentProcess->VmTopDown,
+                                                0,
+                                                BaseAddress);
+        if (!NT_SUCCESS(Status))
+        {
+            KeReleaseGuardedMutex(&CurrentProcess->AddressCreationLock);
+            return Status;
+        }
     }
 
     /* Did the caller specify an address? */

@@ -10,12 +10,12 @@ typedef struct _RTL_ADDRESS_WAITER
 {
     LIST_ENTRY Entry;
     const volatile VOID *Address;
-    HANDLE Event;
+    HANDLE ThreadId;
 } RTL_ADDRESS_WAITER, *PRTL_ADDRESS_WAITER;
 
 typedef struct _RTL_ADDRESS_BUCKET
 {
-    RTL_SRWLOCK Lock;
+    LONG Lock;
     LIST_ENTRY Waiters;
 } RTL_ADDRESS_BUCKET, *PRTL_ADDRESS_BUCKET;
 
@@ -75,6 +75,26 @@ RtlpAddressBucket(_In_ const volatile VOID *Address)
     return &RtlpAddressTable[Index % RTL_NUMBER_OF(RtlpAddressTable)];
 }
 
+static VOID
+RtlpLockAddressBucket(_Inout_ PRTL_ADDRESS_BUCKET Bucket)
+{
+    while (InterlockedCompareExchange(&Bucket->Lock, 1, 0))
+        NtYieldExecution();
+}
+
+static ULONGLONG
+RtlpAddressInterruptTime(VOID)
+{
+    LARGE_INTEGER Time;
+
+    do
+    {
+        Time.HighPart = SharedUserData->InterruptTime.High1Time;
+        Time.LowPart = SharedUserData->InterruptTime.LowPart;
+    } while (Time.HighPart != SharedUserData->InterruptTime.High2Time);
+    return Time.QuadPart;
+}
+
 static BOOLEAN
 RtlpAddressEqual(
     _In_ const volatile VOID *Address,
@@ -104,6 +124,8 @@ RtlWaitOnAddress(
 {
     PRTL_ADDRESS_BUCKET Bucket;
     RTL_ADDRESS_WAITER Waiter;
+    LARGE_INTEGER Remaining, Poll = {{0}};
+    ULONGLONG Start = 0, Elapsed;
     NTSTATUS Status;
 
     if (AddressSize != 1 && AddressSize != 2 && AddressSize != 4 && AddressSize != 8)
@@ -114,48 +136,62 @@ RtlWaitOnAddress(
     if (Timeout && !Timeout->QuadPart)
         return STATUS_TIMEOUT;
 
-    Status = RtlpAcquireWaitEvent(&Waiter.Event);
-    if (!NT_SUCCESS(Status))
-        return Status;
+    if (Timeout)
+    {
+        Remaining = *Timeout;
+        Timeout = &Remaining;
+        if (Remaining.QuadPart < 0)
+            Start = RtlpAddressInterruptTime();
+    }
 
+    Waiter.ThreadId = NtCurrentTeb()->ClientId.UniqueThread;
     Waiter.Address = Address;
     Bucket = RtlpAddressBucket(Address);
-    RtlAcquireSRWLockExclusive(&Bucket->Lock);
+    RtlpLockAddressBucket(Bucket);
 
     /* Serialize the final comparison and insertion with wakeups. */
     if (!RtlpAddressEqual(Address, CompareAddress, AddressSize))
     {
-        RtlReleaseSRWLockExclusive(&Bucket->Lock);
-        RtlpReleaseWaitEvent(Waiter.Event);
+        InterlockedExchange(&Bucket->Lock, 0);
         return STATUS_SUCCESS;
     }
 
     if (!Bucket->Waiters.Flink)
         InitializeListHead(&Bucket->Waiters);
     InsertTailList(&Bucket->Waiters, &Waiter.Entry);
-    RtlReleaseSRWLockExclusive(&Bucket->Lock);
+    InterlockedExchange(&Bucket->Lock, 0);
 
-    Status = NtWaitForSingleObject(Waiter.Event, FALSE, Timeout);
-
-    /* The thread that unlinks the entry wins a timeout/wakeup race.
-     * The event stays valid until the waker has finished signaling it. */
-    RtlAcquireSRWLockExclusive(&Bucket->Lock);
-    if (Waiter.Entry.Flink)
-        RemoveEntryList(&Waiter.Entry);
-    else if (Status != STATUS_SUCCESS)
+    for (;;)
     {
-        /* The waker signaled after our wait expired. Consume that signal
-         * before publishing the event to another waiter. */
-        RtlReleaseSRWLockExclusive(&Bucket->Lock);
-        if (NT_SUCCESS(NtClearEvent(Waiter.Event)))
-            RtlpReleaseWaitEvent(Waiter.Event);
-        else
-            NtClose(Waiter.Event);
-        return STATUS_SUCCESS;
-    }
-    RtlReleaseSRWLockExclusive(&Bucket->Lock);
+        Status = NtWaitForAlertByThreadId((PVOID)Address, Timeout);
+        RtlpLockAddressBucket(Bucket);
+        if (!Waiter.Entry.Flink)
+        {
+            /* A wake that overtook a timeout left its alert pending. */
+            if (Status != STATUS_ALERTED)
+                NtWaitForAlertByThreadId(NULL, &Poll);
+            Status = STATUS_SUCCESS;
+            break;
+        }
+        if (Status != STATUS_ALERTED)
+        {
+            RemoveEntryList(&Waiter.Entry);
+            break;
+        }
 
-    RtlpReleaseWaitEvent(Waiter.Event);
+        /* An unrelated alert must not restart a relative timeout. */
+        InterlockedExchange(&Bucket->Lock, 0);
+        if (Timeout && Remaining.QuadPart < 0)
+        {
+            Elapsed = RtlpAddressInterruptTime() - Start;
+            Start += Elapsed;
+            if (Elapsed >= 0ULL - (ULONGLONG)Remaining.QuadPart)
+                Remaining.QuadPart = 0;
+            else
+                Remaining.QuadPart += Elapsed;
+        }
+    }
+    InterlockedExchange(&Bucket->Lock, 0);
     return Status;
 }
 
@@ -168,7 +204,7 @@ RtlpWakeAddress(
     PRTL_ADDRESS_WAITER Waiter;
     PLIST_ENTRY Entry, Next;
 
-    RtlAcquireSRWLockExclusive(&Bucket->Lock);
+    RtlpLockAddressBucket(Bucket);
     for (Entry = Bucket->Waiters.Flink; Entry && Entry != &Bucket->Waiters; Entry = Next)
     {
         Next = Entry->Flink;
@@ -178,11 +214,11 @@ RtlpWakeAddress(
 
         RemoveEntryList(Entry);
         Entry->Flink = NULL;
-        NtSetEvent(Waiter->Event, NULL);
+        NtAlertThreadByThreadId(Waiter->ThreadId);
         if (!WakeAll)
             break;
     }
-    RtlReleaseSRWLockExclusive(&Bucket->Lock);
+    InterlockedExchange(&Bucket->Lock, 0);
 }
 
 VOID

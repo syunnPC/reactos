@@ -2367,6 +2367,39 @@ MiInsertVad(
     _Inout_ PMM_AVL_TABLE VadRoot);
 
 NTSTATUS
+MiFindSectionAddress(
+    _In_ PMEM_ADDRESS_REQUIREMENTS Requirements,
+    _In_ SIZE_T Length,
+    _In_ BOOLEAN TopDown,
+    _In_ ULONG_PTR Bias,
+    _Inout_ PULONG_PTR Base);
+
+NTSTATUS
+NTAPI
+MiInsertVadWithRequirements(
+    _Inout_ PMMVAD Vad,
+    _In_ ULONG_PTR *BaseAddress,
+    _In_ SIZE_T ViewSize,
+    _In_ ULONG_PTR HighestAddress,
+    _In_ ULONG_PTR Alignment,
+    _In_ ULONG AllocationType,
+    _In_opt_ PMEM_ADDRESS_REQUIREMENTS Requirements);
+
+NTSTATUS NTAPI
+MiMapViewOfSection(
+    _In_ PVOID SectionObject,
+    _In_ PEPROCESS Process,
+    _Outptr_result_bytebuffer_(*ViewSize) _Pre_opt_valid_ PVOID *BaseAddress,
+    _In_ ULONG_PTR ZeroBits,
+    _In_ SIZE_T CommitSize,
+    _Inout_opt_ PLARGE_INTEGER SectionOffset,
+    _Inout_ PSIZE_T ViewSize,
+    _In_range_(ViewShare, ViewUnmap) SECTION_INHERIT InheritDisposition,
+    _In_ ULONG AllocationType,
+    _In_ ULONG Protect,
+    _In_opt_ PMEM_ADDRESS_REQUIREMENTS Requirements);
+
+NTSTATUS
 NTAPI
 MiInsertVadEx(
     _Inout_ PMMVAD Vad,

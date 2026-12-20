@@ -1665,6 +1665,7 @@ typedef struct _ETHREAD
     KGDTENTRY ElfTls[3];
 #endif
 #endif
+    KEVENT AlertByThreadId;
 #endif
 } ETHREAD;
 

@@ -497,6 +497,8 @@ PspCreateThread(OUT PHANDLE ThreadHandle,
     Thread->ThreadsProcess = Process;
     Thread->Cid.UniqueProcess = Process->UniqueProcessId;
 
+    KeInitializeEvent(&Thread->AlertByThreadId, SynchronizationEvent, FALSE);
+
     /* Create Cid Handle */
     CidEntry.Object = Thread;
     CidEntry.GrantedAccess = 0;
@@ -1654,6 +1656,109 @@ NtOpenThread(OUT PHANDLE ThreadHandle,
 
     /* Return status */
     return Status;
+}
+
+NTSTATUS
+NTAPI
+NtWaitForAlertByThreadId(
+    _In_opt_ PVOID AddressHint,
+    _In_opt_ PLARGE_INTEGER Timeout)
+{
+    KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
+    LARGE_INTEGER CapturedTimeout;
+    NTSTATUS Status;
+
+    UNREFERENCED_PARAMETER(AddressHint);
+    PAGED_CODE();
+
+    if (Timeout && PreviousMode != KernelMode)
+    {
+        _SEH2_TRY
+        {
+#if defined(_M_ARM64) || defined(_M_IA64)
+            ProbeForRead(Timeout, sizeof(*Timeout), TYPE_ALIGNMENT(LARGE_INTEGER));
+#endif
+            CapturedTimeout = ProbeForReadLargeInteger(Timeout);
+            Timeout = &CapturedTimeout;
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+            _SEH2_YIELD(return _SEH2_GetExceptionCode());
+        }
+        _SEH2_END;
+    }
+
+    /* A synchronization event coalesces alerts and consumes one atomically. */
+    Status = KeWaitForSingleObject(&PsGetCurrentThread()->AlertByThreadId,
+                                   UserRequest,
+                                   PreviousMode,
+                                   FALSE,
+                                   Timeout);
+    return Status == STATUS_SUCCESS ? STATUS_ALERTED : Status;
+}
+
+NTSTATUS
+NTAPI
+NtAlertThreadByThreadId(_In_ HANDLE ThreadId)
+{
+    PETHREAD Thread;
+    NTSTATUS Status;
+
+    PAGED_CODE();
+
+    if (!ThreadId || !NT_SUCCESS(PsLookupThreadByThreadId(ThreadId, &Thread)))
+        return STATUS_INVALID_CID;
+
+    if (Thread->Cid.UniqueThread != ThreadId)
+        Status = STATUS_INVALID_CID;
+    else if (Thread->ThreadsProcess != PsGetCurrentThread()->ThreadsProcess)
+        Status = STATUS_ACCESS_DENIED;
+    else
+    {
+        KeSetEvent(&Thread->AlertByThreadId, IO_NO_INCREMENT, FALSE);
+        Status = STATUS_SUCCESS;
+    }
+
+    ObDereferenceObject(Thread);
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+NtAlertMultipleThreadByThreadId(
+    _In_reads_(Count) PHANDLE MultipleThreadId,
+    _In_ ULONG Count,
+    _In_opt_ PVOID Reserved,
+    _In_ ULONG Flags)
+{
+    HANDLE ThreadIds[MAXIMUM_WAIT_OBJECTS];
+    NTSTATUS Status, Result = STATUS_SUCCESS;
+    ULONG i;
+
+    PAGED_CODE();
+
+    if (Reserved || Flags || !Count || Count > RTL_NUMBER_OF(ThreadIds))
+        return STATUS_INVALID_PARAMETER;
+
+    _SEH2_TRY
+    {
+        if (ExGetPreviousMode() != KernelMode)
+            ProbeForRead(MultipleThreadId, Count * sizeof(HANDLE), TYPE_ALIGNMENT(HANDLE));
+        RtlCopyMemory(ThreadIds, MultipleThreadId, Count * sizeof(HANDLE));
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        _SEH2_YIELD(return _SEH2_GetExceptionCode());
+    }
+    _SEH2_END;
+
+    for (i = 0; i < Count; ++i)
+    {
+        Status = NtAlertThreadByThreadId(ThreadIds[i]);
+        if (!NT_SUCCESS(Status) && NT_SUCCESS(Result))
+            Result = Status;
+    }
+    return Result;
 }
 
 /* EOF */

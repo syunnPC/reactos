@@ -4408,6 +4408,190 @@ NtResetWriteWatch(IN HANDLE ProcessHandle,
     return STATUS_SUCCESS;
 }
 
+static VOID
+MiQueryWorkingSetPage(
+    _In_ PEPROCESS Process,
+    _Inout_ PMEMORY_WORKING_SET_EX_INFORMATION Page)
+{
+    PVOID Address = Page->VirtualAddress;
+    PMEMORY_WORKING_SET_EX_BLOCK Attributes = &Page->VirtualAttributes;
+    PMMVAD Vad;
+    PMEMORY_AREA Area;
+    PMM_SECTION_SEGMENT Segment = NULL;
+    PMM_REGION Region;
+    MMPDE Pde;
+    MMPTE Pte;
+    PMMPFN Pfn;
+    PFN_NUMBER Frame;
+    ULONG_PTR Shares = 0, Entry;
+    LARGE_INTEGER Offset;
+    KIRQL OldIrql;
+    ULONG Protection;
+
+    Attributes->Flags = 0;
+    if (Address < MM_LOWEST_USER_ADDRESS || Address > MM_HIGHEST_USER_ADDRESS)
+        return;
+#ifdef _M_IA64
+    if (!MiIa64IsCanonical(Address))
+        return;
+#endif
+    Vad = MiLocateAddress(Address);
+    if (!Vad && PAGE_ALIGN(Address) != (PVOID)MM_SHARED_USER_DATA_VA)
+        return;
+
+    Protection = Vad ? MmProtectToValue[Vad->u.VadFlags.Protection] : PAGE_READONLY;
+    if (Vad && MI_IS_ROSMM_VAD(Vad))
+    {
+        Area = (PMEMORY_AREA)Vad;
+        if (Area->Type != MEMORY_AREA_SECTION_VIEW || Area->DeleteInProgress)
+            return;
+        Region = MmFindRegion((PVOID)MA_GetStartingAddress(Area), &Area->SectionData.RegionListHead,
+                              Address, NULL);
+        if (!Region)
+            return;
+        Protection = Region->Protect;
+        Segment = Area->SectionData.Segment;
+        Offset.QuadPart = Area->SectionData.ViewOffset + (ULONG_PTR)PAGE_ALIGN(Address) - MA_GetStartingAddress(Area);
+        MmLockSectionSegment(Segment);
+    }
+
+    /* Do not fault in a page table or a page on behalf of the query. */
+    MiLockProcessWorkingSetShared(Process, PsGetCurrentThread());
+#if _MI_PAGING_LEVELS >= 4
+    if (!MiAddressToPxe(Address)->u.Hard.Valid)
+        goto Exit;
+#endif
+#if _MI_PAGING_LEVELS >= 3
+    if (!MiAddressToPpe(Address)->u.Hard.Valid)
+        goto Exit;
+#endif
+    Pde = *MiAddressToPde(Address);
+    if (!Pde.u.Hard.Valid)
+        goto Exit;
+    if (MI_IS_PAGE_LARGE(&Pde))
+    {
+        Frame = Pde.u.Hard.PageFrameNumber + (((ULONG_PTR)Address >> PAGE_SHIFT) & (PTE_PER_PAGE - 1));
+        Attributes->LargePage = 1;
+    }
+    else
+    {
+        Pte = *MiAddressToPte(Address);
+        if (!Pte.u.Hard.Valid)
+            goto Exit;
+        Frame = MiGetPfnFromValidPte(Pte);
+    }
+
+    Attributes->Valid = 1;
+    if (Segment && !(*Segment->Flags & MM_PHYSICALMEMORY_SEGMENT))
+    {
+        Entry = MmGetPageEntrySectionSegment(Segment, &Offset);
+        if (!IS_SWAP_FROM_SSE(Entry) && PFN_FROM_SSE(Entry) == Frame)
+        {
+            Attributes->Shared = 1;
+            Shares = SHARE_COUNT_FROM_SSE(Entry);
+        }
+    }
+
+    Pfn = MiGetPfnEntry(Frame);
+    if (Pfn)
+    {
+        OldIrql = MiAcquirePfnLock();
+        Attributes->Locked = MI_IS_LOCKED_VA(Pfn, MAP_PROCESS | MAP_SYSTEM);
+        Attributes->Bad = Pfn->u3.e1.ParityError || Pfn->u3.e1.PageLocation == BadPageList;
+        if (!Segment && !MI_IS_ROS_PFN(Pfn))
+        {
+            Shares = Pfn->u2.ShareCount;
+            Attributes->Shared = Pfn->u3.e1.PrototypePte || Shares > 1;
+            if (Vad && Vad->u.VadFlags.PrivateMemory && !Pfn->u3.e1.PrototypePte && !Attributes->LargePage)
+                Protection = MmProtectToValue[Pfn->OriginalPte.u.Soft.Protection];
+        }
+        MiReleasePfnLock(OldIrql);
+    }
+
+    Attributes->Win32Protection = Protection;
+    if (Attributes->Shared)
+        Attributes->ShareCount = min(Shares, 7);
+
+Exit:
+    MiUnlockProcessWorkingSetShared(Process, PsGetCurrentThread());
+    if (Segment)
+        MmUnlockSectionSegment(Segment);
+}
+
+static NTSTATUS
+MiQueryWorkingSetEx(
+    _In_ HANDLE ProcessHandle,
+    _Inout_ PMEMORY_WORKING_SET_EX_INFORMATION Information,
+    _In_ SIZE_T Length,
+    _Out_opt_ PSIZE_T ReturnLength)
+{
+    MEMORY_WORKING_SET_EX_INFORMATION Pages[32];
+    SIZE_T Remaining = Length / sizeof(*Information), Count, i;
+    PEPROCESS Process;
+    KAPC_STATE ApcState;
+    BOOLEAN Attach;
+    NTSTATUS Status;
+
+    Status = ObReferenceObjectByHandle(ProcessHandle, PROCESS_QUERY_INFORMATION, PsProcessType,
+                                       ExGetPreviousMode(), (PVOID *)&Process, NULL);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Attach = Process != PsGetCurrentProcess();
+    while (Remaining)
+    {
+        /* Keep caller buffers outside both the attachment and the MM locks. */
+        Count = min(Remaining, RTL_NUMBER_OF(Pages));
+        _SEH2_TRY
+        {
+            RtlCopyMemory(Pages, Information, Count * sizeof(*Pages));
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+            Status = _SEH2_GetExceptionCode();
+        }
+        _SEH2_END;
+        if (!NT_SUCCESS(Status))
+            break;
+
+        if (Attach)
+            KeStackAttachProcess(&Process->Pcb, &ApcState);
+        MmLockAddressSpace(&Process->Vm);
+        if (Process->VmDeleted)
+            Status = STATUS_PROCESS_IS_TERMINATING;
+        else
+        {
+            for (i = 0; i < Count; ++i)
+                MiQueryWorkingSetPage(Process, &Pages[i]);
+        }
+        MmUnlockAddressSpace(&Process->Vm);
+        if (Attach)
+            KeUnstackDetachProcess(&ApcState);
+        if (!NT_SUCCESS(Status))
+            break;
+
+        _SEH2_TRY
+        {
+            for (i = 0; i < Count; ++i)
+                Information[i].VirtualAttributes = Pages[i].VirtualAttributes;
+            if (ReturnLength && Count == Remaining)
+                *ReturnLength = Length;
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+            Status = _SEH2_GetExceptionCode();
+        }
+        _SEH2_END;
+        if (!NT_SUCCESS(Status))
+            break;
+        Information += Count;
+        Remaining -= Count;
+    }
+
+    ObDereferenceObject(Process);
+    return Status;
+}
+
 NTSTATUS
 NTAPI
 NtQueryVirtualMemory(IN HANDLE ProcessHandle,
@@ -4425,6 +4609,13 @@ NtQueryVirtualMemory(IN HANDLE ProcessHandle,
     /* Bail out if the address is invalid */
     if (BaseAddress > MM_HIGHEST_USER_ADDRESS) return STATUS_INVALID_PARAMETER;
 
+    if (MemoryInformationClass == MemoryWorkingSetExList &&
+        (!MemoryInformationLength || MemoryInformationLength > MAXULONG ||
+         (MemoryInformationLength % sizeof(MEMORY_WORKING_SET_EX_INFORMATION))))
+    {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+
     /* Probe return buffer */
     PreviousMode =  ExGetPreviousMode();
     if (PreviousMode != KernelMode)
@@ -4435,7 +4626,14 @@ NtQueryVirtualMemory(IN HANDLE ProcessHandle,
                           MemoryInformationLength,
                           sizeof(ULONG_PTR));
 
-            if (ReturnLength) ProbeForWriteSize_t(ReturnLength);
+            if (ReturnLength)
+            {
+#if defined(_M_ARM64) || defined(_M_IA64)
+                ProbeForWrite(ReturnLength, sizeof(*ReturnLength), TYPE_ALIGNMENT(SIZE_T));
+#else
+                ProbeForWriteSize_t(ReturnLength);
+#endif
+            }
         }
         _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
         {
@@ -4478,6 +4676,9 @@ NtQueryVirtualMemory(IN HANDLE ProcessHandle,
                                               MemoryInformationLength,
                                               ReturnLength);
             break;
+        case MemoryWorkingSetExList:
+            return MiQueryWorkingSetEx(ProcessHandle, MemoryInformation, MemoryInformationLength, ReturnLength);
+
         case MemoryWorkingSetList:
         case MemoryBasicVlmInformation:
         default:

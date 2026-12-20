@@ -49,6 +49,7 @@
 #define NDEBUG
 #include <debug.h>
 #include <reactos/exeformat.h>
+#include <reactos/elf/common.h>
 
 #include "ARM3/miarm.h"
 #include "elf.h"
@@ -159,7 +160,8 @@ MmMapViewOfArm3Section(
     _Inout_ PSIZE_T ViewSize,
     _In_range_(ViewShare, ViewUnmap) SECTION_INHERIT InheritDisposition,
     _In_ ULONG AllocationType,
-    _In_ ULONG Protect);
+    _In_ ULONG Protect,
+    _In_opt_ PMEM_ADDRESS_REQUIREMENTS Requirements);
 
 //
 // PeFmtCreateSection depends on the following:
@@ -4118,6 +4120,25 @@ MmMapViewOfSection(
     _In_ ULONG AllocationType,
     _In_ ULONG Protect)
 {
+    return MiMapViewOfSection(SectionObject, Process, BaseAddress, ZeroBits, CommitSize,
+                              SectionOffset, ViewSize, InheritDisposition, AllocationType,
+                              Protect, NULL);
+}
+
+NTSTATUS NTAPI
+MiMapViewOfSection(
+    _In_ PVOID SectionObject,
+    _In_ PEPROCESS Process,
+    _Outptr_result_bytebuffer_(*ViewSize) _Pre_opt_valid_ PVOID *BaseAddress,
+    _In_ ULONG_PTR ZeroBits,
+    _In_ SIZE_T CommitSize,
+    _Inout_opt_ PLARGE_INTEGER SectionOffset,
+    _Inout_ PSIZE_T ViewSize,
+    _In_range_(ViewShare, ViewUnmap) SECTION_INHERIT InheritDisposition,
+    _In_ ULONG AllocationType,
+    _In_ ULONG Protect,
+    _In_opt_ PMEM_ADDRESS_REQUIREMENTS Requirements)
+{
     PSECTION Section;
     PMMSUPPORT AddressSpace;
     NTSTATUS Status = STATUS_SUCCESS;
@@ -4138,7 +4159,8 @@ MmMapViewOfSection(
                                       ViewSize,
                                       InheritDisposition,
                                       AllocationType,
-                                      Protect);
+                                      Protect,
+                                      Requirements);
     }
 
     ASSERT(Process);
@@ -4161,6 +4183,11 @@ MmMapViewOfSection(
         AllocationType |= SEC_NO_CHANGE;
 
     MmLockAddressSpace(AddressSpace);
+    if (Process->VmDeleted)
+    {
+        Status = STATUS_PROCESS_IS_TERMINATING;
+        goto Exit;
+    }
 
     if (Section->u.Flags.Image)
     {
@@ -4181,6 +4208,26 @@ MmMapViewOfSection(
         if (ImageSectionObject->Elf)
         {
             ImageSize = (SIZE_T)ImageSectionObject->Elf->Info.ImageSize;
+            if (Requirements)
+            {
+                PELF_IMAGE_INFORMATION Info = &ImageSectionObject->Elf->Info;
+                MEM_ADDRESS_REQUIREMENTS Range = *Requirements;
+                ULONG_PTR Bias = Info->ImageBase & (Info->Alignment - 1);
+
+                if ((Bias & (Range.Alignment - 1)) || Info->Alignment > (ULONG_PTR)MM_HIGHEST_USER_ADDRESS)
+                {
+                    Status = STATUS_CONFLICTING_ADDRESSES;
+                    goto Exit;
+                }
+                Range.Alignment = max(Range.Alignment, (SIZE_T)Info->Alignment);
+                if (Info->Type == ET_EXEC)
+                    ImageBase = Info->ImageBase;
+                Status = MiFindSectionAddress(&Range, ImageSize,
+                                              (AllocationType & MEM_TOP_DOWN) || Process->VmTopDown,
+                                              Bias, &ImageBase);
+                if (!NT_SUCCESS(Status))
+                    goto Exit;
+            }
             Status = MiChooseElfImageBase(AddressSpace, ImageSectionObject, &ImageBase);
             if (!NT_SUCCESS(Status))
                 goto Exit;
@@ -4203,8 +4250,17 @@ MmMapViewOfSection(
 
             ImageSectionObject->ImageInformation.ImageFileSize = (ULONG)ImageSize;
 
-            /* Check for an illegal base address */
-            if (((ImageBase + ImageSize) > (ULONG_PTR)MM_HIGHEST_VAD_ADDRESS) || ((ImageBase + ImageSize) < ImageSize))
+            if (Requirements)
+            {
+                ImageBase = 0;
+                Status = MiFindSectionAddress(Requirements, ImageSize,
+                                              (AllocationType & MEM_TOP_DOWN) || Process->VmTopDown,
+                                              0, &ImageBase);
+                if (!NT_SUCCESS(Status))
+                    goto Exit;
+                NotAtBase = ImageBase != (ULONG_PTR)ImageSectionObject->BasedAddress;
+            }
+            else if (((ImageBase + ImageSize) > (ULONG_PTR)MM_HIGHEST_VAD_ADDRESS) || ((ImageBase + ImageSize) < ImageSize))
             {
                 ASSERT(*BaseAddress == NULL);
                 ImageBase = ALIGN_DOWN_BY((ULONG_PTR)MM_HIGHEST_VAD_ADDRESS - ImageSize, MM_VIRTMEM_GRANULARITY);
@@ -4221,7 +4277,7 @@ MmMapViewOfSection(
             if (!MmIsAddressRangeFree(AddressSpace, (PVOID)ImageBase, PAGE_ROUND_UP(ImageSize)))
             {
                 /* Fail if the user requested a fixed base address. */
-                if ((*BaseAddress) != NULL)
+                if (Requirements || (*BaseAddress != NULL))
                 {
                     Status = STATUS_CONFLICTING_ADDRESSES;
                     goto Exit;
@@ -4354,6 +4410,17 @@ MmMapViewOfSection(
             (*ViewSize) = MIN(Section->SizeOfSection.QuadPart - ViewOffset, SIZE_T_MAX - PAGE_SIZE);
         }
 
+        if (Requirements)
+        {
+            ULONG_PTR Start = 0;
+
+            Status = MiFindSectionAddress(Requirements, *ViewSize,
+                                          (AllocationType & MEM_TOP_DOWN) || Process->VmTopDown,
+                                          0, &Start);
+            if (!NT_SUCCESS(Status))
+                goto Exit;
+            *BaseAddress = (PVOID)Start;
+        }
         *ViewSize = PAGE_ROUND_UP(*ViewSize);
 
         MmLockSectionSegment(Segment);

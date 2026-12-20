@@ -1243,7 +1243,8 @@ MiMapViewOfDataSection(
     _In_ ULONG ProtectionMask,
     _In_ SIZE_T CommitSize,
     _In_ ULONG_PTR ZeroBits,
-    _In_ ULONG AllocationType)
+    _In_ ULONG AllocationType,
+    _In_opt_ PMEM_ADDRESS_REQUIREMENTS Requirements)
 {
     PMMVAD_LONG Vad;
     ULONG_PTR StartAddress;
@@ -1460,12 +1461,13 @@ MiMapViewOfDataSection(
     }
 
     /* Insert the VAD */
-    Status = MiInsertVadEx((PMMVAD)Vad,
-                           &StartAddress,
-                           ViewSizeInPages * PAGE_SIZE,
-                           MAXULONG_PTR >> ZeroBits,
-                           Granularity,
-                           AllocationType);
+    Status = MiInsertVadWithRequirements((PMMVAD)Vad,
+                                         &StartAddress,
+                                         ViewSizeInPages * PAGE_SIZE,
+                                         MAXULONG_PTR >> ZeroBits,
+                                         Granularity,
+                                         AllocationType,
+                                         Requirements);
     if (!NT_SUCCESS(Status))
     {
         ExFreePoolWithTag(Vad, 'ldaV');
@@ -2632,7 +2634,8 @@ MmMapViewOfArm3Section(
     _Inout_ PSIZE_T ViewSize,
     _In_range_(ViewShare, ViewUnmap) SECTION_INHERIT InheritDisposition,
     _In_ ULONG AllocationType,
-    _In_ ULONG Protect)
+    _In_ ULONG Protect,
+    _In_opt_ PMEM_ADDRESS_REQUIREMENTS Requirements)
 {
     KAPC_STATE ApcState;
     BOOLEAN Attached = FALSE;
@@ -2703,6 +2706,9 @@ MmMapViewOfArm3Section(
         }
     }
 
+    if (!*ViewSize)
+        return STATUS_INVALID_VIEW_SIZE;
+
     /* Check if the commit size is larger than the view size */
     if (CommitSize > *ViewSize)
     {
@@ -2750,7 +2756,8 @@ MmMapViewOfArm3Section(
                                     ProtectionMask,
                                     CommitSize,
                                     ZeroBits,
-                                    AllocationType);
+                                    AllocationType,
+                                    Requirements);
 
     /* Detach if needed, then return status */
     if (Attached) KeUnstackDetachProcess(&ApcState);
@@ -3241,7 +3248,11 @@ NtCreateSection(OUT PHANDLE SectionHandle,
         /* Enter SEH */
         _SEH2_TRY
         {
-            /* Safely check user-mode parameters */
+#if defined(_M_ARM64) || defined(_M_IA64)
+            ProbeForWrite(SectionHandle, sizeof(*SectionHandle), TYPE_ALIGNMENT(HANDLE));
+            if (MaximumSize)
+                ProbeForRead(MaximumSize, sizeof(*MaximumSize), TYPE_ALIGNMENT(LARGE_INTEGER));
+#endif
             if (MaximumSize) SafeMaximumSize = ProbeForReadLargeInteger(MaximumSize);
             MaximumSize = &SafeMaximumSize;
             ProbeForWriteHandle(SectionHandle);
@@ -3351,9 +3362,124 @@ NtOpenSection(OUT PHANDLE SectionHandle,
     return Status;
 }
 
+static NTSTATUS
+MiCaptureSectionParameters(
+    _In_reads_opt_(Count) PMEM_EXTENDED_PARAMETER Parameters,
+    _In_ ULONG Count,
+    _Out_opt_ PMEM_ADDRESS_REQUIREMENTS Requirements)
+{
+    MEM_EXTENDED_PARAMETER Captured[MemExtendedParameterMax - 1];
+    KPROCESSOR_MODE Mode = ExGetPreviousMode();
+    ULONG i, Seen = 0, Type;
+
+    if (!Count)
+        return STATUS_SUCCESS;
+    if (!Parameters || Count > RTL_NUMBER_OF(Captured))
+        return STATUS_INVALID_PARAMETER;
+
+    _SEH2_TRY
+    {
+        if (Mode != KernelMode)
+        {
+            /* i386 callers can place the array on a four-byte-aligned stack. */
+            ProbeForRead(Parameters, Count * sizeof(*Parameters), TYPE_ALIGNMENT(ULONG_PTR));
+        }
+        RtlCopyMemory(Captured, Parameters, Count * sizeof(*Parameters));
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        _SEH2_YIELD(return _SEH2_GetExceptionCode());
+    }
+    _SEH2_END;
+
+    for (i = 0; i < Count; ++i)
+    {
+        Type = Captured[i].Type;
+        if (Captured[i].Reserved || Type >= MemExtendedParameterMax || (Seen & (1UL << Type)))
+            return STATUS_INVALID_PARAMETER;
+        Seen |= 1UL << Type;
+
+        switch (Type)
+        {
+            case MemExtendedParameterNumaNode:
+                if (Captured[i].ULong64 >= KeNumberNodes)
+                    return STATUS_INVALID_PARAMETER;
+                break;
+
+            case MemExtendedParameterAttributeFlags:
+                if (!Requirements || Captured[i].ULong64)
+                    return STATUS_INVALID_PARAMETER;
+                break;
+
+            case MemExtendedParameterAddressRequirements:
+                if (!Requirements || !Captured[i].Pointer)
+                    return STATUS_INVALID_PARAMETER;
+                _SEH2_TRY
+                {
+                    if (Mode != KernelMode)
+                    {
+                        ProbeForRead(Captured[i].Pointer, sizeof(*Requirements),
+                                     TYPE_ALIGNMENT(MEM_ADDRESS_REQUIREMENTS));
+                    }
+                    *Requirements = *(PMEM_ADDRESS_REQUIREMENTS)Captured[i].Pointer;
+                }
+                _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+                {
+                    _SEH2_YIELD(return _SEH2_GetExceptionCode());
+                }
+                _SEH2_END;
+
+                if (!Requirements->LowestStartingAddress)
+                    Requirements->LowestStartingAddress = MM_LOWEST_USER_ADDRESS;
+                if (!Requirements->HighestEndingAddress)
+                    Requirements->HighestEndingAddress = MM_HIGHEST_USER_ADDRESS;
+                if (!Requirements->Alignment)
+                    Requirements->Alignment = MM_ALLOCATION_GRANULARITY;
+
+                if (Requirements->LowestStartingAddress < MM_LOWEST_USER_ADDRESS ||
+                    Requirements->HighestEndingAddress > MM_HIGHEST_USER_ADDRESS ||
+                    Requirements->LowestStartingAddress > Requirements->HighestEndingAddress ||
+                    Requirements->Alignment < MM_ALLOCATION_GRANULARITY ||
+                    Requirements->Alignment > (ULONG_PTR)MM_HIGHEST_USER_ADDRESS ||
+                    (Requirements->Alignment & (Requirements->Alignment - 1)))
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                break;
+
+            default:
+                return STATUS_INVALID_PARAMETER;
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 NTAPI
-NtMapViewOfSection(
+NtCreateSectionEx(
+    _Out_ PHANDLE SectionHandle,
+    _In_ ACCESS_MASK DesiredAccess,
+    _In_opt_ POBJECT_ATTRIBUTES ObjectAttributes,
+    _In_opt_ PLARGE_INTEGER MaximumSize,
+    _In_ ULONG SectionPageProtection,
+    _In_ ULONG AllocationAttributes,
+    _In_opt_ HANDLE FileHandle,
+    _In_reads_opt_(ExtendedParameterCount) PMEM_EXTENDED_PARAMETER ExtendedParameters,
+    _In_ ULONG ExtendedParameterCount)
+{
+    NTSTATUS Status;
+
+    Status = MiCaptureSectionParameters(ExtendedParameters, ExtendedParameterCount, NULL);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    return NtCreateSection(SectionHandle, DesiredAccess, ObjectAttributes, MaximumSize,
+                           SectionPageProtection, AllocationAttributes, FileHandle);
+}
+
+static NTSTATUS
+MiMapViewOfSectionCommon(
     _In_ HANDLE SectionHandle,
     _In_ HANDLE ProcessHandle,
     _Outptr_result_bytebuffer_(*ViewSize) _Pre_valid_ PVOID *BaseAddress,
@@ -3363,7 +3489,8 @@ NtMapViewOfSection(
     _Inout_ PSIZE_T ViewSize,
     _In_range_(ViewShare, ViewUnmap) SECTION_INHERIT InheritDisposition,
     _In_ ULONG AllocationType,
-    _In_ ULONG Win32Protect)
+    _In_ ULONG Win32Protect,
+    _In_opt_ PMEM_ADDRESS_REQUIREMENTS Requirements)
 {
     PVOID SafeBaseAddress;
     LARGE_INTEGER SafeSectionOffset;
@@ -3416,9 +3543,15 @@ NtMapViewOfSection(
         /* Check for unsafe parameters */
         if (PreviousMode != KernelMode)
         {
-            /* Probe the parameters */
+#if defined(_M_ARM64) || defined(_M_IA64)
+            ProbeForWrite(BaseAddress, sizeof(*BaseAddress), TYPE_ALIGNMENT(PVOID));
+            ProbeForWrite(ViewSize, sizeof(*ViewSize), TYPE_ALIGNMENT(SIZE_T));
+            if (SectionOffset)
+                ProbeForWrite(SectionOffset, sizeof(*SectionOffset), TYPE_ALIGNMENT(LARGE_INTEGER));
+#else
             ProbeForWritePointer(BaseAddress);
             ProbeForWriteSize_t(ViewSize);
+#endif
         }
 
         /* Check if a section offset was given */
@@ -3439,6 +3572,11 @@ NtMapViewOfSection(
         _SEH2_YIELD(return _SEH2_GetExceptionCode());
     }
     _SEH2_END;
+
+    if (Requirements && SafeBaseAddress)
+        return STATUS_INVALID_PARAMETER;
+    if (SafeSectionOffset.QuadPart < 0)
+        return STATUS_INVALID_VIEW_SIZE;
 
     /* Check for kernel-mode address */
     if (SafeBaseAddress > MM_HIGHEST_VAD_ADDRESS)
@@ -3531,7 +3669,7 @@ NtMapViewOfSection(
     }
 
     /* Now do the actual mapping */
-    Status = MmMapViewOfSection(Section,
+    Status = MiMapViewOfSection(Section,
                                 Process,
                                 &SafeBaseAddress,
                                 ZeroBits,
@@ -3540,7 +3678,8 @@ NtMapViewOfSection(
                                 &SafeViewSize,
                                 InheritDisposition,
                                 AllocationType,
-                                Win32Protect);
+                                Win32Protect,
+                                Requirements);
 
     /* Return data only on success */
     if (NT_SUCCESS(Status))
@@ -3567,7 +3706,7 @@ NtMapViewOfSection(
         }
         _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
         {
-            /* Nothing to do */
+            Status = _SEH2_GetExceptionCode();
         }
         _SEH2_END;
     }
@@ -3576,6 +3715,65 @@ NtMapViewOfSection(
     ObDereferenceObject(Section);
     ObDereferenceObject(Process);
     return Status;
+}
+
+NTSTATUS
+NTAPI
+NtMapViewOfSection(
+    _In_ HANDLE SectionHandle,
+    _In_ HANDLE ProcessHandle,
+    _Outptr_result_bytebuffer_(*ViewSize) _Pre_valid_ PVOID *BaseAddress,
+    _In_ ULONG_PTR ZeroBits,
+    _In_ SIZE_T CommitSize,
+    _Inout_opt_ PLARGE_INTEGER SectionOffset,
+    _Inout_ PSIZE_T ViewSize,
+    _In_range_(ViewShare, ViewUnmap) SECTION_INHERIT InheritDisposition,
+    _In_ ULONG AllocationType,
+    _In_ ULONG Win32Protect)
+{
+    return MiMapViewOfSectionCommon(SectionHandle, ProcessHandle, BaseAddress, ZeroBits,
+                                    CommitSize, SectionOffset, ViewSize, InheritDisposition,
+                                    AllocationType, Win32Protect, NULL);
+}
+
+NTSTATUS
+NTAPI
+NtMapViewOfSectionEx(
+    _In_ HANDLE SectionHandle,
+    _In_ HANDLE ProcessHandle,
+    _Inout_ PVOID *BaseAddress,
+    _Inout_opt_ PLARGE_INTEGER SectionOffset,
+    _Inout_ PSIZE_T ViewSize,
+    _In_ ULONG AllocationType,
+    _In_ ULONG PageProtection,
+    _In_reads_opt_(ExtendedParameterCount) PMEM_EXTENDED_PARAMETER ExtendedParameters,
+    _In_ ULONG ExtendedParameterCount)
+{
+    MEM_ADDRESS_REQUIREMENTS Requirements = {0};
+    NTSTATUS Status;
+
+    Status = MiCaptureSectionParameters(ExtendedParameters, ExtendedParameterCount, &Requirements);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    return MiMapViewOfSectionCommon(SectionHandle, ProcessHandle, BaseAddress, 0, 0,
+                                    SectionOffset, ViewSize, ViewUnmap, AllocationType,
+                                    PageProtection, Requirements.Alignment ? &Requirements : NULL);
+}
+
+NTSTATUS
+NTAPI
+NtUnmapViewOfSectionEx(
+    _In_ HANDLE ProcessHandle,
+    _In_ PVOID BaseAddress,
+    _In_ ULONG Flags)
+{
+    if (Flags & ~(MEM_UNMAP_WITH_TRANSIENT_BOOST | MEM_PRESERVE_PLACEHOLDER))
+        return STATUS_INVALID_PARAMETER;
+    if (Flags & MEM_PRESERVE_PLACEHOLDER)
+        return STATUS_NOT_SUPPORTED;
+
+    return NtUnmapViewOfSection(ProcessHandle, BaseAddress);
 }
 
 NTSTATUS

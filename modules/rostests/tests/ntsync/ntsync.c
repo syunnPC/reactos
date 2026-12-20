@@ -11,6 +11,7 @@
 #include <ndk/exfuncs.h>
 #include <ndk/kefuncs.h>
 #include <ndk/iofuncs.h>
+#include <ndk/mmfuncs.h>
 #include <ndk/obfuncs.h>
 #include <ndk/psfuncs.h>
 #include <ndk/rtlfuncs.h>
@@ -65,6 +66,270 @@ Join(HANDLE Thread)
     Check(NT_SUCCESS(NtQueryInformationThread(Thread, ThreadBasicInformation, &Info, sizeof(Info), NULL)));
     Check(Info.ExitStatus == STATUS_SUCCESS);
     Check(NT_SUCCESS(NtClose(Thread)));
+}
+
+static NTSTATUS NTAPI
+AlertWorker(PVOID Context)
+{
+    ULONG i;
+
+    for (i = 0; i < PtrToUlong(Context); ++i)
+    {
+        Check(NtSetEvent(ReadyEvent, NULL) == STATUS_SUCCESS);
+        Check(NtWaitForAlertByThreadId(Context, &Limit) == STATUS_ALERTED);
+    }
+    return STATUS_SUCCESS;
+}
+
+static HANDLE
+ThreadId(HANDLE Thread)
+{
+    THREAD_BASIC_INFORMATION Info;
+
+    Check(NtQueryInformationThread(Thread, ThreadBasicInformation, &Info, sizeof(Info), NULL) == STATUS_SUCCESS);
+    return Info.ClientId.UniqueThread;
+}
+
+static VOID
+TestAlerts(VOID)
+{
+    HANDLE Self = NtCurrentTeb()->ClientId.UniqueThread;
+    HANDLE Threads[3], Ids[3];
+    LARGE_INTEGER Poll = {{0}};
+    ULONG i;
+
+    Check(NtWaitForAlertByThreadId(NULL, &Poll) == STATUS_TIMEOUT);
+    Check(NtAlertThreadByThreadId(Self) == STATUS_SUCCESS);
+    Check(ZwAlertThreadByThreadId(Self) == STATUS_SUCCESS);
+    Check(ZwWaitForAlertByThreadId(NULL, &Poll) == STATUS_ALERTED);
+    Check(NtWaitForAlertByThreadId(NULL, &Poll) == STATUS_TIMEOUT);
+    Check(NtAlertThreadByThreadId(NULL) == STATUS_INVALID_CID);
+    Check(NtAlertThreadByThreadId(UlongToPtr(0xdeadbeef)) == STATUS_INVALID_CID);
+    Ids[0] = NULL;
+    Ids[1] = Self;
+    Check(NtAlertMultipleThreadByThreadId(Ids, 2, NULL, 0) == STATUS_INVALID_CID);
+    Check(NtWaitForAlertByThreadId(NULL, &Poll) == STATUS_ALERTED);
+    Check(NtAlertMultipleThreadByThreadId(&Self, MAXULONG, NULL, 0) == STATUS_INVALID_PARAMETER);
+    Check(NtAlertMultipleThreadByThreadId(&Self, 0, NULL, 0) == STATUS_INVALID_PARAMETER);
+    Check(NtAlertMultipleThreadByThreadId(&Self, 1, &Self, 0) == STATUS_INVALID_PARAMETER);
+    Check(NtAlertMultipleThreadByThreadId(&Self, 1, NULL, 1) == STATUS_INVALID_PARAMETER);
+    Check(NtAlertMultipleThreadByThreadId(NULL, 1, NULL, 0) == STATUS_ACCESS_VIOLATION);
+    Check(NtAlertMultipleThreadByThreadId((PVOID)((PUCHAR)Ids + 1), 1, NULL, 0) == STATUS_DATATYPE_MISALIGNMENT);
+    Check(NtWaitForAlertByThreadId(NULL, (PVOID)(ULONG_PTR)-PAGE_SIZE) == STATUS_ACCESS_VIOLATION);
+    for (i = 0; i < RTL_NUMBER_OF(Threads); ++i)
+    {
+        Threads[i] = Start(AlertWorker, UlongToPtr(1));
+        Ids[i] = ThreadId(Threads[i]);
+        CheckBlocked(Threads[i]);
+    }
+    Check(ZwAlertMultipleThreadByThreadId(Ids, RTL_NUMBER_OF(Ids), NULL, 0) == STATUS_SUCCESS);
+    Wait(Threads[0]);
+    Check(NtAlertThreadByThreadId(Ids[0]) == STATUS_SUCCESS);
+    for (i = 0; i < RTL_NUMBER_OF(Threads); ++i)
+        Join(Threads[i]);
+
+    Threads[0] = Start(AlertWorker, UlongToPtr(256));
+    Ids[0] = ThreadId(Threads[0]);
+    for (i = 0; i < 256; ++i)
+    {
+        if (i)
+            Wait(ReadyEvent);
+        Check(NtAlertThreadByThreadId(Ids[0]) == STATUS_SUCCESS);
+    }
+    Join(Threads[0]);
+}
+
+static VOID
+TestWorkingSet(VOID)
+{
+    MEMORY_WORKING_SET_EX_INFORMATION Pages[3] = {0};
+    PVOID Base = NULL;
+    SIZE_T Size = PAGE_SIZE * 2, Returned;
+
+    Check(NtAllocateVirtualMemory(NtCurrentProcess(), &Base, 0, &Size, MEM_RESERVE, PAGE_READWRITE) == STATUS_SUCCESS);
+    Size = PAGE_SIZE;
+    Check(NtAllocateVirtualMemory(NtCurrentProcess(), &Base, 0, &Size, MEM_COMMIT, PAGE_READWRITE) == STATUS_SUCCESS);
+    Pages[0].VirtualAddress = (PUCHAR)Base + 1;
+    Pages[1].VirtualAddress = (PUCHAR)Base + PAGE_SIZE;
+    Pages[2].VirtualAddress = (PVOID)(ULONG_PTR)-1;
+    Check(NtQueryVirtualMemory(NtCurrentProcess(), NULL, MemoryWorkingSetExList,
+                               (PVOID)((PUCHAR)Pages + 1), sizeof(*Pages), NULL) == STATUS_DATATYPE_MISALIGNMENT);
+    Check(NtQueryVirtualMemory(NtCurrentProcess(), NULL, MemoryWorkingSetExList,
+                               Pages, 0, NULL) == STATUS_INFO_LENGTH_MISMATCH);
+    Check(NtQueryVirtualMemory(NtCurrentProcess(), NULL, MemoryWorkingSetExList,
+                               Pages, sizeof(Pages) - 1, NULL) == STATUS_INFO_LENGTH_MISMATCH);
+    Check(NtQueryVirtualMemory(NtCurrentProcess(), NULL, MemoryWorkingSetExList,
+                               Pages, sizeof(Pages), &Returned) == STATUS_SUCCESS);
+    Check(Returned == sizeof(Pages));
+    Check(!Pages[0].VirtualAttributes.Valid && !Pages[1].VirtualAttributes.Valid && !Pages[2].VirtualAttributes.Valid);
+    *(volatile ULONG *)Base = 123;
+    Check(NtQueryVirtualMemory(NtCurrentProcess(), NULL, MemoryWorkingSetExList,
+                               Pages, sizeof(Pages), NULL) == STATUS_SUCCESS);
+    Check(Pages[0].VirtualAttributes.Valid && Pages[0].VirtualAttributes.Win32Protection == PAGE_READWRITE);
+    Check(!Pages[0].VirtualAttributes.Shared && !Pages[0].VirtualAttributes.Bad);
+    Check(!Pages[1].VirtualAttributes.Valid && !Pages[2].VirtualAttributes.Valid);
+    Check(NtLockVirtualMemory(NtCurrentProcess(), &Base, &Size, MAP_PROCESS) == STATUS_SUCCESS);
+    Check(NtQueryVirtualMemory(NtCurrentProcess(), NULL, MemoryWorkingSetExList,
+                               Pages, sizeof(Pages), NULL) == STATUS_SUCCESS);
+    Check(Pages[0].VirtualAttributes.Locked);
+    Check(NtUnlockVirtualMemory(NtCurrentProcess(), &Base, &Size, MAP_PROCESS) == STATUS_SUCCESS);
+    Check(NtFreeVirtualMemory(NtCurrentProcess(), &Base, &Size, MEM_DECOMMIT) == STATUS_SUCCESS);
+    Check(NtQueryVirtualMemory(NtCurrentProcess(), NULL, MemoryWorkingSetExList,
+                               Pages, sizeof(Pages), NULL) == STATUS_SUCCESS);
+    Check(!Pages[0].VirtualAttributes.Valid);
+    Size = 0;
+    Check(NtFreeVirtualMemory(NtCurrentProcess(), &Base, &Size, MEM_RELEASE) == STATUS_SUCCESS);
+}
+
+static VOID
+TestSections(VOID)
+{
+    MEM_EXTENDED_PARAMETER Parameters[2] = {0};
+    MEM_ADDRESS_REQUIREMENTS Range;
+    MEMORY_WORKING_SET_EX_INFORMATION Page;
+    RTL_USER_PROCESS_INFORMATION Child;
+    LARGE_INTEGER Maximum;
+    HANDLE Section, Process;
+    PVOID Base, Second;
+    SIZE_T Size, Alignment;
+    NTSTATUS Status;
+    ULONG Count;
+
+    Maximum.QuadPart = 0x10000;
+    Parameters[0].Type = MemExtendedParameterNumaNode;
+    Parameters[0].ULong64 = 1;
+    Check(NtCreateSectionEx(&Section, SECTION_ALL_ACCESS, NULL, &Maximum, PAGE_READWRITE,
+                            SEC_COMMIT, NULL, Parameters, 1) == STATUS_INVALID_PARAMETER);
+    Parameters[0].ULong64 = 0;
+    Parameters[1] = Parameters[0];
+    Check(NtCreateSectionEx(&Section, SECTION_ALL_ACCESS, NULL, &Maximum, PAGE_READWRITE,
+                            SEC_COMMIT, NULL, Parameters, 2) == STATUS_INVALID_PARAMETER);
+    Check(ZwCreateSectionEx(&Section, SECTION_ALL_ACCESS, NULL, &Maximum, PAGE_READWRITE,
+                            SEC_COMMIT, NULL, Parameters, 1) == STATUS_SUCCESS);
+    Range.LowestStartingAddress = UlongToPtr(0x20100000);
+    Range.HighestEndingAddress = UlongToPtr(0x3fffffff);
+    Parameters[0].Type = MemExtendedParameterAddressRequirements;
+    Parameters[0].Pointer = &Range;
+    Process = NtCurrentProcess();
+    for (Alignment = 0x200000; Alignment <= 0x1000000; Alignment *= 8)
+    {
+        Range.Alignment = Alignment;
+        Base = NULL;
+        Size = 0;
+        Check(NtMapViewOfSectionEx(Section, Process, &Base, NULL, &Size,
+                                   Alignment == 0x200000 ? 0 : MEM_TOP_DOWN,
+                                   PAGE_READWRITE, Parameters, 2) == STATUS_SUCCESS);
+        Check(Size == 0x10000 && !((ULONG_PTR)Base & (Alignment - 1)));
+        Check(Base >= Range.LowestStartingAddress && (PUCHAR)Base + Size - 1 <= (PUCHAR)Range.HighestEndingAddress);
+        *(volatile ULONG *)Base = 42;
+        Page.VirtualAddress = Base;
+        Check(NtQueryVirtualMemory(Process, NULL, MemoryWorkingSetExList, &Page, sizeof(Page), NULL) == STATUS_SUCCESS);
+        Check(Page.VirtualAttributes.Valid && Page.VirtualAttributes.Shared);
+        Check(Page.VirtualAttributes.Win32Protection == PAGE_READWRITE);
+        Second = NULL;
+        Check(NtMapViewOfSectionEx(Section, Process, &Second, NULL, &Size, 0,
+                                   PAGE_READWRITE, Parameters, 2) == STATUS_SUCCESS);
+        Check(Second != Base && !((ULONG_PTR)Second & (Alignment - 1)));
+        Check(*(volatile ULONG *)Second == 42);
+        Check(NtQueryVirtualMemory(Process, NULL, MemoryWorkingSetExList, &Page, sizeof(Page), NULL) == STATUS_SUCCESS);
+        Check(Page.VirtualAttributes.ShareCount >= 2);
+        Check(NtUnmapViewOfSectionEx(Process, Second, 0) == STATUS_SUCCESS);
+        Second = Base;
+        Check(NtMapViewOfSectionEx(Section, Process, &Second, NULL, &Size, 0, PAGE_READWRITE,
+                                   Parameters, 1) == STATUS_INVALID_PARAMETER);
+        Check(NtUnmapViewOfSectionEx(Process, Base, 4) == STATUS_INVALID_PARAMETER);
+        Check(NtUnmapViewOfSectionEx(Process, Base, MEM_PRESERVE_PLACEHOLDER) == STATUS_NOT_SUPPORTED);
+        Check(NtUnmapViewOfSectionEx(Process, Base, MEM_UNMAP_WITH_TRANSIENT_BOOST) == STATUS_SUCCESS);
+    }
+
+    Base = NULL;
+    Parameters[1].Type = MemExtendedParameterAttributeFlags;
+    Parameters[1].ULong64 = 0x80000000;
+    Check(NtMapViewOfSectionEx(Section, Process, &Base, NULL, &Size, 0, PAGE_READWRITE,
+                               Parameters, 2) == STATUS_INVALID_PARAMETER);
+    Parameters[1].Type = MemExtendedParameterMax;
+    Check(NtMapViewOfSectionEx(Section, Process, &Base, NULL, &Size, 0, PAGE_READWRITE,
+                               Parameters, 2) == STATUS_INVALID_PARAMETER);
+    Check(NtMapViewOfSectionEx(Section, Process, &Base, NULL, &Size, 0, PAGE_READWRITE,
+                               (PVOID)((PUCHAR)Parameters + 1), 1) == STATUS_DATATYPE_MISALIGNMENT);
+    Parameters[0].Pointer = (PVOID)(ULONG_PTR)-PAGE_SIZE;
+    Check(NtMapViewOfSectionEx(Section, Process, &Base, NULL, &Size, 0, PAGE_READWRITE,
+                               Parameters, 1) == STATUS_ACCESS_VIOLATION);
+    Parameters[0].Pointer = &Range;
+    Range.Alignment = 0x30000;
+    Check(NtMapViewOfSectionEx(Section, Process, &Base, NULL, &Size, 0, PAGE_READWRITE,
+                               Parameters, 1) == STATUS_INVALID_PARAMETER);
+    Range.Alignment = 0x200000;
+    Parameters[0].Reserved = 1;
+    Check(NtMapViewOfSectionEx(Section, Process, &Base, NULL, &Size, 0, PAGE_READWRITE,
+                               Parameters, 1) == STATUS_INVALID_PARAMETER);
+    Parameters[0].Reserved = 0;
+    Parameters[1] = Parameters[0];
+    Check(NtMapViewOfSectionEx(Section, Process, &Base, NULL, &Size, 0, PAGE_READWRITE,
+                               Parameters, 2) == STATUS_INVALID_PARAMETER);
+    Range.HighestEndingAddress = UlongToPtr(0x201fffff);
+    Status = NtMapViewOfSectionEx(Section, Process, &Base, NULL, &Size, 0, PAGE_READWRITE, Parameters, 1);
+    Check(Status == STATUS_NO_MEMORY || Status == STATUS_CONFLICTING_ADDRESSES);
+    Range.HighestEndingAddress = UlongToPtr(0x3fffffff);
+    Status = RtlCloneUserProcess(RTL_CLONE_PROCESS_FLAGS_CREATE_SUSPENDED, NULL, NULL, NULL, &Child);
+    if (Status == STATUS_PROCESS_CLONED)
+        NtTerminateProcess(NtCurrentProcess(), STATUS_SUCCESS);
+    Check(Status == STATUS_SUCCESS);
+    Check(NtAlertThreadByThreadId(Child.ClientId.UniqueThread) == STATUS_ACCESS_DENIED);
+    Check(ZwMapViewOfSectionEx(Section, Child.ProcessHandle, &Base, NULL, &Size, 0,
+                               PAGE_READWRITE, Parameters, 1) == STATUS_SUCCESS);
+    Check(!((ULONG_PTR)Base & (Range.Alignment - 1)));
+    Check(Base >= Range.LowestStartingAddress && (PUCHAR)Base + Size - 1 <= (PUCHAR)Range.HighestEndingAddress);
+    Page.VirtualAddress = Base;
+    Check(NtQueryVirtualMemory(Child.ProcessHandle, NULL, MemoryWorkingSetExList,
+                               &Page, sizeof(Page), NULL) == STATUS_SUCCESS);
+    Check(!Page.VirtualAttributes.Valid);
+    Check(ZwUnmapViewOfSectionEx(Child.ProcessHandle, Base, MEM_UNMAP_NONE) == STATUS_SUCCESS);
+    Check(NtResumeThread(Child.ThreadHandle, &Count) == STATUS_SUCCESS);
+    Wait(Child.ProcessHandle);
+    NtClose(Child.ThreadHandle);
+    NtClose(Child.ProcessHandle);
+    NtClose(Section);
+}
+
+static VOID
+TestFileSections(VOID)
+{
+    UNICODE_STRING Path = RTL_CONSTANT_STRING(L"\\SystemRoot\\System32\\ntdll.dll");
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK Io;
+    MEM_EXTENDED_PARAMETER Parameter = {0};
+    MEM_ADDRESS_REQUIREMENTS Range = {UlongToPtr(0x20100000), UlongToPtr(0x3fffffff), 0x200000};
+    MEMORY_WORKING_SET_EX_INFORMATION Page;
+    HANDLE File, Section;
+    PVOID Base;
+    SIZE_T Size;
+    ULONG i;
+
+    InitializeObjectAttributes(&Attributes, &Path, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Check(NT_SUCCESS(NtOpenFile(&File, FILE_GENERIC_READ, &Attributes, &Io,
+                                FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_SYNCHRONOUS_IO_NONALERT)));
+    Parameter.Type = MemExtendedParameterAddressRequirements;
+    Parameter.Pointer = &Range;
+    for (i = 0; i < 2; ++i)
+    {
+        Check(NT_SUCCESS(NtCreateSectionEx(&Section, SECTION_MAP_READ, NULL, NULL, PAGE_READONLY,
+                                            i ? SEC_IMAGE : SEC_COMMIT, File, NULL, 0)));
+        Base = NULL;
+        Size = 0;
+        Check(NT_SUCCESS(NtMapViewOfSectionEx(Section, NtCurrentProcess(), &Base, NULL, &Size,
+                                               0, PAGE_READONLY, &Parameter, 1)));
+        Check(!((ULONG_PTR)Base & (Range.Alignment - 1)));
+        Check(Base >= Range.LowestStartingAddress && (PUCHAR)Base + Size - 1 <= (PUCHAR)Range.HighestEndingAddress);
+        Check(*(volatile USHORT *)Base == IMAGE_DOS_SIGNATURE);
+        Page.VirtualAddress = Base;
+        Check(NtQueryVirtualMemory(NtCurrentProcess(), NULL, MemoryWorkingSetExList,
+                                   &Page, sizeof(Page), NULL) == STATUS_SUCCESS);
+        Check(Page.VirtualAttributes.Valid && Page.VirtualAttributes.Shared);
+        Check(NtUnmapViewOfSectionEx(NtCurrentProcess(), Base, 0) == STATUS_SUCCESS);
+        NtClose(Section);
+    }
+    NtClose(File);
 }
 
 typedef struct _ADDRESS_WAIT
@@ -128,6 +393,7 @@ TestAddress(VOID)
     RtlWakeAddressSingle(&Value);
     RtlWakeAddressAll(&Value);
     Check(NT_SUCCESS(NtQuerySystemTime(&StartTime)));
+    Check(NtAlertThreadByThreadId(NtCurrentTeb()->ClientId.UniqueThread) == STATUS_SUCCESS);
     Timeout.QuadPart = StartTime.QuadPart + 500000;
     Check(RtlWaitOnAddress(&Value, &Value, 8, &Timeout) == STATUS_TIMEOUT);
     Check(NT_SUCCESS(NtQuerySystemTime(&EndTime)));
@@ -559,6 +825,10 @@ NtProcessStartup(PPEB Peb)
     Limit.QuadPart = -100000000;
     Check(NT_SUCCESS(NtCreateEvent(&ReadyEvent, EVENT_ALL_ACCESS, NULL, SynchronizationEvent, FALSE)));
     Check(NT_SUCCESS(NtCreateEvent(&Proceed, EVENT_ALL_ACCESS, NULL, SynchronizationEvent, FALSE)));
+    TestAlerts();
+    TestWorkingSet();
+    TestSections();
+    TestFileSections();
     TestAddress();
     TestLock();
     TestCondition();

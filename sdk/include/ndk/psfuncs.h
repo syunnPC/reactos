@@ -373,6 +373,31 @@ NtAlertThread(
 NTSYSCALLAPI
 NTSTATUS
 NTAPI
+NtWaitForAlertByThreadId(
+    _In_opt_ PVOID AddressHint,
+    _In_opt_ PLARGE_INTEGER Timeout
+);
+
+NTSYSCALLAPI
+NTSTATUS
+NTAPI
+NtAlertMultipleThreadByThreadId(
+    _In_reads_(Count) PHANDLE MultipleThreadId,
+    _In_ ULONG Count,
+    _In_opt_ PVOID Reserved,
+    _In_ ULONG Flags
+);
+
+NTSYSCALLAPI
+NTSTATUS
+NTAPI
+NtAlertThreadByThreadId(
+    _In_ HANDLE ThreadId
+);
+
+NTSYSCALLAPI
+NTSTATUS
+NTAPI
 NtAssignProcessToJobObject(
     _In_ HANDLE JobHandle,
     _In_ HANDLE ProcessHandle
@@ -740,6 +765,31 @@ NTSTATUS
 NTAPI
 ZwAlertThread(
     _In_ HANDLE ThreadHandle
+);
+
+NTSYSAPI
+NTSTATUS
+NTAPI
+ZwWaitForAlertByThreadId(
+    _In_opt_ PVOID AddressHint,
+    _In_opt_ PLARGE_INTEGER Timeout
+);
+
+NTSYSAPI
+NTSTATUS
+NTAPI
+ZwAlertMultipleThreadByThreadId(
+    _In_reads_(Count) PHANDLE MultipleThreadId,
+    _In_ ULONG Count,
+    _In_opt_ PVOID Reserved,
+    _In_ ULONG Flags
+);
+
+NTSYSAPI
+NTSTATUS
+NTAPI
+ZwAlertThreadByThreadId(
+    _In_ HANDLE ThreadId
 );
 
 NTSYSAPI

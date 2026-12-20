@@ -326,4 +326,10 @@
     SVC_(AlpcOpenSenderThread, 6)
     SVC_(RemoveIoCompletionEx, 6)
     SVC_(FlushProcessWriteBuffers, 0)
+    SVC_(AlertThreadByThreadId, 1)
+    SVC_(AlertMultipleThreadByThreadId, 4)
+    SVC_(WaitForAlertByThreadId, 2)
+    SVC_(CreateSectionEx, 9)
+    SVC_(MapViewOfSectionEx, 9)
+    SVC_(UnmapViewOfSectionEx, 3)
 #endif
