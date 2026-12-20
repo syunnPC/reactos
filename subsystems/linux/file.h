@@ -26,7 +26,8 @@ typedef enum
     LxPtySlave,
     LxFull,
     LxVirtualFile,
-    LxEvdev
+    LxEvdev,
+    LxDrmCard
 } LX_TYPE;
 
 typedef struct _LX_DIRECTORY_ENTRY LX_DIRECTORY_ENTRY;
@@ -37,7 +38,7 @@ typedef struct _LX_STATE
     ULONGLONG Counter;
     LONGLONG Due, Interval;
     LONGLONG Size, Offset;
-    BOOLEAN Semaphore, Relative;
+    BOOLEAN Semaphore, Relative, DmaBuf;
 } LX_STATE;
 
 /* dup shares the open file description. Only FD_CLOEXEC belongs to a slot. */
@@ -56,6 +57,7 @@ typedef struct
     DEVICE_TYPE Device;
     RTL_CRITICAL_SECTION Lock;
     PWSTR Path;
+    struct _LX_DRM_OBJECT *Objects;
     LX_DIRECTORY_ENTRY *Entry;
     ULONGLONG Position;
     BOOLEAN Pending, BasicEntries;
@@ -100,6 +102,8 @@ typedef struct
     ULONG Depth;
 } LX_WAIT_SET;
 
+LONG LxDmaBuffer(LX_FILE *Source, ULONG Bytes, ULONG Flags, LX_FILE **Result);
+NTSTATUS LxCreateState(LX_FILE *File, ULONG Extra);
 NTSTATUS LxInitializeIpc(VOID);
 VOID LxIpcLock(VOID);
 VOID LxIpcUnlock(VOID);

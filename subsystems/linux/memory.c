@@ -660,7 +660,8 @@ MapMemory(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGL
     {
         if (Offset > MAXLONGLONG || Length > MAXLONGLONG - Offset)
             return -75;
-        Status = LxReferenceFile(Fd, &File, &Id, &LengthOnDisk, (Flags & LX_MAP_SHARED) ? &Writer : NULL, !!(Prot & 2));
+        Status = LxReferenceFile(Fd, &File, &Id, &LengthOnDisk, &Offset,
+                                 (Flags & LX_MAP_SHARED) ? &Writer : NULL, !!(Prot & 2));
         if (!NT_SUCCESS(Status))
             goto Done;
     }

@@ -8,6 +8,8 @@ else()
 endif()
 add_library(lxabi MODULE
     abi.c
+    drm.c
+    drmfs.c
     file.c
     ipc.c
     input.c

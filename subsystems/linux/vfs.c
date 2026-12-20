@@ -11,6 +11,7 @@
 #include "fileabi.h"
 #include "file.h"
 #include "input.h"
+#include "drm.h"
 
 static const struct
 {
@@ -77,6 +78,7 @@ LX_TYPE
 LxVirtualType(PCWSTR Path)
 {
     ULONG i;
+    LX_TYPE Type;
     if (!LxVirtualFs(Path))
         return LxRegular;
     if (!wcscmp(Path, L"/dev/full"))
@@ -93,7 +95,8 @@ LxVirtualType(PCWSTR Path)
     for (i = 0; i < RTL_NUMBER_OF(Nodes); ++i)
         if (!wcscmp(Path, Nodes[i].Path))
             return Nodes[i].Type == 4 ? LxDirectory : LxVirtualFile;
-    return LxInputType(Path);
+    Type = LxInputType(Path);
+    return Type == LxRegular ? LxDrmType(Path) : Type;
 }
 
 NTSTATUS
@@ -144,6 +147,8 @@ LxVirtualEntry(LX_FILE *File, PWSTR Name, PULONG Type)
             return STATUS_SUCCESS;
         }
     }
+    if (NT_SUCCESS(LxDrmEntry(Path, &Index, Name, Type)))
+        return STATUS_SUCCESS;
     return LxInputEntry(Path, Index, Name, Type);
 }
 
@@ -220,7 +225,7 @@ static LONG
 Generate(PCWSTR Path, LX_TEXT *Text)
 {
     ULONG Cpus = NtCurrentPeb()->NumberOfProcessors, Pid = LxGetPid(), i;
-    CHAR Line[512];
+    CHAR Line[LX_DRM_MODES * 16];
     SYSTEM_BASIC_INFORMATION Basic;
     SYSTEM_PERFORMANCE_INFORMATION Perf;
     VM_COUNTERS Vm = {0};
@@ -268,6 +273,11 @@ Generate(PCWSTR Path, LX_TEXT *Text)
                 return -12;
         }
         return 0;
+    }
+    if (!wcsncmp(Path, L"/sys/devices/ntdrm/", 19) || !wcscmp(Path, L"/run/udev/data/c226:0"))
+    {
+        LONG Size = LxDrmText(Path, Line, sizeof(Line));
+        return Size < 0 ? Size : Append(Text, Line, Size) ? 0 : -12;
     }
     if (!wcsncmp(Path, L"/sys/devices/ntinput/", 21) || !wcsncmp(Path, L"/run/udev/", 10))
     {

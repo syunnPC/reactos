@@ -11,6 +11,7 @@
 #include "fileabi.h"
 #include "file.h"
 #include "input.h"
+#include "drm.h"
 #include <ndk/kefuncs.h>
 #include <ndk/cmfuncs.h>
 #include <reactos/unix.h>
@@ -221,6 +222,8 @@ LxRelease(LX_FILE *File)
     {
         if (File->Type == LxSocket)
             LxCloseSocket(File);
+        if (File->Type == LxDrmCard && File->State)
+            LxDrmClose(File);
         if (File->Type == LxEvdev && File->State)
             LxInputClose(File);
         if (LX_PTY(File) && File->Handle)
@@ -258,11 +261,27 @@ LxLookup(ULONG Fd)
 }
 
 NTSTATUS
-LxReferenceFile(LONG Fd, PHANDLE Handle, PULONGLONG Id, PULONGLONG Length, PHANDLE Writer, BOOLEAN Writable)
+LxReferenceFile(
+    LONG Fd,
+    PHANDLE Handle,
+    PULONGLONG Id,
+    PULONGLONG Length,
+    PULONGLONG Offset,
+    PHANDLE Writer,
+    BOOLEAN Writable)
 {
     LX_FILE *File = LxLookup(Fd);
     NTSTATUS Status = STATUS_INVALID_HANDLE;
 
+    if (File && File->Type == LxDrmCard)
+    {
+        LX_FILE *Buffer = Writer && File->State ? LxDrmMap(File, *Offset) : NULL;
+        LxRelease(File);
+        if (!Buffer)
+            return STATUS_INVALID_PARAMETER;
+        File = Buffer;
+        *Offset = 0;
+    }
     if (File)
     {
         if (File->Type == LxMemfd)
@@ -1067,6 +1086,12 @@ FilePath(LX_FILE *File)
     return Path;
 }
 
+static BOOLEAN
+DeviceLink(PCWSTR Path, PWSTR Target, BOOLEAN Absolute)
+{
+    return LxInputLink(Path, Target, Absolute) || LxDrmLink(Path, Target, Absolute);
+}
+
 static LONG
 Resolve(LONG Dir, PCSTR User, PWSTR *Result)
 {
@@ -1141,7 +1166,7 @@ Resolve(LONG Dir, PCSTR User, PWSTR *Result)
         {
             WCHAR Target[LX_INPUT_LINK_SIZE];
             *End = 0;
-            if (LxInputLink(Path, Target, TRUE))
+            if (DeviceLink(Path, Target, TRUE))
             {
                 wcscpy(Path, Target);
                 End = Path + wcslen(Path);
@@ -1670,7 +1695,7 @@ DevicePath(PCWSTR Path)
 static BOOLEAN
 VirtualLink(PCWSTR Path)
 {
-    return LxInputLink(Path, NULL, FALSE) || SpecialFd(Path) >= 0 || !wcscmp(Path, L"/dev/fd") ||
+    return DeviceLink(Path, NULL, FALSE) || SpecialFd(Path) >= 0 || !wcscmp(Path, L"/dev/fd") ||
            !wcscmp(Path, L"/proc/self") || !wcscmp(Path, L"/proc/self/cwd") || !wcscmp(Path, L"/proc/self/exe");
 }
 
@@ -1679,7 +1704,7 @@ FollowVirtual(PWSTR *Path)
 {
     PWSTR Target;
     WCHAR Input[LX_INPUT_LINK_SIZE];
-    if (LxInputLink(*Path, Input, TRUE))
+    if (DeviceLink(*Path, Input, TRUE))
     {
         Target = Allocate((wcslen(Input) + 1) * sizeof(WCHAR));
         if (Target)
@@ -1726,7 +1751,7 @@ Open(LONG Dir, PCSTR User, ULONG Flags, ULONG Mode)
         Free(Path);
         return -40;
     }
-    Link = (Flags & LX_O_NOFOLLOW) && LxInputLink(Path, NULL, FALSE);
+    Link = (Flags & LX_O_NOFOLLOW) && DeviceLink(Path, NULL, FALSE);
     if (!Link)
     {
         Result = FollowVirtual(&Path);
@@ -1754,6 +1779,11 @@ Open(LONG Dir, PCSTR User, ULONG Flags, ULONG Mode)
         Result = FollowVirtual(&Path);
         if (Result)
             return Result;
+    }
+    if (!wcscmp(Path, LX_DRM_CARD) && LxDrmProbe() == -16)
+    {
+        Free(Path);
+        return -16;
     }
     Type = Link ? LxVirtualFile : DevicePath(Path);
     if (Type == LxVirtualFile && (Flags & LX_O_ACCMODE) && !LxInputTrigger(Path))
@@ -1886,9 +1916,9 @@ Open(LONG Dir, PCSTR User, ULONG Flags, ULONG Mode)
     }
     if (Type == LxTerminal)
         File->Device = DeviceType(Handle);
-    if (LX_PTY(File) || Type == LxEvdev)
+    if (LX_PTY(File) || Type == LxEvdev || Type == LxDrmCard)
     {
-        Result = Type == LxEvdev ? LxInputOpen(File) : LxPtyOpen(File);
+        Result = Type == LxDrmCard ? LxDrmOpen(File) : Type == LxEvdev ? LxInputOpen(File) : LxPtyOpen(File);
         if (Result)
         {
             LxRelease(File);
@@ -2206,7 +2236,7 @@ Seek(ULONG Fd, LONGLONG Offset, ULONG Whence, PLONGLONG Result)
     LX_LOCK(File->Lock);
     if (File->Flags & LX_O_PATH)
         Value = -9;
-    else if (File->Type == LxPipe || File->Type == LxTerminal || File->Type == LxEvdev)
+    else if (File->Type == LxPipe || File->Type == LxTerminal || File->Type == LxEvdev || File->Type == LxDrmCard)
         Value = -29;
     else if (Whence > 2 || (File->Type == LxDirectory && Whence == 2))
         Value = -22;
@@ -2664,6 +2694,8 @@ Transfer(LX_FILE *File, PVOID Buffer, ULONG Count, BOOLEAN Write, PLARGE_INTEGER
     }
     if (LX_PTY(File))
         return LxPtyTransfer(File, Buffer, Count, Write);
+    if (File->Type == LxDrmCard)
+        return Write ? -22 : LxDrmRead(File, Buffer, Count);
     if (File->Type == LxEvdev)
         return Write ? -22 : LxInputRead(File, Buffer, Count);
     if (File->Type == LxVirtualFile)
@@ -2800,7 +2832,8 @@ ReadWrite(ULONG Fd, PVOID Buffer, SIZE_T Size, BOOLEAN Write, BOOLEAN Vector, BO
         Result = -9;
     else if (File->Type == LxDirectory)
         Result = -21;
-    else if (Positioned && (File->Type == LxPipe || File->Type == LxTerminal || LX_PTY(File) || File->Type == LxEvdev))
+    else if (Positioned && (File->Type == LxPipe || File->Type == LxTerminal || LX_PTY(File) ||
+                            File->Type == LxEvdev || File->Type == LxDrmCard))
         Result = -29;
     else if ((Positioned && Offset < 0) || (Vector && Size > 1024))
         Result = -22;
@@ -2811,7 +2844,7 @@ ReadWrite(ULONG Fd, PVOID Buffer, SIZE_T Size, BOOLEAN Write, BOOLEAN Vector, BO
         Result = LxIpcIo(File, Vector ? Buffer : &Io, Vector ? Size : 1, Write, Positioned, Offset);
         goto Done;
     }
-    if (!LX_PTY(File) && File->Type != LxEvdev)
+    if (!LX_PTY(File) && File->Type != LxEvdev && File->Type != LxDrmCard)
         LX_LOCK(File->Lock);
     if (Vector && Size > 1 && (File->Type == LxPipe || File->Type == LxTerminal))
     {
@@ -2845,13 +2878,14 @@ ReadWrite(ULONG Fd, PVOID Buffer, SIZE_T Size, BOOLEAN Write, BOOLEAN Vector, BO
         if (Result < 0)
             break;
         Total += Result;
-        if (Result != Count || Total == LX_MAX_RW_COUNT || (Total && File->Type == LxEvdev))
+        if (Result != Count || Total == LX_MAX_RW_COUNT ||
+            (Total && (File->Type == LxEvdev || File->Type == LxDrmCard)))
             break;
     }
     if (Positioned && File->Type == LxRegular)
         SetPosition(File, &Save);
 Unlock:
-    if (!LX_PTY(File) && File->Type != LxEvdev)
+    if (!LX_PTY(File) && File->Type != LxEvdev && File->Type != LxDrmCard)
         LX_UNLOCK(File->Lock);
     if (File->Type == LxPipe && Write && Result == -32 && !Total)
         LxBrokenPipe();
@@ -2925,6 +2959,22 @@ Ioctl(ULONG Fd, ULONG Code, PVOID Data)
         Result = !FileCopyIn(&Value, Data, sizeof(Value))
                      ? -14
                      : SetFlags(File, Value ? File->Flags | LX_O_NONBLOCK : File->Flags & ~LX_O_NONBLOCK);
+    else if (File->Type == LxMemfd && File->State->DmaBuf && Code == 0x40086200)
+    {
+        ULONGLONG Flags;
+        /* DMA_BUF_IOCTL_SYNC on a coherent, CPU-only section. */
+        if (!FileCopyIn(&Flags, Data, sizeof(Flags)))
+            Result = -14;
+        else if (!(Flags & 3) || (Flags & ~7ULL))
+            Result = -22;
+        else
+        {
+            __sync_synchronize();
+            Result = 0;
+        }
+    }
+    else if (File->Type == LxDrmCard)
+        Result = File->State ? LxDrmControl(File, Code, Data) : -9;
     else if (File->Type == LxEvdev)
         Result = File->State ? LxInputControl(File, Code, Data) : -9;
     else if (LX_PTY(File))
@@ -3023,6 +3073,8 @@ LxReadyEvents(LONG Fd, SHORT Events, LX_WAIT_SET *Set, ULONGLONG Id, PULONG Sequ
         *Sequence = File->Sequence;
     if (File->Flags & LX_O_PATH)
         Result = LX_POLLNVAL;
+    else if (File->Type == LxDrmCard)
+        Result = LxDrmEvents(File, Sequence);
     else if (File->Type == LxEvdev)
         Result = LxInputEvents(File, Set, Sequence);
     else if (LX_PTY(File))
@@ -3685,10 +3737,10 @@ ReadLink(LONG Dir, PCSTR User, PCHAR Buffer, SIZE_T Size)
             return Result;
     }
     Fd = SpecialFd(Path);
-    if (LxInputLink(Path, NULL, FALSE))
+    if (DeviceLink(Path, NULL, FALSE))
     {
         Target = Allocate(LX_INPUT_LINK_SIZE * sizeof(WCHAR));
-        if (Target && !LxInputLink(Path, Target, FALSE))
+        if (Target && !DeviceLink(Path, Target, FALSE))
         {
             Free(Target);
             Target = NULL;
@@ -4036,7 +4088,8 @@ Metadata(HANDLE Handle, LX_TYPE Type, LX_STATX *Info)
     if (Type != LxRegular && Type != LxDirectory)
     {
         Info->Mode = LX_S_IFCHR | 0666;
-        Info->RdevMajor = Type == LxPtySlave ? 136 : Type == LxTerminal || Type == LxPtyMaster ? 5 : 1;
+        Info->RdevMajor = Type == LxDrmCard ? 226 : Type == LxPtySlave ? 136 :
+                          Type == LxTerminal || Type == LxPtyMaster ? 5 : 1;
         Info->RdevMinor = Type == LxNull ? 3 : Type == LxZero ? 5 : Type == LxFull ? 7 : Type == LxRandom ? 8 :
                           Type == LxUrandom ? 9 : Type == LxPtyMaster ? 2 : 0;
         return 0;
@@ -4117,7 +4170,7 @@ VirtualMetadata(PCWSTR Path, LX_STATX *Info)
     Info->Inode = Hash ? Hash : 1;
     Info->Minor = Path[1] == 's' ? 1 : Path[1] == 'p' ? 2 : Path[1] == 'r' ? 3 : 4;
     Info->MountId = Info->Minor;
-    if (LxInputLink(Path, Target, FALSE))
+    if (DeviceLink(Path, Target, FALSE))
     {
         Info->Mode = 0120777;
         Info->Size = wcslen(Target);

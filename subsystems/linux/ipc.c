@@ -33,10 +33,25 @@ LxAttachState(LX_FILE *File, HANDLE Section)
 
 /* The control page belongs to the open file description. Its handles and
  * the data object are always transferred together, including across exec. */
+NTSTATUS
+LxCreateState(LX_FILE *File, ULONG Extra)
+{
+    HANDLE Section;
+    OBJECT_ATTRIBUTES Attributes;
+    LARGE_INTEGER Size;
+    NTSTATUS Status;
+
+    InitializeObjectAttributes(&Attributes, NULL, OBJ_INHERIT, NULL, NULL);
+    Size.QuadPart = sizeof(LX_STATE) + Extra;
+    Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, &Attributes, &Size, PAGE_READWRITE, SEC_COMMIT, NULL);
+    if (NT_SUCCESS(Status))
+        Status = LxAttachState(File, Section);
+    return Status;
+}
+
 LONG
 LxNewIpcFile(LX_TYPE Type, ULONG Flags, ULONG Extra, LX_FILE **Result)
 {
-    HANDLE Section;
     OBJECT_ATTRIBUTES Attributes;
     LARGE_INTEGER Size;
     LX_FILE *File;
@@ -46,10 +61,7 @@ LxNewIpcFile(LX_TYPE Type, ULONG Flags, ULONG Extra, LX_FILE **Result)
     if (!File)
         return -12;
     InitializeObjectAttributes(&Attributes, NULL, OBJ_INHERIT, NULL, NULL);
-    Size.QuadPart = sizeof(LX_STATE) + Extra;
-    Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, &Attributes, &Size, PAGE_READWRITE, SEC_COMMIT, NULL);
-    if (NT_SUCCESS(Status))
-        Status = LxAttachState(File, Section);
+    Status = LxCreateState(File, Extra);
     if (NT_SUCCESS(Status))
     {
         File->State->Flags = File->Flags;
@@ -78,6 +90,49 @@ LxNewIpcFile(LX_TYPE Type, ULONG Flags, ULONG Extra, LX_FILE **Result)
         LxRelease(File);
         return LxError(Status);
     }
+    *Result = File;
+    return 0;
+}
+
+/* A dma-buf has a fixed extent. Each export or import owns a section
+ * handle independently of the fd table and its per-process refcounts. */
+LONG
+LxDmaBuffer(LX_FILE *Source, ULONG Bytes, ULONG Flags, LX_FILE **Result)
+{
+    LX_FILE *File = LxNewFile(NULL, Flags, LxMemfd, NULL);
+    OBJECT_ATTRIBUTES Attributes;
+    LARGE_INTEGER Size;
+    NTSTATUS Status;
+
+    if (!File)
+        return -12;
+    Status = LxCreateState(File, 0);
+    if (NT_SUCCESS(Status))
+    {
+        if (Source)
+        {
+            File->Id = Source->Id;
+            Bytes = Source->State->Size;
+            Status = NtDuplicateObject(NtCurrentProcess(), Source->Handle, NtCurrentProcess(),
+                                       &File->Handle, 0, OBJ_INHERIT, DUPLICATE_SAME_ACCESS);
+        }
+        else
+        {
+            InitializeObjectAttributes(&Attributes, NULL, OBJ_INHERIT, NULL, NULL);
+            Size.QuadPart = Bytes;
+            Status = NtCreateSection(&File->Handle, SECTION_ALL_ACCESS, &Attributes, &Size,
+                                     PAGE_READWRITE, SEC_COMMIT, NULL);
+        }
+    }
+    if (!NT_SUCCESS(Status))
+    {
+        LxRelease(File);
+        return LxError(Status);
+    }
+    File->State->Flags = File->Flags;
+    File->State->DmaBuf = TRUE;
+    File->State->Size = Bytes;
+    File->State->Seals = LX_SEAL_SEAL | LX_SEAL_SHRINK | LX_SEAL_GROW;
     *Result = File;
     return 0;
 }
@@ -130,7 +185,8 @@ LxMemMapping(LX_FILE *File, PHANDLE Writer, BOOLEAN Writable)
 {
     if (!Writer)
         return STATUS_SUCCESS;
-    if (File->State->Seals & (LX_SEAL_WRITE | LX_SEAL_FUTURE_WRITE))
+    if ((File->State->DmaBuf && !(File->Flags & LX_O_RDWR)) ||
+        (File->State->Seals & (LX_SEAL_WRITE | LX_SEAL_FUTURE_WRITE)))
         return Writable ? STATUS_PRIVILEGE_NOT_HELD : STATUS_SUCCESS;
     return MemWriters(File->Id, Writer, TRUE);
 }

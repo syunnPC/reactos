@@ -11,6 +11,7 @@
 #include "fileabi.h"
 #include "file.h"
 #include "input.h"
+#include "drm.h"
 #include <ndk/kefuncs.h>
 
 #define LX_NETLINK 16
@@ -94,6 +95,7 @@ typedef struct
     LX_BLOCK Blocks[4096];
     LX_SESSION_FILES Files;
     LX_INPUT_SESSION Input;
+    LX_DRM_SESSION Drm;
 } LX_TRANSPORT;
 
 static LX_TRANSPORT *Transport;
@@ -101,6 +103,7 @@ static HANDLE Mutant, Arena;
 LUID LxLogon;
 LX_SESSION_FILES *LxSessionFiles;
 LX_INPUT_SESSION *LxInput;
+LX_DRM_SESSION *LxDrm;
 
 VOID
 LxIpcLock(VOID)
@@ -165,6 +168,7 @@ LxInitializeIpc(VOID)
     {
         LxSessionFiles = &Transport->Files;
         LxInput = &Transport->Input;
+        LxDrm = &Transport->Drm;
     }
     LxIpcUnlock();
     return Status;

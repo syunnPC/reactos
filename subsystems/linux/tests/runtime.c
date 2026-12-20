@@ -81,6 +81,9 @@ Call(word Number, word A, word B, word C, word D, word E, word F)
 
 static char Buffer[8192], Alt[262144], Stack[65536] __attribute__((aligned(16)));
 #include "input.h"
+#if defined(LX_TEST_DRM) || __has_include(<libdrm/drm.h>)
+#include "drm.h"
+#endif
 static volatile int Received, Started;
 #ifdef __ia64__
 void
@@ -477,6 +480,15 @@ Runtime(word *StackBase)
     {
         Check(Write(1, "p\n") == 2);
         Exit(0);
+    }
+    if (Test == 'k')
+    {
+#ifdef Kms
+        TestDrm();
+#else
+        Print("DRM tests require the libdrm headers\n");
+        Exit(77);
+#endif
     }
     if (Test == 'd') TestInput();
     if (Test == 'v') TestLiveInput();

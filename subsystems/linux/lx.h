@@ -128,6 +128,7 @@ LxReferenceFile(
     PHANDLE Handle,
     PULONGLONG Id,
     PULONGLONG Length,
+    PULONGLONG Offset,
     PHANDLE Writer,
     BOOLEAN Writable);
 
