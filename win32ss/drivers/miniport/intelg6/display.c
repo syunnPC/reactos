@@ -60,8 +60,8 @@ G6Stride(_In_ ULONG Width)
 ULONG
 G6Pte(_In_ ULONGLONG Physical)
 {
-    /* Gen6 encodes address bits 39:32 at 11:4. Uncached, present. */
-    return (ULONG)(Physical & 0xfffff000) | (ULONG)((Physical >> 28) & 0xff0) | 3;
+    /* Use address bits 35:32 in bits 7:4, uncached and present. */
+    return (ULONG)(Physical & 0xfffff000) | (ULONG)((Physical >> 28) & 0x0f0) | 3;
 }
 
 static VOID
@@ -73,39 +73,104 @@ G6FlushGtt(_In_ PG6_DEVICE Device)
 }
 
 VOID
-G6UnmapPages(_In_ PG6_DEVICE Device)
+G6UnmapPages(_Inout_ PG6_DEVICE Device)
 {
     ULONG Offset;
 
+    if (!Device->PagesInstalled)
+        return;
     for (Offset = 0; Offset < Device->Length; Offset += PAGE_SIZE)
         G6Write(Device, G6_GGTT + ((Device->Address + Offset) >> 10), Device->SavedPtes[Offset >> 12]);
     G6FlushGtt(Device);
+    Device->PagesInstalled = FALSE;
+}
+
+typedef struct _G6_RANGE
+{
+    ULONG Start, End;
+} G6_RANGE;
+
+static VOID
+G6PlaneRanges(_In_ PG6_DEVICE Device, _Out_writes_(2) G6_RANGE *Planes)
+{
+    ULONG Pipe, Base;
+    ULONGLONG Bytes;
+
+    for (Pipe = 0; Pipe < 2; ++Pipe)
+    {
+        Base = Pipe * 4096;
+        Planes[Pipe].Start = Planes[Pipe].End = 0;
+        if (!(G6Read(Device, G6_PLANE + Base) & G6_ENABLE))
+            continue;
+        Planes[Pipe].Start = G6Read(Device, G6_SURFACE + Base) & ~0xfffu;
+        Bytes = (ULONGLONG)G6Read(Device, G6_STRIDE + Base) *
+                ((G6Read(Device, G6_SOURCE + Base) & 0xfff) + 1 +
+                 (G6Read(Device, G6_TILEOFF + Base) >> 16)) + G6Read(Device, G6_LINOFF + Base);
+        Bytes = (Bytes + PAGE_SIZE - 1) & ~((ULONGLONG)PAGE_SIZE - 1);
+        Planes[Pipe].End = (ULONG)min(Device->ApertureSize, Planes[Pipe].Start + Bytes);
+    }
+}
+
+static BOOLEAN
+G6OverlapsPlane(_In_reads_(2) const G6_RANGE *Planes, _In_ ULONG Start, _In_ ULONG End)
+{
+    return (Start < Planes[0].End && End > Planes[0].Start) ||
+           (Start < Planes[1].End && End > Planes[1].Start);
+}
+
+static BOOLEAN
+G6StolenPte(_In_ PG6_DEVICE Device, _In_ ULONG Entry)
+{
+    /* Firmware PTEs can use the full address extension in bits 11:4. */
+    ULONGLONG Physical = (Entry & 0xfffff000) | ((ULONGLONG)(Entry & 0xff0) << 28);
+
+    return Device->StolenBase && Physical >= Device->StolenBase &&
+           Physical - Device->StolenBase < Device->StolenSize;
 }
 
 BOOLEAN
-G6InstallPages(_In_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages)
+G6InstallPages(_Inout_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages)
 {
-    ULONG Offset = Device->Address, Index, Entry;
+    G6_RANGE Planes[2];
+    ULONG Base = G6_GGTT + (Device->Address >> 10);
+    ULONG Count = Device->Length / PAGE_SIZE, Index, Entry, Want;
 
-    /* Firmware may have rebuilt the GGTT during sleep. Only claim
-     * non-present entries or the verified firmware scratch PTE. */
-    for (Index = 0; Index < Device->Length / PAGE_SIZE; ++Index)
+    if (Device->PagesInstalled)
+        return TRUE;
+
+    /* Recheck the entire window before any writes. Firmware may change
+     * both the scanout surfaces and the GGTT while we are asleep. */
+    Device->PteWanted = Device->PteRead = 0;
+    G6PlaneRanges(Device, Planes);
+    if (!Count || Device->Address < max(0x100000u, Device->StolenSize) ||
+        Device->Address + Device->Length > Device->ApertureSize - PAGE_SIZE ||
+        G6OverlapsPlane(Planes, Device->Address, Device->Address + Device->Length))
+        return FALSE;
+
+    for (Index = 0; Index < Count; ++Index)
     {
-        Entry = G6Read(Device, G6_GGTT + (Offset >> 10) + Index * 4);
-        if ((Entry & 1) && (!Device->HasScratchPte || Entry != Device->ScratchPte))
+        Entry = G6Read(Device, Base + Index * 4);
+        if ((Device->GttPass == G6GttFree && (Entry & 1)) ||
+            (Device->GttPass == G6GttScratch && Entry != Device->ScratchPte) ||
+            (Device->GttPass == G6GttReclaim && G6StolenPte(Device, Entry)))
             return FALSE;
         Device->SavedPtes[Index] = Entry;
     }
-    for (Index = 0; Index < Device->Length / PAGE_SIZE; ++Index)
-    {
-        Entry = G6_GGTT + (Offset >> 10) + Index * 4;
-        G6Write(Device, Entry, G6Pte((ULONGLONG)Pages[Index] << 12));
-    }
+    Device->PteFirst = Device->SavedPtes[0];
+    Device->PteLast = Device->SavedPtes[Count - 1];
+    for (Index = 0; Index < Count; ++Index)
+        G6Write(Device, Base + Index * 4, G6Pte((ULONGLONG)Pages[Index] << 12));
     G6FlushGtt(Device);
-    for (Index = 0; Index < Device->Length / PAGE_SIZE; ++Index)
+    Device->PagesInstalled = TRUE;
+    for (Index = 0; Index < Count; ++Index)
     {
-        if (G6Read(Device, G6_GGTT + (Offset >> 10) + Index * 4) != G6Pte((ULONGLONG)Pages[Index] << 12))
+        Want = G6Pte((ULONGLONG)Pages[Index] << 12);
+        Entry = G6Read(Device, Base + Index * 4);
+        if (Entry != Want)
         {
+            Device->PteIndex = Index;
+            Device->PteWanted = Want;
+            Device->PteRead = Entry;
             G6UnmapPages(Device);
             return FALSE;
         }
@@ -116,50 +181,40 @@ G6InstallPages(_In_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages)
 BOOLEAN
 G6MapPages(_Inout_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages)
 {
-    ULONG Start[2] = {0}, End[2] = {0};
-    ULONG Pipe, Base, Offset, Run, Entry, Floor, Scratch, Pass;
-    ULONGLONG Bytes;
+    G6_RANGE Planes[2];
+    ULONG Floor = max(0x100000u, Device->StolenSize);
+    ULONG Guard = Device->ApertureSize - PAGE_SIZE;
+    ULONG Offset, Run, Entry, Scratch, Pipe;
+    G6_GTT_PASS Pass;
 
-    /* Protect both firmware planes, including linear and tiled offsets.
-     * The other pipe can remain active throughout the driver's lifetime. */
+    if (Floor >= Guard || !Device->Length || Device->Length > Guard - Floor)
+        return FALSE;
+
+    G6PlaneRanges(Device, Planes);
+    Device->PteFirst = G6Read(Device, G6_GGTT + (Floor >> 10));
+    Device->PteLast = Scratch = G6Read(Device, G6_GGTT + (Guard >> 10));
     for (Pipe = 0; Pipe < 2; ++Pipe)
+        if (Planes[Pipe].End > Planes[Pipe].Start &&
+            G6Read(Device, G6_GGTT + (Planes[Pipe].Start >> 10)) == Scratch)
+            Scratch = 0;
+
+    /* Prefer holes, then the firmware scratch mapping (even when the scratch
+     * page resides in stolen RAM), then non-stolen entries, and finally any
+     * unassigned aperture range outside stolen memory and both live planes. */
+    for (Pass = G6GttFree; Pass <= G6GttReclaimAny; ++Pass)
     {
-        Base = Pipe * 4096;
-        if (!(G6Read(Device, G6_PLANE + Base) & G6_ENABLE))
+        if (Pass == G6GttScratch && !(Scratch & 1))
             continue;
-        Start[Pipe] = G6Read(Device, G6_SURFACE + Base) & ~0xfffu;
-        Bytes = (ULONGLONG)G6Read(Device, G6_STRIDE + Base) *
-                ((G6Read(Device, G6_SOURCE + Base) & 0xfff) + 1 +
-                 (G6Read(Device, G6_TILEOFF + Base) >> 16)) + G6Read(Device, G6_LINOFF + Base);
-        Bytes = (Bytes + PAGE_SIZE - 1) & ~((ULONGLONG)PAGE_SIZE - 1);
-        End[Pipe] = (ULONG)min(Device->ApertureSize, Start[Pipe] + Bytes);
-    }
-
-    /* Prefer non-present entries. Some firmware fills the rest of the
-     * aperture with the same scratch PTE, including the final guard page. */
-    Device->HasScratchPte = FALSE;
-    Device->ScratchPte = 0;
-    Scratch = G6Read(Device, G6_GGTT + ((Device->ApertureSize - PAGE_SIZE) >> 10));
-    for (Pass = 0; Pass < 2; ++Pass)
-    {
-        Floor = 0x100000;
-        if (Pass)
-        {
-            if (!(Scratch & 1))
-                break;
-            for (Pipe = 0; Pipe < 2; ++Pipe)
-                if (End[Pipe] > Start[Pipe] && G6Read(Device, G6_GGTT + (Start[Pipe] >> 10)) == Scratch)
-                    return FALSE;
-            Floor = max(Floor, Device->StolenSize);
-        }
-
+        Device->GttPass = Pass;
         Run = 0;
-        for (Offset = Device->ApertureSize - PAGE_SIZE; Offset > Floor; )
+        for (Offset = Guard; Offset > Floor; )
         {
             Offset -= PAGE_SIZE;
             Entry = G6Read(Device, G6_GGTT + (Offset >> 10));
-            if ((Offset >= Start[0] && Offset < End[0]) || (Offset >= Start[1] && Offset < End[1]) ||
-                (Pass ? Entry != Scratch : (Entry & 1)))
+            if (G6OverlapsPlane(Planes, Offset, Offset + PAGE_SIZE) ||
+                (Pass == G6GttFree && (Entry & 1)) ||
+                (Pass == G6GttScratch && Entry != Scratch) ||
+                (Pass == G6GttReclaim && G6StolenPte(Device, Entry)))
             {
                 Run = 0;
                 continue;
@@ -168,12 +223,8 @@ G6MapPages(_Inout_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages)
             if (Run == Device->Length)
             {
                 Device->Address = Offset;
-                Device->HasScratchPte = Pass != 0;
-                Device->ScratchPte = Pass ? Scratch : 0;
-                if (G6InstallPages(Device, Pages))
-                    return TRUE;
-                Device->Address = 0;
-                return FALSE;
+                Device->ScratchPte = Scratch;
+                return G6InstallPages(Device, Pages);
             }
         }
     }

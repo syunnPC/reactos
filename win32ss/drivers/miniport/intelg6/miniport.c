@@ -14,6 +14,9 @@
 
 #define G6_TAG '6GtI'
 
+static VOID
+G6Report(_In_ PG6_DEVICE Device, _In_ ULONG ErrorCode);
+
 ULONG
 G6Read(_In_ PG6_DEVICE Device, _In_ ULONG Register)
 {
@@ -156,7 +159,7 @@ G6Free(_Inout_ PG6_DEVICE Device, _In_ BOOLEAN Removed)
         }
         VideoPortFreeDeviceBase(Device, Device->Pixels);
     }
-    if (Device->Address && !Removed && Device->PowerState == VideoPowerOn)
+    if (!Removed && Device->PowerState == VideoPowerOn)
         G6UnmapPages(Device);
     if (Device->SavedPtes)
         ExFreePoolWithTag(Device->SavedPtes, G6_TAG);
@@ -175,7 +178,7 @@ G6Allocate(_Inout_ PG6_DEVICE Device)
     PHYSICAL_ADDRESS Zero = {0}, High, Address;
 
     Device->Stage = L"pages";
-    High.QuadPart = 0xffffffffffLL;
+    High.QuadPart = 0xfffffffffLL;
     Device->Pages = MmAllocatePagesForMdl(Zero, High, Zero, Device->Length);
     if (!Device->Pages || MmGetMdlByteCount(Device->Pages) != Device->Length)
         return FALSE;
@@ -206,6 +209,28 @@ G6Confirm(_Inout_ PG6_DEVICE Device)
         ExFreePoolWithTag(Device->Backup, G6_TAG);
         Device->Backup = NULL;
     }
+}
+
+static BOOLEAN
+G6RestorePages(_Inout_ PG6_DEVICE Device)
+{
+    if (!G6InstallPages(Device, MmGetMdlPfnArray(Device->Pages)))
+    {
+        Device->Stage = L"ggtt";
+        G6Report(Device, ERROR_DEVICE_REINITIALIZATION_NEEDED);
+        return FALSE;
+    }
+    Device->Stage = L"ready";
+    return TRUE;
+}
+
+static NTSTATUS
+G6ReleaseDisplay(_Inout_ PG6_DEVICE Device)
+{
+    if (!G6SetMode(Device, G6_BOOT))
+        return STATUS_IO_DEVICE_ERROR;
+    G6UnmapPages(Device);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -283,7 +308,7 @@ G6NativeRequest(_Inout_ PG6_DEVICE Device, _Inout_ BOOT_DISPLAY_REQUEST *Request
     if (Request->Operation == BootDisplayCloseAdapter)
     {
         Device->Win32Owner = FALSE;
-        return G6SetMode(Device, G6_BOOT) ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+        return G6ReleaseDisplay(Device);
     }
     if (Device->Win32Owner || (!Device->NativeOwner && Request->Operation != BootDisplayAcquire &&
         Request->Operation != BootDisplayQuery && Request->Operation != BootDisplayEnumerate))
@@ -294,6 +319,8 @@ G6NativeRequest(_Inout_ PG6_DEVICE Device, _Inout_ BOOT_DISPLAY_REQUEST *Request
         case BootDisplayAcquire:
             if (Device->NativeOwner)
                 return STATUS_DEVICE_BUSY;
+            if (!G6RestorePages(Device))
+                return STATUS_IO_DEVICE_ERROR;
             Device->NativeOwner = TRUE;
             return STATUS_SUCCESS;
         case BootDisplaySet:
@@ -316,7 +343,7 @@ G6NativeRequest(_Inout_ PG6_DEVICE Device, _Inout_ BOOT_DISPLAY_REQUEST *Request
                 G6Rollback(Device);
             G6Confirm(Device);
             Device->NativeOwner = FALSE;
-            return G6SetMode(Device, G6_BOOT) ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+            return G6ReleaseDisplay(Device);
         case BootDisplayPresent:
             if (Device->Current >= Device->Count)
                 return STATUS_DEVICE_NOT_READY;
@@ -369,6 +396,7 @@ static NTSTATUS
 G6FormatStatus(_In_ PG6_DEVICE Device, _In_ ULONG ErrorCode, _Out_writes_z_(Count) PWSTR Text, _In_ SIZE_T Count)
 {
     ULONG Power = 0, Control = 0, Pipe = 0, Trans = 0;
+    WCHAR Failure[24] = {0};
 
     if (Device->Registers)
     {
@@ -377,13 +405,17 @@ G6FormatStatus(_In_ PG6_DEVICE Device, _In_ ULONG ErrorCode, _Out_writes_z_(Coun
         Pipe = G6Read(Device, G6_PIPE_CONF + Device->Pipe * 4096);
         Trans = G6Read(Device, G6_TRANS + Device->Pipe * 4096);
     }
+    if (Device->PteWanted)
+        RtlStringCchPrintfW(Failure, RTL_NUMBER_OF(Failure), L" index=%lu", Device->PteIndex);
     return RtlStringCchPrintfW(Text, Count,
         L"%ls err=%08lx pci=%04x pch=%04lx ggc=%04x bdsm=%08lx mmio=%x:%08lx ap=%x:%08lx/%lx "
-        L"port=%lu pipe=%lu conf=%08lx trans=%08lx pp=%08lx/%08lx modes=%lu %lux%lu ggtt=%lx/%lx",
+        L"port=%lu pipe=%lu conf=%08lx trans=%08lx pp=%08lx/%08lx modes=%lu %lux%lu ggtt=%lx/%lx "
+        L"pte=%08lx/%08lx/%08lx/%08lx pass=%lu%ls",
         Device->Stage, ErrorCode, Device->DeviceId, Device->Bridge >> 16, Device->Ggc, Device->StolenBase,
         Device->Mmio.HighPart, Device->Mmio.LowPart, Device->Aperture.HighPart, Device->Aperture.LowPart,
         Device->ApertureSize, Device->Connector, Device->Pipe, Pipe, Trans, Power, Control,
-        Device->Count, Device->Modes[0].Info.Width, Device->Modes[0].Info.Height, Device->Address, Device->Length);
+        Device->Count, Device->Modes[0].Info.Width, Device->Modes[0].Info.Height, Device->Address, Device->Length,
+        Device->PteFirst, Device->PteLast, Device->PteWanted, Device->PteRead, (ULONG)Device->GttPass, Failure);
 }
 
 static VOID
@@ -463,7 +495,8 @@ G6Initialize(_In_ PVOID Context)
     BOOLEAN Available;
 
     KeWaitForSingleObject(&Device->Lock, Executive, KernelMode, FALSE, NULL);
-    Available = Device->Ready && Device->PowerState == VideoPowerOn && !Device->NativeOwner;
+    Available = Device->Ready && Device->PowerState == VideoPowerOn && !Device->NativeOwner &&
+                G6RestorePages(Device);
     if (Available)
         Device->Win32Owner = TRUE;
     KeReleaseMutex(&Device->Lock, FALSE);
@@ -642,7 +675,7 @@ G6SetPower(_In_ PVOID Context, _In_ ULONG Id, _In_ PVIDEO_POWER_MANAGEMENT Power
         Status = ERROR_DEV_NOT_EXIST;
     else if (Device->PowerState == VideoPowerOn && Power->PowerState != VideoPowerOn)
     {
-        Device->Resume = Device->Current;
+        Device->Resume = (Device->NativeOwner || Device->Win32Owner) ? Device->Current : G6_BOOT;
         if (!G6SetMode(Device, G6_BOOT))
             Status = ERROR_DEVICE_REINITIALIZATION_NEEDED;
         else
@@ -655,7 +688,7 @@ G6SetPower(_In_ PVOID Context, _In_ ULONG Id, _In_ PVIDEO_POWER_MANAGEMENT Power
             !(Config.Command & PCI_ENABLE_MEMORY_SPACE) ||
             Device->Mmio.LowPart != (Bar[0] & ~15u) || (ULONG)Device->Mmio.HighPart != Bar[1] ||
             Device->Aperture.LowPart != (Bar[2] & ~15u) || (ULONG)Device->Aperture.HighPart != Bar[3] ||
-            !G6InstallPages(Device, MmGetMdlPfnArray(Device->Pages)))
+            ((Device->NativeOwner || Device->Win32Owner) && !G6RestorePages(Device)))
             Status = ERROR_DEVICE_REINITIALIZATION_NEEDED;
         else if (!G6SetMode(Device, Device->Resume))
         {

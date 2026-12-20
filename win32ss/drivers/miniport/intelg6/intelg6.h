@@ -65,6 +65,14 @@ typedef struct _G6_STATE
     UCHAR Sequencer;
 } G6_STATE;
 
+typedef enum _G6_GTT_PASS
+{
+    G6GttFree,
+    G6GttScratch,
+    G6GttReclaim,
+    G6GttReclaimAny
+} G6_GTT_PASS;
+
 typedef struct _G6_DEVICE
 {
     PCWSTR Stage;
@@ -76,11 +84,13 @@ typedef struct _G6_DEVICE
     PMDL Pages;
     PULONG SavedPtes;
     ULONG Address, Length, ApertureSize, StolenSize, StolenBase, ScratchPte;
+    G6_GTT_PASS GttPass;
+    ULONG PteFirst, PteLast, PteIndex, PteWanted, PteRead;
     ULONG Connector, Port, Pipe, Pll, Revision;
     ULONG MappingFlags, MappingCount;
     ULONG PanelDelays[3], Reference, FirmwareClock;
     UCHAR Edid[128], Caps[16], DpConfig[2];
-    BOOLEAN HasEdid, HasScratchPte, SharedPll, NativeOwner, Win32Owner, Ready;
+    BOOLEAN HasEdid, PagesInstalled, SharedPll, NativeOwner, Win32Owner, Ready;
     KMUTEX Lock;
     G6_STATE Boot;
     G6_MODE Modes[G6_MAX_MODES];
@@ -104,5 +114,5 @@ BOOLEAN G6SetMode(_Inout_ PG6_DEVICE Device, _In_ ULONG Index);
 ULONG G6Stride(_In_ ULONG Width);
 ULONG G6Pte(_In_ ULONGLONG Physical);
 BOOLEAN G6MapPages(_Inout_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages);
-BOOLEAN G6InstallPages(_In_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages);
-VOID G6UnmapPages(_In_ PG6_DEVICE Device);
+BOOLEAN G6InstallPages(_Inout_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages);
+VOID G6UnmapPages(_Inout_ PG6_DEVICE Device);
