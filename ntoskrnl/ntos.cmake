@@ -16,6 +16,12 @@ if(NOT ARCH STREQUAL "ia64")
     set(KERNEL_ASM_DEPENDENCY asm)
 endif()
 
+# Keep the boot renderer free of compiler-generated SIMD register use.
+if(NOT MSVC AND ARCH MATCHES "^(amd64|i386|arm64)$")
+    set_source_files_properties(${REACTOS_SOURCE_DIR}/ntoskrnl/inbv/uefiboot.c
+        PROPERTIES COMPILE_OPTIONS "-mgeneral-regs-only" SKIP_PRECOMPILE_HEADERS ON)
+endif()
+
 if(NOT DEFINED NEWCC)
     set(NEWCC FALSE)
 endif()
@@ -127,6 +133,7 @@ list(APPEND SOURCE
     ${REACTOS_SOURCE_DIR}/ntoskrnl/inbv/bootanim.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/inbv/inbv.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/inbv/inbvport.c
+    ${REACTOS_SOURCE_DIR}/ntoskrnl/inbv/uefiboot.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/io/iomgr/adapter.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/io/iomgr/arcname.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/io/iomgr/bootlog.c

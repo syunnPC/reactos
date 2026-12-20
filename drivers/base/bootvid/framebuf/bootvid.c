@@ -13,13 +13,11 @@
 
 /* Include the Boot-time (POST) display discovery helper functions */
 #include <drivers/bootvid/framebuf.c>
+#include <drivers/bootvid/bootgraphics.h>
 
 /* Scaling of the bootvid 640x480 default virtual screen to the larger video framebuffer */
 #define SCALING_SUPPORT
 #define SCALING_PROPORTIONAL
-
-/* Keep borders black or controlled with palette */
-// #define COLORED_BORDERS
 
 
 /* GLOBALS ********************************************************************/
@@ -47,76 +45,44 @@ static USHORT VidpYScale = 1;
 #endif
 static ULONG PanH, PanV;
 
+static CM_FRAMEBUF_DEVICE_DATA VideoConfigData;
 static RGBQUAD CachedPalette[BV_MAX_COLORS];
 
 
 /* PRIVATE FUNCTIONS *********************************************************/
 
+static ULONG
+NativeColor(ULONG Color)
+{
+    return BootPackRgb(&VideoConfigData, (UCHAR)(Color >> 16), (UCHAR)(Color >> 8), (UCHAR)Color) |
+           VideoConfigData.PixelMasks.ReservedMask;
+}
+
+static VOID
+FlushRow(ULONG Left, ULONG Top, ULONG Width)
+{
+    PUCHAR Back = BB_PIXEL(Left, Top);
+    PUCHAR Frame = FB_PIXEL(Left, Top);
+    PUCHAR Pixel = Frame;
+
+    for (ULONG x = 0; x < Width; ++x)
+    {
+        for (ULONG j = 0; j < VidpXScale; ++j)
+        {
+            BootStorePixel(Pixel, BytesPerPixel, CachedPalette[Back[x]]);
+            Pixel += BytesPerPixel;
+        }
+    }
+
+    for (ULONG i = 1; i < VidpYScale; ++i)
+        RtlCopyMemory(Frame + i * BytesPerScanLine, Frame, VidpXScale * Width * BytesPerPixel);
+}
+
 static VOID
 ApplyPalette(VOID)
 {
-    PULONG Frame = (PULONG)FrameBufferStart;
-    ULONG x, y;
-
-#ifdef COLORED_BORDERS
-    /* Top border */
-    for (x = 0; x < PanV * ScreenWidth; ++x)
-    {
-        *Frame++ = CachedPalette[BV_COLOR_BLACK];
-    }
-
-    /* Left border */
-    for (y = 0; y < VidpYScale * SCREEN_HEIGHT; ++y)
-    {
-        // Frame = (PULONG)(FrameBufferStart + FB_OFFSET(-(LONG)PanH, y));
-        Frame = (PULONG)(FrameBufferStart + (PanV + y) * BytesPerScanLine);
-        for (x = 0; x < PanH; ++x)
-        {
-            *Frame++ = CachedPalette[BV_COLOR_BLACK];
-        }
-    }
-#endif // COLORED_BORDERS
-
-    /* Screen redraw */
-    PUCHAR Back = BackBuffer;
-    for (y = 0; y < SCREEN_HEIGHT; ++y)
-    {
-        Frame = (PULONG)FB_PIXEL(0, y);
-        PULONG Pixel = Frame;
-        for (x = 0; x < SCREEN_WIDTH; ++x)
-        {
-            for (ULONG j = VidpXScale; j > 0; --j)
-                *Pixel++ = CachedPalette[*Back];
-            Back++;
-        }
-        Pixel = Frame;
-        for (ULONG i = VidpYScale-1; i > 0; --i)
-        {
-            Pixel = (PULONG)((ULONG_PTR)Pixel + BytesPerScanLine);
-            RtlCopyMemory(Pixel, Frame, VidpXScale * SCREEN_WIDTH * BytesPerPixel);
-        }
-    }
-
-#ifdef COLORED_BORDERS
-    /* Right border */
-    for (y = 0; y < VidpYScale * SCREEN_HEIGHT; ++y)
-    {
-        // Frame = (PULONG)(FrameBufferStart + FB_OFFSET(SCREEN_WIDTH, y));
-        Frame = (PULONG)(FrameBufferStart + (PanV + y) * BytesPerScanLine + (PanH + VidpXScale * SCREEN_WIDTH) * BytesPerPixel);
-        for (x = 0; x < PanH; ++x)
-        {
-            *Frame++ = CachedPalette[BV_COLOR_BLACK];
-        }
-    }
-
-    /* Bottom border */
-    // Frame = (PULONG)(FrameBufferStart + FB_OFFSET(-(LONG)PanH, SCREEN_HEIGHT));
-    Frame = (PULONG)(FrameBufferStart + (PanV + VidpYScale * SCREEN_HEIGHT) * BytesPerScanLine);
-    for (x = 0; x < PanV * ScreenWidth; ++x)
-    {
-        *Frame++ = CachedPalette[BV_COLOR_BLACK];
-    }
-#endif // COLORED_BORDERS
+    for (ULONG y = 0; y < SCREEN_HEIGHT; ++y)
+        FlushRow(0, y, SCREEN_WIDTH);
 }
 
 /* PUBLIC FUNCTIONS **********************************************************/
@@ -129,7 +95,6 @@ VidInitialize(
     PHYSICAL_ADDRESS FrameBuffer;
     PHYSICAL_ADDRESS VramAddress;
     ULONG VramSize;
-    CM_FRAMEBUF_DEVICE_DATA VideoConfigData; /* Configuration data from hardware tree */
     INTERFACE_TYPE Interface;
     ULONG BusNumber;
     NTSTATUS Status;
@@ -165,22 +130,19 @@ VidInitialize(
         return FALSE;
     }
 
-    BytesPerPixel = (VideoConfigData.BitsPerPixel + 7) / 8; // Round up to nearest byte.
-    ASSERT(BytesPerPixel >= 1 && BytesPerPixel <= 4);
-    if (BytesPerPixel != 4)
+    if (VideoConfigData.BitsPerPixel != 16 && VideoConfigData.BitsPerPixel != 24 &&
+        VideoConfigData.BitsPerPixel != 32)
     {
-        UNIMPLEMENTED;
-        DPRINT1("Unsupported BytesPerPixel = %u\n", BytesPerPixel);
         return FALSE;
     }
 
-    ASSERT(ScreenWidth <= VideoConfigData.PixelsPerScanLine);
-    BytesPerScanLine = VideoConfigData.PixelsPerScanLine * BytesPerPixel;
-    if (BytesPerScanLine < 1)
+    BytesPerPixel = VideoConfigData.BitsPerPixel / 8;
+    if (ScreenWidth > VideoConfigData.PixelsPerScanLine ||
+        VideoConfigData.PixelsPerScanLine > VramSize / ScreenHeight / BytesPerPixel)
     {
-        DPRINT1("Invalid BytesPerScanLine = %lu\n", BytesPerScanLine);
         return FALSE;
     }
+    BytesPerScanLine = VideoConfigData.PixelsPerScanLine * BytesPerPixel;
 
     /* Compute the visible framebuffer size */
     FrameBufferSize = ScreenHeight * BytesPerScanLine;
@@ -288,7 +250,29 @@ VidInitialize(
 
     /* Reset the video mode if requested */
     if (SetMode)
+    {
         VidResetDisplay(TRUE);
+    }
+    else if (KeLoaderBlock && KeLoaderBlock->Extension &&
+             KeLoaderBlock->Extension->Size >= sizeof(LOADER_PARAMETER_EXTENSION) &&
+             KeLoaderBlock->FirmwareInformation.FirmwareTypeEfi &&
+             KeLoaderBlock->Extension->BootGraphics)
+    {
+        PLOADER_BOOT_GRAPHICS Graphics = KeLoaderBlock->Extension->BootGraphics;
+
+        /* Prepare the console without repainting the firmware image. */
+        RtlZeroMemory(BackBuffer, BackBufferSize);
+        for (ULONG i = 0; i < BV_MAX_COLORS; ++i)
+            CachedPalette[i] = NativeColor(VidpDefaultPalette[i]);
+
+        if (Graphics->Display.ScreenWidth == ScreenWidth &&
+            Graphics->Display.ScreenHeight == ScreenHeight &&
+            Graphics->Display.PixelsPerScanLine == VideoConfigData.PixelsPerScanLine &&
+            Graphics->Display.BitsPerPixel == VideoConfigData.BitsPerPixel)
+        {
+            Graphics->FrameBuffer = (PUCHAR)FrameBufferStart;
+        }
+    }
 
     return TRUE;
 
@@ -331,8 +315,9 @@ InitPaletteWithTable(
 
     for (i = 0; i < Count; i++, Entry++)
     {
-        HasChanged |= !!((CachedPalette[i] ^ *Entry) & 0x00FFFFFF);
-        CachedPalette[i] = *Entry | 0xFF000000;
+        ULONG Color = NativeColor(*Entry);
+        HasChanged |= (CachedPalette[i] != Color);
+        CachedPalette[i] = Color;
     }
 
     /* Re-apply the palette if it has changed */
@@ -346,17 +331,8 @@ SetPixel(
     _In_ ULONG Top,
     _In_ UCHAR Color)
 {
-    PUCHAR Back = BB_PIXEL(Left, Top);
-    PULONG Frame = (PULONG)FB_PIXEL(Left, Top);
-
-    *Back = Color;
-    for (ULONG i = VidpYScale; i > 0; --i)
-    {
-        PULONG Pixel = Frame;
-        for (ULONG j = VidpXScale; j > 0; --j)
-            *Pixel++ = CachedPalette[Color];
-        Frame = (PULONG)((ULONG_PTR)Frame + BytesPerScanLine);
-    }
+    *BB_PIXEL(Left, Top) = Color;
+    FlushRow(Left, Top, 1);
 }
 
 VOID
@@ -388,24 +364,8 @@ PreserveRow(
     /* On restore, mirror the backbuffer changes to the framebuffer */
     if (Restore)
     {
-        NewPosition = BB_PIXEL(0, CurrentTop);
         for (ULONG y = 0; y < Height; ++y)
-        {
-            PULONG Frame = (PULONG)FB_PIXEL(0, CurrentTop + y);
-            PULONG Pixel = Frame;
-            for (Count = 0; Count < SCREEN_WIDTH; ++Count)
-            {
-                for (ULONG j = VidpXScale; j > 0; --j)
-                    *Pixel++ = CachedPalette[*NewPosition];
-                NewPosition++;
-            }
-            Pixel = Frame;
-            for (ULONG i = VidpYScale-1; i > 0; --i)
-            {
-                Pixel = (PULONG)((ULONG_PTR)Pixel + BytesPerScanLine);
-                RtlCopyMemory(Pixel, Frame, VidpXScale * SCREEN_WIDTH * BytesPerPixel);
-            }
-        }
+            FlushRow(0, CurrentTop + y, SCREEN_WIDTH);
     }
 }
 
@@ -425,19 +385,7 @@ DoScroll(
         /* Scroll the row */
         RtlCopyMemory(NewPosition, OldPosition, RowSize);
 
-        PULONG Frame = (PULONG)FB_PIXEL(VidpScrollRegion.Left, Top);
-        PULONG Pixel = Frame;
-        for (ULONG Count = 0; Count < RowSize; ++Count)
-        {
-            for (ULONG j = VidpXScale; j > 0; --j)
-                *Pixel++ = CachedPalette[NewPosition[Count]];
-        }
-        Pixel = Frame;
-        for (ULONG i = VidpYScale-1; i > 0; --i)
-        {
-            Pixel = (PULONG)((ULONG_PTR)Pixel + BytesPerScanLine);
-            RtlCopyMemory(Pixel, Frame, VidpXScale * RowSize * BytesPerPixel);
-        }
+        FlushRow(VidpScrollRegion.Left, Top, RowSize);
 
         OldPosition += SCREEN_WIDTH;
         NewPosition += SCREEN_WIDTH;
@@ -483,22 +431,8 @@ VidSolidColorFill(
 {
     for (; Top <= Bottom; ++Top)
     {
-        PUCHAR Back = BB_PIXEL(Left, Top);
-        // NOTE: Assumes 32bpp
-        PULONG Frame = (PULONG)FB_PIXEL(Left, Top);
-        PULONG Pixel = Frame;
-        for (ULONG L = Left; L <= Right; ++L)
-        {
-            *Back++ = Color;
-            for (ULONG j = VidpXScale; j > 0; --j)
-                *Pixel++ = CachedPalette[Color];
-        }
-        Pixel = Frame;
-        for (ULONG i = VidpYScale-1; i > 0; --i)
-        {
-            Pixel = (PULONG)((ULONG_PTR)Pixel + BytesPerScanLine);
-            RtlCopyMemory(Pixel, Frame, VidpXScale * (Right - Left + 1) * BytesPerPixel);
-        }
+        RtlFillMemory(BB_PIXEL(Left, Top), Right - Left + 1, Color);
+        FlushRow(Left, Top, Right - Left + 1);
     }
 }
 

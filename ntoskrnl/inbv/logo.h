@@ -80,3 +80,16 @@ DisplayShutdownBitmap(VOID);
 VOID
 NTAPI
 DisplayShutdownText(VOID);
+
+CODE_SEG("INIT")
+VOID
+InbvInitializeBootGraphics(struct _LOADER_BOOT_GRAPHICS *Graphics);
+
+BOOLEAN
+InbvBootGraphicsActive(VOID);
+
+VOID
+InbvStopBootGraphics(VOID);
+
+VOID
+InbvAnimateBootGraphics(VOID);

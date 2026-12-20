@@ -26,6 +26,9 @@ UefiInitializeTextConsole(VOID);
 VOID
 UefiCloseTextConsole(VOID);
 
+struct _LOADER_BOOT_GRAPHICS *
+UefiPrepareBootGraphics(VOID);
+
 VOID
 UefiVideoClearScreen(UCHAR Attr);
 

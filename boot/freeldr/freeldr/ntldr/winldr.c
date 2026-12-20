@@ -112,9 +112,7 @@ AllocateAndInitLPB(
 
 #ifdef UEFIBOOT
     Extension->BootViaEFI = 1;
-#if (NTDDI_VERSION >= NTDDI_LONGHORN)
     LoaderBlock->FirmwareInformation.FirmwareTypeEfi = 1;
-#endif
 #endif
 
     /* Init three critical lists, used right away */
@@ -1817,12 +1815,24 @@ LoadAndBootWindowsCommon(
     LoaderBlockVA = PaToVa(LoaderBlock);
 #endif
 
+#ifdef UEFIBOOT
+    if (LoaderBlock->FirmwareInformation.FirmwareTypeEfi &&
+        !NtLdrGetOption(BootOptions, "SOS") &&
+        !NtLdrGetOption(BootOptions, "NOGUIBOOT"))
+    {
+        struct _LOADER_BOOT_GRAPHICS *Graphics = UefiPrepareBootGraphics();
+        if (Graphics)
+            WinLdrSystemBlock->Extension.BootGraphics = PaToVa(Graphics);
+    }
+#endif
+
     /* "Stop all motors", change videomode */
     MachPrepareForReactOS();
 
     /* Show the "debug mode" notice if needed */
     /* Match KdInitSystem() conditions */
-    if (!NtLdrGetOption(BootOptions, "CRASHDEBUG") &&
+    if (!WinLdrSystemBlock->Extension.BootGraphics &&
+        !NtLdrGetOption(BootOptions, "CRASHDEBUG") &&
         !NtLdrGetOption(BootOptions, "NODEBUG") &&
         !!NtLdrGetOption(BootOptions, "DEBUG"))
     {

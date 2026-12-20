@@ -7,6 +7,7 @@
 
 #include <uefildr.h>
 #include "../vidfb.h"
+#include <drivers/bootvid/bootgraphics.h>
 
 #include <debug.h>
 DBG_DEFAULT_CHANNEL(UI);
@@ -50,8 +51,6 @@ static UEFI_BGRT_LOGO UefiBgrtLogo = {0};
 #define BGRT_ORIENTATION_90           1
 #define BGRT_ORIENTATION_180          2
 #define BGRT_ORIENTATION_270          3
-
-#define LOWEST_SUPPORTED_RES 1
 
 #include <pshpack1.h>
 typedef struct _BMP_FILE_HEADER
@@ -120,7 +119,7 @@ UefiCalculateBmpRowStride(
     ULONGLONG BitsPerRow, Stride;
 
     BitsPerRow = (ULONGLONG)Width * BitsPerPixel;
-    Stride = ROUND_UP(BitsPerRow, 32) / 8;
+    Stride = ((BitsPerRow + 31) / 32) * 4;
     if (Stride > MAXULONG)
         return FALSE;
 
@@ -241,24 +240,158 @@ UefiGetLogoPixelAddress(
            X * (Logo->BitsPerPixel / 8);
 }
 
+static BOOLEAN
+UefiParseBitmap(PBMP_FILE_HEADER FileHeader, SIZE_T Available)
+{
+    PBMP_INFO_HEADER InfoHeader;
+    ULONG RowStride, HeaderSize;
+    ULONG Width, Height;
+    ULONGLONG ImageSize;
+    LONGLONG SignedHeight;
+
+    if (Available < sizeof(*FileHeader) || FileHeader->Size > Available)
+        return FALSE;
+
+    if (FileHeader->Type != BMP_SIGNATURE)
+    {
+        WARN("BGRT logo does not contain a BMP signature\n");
+        return FALSE;
+    }
+
+    if (FileHeader->Size < sizeof(*FileHeader) + sizeof(*InfoHeader))
+    {
+        WARN("BGRT BMP is too small for a BITMAPINFOHEADER (%lu)\n",
+             FileHeader->Size);
+        return FALSE;
+    }
+
+    InfoHeader = (PBMP_INFO_HEADER)(FileHeader + 1);
+    if ((InfoHeader->Size < sizeof(*InfoHeader)) ||
+        (InfoHeader->Size > FileHeader->Size - sizeof(*FileHeader)))
+    {
+        WARN("Unsupported BMP info header size %lu\n", InfoHeader->Size);
+        return FALSE;
+    }
+
+    SignedHeight = (LONGLONG)InfoHeader->Height;
+    if ((InfoHeader->Width <= 0) || (SignedHeight == 0))
+    {
+        WARN("Unsupported BMP dimensions %ld x %ld\n",
+             InfoHeader->Width, InfoHeader->Height);
+        return FALSE;
+    }
+
+    if (InfoHeader->Planes != 1)
+    {
+        WARN("Unsupported BMP plane count %u\n", InfoHeader->Planes);
+        return FALSE;
+    }
+
+    if ((InfoHeader->BitCount != 24) && (InfoHeader->BitCount != 32))
+    {
+        WARN("Unsupported BMP bit depth %u\n", InfoHeader->BitCount);
+        return FALSE;
+    }
+
+    if (InfoHeader->Compression != BI_RGB)
+    {
+        WARN("Unsupported BMP compression %lu\n", InfoHeader->Compression);
+        return FALSE;
+    }
+
+    Width = (ULONG)InfoHeader->Width;
+    Height = (ULONG)ABS(SignedHeight);
+
+    if (!UefiCalculateBmpRowStride(Width, InfoHeader->BitCount, &RowStride))
+    {
+        WARN("BMP row stride overflows\n");
+        return FALSE;
+    }
+
+    if (InfoHeader->Size > MAXULONG - sizeof(*FileHeader))
+    {
+        WARN("BMP header size overflows\n");
+        return FALSE;
+    }
+
+    HeaderSize = sizeof(*FileHeader) + InfoHeader->Size;
+    ImageSize = (ULONGLONG)RowStride * Height;
+
+    if ((FileHeader->BitsOffset < HeaderSize) ||
+        (FileHeader->Size < FileHeader->BitsOffset) ||
+        (ImageSize > (ULONGLONG)FileHeader->Size - FileHeader->BitsOffset))
+    {
+        WARN("BGRT BMP image bounds are invalid\n");
+        return FALSE;
+    }
+
+    UefiBgrtLogo.Valid = TRUE;
+    UefiBgrtLogo.TopDown = (SignedHeight < 0);
+    UefiBgrtLogo.PixelData = (PUCHAR)FileHeader + FileHeader->BitsOffset;
+    UefiBgrtLogo.Width = Width;
+    UefiBgrtLogo.Height = Height;
+    UefiBgrtLogo.RowStride = RowStride;
+    UefiBgrtLogo.BitsPerPixel = InfoHeader->BitCount;
+    return TRUE;
+}
+
+/* Bound all BMP reads by the firmware descriptor containing the image. */
+static SIZE_T
+UefiImageBytes(ULONGLONG Address)
+{
+    EFI_BOOT_SERVICES *Services = GlobalSystemTable->BootServices;
+    EFI_MEMORY_DESCRIPTOR *Map = NULL, *Entry;
+    UINTN Size = 0, Key, Stride, Offset;
+    UINT32 Version;
+    SIZE_T Available = 0;
+
+    if (Services->GetMemoryMap(&Size, NULL, &Key, &Stride, &Version) != EFI_BUFFER_TOO_SMALL)
+        return 0;
+
+    Size += 2 * Stride;
+    if (EFI_ERROR(Services->AllocatePool(EfiLoaderData, Size, (VOID **)&Map)))
+        return 0;
+
+    if (!EFI_ERROR(Services->GetMemoryMap(&Size, Map, &Key, &Stride, &Version)))
+    {
+        for (Offset = 0; Offset < Size; Offset += Stride)
+        {
+            ULONGLONG Length, Delta;
+            Entry = (EFI_MEMORY_DESCRIPTOR *)((PUCHAR)Map + Offset);
+            if (Entry->Type != EfiBootServicesData && Entry->Type != EfiACPIReclaimMemory &&
+                Entry->Type != EfiACPIMemoryNVS && Entry->Type != EfiConventionalMemory &&
+                Entry->Type != EfiLoaderData && Entry->Type != EfiRuntimeServicesData)
+            {
+                continue;
+            }
+
+            Length = Entry->NumberOfPages << EFI_PAGE_SHIFT;
+            Delta = Address - Entry->PhysicalStart;
+            if (Delta < Length)
+            {
+                Available = (SIZE_T)min(Length - Delta, MAXULONG_PTR - Address);
+                break;
+            }
+        }
+    }
+    Services->FreePool(Map);
+    return Available;
+}
+
 static
 VOID
 UefiInitializeBgrtLogo(VOID)
 {
     PBGRT_TABLE BgrtTable;
     PBMP_FILE_HEADER FileHeader;
-    PBMP_INFO_HEADER InfoHeader;
-    ULONG RowStride, HeaderSize;
-    ULONG Width, Height;
+    SIZE_T Available;
     ULONG RotatedWidth, RotatedHeight;
-    ULONGLONG ImageSize;
-    LONGLONG SignedHeight;
     BOOLEAN UseFirmwarePlacement;
+    UCHAR Checksum = 0;
 
     RtlZeroMemory(&UefiBgrtLogo, sizeof(UefiBgrtLogo));
 
     if ((FrameBufferData == NULL) ||
-        (FrameBufferData->BitsPerPixel != 32) ||
         (FrameBufferData->ScreenWidth == 0) ||
         (FrameBufferData->ScreenHeight == 0))
     {
@@ -272,11 +405,16 @@ UefiInitializeBgrtLogo(VOID)
         return;
     }
 
-    if (BgrtTable->Header.Length < sizeof(*BgrtTable))
+    if (BgrtTable->Header.Length != sizeof(*BgrtTable) || BgrtTable->Version != 1)
     {
-        WARN("BGRT table is too small (%lu)\n", BgrtTable->Header.Length);
+        WARN("Unsupported BGRT size or version\n");
         return;
     }
+
+    for (ULONG i = 0; i < sizeof(*BgrtTable); ++i)
+        Checksum += ((PUCHAR)BgrtTable)[i];
+    if (Checksum != 0)
+        return;
 
     if ((BgrtTable->Status & BGRT_STATUS_IMAGE_VALID) == 0)
     {
@@ -298,86 +436,10 @@ UefiInitializeBgrtLogo(VOID)
     }
 
     FileHeader = (PBMP_FILE_HEADER)(ULONG_PTR)BgrtTable->LogoAddress;
-    if (FileHeader->Type != BMP_SIGNATURE)
-    {
-        WARN("BGRT logo does not contain a BMP signature\n");
+    Available = UefiImageBytes(BgrtTable->LogoAddress);
+    if (!UefiParseBitmap(FileHeader, Available))
         return;
-    }
 
-    if (FileHeader->Size < sizeof(*FileHeader) + sizeof(*InfoHeader))
-    {
-        WARN("BGRT BMP is too small for a BITMAPINFOHEADER (%lu)\n",
-             FileHeader->Size);
-        return;
-    }
-
-    InfoHeader = (PBMP_INFO_HEADER)(FileHeader + 1);
-    if ((InfoHeader->Size < sizeof(*InfoHeader)) ||
-        (InfoHeader->Size > FileHeader->Size - sizeof(*FileHeader)))
-    {
-        WARN("Unsupported BMP info header size %lu\n", InfoHeader->Size);
-        return;
-    }
-
-    SignedHeight = (LONGLONG)InfoHeader->Height;
-    if ((InfoHeader->Width <= 0) || (SignedHeight == 0))
-    {
-        WARN("Unsupported BMP dimensions %ld x %ld\n",
-             InfoHeader->Width, InfoHeader->Height);
-        return;
-    }
-
-    if (InfoHeader->Planes != 1)
-    {
-        WARN("Unsupported BMP plane count %u\n", InfoHeader->Planes);
-        return;
-    }
-
-    if ((InfoHeader->BitCount != 24) && (InfoHeader->BitCount != 32))
-    {
-        WARN("Unsupported BMP bit depth %u\n", InfoHeader->BitCount);
-        return;
-    }
-
-    if (InfoHeader->Compression != BI_RGB)
-    {
-        WARN("Unsupported BMP compression %lu\n", InfoHeader->Compression);
-        return;
-    }
-
-    Width = (ULONG)InfoHeader->Width;
-    Height = (ULONG)ABS(SignedHeight);
-
-    if (!UefiCalculateBmpRowStride(Width, InfoHeader->BitCount, &RowStride))
-    {
-        WARN("BMP row stride overflows\n");
-        return;
-    }
-
-    if (InfoHeader->Size > MAXULONG - sizeof(*FileHeader))
-    {
-        WARN("BMP header size overflows\n");
-        return;
-    }
-
-    HeaderSize = sizeof(*FileHeader) + InfoHeader->Size;
-    ImageSize = (ULONGLONG)RowStride * Height;
-
-    if ((FileHeader->BitsOffset < HeaderSize) ||
-        (FileHeader->Size < FileHeader->BitsOffset) ||
-        (ImageSize > (ULONGLONG)FileHeader->Size - FileHeader->BitsOffset))
-    {
-        WARN("BGRT BMP image bounds are invalid\n");
-        return;
-    }
-
-    UefiBgrtLogo.Valid = TRUE;
-    UefiBgrtLogo.TopDown = (SignedHeight < 0);
-    UefiBgrtLogo.PixelData = (PUCHAR)FileHeader + FileHeader->BitsOffset;
-    UefiBgrtLogo.Width = Width;
-    UefiBgrtLogo.Height = Height;
-    UefiBgrtLogo.RowStride = RowStride;
-    UefiBgrtLogo.BitsPerPixel = InfoHeader->BitCount;
     UefiBgrtLogo.Orientation =
         (UCHAR)((BgrtTable->Status & BGRT_STATUS_ORIENTATION_MASK) >> 1);
 
@@ -428,35 +490,14 @@ UefiInitializeBgrtLogo(VOID)
           UefiBgrtLogo.DrawWidth, UefiBgrtLogo.DrawHeight);
 }
 
-static
-VOID
-UefiDrawBgrtLogo(VOID)
+static VOID
+UefiBlitLogo(PUCHAR Destination, ULONG Pitch)
 {
-    PUCHAR VramBase;
-    ULONG BytesPerPixel, Pitch;
+    ULONG Bytes = FrameBufferData->BitsPerPixel / 8;
     ULONG Row, Col;
-
-    if (!UefiBgrtLogo.Valid || !UiProgressBar.Show)
-        return;
-
-    if ((UefiBgrtLogo.DrawWidth == 0) || (UefiBgrtLogo.DrawHeight == 0))
-        return;
-
-    if ((FrameBufferData == NULL) || (FrameBufferData->BitsPerPixel != 32))
-        return;
-
-    BytesPerPixel = FrameBufferData->BitsPerPixel / 8;
-    Pitch = FrameBufferData->PixelsPerScanLine * BytesPerPixel;
-    VramBase = (PUCHAR)VramAddress;
 
     for (Row = 0; Row < UefiBgrtLogo.DrawHeight; ++Row)
     {
-        PULONG DestinationRow;
-
-        DestinationRow = (PULONG)(VramBase +
-                                  (UefiBgrtLogo.PositionY + Row) * Pitch +
-                                  UefiBgrtLogo.PositionX * BytesPerPixel);
-
         for (Col = 0; Col < UefiBgrtLogo.DrawWidth; ++Col)
         {
             ULONG SourceX, SourceY;
@@ -470,12 +511,122 @@ UefiDrawBgrtLogo(VOID)
 
             SourcePixel = UefiGetLogoPixelAddress(&UefiBgrtLogo, SourceX, SourceY);
 
-            DestinationRow[Col] = 0xFF000000 |
-                                  (SourcePixel[2] << 16) |
-                                  (SourcePixel[1] << 8) |
-                                  SourcePixel[0];
+            BootStorePixel(Destination + Col * Bytes, Bytes,
+                           BootPackRgb(FrameBufferData, SourcePixel[2], SourcePixel[1], SourcePixel[0]));
+        }
+        Destination += Pitch;
+    }
+}
+
+/* Two inclined elliptical orbits around a bright core. Sample a 4x4
+ * grid per pixel in a normalized square spanning -512 to +512. */
+static VOID
+UefiDrawEmblem(PLOADER_BOOT_GRAPHICS Graphics)
+{
+    ULONG X, Y, I, J, Size = Graphics->Width;
+    ULONG Bytes = FrameBufferData->BitsPerPixel / 8;
+    PUCHAR Pixel = Graphics->Pixels;
+
+    for (Y = 0; Y < Size; ++Y)
+    {
+        for (X = 0; X < Size; ++X)
+        {
+            ULONG Red = 0, Green = 0, Blue = 0;
+            for (J = 0; J < 4; ++J)
+            {
+                LONG V = (LONG)((Y * 1024 + J * 256 + 128) / Size) - 512;
+                for (I = 0; I < 4; ++I)
+                {
+                    LONG U = (LONG)((X * 1024 + I * 256 + 128) / Size) - 512;
+                    LONG A = (4 * U + 3 * V) / 5, B = (4 * V - 3 * U) / 5;
+                    LONG C = (4 * U - 3 * V) / 5, D = (4 * V + 3 * U) / 5;
+                    LONG Outer = A * A + 5 * B * B;
+                    LONG Inner = C * C + 5 * D * D;
+
+                    if (U * U + V * V < 112 * 112)
+                    {
+                        Red += 219;
+                        Green += 250;
+                        Blue += 255;
+                    }
+                    else if (Inner < 506 * 506 && Inner > 416 * 416)
+                    {
+                        Red += 51;
+                        Green += 205;
+                        Blue += 255;
+                    }
+                    else if (Outer < 506 * 506 && Outer > 416 * 416)
+                    {
+                        Red += 38;
+                        Green += 115;
+                        Blue += 235;
+                    }
+                }
+            }
+            BootStorePixel(Pixel, Bytes, BootPackRgb(FrameBufferData, Red / 16, Green / 16, Blue / 16));
+            Pixel += Bytes;
         }
     }
+}
+
+PLOADER_BOOT_GRAPHICS
+UefiPrepareBootGraphics(VOID)
+{
+    PLOADER_BOOT_GRAPHICS Graphics;
+    ULONG Width, Height, Bytes, Pitch, Row;
+    PUCHAR Destination;
+    SIZE_T Length;
+
+    if (!FrameBufferData || !VramAddress)
+        return NULL;
+
+    Width = FrameBufferData->ScreenWidth;
+    Height = FrameBufferData->ScreenHeight;
+    Bytes = FrameBufferData->BitsPerPixel / 8;
+    Pitch = FrameBufferData->PixelsPerScanLine * Bytes;
+    if (UefiBgrtLogo.Valid)
+    {
+        Width = UefiBgrtLogo.DrawWidth;
+        Height = UefiBgrtLogo.DrawHeight;
+    }
+    else
+    {
+        Width = Height = min(Width, Height) / 5;
+    }
+
+    Length = (SIZE_T)Width * Bytes * Height;
+    if (!Length || Length > MAXULONG_PTR - sizeof(*Graphics) - PAGE_SIZE)
+        return NULL;
+
+    Graphics = MmAllocateMemoryWithType(sizeof(*Graphics) + Length, LoaderOsloaderHeap);
+    if (!Graphics)
+        return NULL;
+
+    Graphics->Display = *FrameBufferData;
+    Graphics->FrameBuffer = NULL;
+    Graphics->Width = Width;
+    Graphics->Height = Height;
+    if (UefiBgrtLogo.Valid)
+    {
+        Graphics->Left = UefiBgrtLogo.PositionX;
+        Graphics->Top = UefiBgrtLogo.PositionY;
+        UefiBlitLogo(Graphics->Pixels, Width * Bytes);
+    }
+    else
+    {
+        Graphics->Left = (FrameBufferData->ScreenWidth - Width) / 2;
+        Graphics->Top = FrameBufferData->ScreenHeight * 2 / 5 - Height / 2;
+        UefiDrawEmblem(Graphics);
+    }
+
+    RtlZeroMemory((PVOID)VramAddress, Pitch * FrameBufferData->ScreenHeight);
+    Destination = (PUCHAR)VramAddress + Graphics->Top * Pitch + Graphics->Left * Bytes;
+    for (Row = 0; Row < Height; ++Row)
+    {
+        RtlCopyMemory(Destination, Graphics->Pixels + Row * Width * Bytes, Width * Bytes);
+        Destination += Pitch;
+    }
+    return Graphics;
 }
 
 static
@@ -496,8 +647,11 @@ UefiInitializeGop(VOID)
         return Status;
     }
 
-    /* We don't need high resolutions for freeldr */
-    gop->SetMode(gop, LOWEST_SUPPORTED_RES);
+    /* Keep the firmware mode and the coordinate system used by BGRT. */
+    if (!gop->Mode || !gop->Mode->Info || !gop->Mode->FrameBufferBase ||
+        gop->Mode->FrameBufferSize > MAXULONG ||
+        gop->Mode->FrameBufferBase > MAXULONG_PTR - gop->Mode->FrameBufferSize)
+        return EFI_UNSUPPORTED;
 
     /* Physical format of the pixel */
     PixelFormat = gop->Mode->Info->PixelFormat;
@@ -519,12 +673,17 @@ UefiInitializeGop(VOID)
              * See UEFI Spec Rev.2.10 Section 12.9 "Graphics Output Protocol":
              * example code "GetPixelElementSize()" function.
              */
+            ULONG Mask;
+
             pPixelBitmask = &gop->Mode->Info->PixelInformation;
-            BitsPerPixel =
-                PixelBitmasksToBpp(pPixelBitmask->RedMask,
-                                   pPixelBitmask->GreenMask,
-                                   pPixelBitmask->BlueMask,
-                                   pPixelBitmask->ReservedMask);
+            Mask = pPixelBitmask->RedMask | pPixelBitmask->GreenMask |
+                   pPixelBitmask->BlueMask | pPixelBitmask->ReservedMask;
+            if (Mask <= 0xff || !pPixelBitmask->RedMask ||
+                !pPixelBitmask->GreenMask || !pPixelBitmask->BlueMask)
+            {
+                return EFI_UNSUPPORTED;
+            }
+            BitsPerPixel = (Mask > 0xffffff) ? 32 : (Mask > 0xffff) ? 24 : 16;
             break;
         }
 
@@ -593,6 +752,12 @@ UefiInitializeAppleGraphics(VOID)
 
     /* All devices requiring Apple Graphics Info use PixelBlueGreenRedReserved8BitPerColor. */
     pPixelBitmask = &EfiPixelMasks[PixelBlueGreenRedReserved8BitPerColor];
+
+    if (!BaseAddress || FrameBufferSize > MAXULONG || BaseAddress > MAXULONG_PTR - FrameBufferSize ||
+        Depth != 32)
+    {
+        return EFI_UNSUPPORTED;
+    }
 
     VramAddress = (ULONG_PTR)BaseAddress;
     VramSize = (ULONG)FrameBufferSize;
@@ -672,7 +837,13 @@ VOID
 UefiVideoCopyOffScreenBufferToVRAM(PVOID Buffer)
 {
     FbConsCopyOffScreenBufferToVRAM(Buffer);
-    UefiDrawBgrtLogo();
+    if (UefiBgrtLogo.Valid && UiProgressBar.Show)
+    {
+        ULONG Bytes = FrameBufferData->BitsPerPixel / 8;
+        ULONG Pitch = FrameBufferData->PixelsPerScanLine * Bytes;
+        UefiBlitLogo((PUCHAR)VramAddress + UefiBgrtLogo.PositionY * Pitch +
+                     UefiBgrtLogo.PositionX * Bytes, Pitch);
+    }
 }
 
 VOID

@@ -181,6 +181,7 @@ InbvDriverInitialize(
     _In_ ULONG Count)
 {
     PCHAR CommandLine;
+    struct _LOADER_BOOT_GRAPHICS *Graphics = NULL;
     BOOLEAN ResetMode = FALSE; // By default do not reset the video mode
     ULONG i;
 
@@ -194,12 +195,26 @@ InbvDriverInitialize(
         /* Reset the video mode in case we do not have a custom boot logo */
         CommandLine = (LoaderBlock->LoadOptions ? _strupr(LoaderBlock->LoadOptions) : NULL);
         ResetMode   = (CommandLine == NULL) || (strstr(CommandLine, "BOOTLOGO") == NULL);
+        if (LoaderBlock->Extension && LoaderBlock->Extension->Size >= sizeof(LOADER_PARAMETER_EXTENSION) &&
+            LoaderBlock->FirmwareInformation.FirmwareTypeEfi &&
+            LoaderBlock->Extension->BootGraphics &&
+            (!CommandLine || (!strstr(CommandLine, "SOS") && !strstr(CommandLine, "NOGUIBOOT"))))
+        {
+            Graphics = LoaderBlock->Extension->BootGraphics;
+            ResetMode = FALSE;
+        }
     }
 
     /* Initialize the video */
     InbvBootDriverInstalled = VidInitialize(ResetMode);
     if (InbvBootDriverInstalled)
     {
+        if (Graphics)
+        {
+            InbvInitializeBootGraphics(Graphics);
+            LoaderBlock->Extension->BootGraphics = NULL;
+        }
+
         /* Find bitmap resources in the kernel */
         ResourceCount = min(Count, RTL_NUMBER_OF(ResourceList) - 1);
         for (i = 1; i <= ResourceCount; i++)
@@ -253,7 +268,7 @@ InbvReleaseLock(VOID)
     KiReleaseSpinLock(&BootDriverLock);
 
     /* If we were at dispatch level or lower, restore the old IRQL */
-    if (InbvOldIrql <= DISPATCH_LEVEL) KeLowerIrql(OldIrql);
+    if (OldIrql <= DISPATCH_LEVEL) KeLowerIrql(OldIrql);
 }
 
 VOID
@@ -269,6 +284,8 @@ InbvEnableBootDriver(
 
         /* Acquire the lock */
         InbvAcquireLock();
+
+        InbvStopBootGraphics();
 
         /* Cleanup the screen if we own it */
         if (InbvDisplayState == INBV_DISPLAY_STATE_OWNED) VidCleanUp();
@@ -290,6 +307,19 @@ InbvEnableBootDriver(
 
 VOID
 NTAPI
+InbvSetDisplayOwnership(
+    _In_ BOOLEAN DisplayOwned)
+{
+    InbvAcquireLock();
+    /* A bugcheck may take ownership while the boot display is still owned. */
+    InbvStopBootGraphics();
+    InbvDisplayState = DisplayOwned ? INBV_DISPLAY_STATE_OWNED :
+                                      INBV_DISPLAY_STATE_LOST;
+    InbvReleaseLock();
+}
+
+VOID
+NTAPI
 InbvAcquireDisplayOwnership(VOID)
 {
     /* Check if we have a callback and we're just acquiring it now */
@@ -300,18 +330,7 @@ InbvAcquireDisplayOwnership(VOID)
         InbvResetDisplayParameters(80, 50);
     }
 
-    /* Acquire the display */
-    InbvDisplayState = INBV_DISPLAY_STATE_OWNED;
-}
-
-VOID
-NTAPI
-InbvSetDisplayOwnership(
-    _In_ BOOLEAN DisplayOwned)
-{
-    /* Set the new display state */
-    InbvDisplayState = DisplayOwned ? INBV_DISPLAY_STATE_OWNED :
-                                      INBV_DISPLAY_STATE_LOST;
+    InbvSetDisplayOwnership(TRUE);
 }
 
 BOOLEAN
@@ -415,6 +434,7 @@ InbvNotifyDisplayOwnershipLost(
     {
         /* Acquire the lock and cleanup if we own the screen */
         InbvAcquireLock();
+        InbvStopBootGraphics();
         if (InbvDisplayState != INBV_DISPLAY_STATE_LOST) VidCleanUp();
 
         /* Set the reset callback and display state */

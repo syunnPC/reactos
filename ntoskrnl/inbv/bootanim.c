@@ -83,6 +83,7 @@ typedef enum _ROT_BAR_STATUS
 typedef enum _ROT_BAR_TYPE
 {
     RB_UNSPECIFIED,
+    RB_NATIVE,
     RB_SQUARE_CELLS,
     RB_PROGRESS_BAR
 } ROT_BAR_TYPE;
@@ -352,7 +353,12 @@ InbvRotationThread(
     ULONG X, Y, Index, Total;
     LARGE_INTEGER Delay = {{0}};
 
-    UNREFERENCED_PARAMETER(Context);
+    if (PtrToUlong(Context) == RB_NATIVE)
+    {
+        InbvAnimateBootGraphics();
+        PsTerminateSystemThread(STATUS_SUCCESS);
+        return;
+    }
 
     InbvAcquireLock();
     if (RotBarSelection == RB_SQUARE_CELLS)
@@ -438,6 +444,25 @@ InbvRotationThread(
 }
 
 CODE_SEG("INIT")
+static VOID
+StartRotationThread(ROT_BAR_TYPE Type)
+{
+    HANDLE ThreadHandle;
+    NTSTATUS Status;
+
+    if (RotBarThreadActive || Type == RB_UNSPECIFIED)
+        return;
+
+    Status = PsCreateSystemThread(&ThreadHandle, 0, NULL, NULL, NULL,
+                                  InbvRotationThread, UlongToPtr(Type));
+    if (NT_SUCCESS(Status))
+    {
+        RotBarThreadActive = TRUE;
+        ObCloseHandle(ThreadHandle, KernelMode);
+    }
+}
+
+CODE_SEG("INIT")
 VOID
 NTAPI
 InbvRotBarInit(VOID)
@@ -513,8 +538,6 @@ DisplayBootBitmap(
     UCHAR Buffer[RTL_NUMBER_OF(RotBarBuffer)];
     PVOID Bar = NULL, LineBmp = NULL;
     ROT_BAR_TYPE TempRotBarSelection = RB_UNSPECIFIED;
-    NTSTATUS Status;
-    HANDLE ThreadHandle = NULL;
 #endif
 
 #ifdef REACTOS_SKUS
@@ -533,6 +556,17 @@ DisplayBootBitmap(
 #endif
 
     ShowProgressBar = FALSE;
+
+    InbvAcquireLock();
+    if (TextMode)
+        InbvStopBootGraphics();
+    if (InbvBootGraphicsActive())
+    {
+        InbvReleaseLock();
+        StartRotationThread(RB_NATIVE);
+        return;
+    }
+    InbvReleaseLock();
 
     /* Check if this is text mode */
     if (TextMode)
@@ -757,23 +791,7 @@ DisplayBootBitmap(
         BootLogoFadeIn();
 
 #ifdef INBV_ROTBAR_IMPLEMENTED
-        if (!RotBarThreadActive && TempRotBarSelection != RB_UNSPECIFIED)
-        {
-            /* Start the animation thread */
-            Status = PsCreateSystemThread(&ThreadHandle,
-                                          0,
-                                          NULL,
-                                          NULL,
-                                          NULL,
-                                          InbvRotationThread,
-                                          NULL);
-            if (NT_SUCCESS(Status))
-            {
-                /* The thread has started, close the handle as we don't need it */
-                RotBarThreadActive = TRUE;
-                ObCloseHandle(ThreadHandle, KernelMode);
-            }
-        }
+        StartRotationThread(TempRotBarSelection);
 #endif // INBV_ROTBAR_IMPLEMENTED
 
         /* Set filter which will draw text display if needed */
@@ -800,7 +818,11 @@ FinalizeBootLogo(VOID)
 {
     /* Acquire lock and check the display state */
     InbvAcquireLock();
-    if (InbvGetDisplayState() == INBV_DISPLAY_STATE_OWNED)
+    if (InbvBootGraphicsActive())
+    {
+        InbvStopBootGraphics();
+    }
+    else if (InbvGetDisplayState() == INBV_DISPLAY_STATE_OWNED)
     {
         /* Clear the screen */
         VidSolidColorFill(0, 0, SCREEN_WIDTH-1, SCREEN_HEIGHT-1, BV_COLOR_BLACK);

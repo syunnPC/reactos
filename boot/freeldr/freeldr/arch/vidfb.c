@@ -8,6 +8,7 @@
 
 #include <freeldr.h>
 #include "vidfb.h"
+#include <drivers/bootvid/bootgraphics.h>
 #include "vgafont.h"
 
 #include <debug.h>
@@ -114,7 +115,7 @@ VidFbInitializeVideo(
     RtlZeroMemory(&framebufInfo, sizeof(framebufInfo));
 
     /* Verify framebuffer dimensions */
-    if ((ScreenWidth < 1) || (ScreenHeight < 1))
+    if (!ScreenWidth || !ScreenHeight || ScreenWidth > PixelsPerScanLine)
     {
         ERR("Invalid framebuffer dimensions\n");
         return FALSE;
@@ -128,23 +129,22 @@ VidFbInitializeVideo(
     framebufInfo.BitsPerPixel = BitsPerPixel;
 
     framebufInfo.BytesPerPixel = (BitsPerPixel + 7) / 8; // Round up to nearest byte.
-    framebufInfo.Delta = (PixelsPerScanLine * framebufInfo.BytesPerPixel + 3) & ~3;
-
-    /* Verify that the framebuffer fits inside the video RAM */
-    if (!(ScreenHeight * framebufInfo.Delta <= BufferSize))
+    if (BitsPerPixel != 32
+#ifdef UEFIBOOT
+        && BitsPerPixel != 24 && BitsPerPixel != 16
+#endif
+        )
     {
-        ERR("Framebuffer doesn't fit inside the video RAM (FB size: %lu, VRAM size: %lu)\n",
-            ScreenHeight * framebufInfo.Delta, BufferSize);
-        return FALSE;
-    }
-
-    /* We currently only support 32bpp */
-    if (BitsPerPixel != 32)
-    {
-        /* Unsupported BPP */
         ERR("Unsupported %lu bits per pixel format\n", BitsPerPixel);
         return FALSE;
     }
+
+    if (PixelsPerScanLine > BufferSize / framebufInfo.BytesPerPixel / ScreenHeight)
+    {
+        ERR("Framebuffer doesn't fit inside the video RAM\n");
+        return FALSE;
+    }
+    framebufInfo.Delta = PixelsPerScanLine * framebufInfo.BytesPerPixel;
 
     //ASSERT((BitsPerPixel <= 8 && !PixelMasks) || (BitsPerPixel > 8));
     if (BitsPerPixel > 8)
@@ -232,14 +232,15 @@ VidFbClearScreenColor(
     _In_ BOOLEAN FullScreen)
 {
     ULONG Line, Col;
-    PUINT32 p;
+    PUCHAR p;
 
     for (Line = 0; Line < framebufInfo.ScreenHeight - (FullScreen ? 0 : 2 * TOP_BOTTOM_LINES); Line++)
     {
-        p = (PUINT32)((PUCHAR)framebufInfo.BaseAddress + (Line + (FullScreen ? 0 : TOP_BOTTOM_LINES)) * framebufInfo.Delta);
+        p = (PUCHAR)framebufInfo.BaseAddress + (Line + (FullScreen ? 0 : TOP_BOTTOM_LINES)) * framebufInfo.Delta;
         for (Col = 0; Col < framebufInfo.ScreenWidth; Col++)
         {
-            *p++ = Color;
+            BootStorePixel(p, framebufInfo.BytesPerPixel, Color);
+            p += framebufInfo.BytesPerPixel;
         }
     }
 }
@@ -258,7 +259,7 @@ VidFbOutputChar(
     _In_ UINT32 BgColor)
 {
     const UCHAR* FontPtr;
-    PUINT32 Pixel;
+    PUCHAR Pixel;
     UCHAR Mask;
     ULONG Line, Col;
 
@@ -270,18 +271,20 @@ VidFbOutputChar(
     }
 
     FontPtr = BitmapFont8x16 + Char * CHAR_HEIGHT;
-    Pixel = (PUINT32)((PUCHAR)framebufInfo.BaseAddress +
-            (Y + TOP_BOTTOM_LINES) * framebufInfo.Delta + X * sizeof(UINT32));
+    Pixel = (PUCHAR)framebufInfo.BaseAddress +
+            (Y + TOP_BOTTOM_LINES) * framebufInfo.Delta + X * framebufInfo.BytesPerPixel;
 
     for (Line = 0; Line < CHAR_HEIGHT; Line++)
     {
         Mask = 0x80;
         for (Col = 0; Col < CHAR_WIDTH; Col++)
         {
-            Pixel[Col] = (0 != (FontPtr[Line] & Mask) ? FgColor : BgColor);
+            BootStorePixel(Pixel + Col * framebufInfo.BytesPerPixel,
+                           framebufInfo.BytesPerPixel,
+                           (FontPtr[Line] & Mask) ? FgColor : BgColor);
             Mask = Mask >> 1;
         }
-        Pixel = (PUINT32)((PUCHAR)Pixel + framebufInfo.Delta);
+        Pixel += framebufInfo.Delta;
     }
 }
 
@@ -318,15 +321,19 @@ VidFbScrollUp(
     _In_ UINT32 Color,
     _In_ ULONG Scroll)
 {
-    PUINT32 Dst = (PUINT32)((PUCHAR)framebufInfo.BaseAddress + TOP_BOTTOM_LINES * framebufInfo.Delta);
-    PUINT32 Src = (PUINT32)((PUCHAR)framebufInfo.BaseAddress + (TOP_BOTTOM_LINES + Scroll) * framebufInfo.Delta);
-    ULONG PixelCount = framebufInfo.ScreenWidth * ((framebufInfo.ScreenHeight - 2 * TOP_BOTTOM_LINES) - Scroll);
+    ULONG Height = framebufInfo.ScreenHeight - 2 * TOP_BOTTOM_LINES;
+    ULONG Bytes = framebufInfo.BytesPerPixel;
+    PUCHAR Dst = (PUCHAR)framebufInfo.BaseAddress + TOP_BOTTOM_LINES * framebufInfo.Delta;
 
-    while (PixelCount--)
-        *Dst++ = *Src++;
-
-    for (PixelCount = 0; PixelCount < framebufInfo.ScreenWidth * Scroll; PixelCount++)
-        *Dst++ = Color;
+    Scroll = min(Scroll, Height);
+    RtlMoveMemory(Dst, Dst + Scroll * framebufInfo.Delta, (Height - Scroll) * framebufInfo.Delta);
+    Dst += (Height - Scroll) * framebufInfo.Delta;
+    while (Scroll--)
+    {
+        for (ULONG Col = 0; Col < framebufInfo.ScreenWidth; ++Col)
+            BootStorePixel(Dst + Col * Bytes, Bytes, Color);
+        Dst += framebufInfo.Delta;
+    }
 }
 
 #if 0
@@ -388,10 +395,17 @@ FbConsAttrToSingleColor(
     UCHAR Intensity;
     Intensity = (0 == (Attr & 0x08) ? 127 : 255);
 
+#ifdef UEFIBOOT
+    return BootPackRgb(&FrameBufferData,
+                       (Attr & 4) ? Intensity : 0,
+                       (Attr & 2) ? Intensity : 0,
+                       (Attr & 1) ? Intensity : 0);
+#else
     return 0xff000000 |
            (0 == (Attr & 0x04) ? 0 : (Intensity << 16)) |
            (0 == (Attr & 0x02) ? 0 : (Intensity << 8)) |
            (0 == (Attr & 0x01) ? 0 : Intensity);
+#endif
 }
 
 /**
