@@ -81,3 +81,110 @@ NtDisplayClose(PNT_DISPLAY Display)
         RtlFreeHeap(RtlGetProcessHeap(), 0, Display->Image.Pixels);
     RtlZeroMemory(Display, sizeof(*Display));
 }
+
+static NTSTATUS
+DisplayControl(
+    _In_ PNT_DISPLAY Display,
+    _In_ ULONG Code,
+    _In_opt_ PVOID Input,
+    _In_ ULONG InputLength,
+    _Out_opt_ PVOID Output,
+    _In_ ULONG OutputLength)
+{
+    IO_STATUS_BLOCK Io;
+    NTSTATUS Status;
+
+    Status = NtDeviceIoControlFile(Display->Handle, NULL, NULL, NULL, &Io, Code,
+                                   Input, InputLength, Output, OutputLength);
+    if (NT_SUCCESS(Status) && Io.Information != OutputLength)
+        return STATUS_INVALID_BUFFER_SIZE;
+    return Status;
+}
+
+NTSTATUS NTAPI
+NtDisplayEnumMode(_In_ PNT_DISPLAY Display, _In_ ULONG Index, _Out_ BOOT_DISPLAY_MODE *Mode)
+{
+    return DisplayControl(Display, IOCTL_BOOT_DISPLAY_ENUM_MODE, &Index, sizeof(Index), Mode, sizeof(*Mode));
+}
+
+static NTSTATUS
+DisplayAllocateImage(_In_ const BOOT_DISPLAY_MODE *Mode, _Out_ NT_COMPOSE_IMAGE *Image)
+{
+    if (!SurfaceValidSize(Mode->Width, Mode->Height) || Mode->Width > MAXULONG / sizeof(ULONG) / Mode->Height)
+        return STATUS_INVALID_BUFFER_SIZE;
+    Image->Width = Image->Pitch = Mode->Width;
+    Image->Height = Mode->Height;
+    Image->Pixels = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY,
+                                    (SIZE_T)Mode->Width * Mode->Height * sizeof(ULONG));
+    return Image->Pixels ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+}
+
+NTSTATUS NTAPI
+NtDisplayQueryMode(_Inout_ PNT_DISPLAY Display, _Out_ BOOT_DISPLAY_STATE *State)
+{
+    NT_COMPOSE_IMAGE Image;
+    NTSTATUS Status;
+
+    Status = DisplayControl(Display, IOCTL_BOOT_DISPLAY_QUERY_MODE, NULL, 0, State, sizeof(*State));
+    if (!NT_SUCCESS(Status) ||
+        (State->Mode.Width == Display->Image.Width && State->Mode.Height == Display->Image.Height))
+        return Status;
+
+    Status = DisplayAllocateImage(&State->Mode, &Image);
+    if (NT_SUCCESS(Status))
+    {
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Display->Image.Pixels);
+        Display->Image = Image;
+    }
+    return Status;
+}
+
+NTSTATUS NTAPI
+NtDisplaySetMode(_Inout_ PNT_DISPLAY Display, _In_ ULONG Index, _In_ ULONG ConfirmTimeoutMs)
+{
+    BOOT_DISPLAY_SET Set = {Index, ConfirmTimeoutMs};
+    BOOT_DISPLAY_MODE Mode;
+    NT_COMPOSE_IMAGE Image;
+    NTSTATUS Status;
+
+    Status = NtDisplayEnumMode(Display, Index, &Mode);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = DisplayAllocateImage(&Mode, &Image);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = DisplayControl(Display, IOCTL_BOOT_DISPLAY_SET_MODE, &Set, sizeof(Set), NULL, 0);
+    if (NT_SUCCESS(Status))
+    {
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Display->Image.Pixels);
+        Display->Image = Image;
+    }
+    else
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Image.Pixels);
+    return Status;
+}
+
+NTSTATUS NTAPI
+NtDisplayConfirmMode(_In_ PNT_DISPLAY Display)
+{
+    return DisplayControl(Display, IOCTL_BOOT_DISPLAY_CONFIRM_MODE, NULL, 0, NULL, 0);
+}
+
+NTSTATUS NTAPI
+NtDisplayResetMode(_Inout_ PNT_DISPLAY Display)
+{
+    BOOT_DISPLAY_STATE State;
+    NTSTATUS Status = DisplayControl(Display, IOCTL_BOOT_DISPLAY_RESET_MODE, NULL, 0, NULL, 0);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = NtDisplayQueryMode(Display, &State);
+    if (Status == STATUS_INVALID_DEVICE_STATE)
+    {
+        /* A legacy VGA boot console has no linear image after reset. */
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Display->Image.Pixels);
+        RtlZeroMemory(&Display->Image, sizeof(Display->Image));
+        return STATUS_SUCCESS;
+    }
+    return Status;
+}

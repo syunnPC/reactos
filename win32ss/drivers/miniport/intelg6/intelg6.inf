@@ -1,0 +1,54 @@
+[Version]
+Signature = "$Windows NT$"
+Class = Display
+ClassGUID = {4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider = %ReactOS%
+DriverVer = 12/20/2026,1.0.0.0
+
+[Manufacturer]
+%Intel% = Graphics
+
+[Graphics]
+%Device% = Gen6,PCI\VEN_8086&DEV_0126
+%Device% = Gen6,PCI\VEN_8086&DEV_0102
+%Device% = Gen6,PCI\VEN_8086&DEV_0106
+%Device% = Gen6,PCI\VEN_8086&DEV_0112
+%Device% = Gen6,PCI\VEN_8086&DEV_0116
+%Device% = Gen6,PCI\VEN_8086&DEV_0122
+%Device% = Gen6,PCI\VEN_8086&DEV_010A
+%Device% = Gen6,PCI\VEN_8086&DEV_010B
+
+[DestinationDirs]
+Miniport = 12
+DisplayDriver = 11
+
+[Gen6]
+CopyFiles = Miniport, DisplayDriver
+
+[Miniport]
+intelg6.sys
+
+[DisplayDriver]
+framebuf.dll
+
+[Gen6.SoftwareSettings]
+AddReg = Settings
+
+[Settings]
+HKR,,InstalledDisplayDrivers,0x00010000,framebuf
+HKR,,VgaCompatible,0x00010001,0
+
+[Gen6.Services]
+AddService = intelg6,0x00000002,Service
+
+[Service]
+ServiceType = 1
+StartType = 3
+ErrorControl = 0
+ServiceBinary = %12%\intelg6.sys
+LoadOrderGroup = Video
+
+[Strings]
+ReactOS = "ReactOS Project"
+Intel = "Intel Corporation"
+Device = "Intel Sandy Bridge HD Graphics"

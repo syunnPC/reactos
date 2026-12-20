@@ -143,6 +143,238 @@ InbvMonitorThread(
     }
 }
 
+static NTSTATUS
+ScrProviderRequest(
+    _In_ PDEVICE_EXTENSION Device,
+    _Inout_ BOOT_DISPLAY_REQUEST *Request)
+{
+    Request->Status = STATUS_DEVICE_NOT_CONNECTED;
+    if (Device->Provider)
+        ExNotifyCallback(Device->Provider, Request, NULL);
+    return Request->Status;
+}
+
+static NTSTATUS
+ScrReleaseProvider(_Inout_ PDEVICE_EXTENSION Device)
+{
+    BOOT_DISPLAY_REQUEST Request = {BootDisplayRelease};
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (Device->Provider)
+    {
+        Status = ScrProviderRequest(Device, &Request);
+        ObDereferenceObject(Device->Provider);
+        Device->Provider = NULL;
+        Device->Deadline = 0;
+        KeSetEvent(&Device->ModeEvent, IO_NO_INCREMENT, FALSE);
+        ++Device->ModeGeneration;
+    }
+    return Status;
+}
+
+static NTSTATUS
+ScrRestoreBootDisplay(_Inout_ PDEVICE_EXTENSION Device)
+{
+    NTSTATUS Status = ScrReleaseProvider(Device);
+
+    if (NT_SUCCESS(Status) && Device->VideoConfig.BitsPerPixel)
+    {
+        Status = ScrMapFramebuffer(Device, TRUE);
+        if (NT_SUCCESS(Status))
+            return Status;
+    }
+
+    /* A VGA boot console or a failed remap has no linear pixel target. */
+    Device->PixelMode = FALSE;
+    Device->Enabled = FALSE;
+    if (!InbvCheckDisplayOwnership())
+    {
+        InbvNotifyDisplayOwnershipLost(NULL);
+        InbvAcquireDisplayOwnership();
+    }
+    return Status;
+}
+
+static NTSTATUS
+ScrAcquireProvider(_Inout_ PDEVICE_EXTENSION Device, _Out_ BOOT_DISPLAY_INFO *Info)
+{
+    UNICODE_STRING Name = RTL_CONSTANT_STRING(BOOT_DISPLAY_CALLBACK);
+    OBJECT_ATTRIBUTES Attributes;
+    BOOT_DISPLAY_REQUEST Request = {BootDisplayAcquire};
+    NTSTATUS Status;
+
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    Status = ExCreateCallback(&Device->Provider, &Attributes, FALSE, FALSE);
+    if (!NT_SUCCESS(Status))
+        return STATUS_NOT_SUPPORTED;
+    Status = ScrProviderRequest(Device, &Request);
+    if (!NT_SUCCESS(Status))
+    {
+        ObDereferenceObject(Device->Provider);
+        Device->Provider = NULL;
+        return Status;
+    }
+    /* Claim the adapter before replacing INBV's current reset callback. */
+    ScrEnable(Device);
+    Device->PixelMode = TRUE;
+    Request.Operation = BootDisplaySet;
+    Status = ScrProviderRequest(Device, &Request);
+    if (!NT_SUCCESS(Status))
+    {
+        ScrReleaseProvider(Device);
+        return Status;
+    }
+    Device->Mode = Request.State.Mode;
+    ++Device->ModeGeneration;
+    Info->Width = Device->Mode.Width;
+    Info->Height = Device->Mode.Height;
+    return STATUS_SUCCESS;
+}
+
+/* The wait and the modeset both run at PASSIVE_LEVEL. A confirmation,
+ * close or new deadline wakes the same waiter to recheck under Lock. */
+static VOID NTAPI
+ScrModeThread(_In_ PVOID Context)
+{
+    PDEVICE_EXTENSION Device = Context;
+    LARGE_INTEGER Delay;
+    BOOT_DISPLAY_REQUEST Request = {BootDisplayRollback};
+
+    for (;;)
+    {
+        KeWaitForSingleObject(&Device->Lock, Executive, KernelMode, FALSE, NULL);
+        if (!Device->Deadline)
+            break;
+        Delay.QuadPart = (LONGLONG)KeQueryInterruptTime() - Device->Deadline;
+        if (Delay.QuadPart >= 0)
+        {
+            if (NT_SUCCESS(ScrProviderRequest(Device, &Request)))
+            {
+                Device->Mode = Request.State.Mode;
+                ++Device->ModeGeneration;
+            }
+            else
+            {
+                ScrRestoreBootDisplay(Device);
+            }
+            Device->Deadline = 0;
+            break;
+        }
+        KeClearEvent(&Device->ModeEvent);
+        KeReleaseMutex(&Device->Lock, FALSE);
+        KeWaitForSingleObject(&Device->ModeEvent, Executive, KernelMode, FALSE, &Delay);
+    }
+    Device->ModeThread = FALSE;
+    KeReleaseMutex(&Device->Lock, FALSE);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static NTSTATUS
+ScrModeControl(
+    _Inout_ PDEVICE_EXTENSION Device,
+    _In_ ULONG Code,
+    _Inout_ PVOID Buffer,
+    _In_ ULONG InputLength,
+    _In_ ULONG OutputLength,
+    _Out_ PULONG_PTR Information)
+{
+    BOOT_DISPLAY_REQUEST Request = {BootDisplayQuery};
+    BOOT_DISPLAY_STATE *State = &Request.State;
+    PCM_FRAMEBUF_DEVICE_DATA Config = &Device->VideoConfig;
+    OBJECT_ATTRIBUTES Attributes = RTL_CONSTANT_OBJECT_ATTRIBUTES(NULL, OBJ_KERNEL_HANDLE);
+    HANDLE Thread;
+    NTSTATUS Status;
+    ULONG Length;
+
+    if (!Device->PixelMode)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    switch (Code)
+    {
+        case IOCTL_BOOT_DISPLAY_ENUM_MODE:
+        case IOCTL_BOOT_DISPLAY_QUERY_MODE:
+            Length = sizeof(*State);
+            if (Code == IOCTL_BOOT_DISPLAY_ENUM_MODE)
+            {
+                if (InputLength < sizeof(ULONG))
+                    return STATUS_INVALID_PARAMETER;
+                Request.Operation = BootDisplayEnumerate;
+                Request.Set.ModeIndex = *(PULONG)Buffer;
+                Length = sizeof(State->Mode);
+            }
+            if (OutputLength < Length)
+                return STATUS_BUFFER_TOO_SMALL;
+            if (Device->Provider)
+            {
+                Status = ScrProviderRequest(Device, &Request);
+                if (!NT_SUCCESS(Status))
+                    return Status;
+            }
+            else
+            {
+                if (Request.Set.ModeIndex)
+                    return STATUS_INVALID_PARAMETER;
+                State->ModeCount = 1;
+                State->Mode.Width = Config->ScreenWidth;
+                State->Mode.Height = Config->ScreenHeight;
+                State->Mode.BitsPerPixel = Config->BitsPerPixel;
+                State->Mode.Flags = BOOT_MODE_FIRMWARE;
+                State->Stride = Device->Frame.Stride;
+            }
+            State->ModeGeneration = Device->ModeGeneration;
+            State->Pending = Device->Deadline != 0;
+            RtlCopyMemory(Buffer, State, Length);
+            *Information = Length;
+            return STATUS_SUCCESS;
+
+        case IOCTL_BOOT_DISPLAY_SET_MODE:
+            if (InputLength < sizeof(Request.Set))
+                return STATUS_INVALID_PARAMETER;
+            if (!Device->Provider)
+                return STATUS_NOT_SUPPORTED;
+            if (Device->Deadline)
+                return STATUS_DEVICE_BUSY;
+            Request.Operation = BootDisplaySet;
+            Request.Set = *(BOOT_DISPLAY_SET *)Buffer;
+            if (Request.Set.ConfirmTimeoutMs && !Device->ModeThread)
+            {
+                Status = PsCreateSystemThread(&Thread, 0, &Attributes, NULL, NULL, ScrModeThread, Device);
+                if (!NT_SUCCESS(Status))
+                    return Status;
+                ZwClose(Thread);
+                Device->ModeThread = TRUE;
+            }
+            Status = ScrProviderRequest(Device, &Request);
+            if (NT_SUCCESS(Status))
+            {
+                Device->Mode = State->Mode;
+                ++Device->ModeGeneration;
+                if (Request.Set.ConfirmTimeoutMs)
+                {
+                    Device->Deadline = KeQueryInterruptTime() + (LONGLONG)Request.Set.ConfirmTimeoutMs * 10000;
+                    KeSetEvent(&Device->ModeEvent, IO_NO_INCREMENT, FALSE);
+                }
+            }
+            return Status;
+
+        case IOCTL_BOOT_DISPLAY_CONFIRM_MODE:
+            if (!Device->Deadline || (LONGLONG)KeQueryInterruptTime() >= Device->Deadline)
+                return STATUS_INVALID_DEVICE_STATE;
+            Request.Operation = BootDisplayConfirm;
+            Status = ScrProviderRequest(Device, &Request);
+            if (NT_SUCCESS(Status))
+            {
+                Device->Deadline = 0;
+                KeSetEvent(&Device->ModeEvent, IO_NO_INCREMENT, FALSE);
+            }
+            return Status;
+
+        case IOCTL_BOOT_DISPLAY_RESET_MODE:
+            return Device->Provider ? ScrRestoreBootDisplay(Device) : STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
 static VOID
 ScrDisable(
     _Inout_ PDEVICE_EXTENSION DeviceExtension)
@@ -152,6 +384,7 @@ ScrDisable(
     if (Screen->Cells || DeviceExtension->PixelMode)
     {
         DeviceExtension->Enabled = FALSE;
+        ScrReleaseProvider(DeviceExtension);
         if (!InbvCheckDisplayOwnership())
         {
             InbvNotifyDisplayOwnershipLost(NULL);
@@ -252,11 +485,12 @@ ScrAcquireDisplay(
 {
     NTSTATUS Status;
 
-    if (!DeviceExtension->VideoConfig.BitsPerPixel)
-        return STATUS_NOT_SUPPORTED;
-
     ScrDisable(DeviceExtension);
-    Status = ScrMapFramebuffer(DeviceExtension, TRUE);
+    Status = ScrAcquireProvider(DeviceExtension, Info);
+    if (NT_SUCCESS(Status))
+        return Status;
+    if (Status != STATUS_DEVICE_BUSY && DeviceExtension->VideoConfig.BitsPerPixel)
+        Status = ScrMapFramebuffer(DeviceExtension, TRUE);
     if (!NT_SUCCESS(Status))
     {
         ScrDisable(DeviceExtension);
@@ -265,6 +499,7 @@ ScrAcquireDisplay(
 
     DeviceExtension->PixelMode = TRUE;
     ScrEnable(DeviceExtension);
+    ++DeviceExtension->ModeGeneration;
     Info->Width = DeviceExtension->VideoConfig.ScreenWidth;
     Info->Height = DeviceExtension->VideoConfig.ScreenHeight;
     return STATUS_SUCCESS;
@@ -279,14 +514,16 @@ ScrUpdateDisplay(
 {
     const BOOT_DISPLAY_UPDATE *Update = Irp->AssociatedIrp.SystemBuffer;
     PCM_FRAMEBUF_DEVICE_DATA Config = &DeviceExtension->VideoConfig;
+    ULONG Width = DeviceExtension->Provider ? DeviceExtension->Mode.Width : Config->ScreenWidth;
+    ULONG Height = DeviceExtension->Provider ? DeviceExtension->Mode.Height : Config->ScreenHeight;
     ULONGLONG Length;
     PUCHAR Source;
 
     if (!DeviceExtension->PixelMode)
         return STATUS_INVALID_DEVICE_STATE;
     if (InputLength < sizeof(*Update) || !Update->Width || !Update->Height ||
-        Update->X >= Config->ScreenWidth || Update->Y >= Config->ScreenHeight ||
-        Update->Width > Config->ScreenWidth - Update->X || Update->Height > Config->ScreenHeight - Update->Y ||
+        Update->X >= Width || Update->Y >= Height ||
+        Update->Width > Width - Update->X || Update->Height > Height - Update->Y ||
         Update->Width > Update->Stride / sizeof(ULONG))
     {
         return STATUS_INVALID_PARAMETER;
@@ -306,6 +543,13 @@ ScrUpdateDisplay(
         if (InbvCheckDisplayOwnership())
             return STATUS_DEVICE_NOT_READY;
         ScrEnable(DeviceExtension);
+    }
+    if (DeviceExtension->Provider)
+    {
+        BOOT_DISPLAY_REQUEST Request = {BootDisplayPresent};
+        Request.Update = Update;
+        Request.Pixels = Source;
+        return ScrProviderRequest(DeviceExtension, &Request);
     }
     return ScrBlitFramebuffer(DeviceExtension, Update, Source);
 }
@@ -502,6 +746,11 @@ ScrIoControl(
 
     Irp->IoStatus.Information = 0;
     KeWaitForSingleObject(&DeviceExtension->Lock, Executive, KernelMode, FALSE, NULL);
+    if (Code >= IOCTL_BOOT_DISPLAY_ENUM_MODE && Code <= IOCTL_BOOT_DISPLAY_RESET_MODE)
+    {
+        Status = ScrModeControl(DeviceExtension, Code, Buffer, InputLength, OutputLength, &Irp->IoStatus.Information);
+        goto Complete;
+    }
     if (DeviceExtension->PixelMode && Code != IOCTL_BOOT_DISPLAY_ACQUIRE &&
         Code != IOCTL_BOOT_DISPLAY_UPDATE && Code != IOCTL_CONSOLE_RESET_SCREEN)
     {
@@ -737,6 +986,7 @@ DriverEntry(
     DPRINT("Screen Driver 0.0.6\n");
 
     DriverObject->MajorFunction[IRP_MJ_CREATE] = ScrCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = ScrCreateClose;
     DriverObject->MajorFunction[IRP_MJ_CLOSE]  = ScrCreateClose;
     DriverObject->MajorFunction[IRP_MJ_READ]   = ScrDispatch;
     DriverObject->MajorFunction[IRP_MJ_WRITE]  = ScrWrite;
@@ -759,6 +1009,7 @@ DriverEntry(
     {
         DisplayDevice = DeviceObject->DeviceExtension;
         KeInitializeMutex(&DisplayDevice->Lock, 0);
+        KeInitializeEvent(&DisplayDevice->ModeEvent, NotificationEvent, FALSE);
         ScrDisable(DisplayDevice);
         ScrFindFramebuffer(DisplayDevice);
         DeviceObject->Flags |= DO_BUFFERED_IO;

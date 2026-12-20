@@ -461,7 +461,12 @@ IntVideoPortMapMemory(
             TAG_VIDEO_PORT);
 
          if (AddressMapping == NULL)
-            return MappedAddress;
+         {
+            MmUnmapIoSpace(MappedAddress, NumberOfUchars);
+            if (Status)
+               *Status = ERROR_NOT_ENOUGH_MEMORY;
+            return NULL;
+         }
 
          RtlZeroMemory(AddressMapping, sizeof(VIDEO_PORT_ADDRESS_MAPPING));
          AddressMapping->NumberOfUchars = NumberOfUchars;

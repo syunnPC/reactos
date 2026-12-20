@@ -33,6 +33,10 @@ function(add_minwin_profiles prefix title boot_device boot_options)
     add_minwin_entry(${prefix}_Serial "${title}, ${serial_title}" " ${serial_options}")
     add_minwin_entry(${prefix}_JIS "${title}, Japanese keyboard" " /MINWINKEYBOARD=JIS")
 
+    if(TARGET intelg6)
+        add_minwin_entry(${prefix}_SafeVideo "${title}, Firmware display" " /MINWINSAFEVIDEO")
+    endif()
+
     set(boot_entries "${boot_entries}" PARENT_SCOPE)
     set(boot_sections "${boot_sections}" PARENT_SCOPE)
 endfunction()
@@ -71,7 +75,7 @@ endif()
 
 set(system_files
     ntoskrnl hal kdcom lfbbvid
-    ntdll smss autochk ntinit ntsh ntview elfss psxss)
+    ntdll smss autochk ntinit ntsh ntview elfss psxss ntdisplay_test)
 foreach(module lxabi ntkrnlmp halacpi halaacpi halapic halmacpi halmp)
     if(TARGET ${module})
         list(APPEND system_files ${module})
@@ -108,6 +112,9 @@ set(drivers
     atapi pciidex scsiport buslogic
     classpnp disk cdrom partmgr mountmgr ramdisk
     fs_rec fastfat ntfs cdfs btrfs npfs msfs)
+if(TARGET intelg6)
+    list(APPEND drivers videoprt intelg6)
+endif()
 if(ENABLE_UNIATA)
     list(APPEND drivers uniata)
 else()

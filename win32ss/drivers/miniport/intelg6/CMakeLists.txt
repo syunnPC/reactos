@@ -1,0 +1,7 @@
+add_library(intelg6 MODULE miniport.c display.c connector.c intelg6.rc)
+set_module_type(intelg6 kernelmodedriver)
+target_link_libraries(intelg6 libcntpr)
+add_importlibs(intelg6 videoprt ntoskrnl hal)
+add_cd_file(TARGET intelg6 DESTINATION reactos/system32/drivers FOR all)
+add_registry_inf(intelg6_reg.inf)
+add_driver_inf(intelg6 intelg6.inf)

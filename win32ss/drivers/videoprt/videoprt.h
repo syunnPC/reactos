@@ -23,6 +23,7 @@
 #define VIDEOPRT_H
 
 #include <ntifs.h>
+#include <reactos/drivers/blue/provider.h>
 
 #define __BROKEN__
 #include <miniport.h>
@@ -116,8 +117,13 @@ typedef struct _VIDEO_PORT_DEVICE_EXTENSTION
    BOOLEAN IsVgaDriver;
    BOOLEAN IsVgaDetect;
    BOOLEAN ReportDevice;
+   PBOOT_DISPLAY_PROVIDER Provider;
+   PVOID Registration;
    CHAR POINTER_ALIGNMENT MiniPortDeviceExtension[1];
 } VIDEO_PORT_DEVICE_EXTENSION, *PVIDEO_PORT_DEVICE_EXTENSION;
+
+VOID
+IntStopDisplayProvider(_Inout_ PVIDEO_PORT_DEVICE_EXTENSION Device, _In_ BOOLEAN Surprise);
 
 typedef struct _VIDEO_PORT_CHILD_EXTENSION
 {

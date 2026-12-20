@@ -150,3 +150,5 @@
 @ stdcall VideoPortZeroMemory(ptr long) NTOSKRNL.RtlZeroMemory
 @ stdcall VpNotifyEaData(ptr ptr)
 @ stdcall WdDdiWatchdogDpcCallback(ptr ptr ptr ptr)
+@ stdcall VideoPortRegisterDisplayProvider(ptr ptr)
+@ stdcall VideoPortIsBaseVideo()

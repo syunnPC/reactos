@@ -34,6 +34,7 @@
 ULONG VideoDebugLevel = 0;
 
 BOOLEAN VpBaseVideo = FALSE;
+static BOOLEAN VpSafeVideo;
 BOOLEAN VpNoVesa = FALSE;
 
 PKPROCESS CsrProcess = NULL;
@@ -707,6 +708,7 @@ IntVideoPortFindAdapter(
     return STATUS_SUCCESS;
 
 Failure:
+    IntStopDisplayProvider(DeviceExtension, FALSE);
     RtlFreeUnicodeString(&DeviceExtension->RegistryPath);
     if (DeviceExtension->NextDeviceObject)
         IoDetachDevice(DeviceExtension->NextDeviceObject);
@@ -861,7 +863,7 @@ IntLoadRegistryParameters(VOID)
     }
 
     /* Allocate it */
-    KeyInfo = ExAllocatePoolWithTag(PagedPool, Length, TAG_VIDEO_PORT);
+    KeyInfo = ExAllocatePoolWithTag(PagedPool, Length + sizeof(WCHAR), TAG_VIDEO_PORT);
     if (!KeyInfo)
     {
         VideoPortDebugPrint(Error, "Out of memory\n");
@@ -893,7 +895,8 @@ IntLoadRegistryParameters(VOID)
         return;
     }
 
-    /* Check if BASEVIDEO or NOVESA is present in the start options */
+    ((PWCHAR)KeyInfo->Data)[KeyInfo->DataLength / sizeof(WCHAR)] = UNICODE_NULL;
+    VpSafeVideo = wcsstr((PWCHAR)KeyInfo->Data, L"MINWINSAFEVIDEO") != NULL;
     if (wcsstr((PWCHAR)KeyInfo->Data, L"BASEVIDEO"))
         VpBaseVideo = TRUE;
     if (wcsstr((PWCHAR)KeyInfo->Data, L"NOVESA"))
@@ -954,6 +957,7 @@ VideoPortInitialize(
     PVIDEO_PORT_DRIVER_EXTENSION DriverExtension;
     BOOLEAN PnpDriver = FALSE, LegacyDetection = FALSE;
     static BOOLEAN FirstInitialization = FALSE;
+    static BOOLEAN BiosInitialized = FALSE;
 
     TRACE_(VIDEOPRT, "VideoPortInitialize\n");
 
@@ -964,13 +968,6 @@ VideoPortInitialize(
         KeInitializeMutex(&VgaSyncLock, 0);
         KeInitializeSpinLock(&HwResetAdaptersLock);
         IntLoadRegistryParameters();
-
-        Status = IntInitializeInt10();
-        if (!NT_SUCCESS(Status))
-        {
-            ERR_(VIDEOPRT, "IntInitializeInt10(FirstInit) failed: 0x%lx\n", Status);
-            // return Status; // Let's continue and hope for the best...
-        }
     }
 
     /* As a first thing do parameter checks */
@@ -1027,6 +1024,17 @@ VideoPortInitialize(
     {
         INFO_(VIDEOPRT, "The miniport is a PnP miniport driver\n");
         PnpDriver = TRUE;
+    }
+
+    /* Initialize BIOS services separately from the PnP port infrastructure. */
+    if (!BiosInitialized && HwInitializationData->HwInitDataSize >=
+        FIELD_OFFSET(VIDEO_HW_INITIALIZATION_DATA, HwLegacyResourceCount) + sizeof(ULONG) &&
+        HwInitializationData->HwLegacyResourceCount)
+    {
+        BiosInitialized = TRUE;
+        Status = IntInitializeInt10();
+        if (!NT_SUCCESS(Status))
+            WARN_(VIDEOPRT, "BIOS initialization failed: 0x%lx\n", Status);
     }
 
     /* Check if legacy detection should be applied */
@@ -1930,4 +1938,69 @@ NTAPI
 VideoPortIsNoVesa(VOID)
 {
     return VpNoVesa;
+}
+
+static VOID NTAPI
+IntDisplayCallback(
+    _In_ PVOID Context,
+    _In_ PVOID Argument1,
+    _In_ PVOID Argument2)
+{
+    PVIDEO_PORT_DEVICE_EXTENSION Device = Context;
+    BOOT_DISPLAY_REQUEST *Request = Argument1;
+
+    if (Request && Request->Operation <= BootDisplayRelease)
+        Device->Provider(Device->MiniPortDeviceExtension, Request);
+}
+
+BOOLEAN NTAPI
+VideoPortIsBaseVideo(VOID)
+{
+    return VpBaseVideo || VpSafeVideo;
+}
+
+NTSTATUS NTAPI
+VideoPortRegisterDisplayProvider(
+    _In_ PVOID Context,
+    _In_ PBOOT_DISPLAY_PROVIDER Provider)
+{
+    PVIDEO_PORT_DEVICE_EXTENSION Device = VIDEO_PORT_GET_DEVICE_EXTENSION(Context);
+    UNICODE_STRING Name = RTL_CONSTANT_STRING(BOOT_DISPLAY_CALLBACK);
+    OBJECT_ATTRIBUTES Attributes;
+    PCALLBACK_OBJECT Callback;
+    NTSTATUS Status;
+
+    if (VideoPortIsBaseVideo() || !Provider || Device->Provider)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    /* A named callback works in either load order and needs no CSRSS open. */
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+    Status = ExCreateCallback(&Callback, &Attributes, TRUE, FALSE);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Device->Provider = Provider;
+    Device->Registration = ExRegisterCallback(Callback, IntDisplayCallback, Device);
+    ObDereferenceObject(Callback);
+    if (!Device->Registration)
+    {
+        Device->Provider = NULL;
+        return STATUS_DEVICE_BUSY;
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID
+IntStopDisplayProvider(_Inout_ PVIDEO_PORT_DEVICE_EXTENSION Device, _In_ BOOLEAN Surprise)
+{
+    BOOT_DISPLAY_REQUEST Request = {0};
+
+    if (!Device->Provider)
+        return;
+
+    ExUnregisterCallback(Device->Registration);
+    Device->Registration = NULL;
+    Request.Operation = Surprise ? BootDisplayRemove : BootDisplayStop;
+    Device->Provider(Device->MiniPortDeviceExtension, &Request);
+    Device->Provider = NULL;
 }

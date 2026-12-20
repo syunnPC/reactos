@@ -33,6 +33,7 @@
 static PVIDEO_WIN32K_CALLOUT Win32kCallout = NULL;
 static HANDLE InbvThreadHandle = NULL;
 static BOOLEAN InbvMonitoring = FALSE;
+static BOOLEAN BiosAddressSpace;
 
 /* PRIVATE FUNCTIONS **********************************************************/
 
@@ -74,21 +75,24 @@ IntVideoPortResetDisplayParametersEx(
     _In_ ULONG Rows,
     _In_ BOOLEAN CalledByInbv)
 {
-    BOOLEAN Success = TRUE; // Suppose we don't need to perform a full reset.
+    BOOLEAN Success = TRUE;
     KIRQL OldIrql;
     PLIST_ENTRY PrevEntry, Entry;
     PVIDEO_PORT_DEVICE_EXTENSION DeviceExtension;
     PVIDEO_PORT_DRIVER_EXTENSION DriverExtension;
 
-    /* Check if we are at dispatch level or lower, and acquire the lock */
+    /* INBV may interrupt the owner of this lock during a bugcheck. */
     OldIrql = KeGetCurrentIrql();
-    if (OldIrql <= DISPATCH_LEVEL)
+    if (OldIrql > DISPATCH_LEVEL)
     {
-        /* Loop until the lock is free, then raise IRQL to dispatch level */
-        while (!KeTestSpinLock(&HwResetAdaptersLock));
-        KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
+        if (!KeTestSpinLock(&HwResetAdaptersLock) ||
+            !KeTryToAcquireSpinLockAtDpcLevel(&HwResetAdaptersLock))
+            return FALSE;
     }
-    KeAcquireSpinLockAtDpcLevel(&HwResetAdaptersLock);
+    else
+    {
+        KeAcquireSpinLock(&HwResetAdaptersLock, &OldIrql);
+    }
 
     /* Bail out early if we don't have any resettable adapter */
     if (IsListEmpty(&HwResetAdaptersList))
@@ -149,6 +153,7 @@ IntVideoPortResetDisplayParametersEx(
         }
         _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
         {
+            Success = FALSE;
         }
         _SEH2_END;
     }
@@ -307,7 +312,11 @@ IntVideoPortInbvCleanup(
     if ((DeviceExtension->DeviceOpened >= 1) &&
         (InterlockedDecrement((PLONG)&DeviceExtension->DeviceOpened) == 0))
     {
-        // RemoveEntryList(&DeviceExtension->HwResetListEntry);
+        if (DeviceExtension->Provider)
+        {
+            BOOT_DISPLAY_REQUEST Request = {BootDisplayCloseAdapter};
+            DeviceExtension->Provider(DeviceExtension->MiniPortDeviceExtension, &Request);
+        }
         InbvNotifyDisplayOwnershipLost(NULL);
         IntVideoPortResetDisplayParametersEx(80, 50, FALSE);
         // or InbvAcquireDisplayOwnership(); ?
@@ -376,33 +385,43 @@ IntVideoPortDispatchOpen(
 
     TRACE_(VIDEOPRT, "IntVideoPortDispatchOpen\n");
 
-    if (!CsrProcess)
-    {
-        /* We know the first open call is from the CSRSS process.
-         * Get a reference to it for Int10 support. */
-        INFO_(VIDEOPRT, "Referencing CSRSS\n");
-        CsrProcess = (PKPROCESS)PsGetCurrentProcess();
-        ObReferenceObject(CsrProcess);
-        INFO_(VIDEOPRT, "CsrProcess 0x%p\n", CsrProcess);
-
-        Status = IntInitializeInt10();
-        if (!NT_SUCCESS(Status))
-        {
-            ERR_(VIDEOPRT, "IntInitializeInt10(CSR) failed: 0x%lx\n", Status);
-            ObDereferenceObject(CsrProcess);
-            CsrProcess = NULL;
-            return Status;
-        }
-    }
-
-    DeviceExtension = (PVIDEO_PORT_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    DeviceExtension = DeviceObject->DeviceExtension;
     DriverExtension = DeviceExtension->DriverExtension;
 
+    if (DriverExtension->InitializationData.HwLegacyResourceCount &&
+        PsGetProcessWin32Process(PsGetCurrentProcess()))
+    {
+        PKPROCESS Process = (PKPROCESS)PsGetCurrentProcess();
+
+        KeWaitForSingleObject(&VideoPortInt10Mutex, Executive, KernelMode, FALSE, NULL);
+        Status = STATUS_SUCCESS;
+        if (!CsrProcess)
+        {
+            ObReferenceObject(Process);
+            if (InterlockedCompareExchangePointer((PVOID *)&CsrProcess, Process, NULL))
+                ObDereferenceObject(Process);
+        }
+        if (CsrProcess == Process && !BiosAddressSpace)
+        {
+            Status = IntInitializeInt10();
+            if (NT_SUCCESS(Status))
+                BiosAddressSpace = TRUE;
+            else if (InterlockedCompareExchangePointer((PVOID *)&CsrProcess, NULL, Process) == Process)
+                ObDereferenceObject(Process);
+        }
+        KeReleaseMutex(&VideoPortInt10Mutex, FALSE);
+        if (!NT_SUCCESS(Status))
+            goto Complete;
+    }
+
     // FIXME: (Re-)initialize INBV only if DeviceObject doesn't belong to a mirror driver.
-    IntVideoPortInbvInitialize();
+    if (!DeviceExtension->Provider)
+        IntVideoPortInbvInitialize();
 
     if (DriverExtension->InitializationData.HwInitialize(&DeviceExtension->MiniPortDeviceExtension))
     {
+        if (DeviceExtension->Provider)
+            IntVideoPortInbvInitialize();
         Status = STATUS_SUCCESS;
         InterlockedIncrement((PLONG)&DeviceExtension->DeviceOpened);
 
@@ -414,8 +433,9 @@ IntVideoPortDispatchOpen(
         Status = STATUS_UNSUCCESSFUL;
     }
 
+Complete:
     Irp->IoStatus.Status = Status;
-    Irp->IoStatus.Information = FILE_OPENED;
+    Irp->IoStatus.Information = NT_SUCCESS(Status) ? FILE_OPENED : 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
 
     return Status;
@@ -683,6 +703,15 @@ VideoPortInitWin32kCallbacks(
         return STATUS_BUFFER_TOO_SMALL;
     }
 
+    /* Non-BIOS miniports first need CSRSS for the Win32k callout. */
+    if (!CsrProcess && PsGetProcessWin32Process(PsGetCurrentProcess()))
+    {
+        PKPROCESS Process = (PKPROCESS)PsGetCurrentProcess();
+        ObReferenceObject(Process);
+        if (InterlockedCompareExchangePointer((PVOID *)&CsrProcess, Process, NULL))
+            ObDereferenceObject(Process);
+    }
+
     /* Save the callout function globally */
     Win32kCallout = Win32kCallbacks->Callout;
 
@@ -710,6 +739,15 @@ VideoPortForwardDeviceControl(
     IrpStack = IoGetCurrentIrpStackLocation(Irp);
     DeviceExtension = DeviceObject->DeviceExtension;
     DriverExtension = DeviceExtension->DriverExtension;
+
+    /* Only the kernel display driver can borrow a provider's mapping. */
+    if (DeviceExtension->Provider && Irp->RequestorMode != KernelMode &&
+        (IrpStack->Parameters.DeviceIoControl.IoControlCode == IOCTL_VIDEO_MAP_VIDEO_MEMORY ||
+         IrpStack->Parameters.DeviceIoControl.IoControlCode == IOCTL_VIDEO_UNMAP_VIDEO_MEMORY))
+    {
+        Irp->IoStatus.Information = 0;
+        return STATUS_ACCESS_DENIED;
+    }
 
     /* Translate the IRP to a VRP */
     vrp.StatusBlock = (PSTATUS_BLOCK)&Irp->IoStatus;
@@ -786,6 +824,7 @@ IntVideoPortDispatchDeviceControl(
             /* Dereference CSRSS */
             PKPROCESS OldCsrProcess;
             OldCsrProcess = InterlockedExchangePointer((PVOID*)&CsrProcess, NULL);
+            BiosAddressSpace = FALSE;
             if (OldCsrProcess)
                 ObDereferenceObject(OldCsrProcess);
 
@@ -997,9 +1036,8 @@ IntVideoPortQueryBusRelations(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     if (InterlockedCompareExchange((PLONG)&DeviceExtension->DeviceOpened, 0, 0) == 0)
     {
-        /* Device not opened. Don't enumerate children yet */
-        WARN_(VIDEOPRT, "Skipping child enumeration because device is not opened\n");
-        return STATUS_INSUFFICIENT_RESOURCES;
+        /* Child discovery is deferred until HwInitialize opens the adapter. */
+        return STATUS_SUCCESS;
     }
     /* Query children of the device */
     Status = IntVideoPortEnumerateChildren(DeviceObject, Irp);
@@ -1170,6 +1208,18 @@ IntVideoPortDispatchFdoPnp(
         case IRP_MN_SURPRISE_REMOVAL:
 
         case IRP_MN_STOP_DEVICE:
+            if (DeviceExtension->Provider &&
+                IrpSp->MinorFunction != IRP_MN_QUERY_REMOVE_DEVICE &&
+                IrpSp->MinorFunction != IRP_MN_CANCEL_REMOVE_DEVICE)
+            {
+                KIRQL OldIrql;
+                KeAcquireSpinLock(&HwResetAdaptersLock, &OldIrql);
+                RemoveEntryList(&DeviceExtension->HwResetListEntry);
+                KeReleaseSpinLock(&HwResetAdaptersLock, OldIrql);
+                IntStopDisplayProvider(DeviceExtension, IrpSp->MinorFunction == IRP_MN_SURPRISE_REMOVAL);
+                ExFreePool(DeviceExtension->AllocatedResources);
+                DeviceExtension->AllocatedResources = NULL;
+            }
             Status = IntVideoPortForwardIrpAndWait(DeviceObject, Irp);
             if (NT_SUCCESS(Status) && NT_SUCCESS(Irp->IoStatus.Status))
                 Status = STATUS_SUCCESS;

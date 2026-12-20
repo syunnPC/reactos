@@ -55,7 +55,7 @@ typedef struct tagCONSOLE_CURSOR_INFO
 
 #include <blue/ntddblue.h>
 #include <blue/ntconio.h>
-#include <blue/display.h>
+#include <blue/provider.h>
 #include <bootvid/framebuf.h>
 #include "screen.h"
 
@@ -78,6 +78,12 @@ typedef struct _DEVICE_EXTENSION
     BOOLEAN Planar;
     BOOLEAN Monitoring;
     BOOLEAN PixelMode;
+    PCALLBACK_OBJECT Provider;
+    BOOT_DISPLAY_MODE Mode;
+    ULONG ModeGeneration;
+    BOOLEAN ModeThread;
+    KEVENT ModeEvent;
+    LONGLONG Deadline;
     BOOLEAN DirectCopy;
     ULONG Red[256], Green[256], Blue[256];
 } DEVICE_EXTENSION, *PDEVICE_EXTENSION;
