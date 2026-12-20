@@ -175,6 +175,7 @@ TestExecutable(VOID)
     Check(Elf.PhAddress == ELF_ADDRESS_UNMAPPED && Elf.ImageBase == 0x8048000);
     Check(NT_SUCCESS(NtQuerySection(Section, SectionElfInterpreter, NULL, 0, &Size)) && !Size);
     Check(NT_SUCCESS(NtQuerySection(Section, SectionImageInformation, &Image, sizeof(Image), NULL)));
+    Check(Image.MaximumStackSize >= 0x100000 && !Elf.StackFlags && !Elf.StackSize);
     Check(Image.Machine == IMAGE_FILE_MACHINE_I386 && Image.TransferAddress == (PVOID)0x8048110);
     Base = Map(Section, NtCurrentProcess(), 0x1000);
     Check(Base == (PVOID)0x8048000 && Base[0x110] == 0x5A);
@@ -212,7 +213,7 @@ TestSharedObject(VOID)
     static const CHAR Interpreter[] = "/lib64/ld-linux-x86-64.so.2";
     Elf64_Ehdr *Header = (PVOID)FileData;
     Elf64_Phdr *Ph = (PVOID)(Header + 1);
-    Elf64_Phdr Headers[5];
+    Elf64_Phdr Headers[7];
     ELF_IMAGE_INFORMATION Elf;
     SECTION_IMAGE_INFORMATION Image;
     SECTION_BASIC_INFORMATION Basic;
@@ -262,6 +263,17 @@ TestSharedObject(VOID)
     Ph[4].p_filesz = 8;
     Ph[4].p_memsz = 16;
     Ph[4].p_align = 16;
+    Ph[5].p_type = PT_GNU_STACK;
+    Ph[5].p_flags = PF_R | PF_W | PF_X;
+    Ph[5].p_memsz = 0x200000;
+    Ph[6].p_type = PT_GNU_RELRO;
+    Ph[6].p_vaddr = 0x3200;
+    Ph[6].p_memsz = 0xE00;
+
+    /* The first two loads share a page, in reverse address order. */
+    Headers[0] = Ph[1];
+    Ph[1] = Ph[3];
+    Ph[3] = Headers[0];
     Check(NT_SUCCESS(CreateImage(&Section)));
     Check(NT_SUCCESS(NtQuerySection(Section, SectionBasicInformation, &Basic, sizeof(Basic), NULL)));
     Check((Basic.Attributes & SEC_IMAGE) && Basic.Size.QuadPart == 0x5000);
@@ -269,6 +281,9 @@ TestSharedObject(VOID)
     Check(Image.SubSystemType == IMAGE_SUBSYSTEM_ELF && Image.Machine == IMAGE_FILE_MACHINE_AMD64);
     Check(NT_SUCCESS(NtQuerySection(Section, SectionElfImageInformation, &Elf, sizeof(Elf), &Size)));
     Check(Size == sizeof(Elf) && Elf.Class == ELFCLASS64 && Elf.Type == ET_DYN);
+    Check(Image.MaximumStackSize == 0x200000 && Elf.StackSize == 0x200000);
+    Check(Elf.StackFlags == (PF_R | PF_W | PF_X));
+    Check(Elf.RelroAddress == 0x3200 && Elf.RelroSize == 0xE00);
     Check(Elf.PhAddress == sizeof(*Header) && Elf.PhNum == Header->e_phnum);
     Check(Elf.InterpAddress == ELF_ADDRESS_UNMAPPED && Elf.InterpSize == sizeof(Name));
     Check(Elf.TlsAddress == 0x3210 && Elf.TlsFileSize == 8 && Elf.TlsMemorySize == 16);
@@ -298,13 +313,19 @@ TestSharedObject(VOID)
     Check(NT_SUCCESS(NtUnmapViewOfSection(Child, Remote)));
     Check(NT_SUCCESS(NtUnmapViewOfSection(NtCurrentProcess(), Base + 0x4100)));
     Check(NT_SUCCESS(NtUnmapViewOfSection(NtCurrentProcess(), Other)));
+    Ph[2].p_memsz++;
+    Check(CreateImage(&Section) == STATUS_INVALID_IMAGE_FORMAT);
+    Ph[2].p_memsz--;
+    Ph[5].p_flags &= ~PF_X;
     Header->e_entry = 0;
     Ph[0].p_type = PT_NULL;
     Check(NT_SUCCESS(CreateImage(&Section)));
     Check(NT_SUCCESS(NtQuerySection(Section, SectionImageInformation, &Image, sizeof(Image), NULL)));
     Check(!Image.TransferAddress && (Image.ImageCharacteristics & IMAGE_FILE_DLL));
+    Check(NT_SUCCESS(NtQuerySection(Section, SectionElfImageInformation, &Elf, sizeof(Elf), NULL)));
+    Check(Elf.StackFlags == (PF_R | PF_W));
     NtClose(Section);
-    Ph[3].p_vaddr = ELF_ADDRESS_UNMAPPED - 0xDFF;
+    Ph[1].p_vaddr = ELF_ADDRESS_UNMAPPED - 0xDFF;
     Check(CreateImage(&Section) == STATUS_INVALID_IMAGE_FORMAT);
 }
 

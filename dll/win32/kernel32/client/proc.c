@@ -11,6 +11,7 @@
 /* INCLUDES ****************************************************************/
 
 #include <k32.h>
+#include <reactos/elf/reactos.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -2154,13 +2155,13 @@ CreateProcessInternalW(IN HANDLE hUserToken,
     SECTION_IMAGE_INFORMATION ImageInformation;
     IO_STATUS_BLOCK IoStatusBlock;
     CLIENT_ID ClientId;
-    ULONG NoWindow, StackSize, ErrorCode, Flags;
-    SIZE_T RegionSize;
+    ULONG NoWindow, ErrorCode, Flags;
+    SIZE_T RegionSize, StackSize;
     USHORT ImageMachine;
     ULONG ParameterFlags, PrivilegeValue, HardErrorMode, ErrorResponse;
     ULONG_PTR ErrorParameters[2];
     BOOLEAN InJob, SaferNeeded, UseLargePages, HavePrivilege;
-    BOOLEAN QuerySection, SkipSaferAndAppCompat;
+    BOOLEAN QuerySection, SkipSaferAndAppCompat, ElfImage;
     CONTEXT Context;
     BASE_API_MESSAGE CsrMsg[2];
     PBASE_CREATE_PROCESS CreateProcessMsg;
@@ -2944,16 +2945,23 @@ StartScan:
                 }
             }
 
-            /* Is there a reason/Shim we shouldn't run this application? */
-            AppCompatStatus = BasepCheckBadapp(FileHandle,
-                                      FreeBuffer,
-                                      lpEnvironment,
-                                      ImageMachine,
-                                      &AppCompatData,
-                                      &AppCompatDataSize,
-                                      &AppCompatSxsData,
-                                      &AppCompatSxsDataSize,
-                                      &FusionFlags);
+            /* PE compatibility shims do not apply to ELF images. */
+            if (QuerySection && ImageInformation.SubSystemType == IMAGE_SUBSYSTEM_ELF)
+            {
+                AppCompatStatus = STATUS_SUCCESS;
+            }
+            else
+            {
+                AppCompatStatus = BasepCheckBadapp(FileHandle,
+                                                   FreeBuffer,
+                                                   lpEnvironment,
+                                                   ImageMachine,
+                                                   &AppCompatData,
+                                                   &AppCompatDataSize,
+                                                   &AppCompatSxsData,
+                                                   &AppCompatSxsDataSize,
+                                                   &FusionFlags);
+            }
             if (!NT_SUCCESS(AppCompatStatus))
             {
                 /* This is usually the status we get back */
@@ -3552,8 +3560,9 @@ StartScan:
         goto Quickie;
     }
 
-    /* Check if this isn't a Windows image */
-    if ((ImageInformation.SubSystemType != IMAGE_SUBSYSTEM_WINDOWS_GUI) &&
+    ElfImage = ImageInformation.SubSystemType == IMAGE_SUBSYSTEM_ELF;
+    if (!ElfImage &&
+        (ImageInformation.SubSystemType != IMAGE_SUBSYSTEM_WINDOWS_GUI) &&
         (ImageInformation.SubSystemType != IMAGE_SUBSYSTEM_WINDOWS_CUI))
     {
         /* Get rid of section-related information since we'll retry */
@@ -3593,8 +3602,8 @@ StartScan:
     }
 
     /* Was this image built for a version of Windows whose images we can run? */
-    Result = BasepIsImageVersionOk(ImageInformation.SubSystemMajorVersion,
-                                   ImageInformation.SubSystemMinorVersion);
+    Result = ElfImage || BasepIsImageVersionOk(ImageInformation.SubSystemMajorVersion,
+                                               ImageInformation.SubSystemMinorVersion);
     if (!Result)
     {
         /* It was not, bail out */
@@ -3901,14 +3910,14 @@ StartScan:
     }
 
     /* Do we need to apply SxS to this image? (On x86 this flag is set by PeFmtCreateSection) */
-    if (!(ImageInformation.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_NO_ISOLATION))
+    if (!ElfImage && !(ImageInformation.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_NO_ISOLATION))
     {
         /* Too bad, we don't support this yet */
         DPRINT("Image should receive SxS Fusion Isolation\n");
     }
 
     /* There's some SxS flag that we need to set if fusion flags have 1 set */
-    if (FusionFlags & 1) CreateProcessMsg->Sxs.Flags |= 0x10;
+    if (!ElfImage && (FusionFlags & 1)) CreateProcessMsg->Sxs.Flags |= 0x10;
 
     /* Check if we have a current directory */
     if (lpCurrentDirectory)
@@ -4030,7 +4039,7 @@ StartScan:
         !(dwCreationFlags & (CREATE_NO_WINDOW |
                              CREATE_NEW_CONSOLE |
                              DETACHED_PROCESS)) &&
-        (ImageInformation.SubSystemType == IMAGE_SUBSYSTEM_WINDOWS_CUI))
+        (ElfImage || ImageInformation.SubSystemType == IMAGE_SUBSYSTEM_WINDOWS_CUI))
     {
         /* Get the remote parameters */
         Status = NtReadVirtualMemory(ProcessHandle,
@@ -4122,6 +4131,11 @@ StartScan:
         Result = FALSE;
         goto Quickie;
     }
+
+    /* NTDLL starts ELF images directly. The ELF session server would
+     * consume the initial suspend count before the caller can resume it. */
+    if (ElfImage)
+        goto FinishProcess;
 
     /* Begin filling out the CSRSS message, first with our IDs and handles */
     CreateProcessMsg->ProcessHandle = ProcessHandle;
@@ -4248,6 +4262,7 @@ StartScan:
         goto Quickie;
     }
 
+FinishProcess:
     /* Check if we have a token due to Authz/Safer, not passed by the user */
     if ((TokenHandle) && !(hUserToken))
     {
@@ -4285,7 +4300,14 @@ StartScan:
     /* Finally, resume the thread to actually get the process started */
     if (!(dwCreationFlags & CREATE_SUSPENDED))
     {
-        NtResumeThread(ThreadHandle, &ResumeCount);
+        Status = NtResumeThread(ThreadHandle, &ResumeCount);
+        if (!NT_SUCCESS(Status))
+        {
+            NtTerminateProcess(ProcessHandle, Status);
+            BaseSetLastNTError(Status);
+            Result = FALSE;
+            goto Quickie;
+        }
     }
 
 VdmShortCircuit:

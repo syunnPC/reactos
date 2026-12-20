@@ -137,6 +137,14 @@ MiElfContains(const Elf64_Phdr *Load, ULONGLONG Offset, ULONGLONG Length)
     return Offset >= Load->p_offset && Length <= Load->p_filesz && Offset - Load->p_offset <= Load->p_filesz - Length;
 }
 
+static int __cdecl
+MiCompareElfLoads(const VOID *Left, const VOID *Right)
+{
+    const MM_ELF_LOAD *A = Left, *B = Right;
+
+    return (A->Address > B->Address) - (A->Address < B->Address);
+}
+
 static BOOLEAN
 MiValidateElfLoads(PMM_ELF_IMAGE Elf, ULONGLONG FileSize, PSECTION_IMAGE_INFORMATION Image)
 {
@@ -160,17 +168,31 @@ MiValidateElfLoads(PMM_ELF_IMAGE Elf, ULONGLONG FileSize, PSECTION_IMAGE_INFORMA
         switch (Ph.p_type)
         {
             case PT_PHDR:
-                if (End || PhAddress != ELF_ADDRESS_UNMAPPED || Ph.p_offset != Info->PhOffset ||
+                if (Elf->LoadCount || PhAddress != ELF_ADDRESS_UNMAPPED || Ph.p_offset != Info->PhOffset ||
                     Ph.p_filesz != PhSize || Ph.p_memsz < PhSize)
                     return FALSE;
                 PhAddress = Ph.p_vaddr;
                 break;
 
             case PT_INTERP:
-                if (End || Info->InterpSize || Ph.p_filesz < 2)
+                if (Elf->LoadCount || Info->InterpSize || Ph.p_filesz < 2)
                     return FALSE;
                 Info->InterpOffset = Ph.p_offset;
                 Info->InterpSize = Ph.p_filesz;
+                break;
+
+            case PT_GNU_STACK:
+                if (Ph.p_memsz > (ULONG_PTR)MM_HIGHEST_VAD_ADDRESS)
+                    return FALSE;
+                Info->StackSize = Ph.p_memsz;
+                Info->StackFlags = Ph.p_flags;
+                break;
+
+            case PT_GNU_RELRO:
+                if (Ph.p_memsz > ~(ULONGLONG)0 - Ph.p_vaddr)
+                    return FALSE;
+                Info->RelroAddress = Ph.p_vaddr;
+                Info->RelroSize = Ph.p_memsz;
                 break;
 
             case PT_TLS:
@@ -199,28 +221,37 @@ MiValidateElfLoads(PMM_ELF_IMAGE Elf, ULONGLONG FileSize, PSECTION_IMAGE_INFORMA
                     return FALSE;
                 if (!Ph.p_memsz)
                     break;
-                if (Ph.p_vaddr < End)
-                    return FALSE;
-                if (!End)
-                    Info->ImageBase = Ph.p_vaddr & ~ELF_PAGE_MASK;
-                End = Ph.p_vaddr + Ph.p_memsz;
-                Info->Alignment = max(Info->Alignment, Ph.p_align);
-                if (Ph.p_flags & PF_X)
-                {
-                    Image->ImageContainsCode = TRUE;
-                    if (Info->EntryPoint >= Ph.p_vaddr && Info->EntryPoint < End)
-                        ExecutableEntry = TRUE;
-                }
-
-                if (MiElfContains(&Ph, Info->PhOffset, PhSize) &&
-                    (Info->PhAddress == ELF_ADDRESS_UNMAPPED ||
-                     PhAddress == Ph.p_vaddr + (Info->PhOffset - Ph.p_offset)))
-                    Info->PhAddress = Ph.p_vaddr + (Info->PhOffset - Ph.p_offset);
-                if (Info->InterpSize && Info->InterpAddress == ELF_ADDRESS_UNMAPPED &&
-                    MiElfContains(&Ph, Info->InterpOffset, Info->InterpSize))
-                    Info->InterpAddress = Ph.p_vaddr + (Info->InterpOffset - Ph.p_offset);
+                Elf->Loads[Elf->LoadCount].Address = Ph.p_vaddr;
+                Elf->Loads[Elf->LoadCount++].Index = i;
                 break;
         }
+    }
+
+    /* Keep the file order intact for AT_PHDR and section queries. */
+    qsort(Elf->Loads, Elf->LoadCount, sizeof(*Elf->Loads), MiCompareElfLoads);
+    for (i = 0; i < Elf->LoadCount; ++i)
+    {
+        MiElfProgramHeader(Elf, Elf->Loads[i].Index, &Ph);
+        if (Ph.p_vaddr < End)
+            return FALSE;
+        if (!End)
+            Info->ImageBase = Ph.p_vaddr & ~ELF_PAGE_MASK;
+        End = Ph.p_vaddr + Ph.p_memsz;
+        Info->Alignment = max(Info->Alignment, Ph.p_align);
+        if (Ph.p_flags & PF_X)
+        {
+            Image->ImageContainsCode = TRUE;
+            if (Info->EntryPoint >= Ph.p_vaddr && Info->EntryPoint < End)
+                ExecutableEntry = TRUE;
+        }
+
+        if (MiElfContains(&Ph, Info->PhOffset, PhSize) &&
+            (Info->PhAddress == ELF_ADDRESS_UNMAPPED ||
+             PhAddress == Ph.p_vaddr + (Info->PhOffset - Ph.p_offset)))
+            Info->PhAddress = Ph.p_vaddr + (Info->PhOffset - Ph.p_offset);
+        if (Info->InterpSize && Info->InterpAddress == ELF_ADDRESS_UNMAPPED &&
+            MiElfContains(&Ph, Info->InterpOffset, Info->InterpSize))
+            Info->InterpAddress = Ph.p_vaddr + (Info->InterpOffset - Ph.p_offset);
     }
     /* Other ABIs may use a function descriptor as the entry point. */
     if (Info->EntryPoint && !ExecutableEntry && (Info->Machine == EM_386 || Info->Machine == EM_X86_64))
@@ -255,11 +286,9 @@ MiBuildElfSegments(PMM_ELF_IMAGE Elf, PMM_SECTION_SEGMENT Segments)
     PMM_SECTION_SEGMENT Segment;
     Elf64_Phdr Ph;
 
-    for (i = 0; i < Elf->Info.PhNum; ++i)
+    for (i = 0; i < Elf->LoadCount; ++i)
     {
-        MiElfProgramHeader(Elf, i, &Ph);
-        if (Ph.p_type != PT_LOAD || !Ph.p_memsz)
-            continue;
+        MiElfProgramHeader(Elf, Elf->Loads[i].Index, &Ph);
 
         Address = Ph.p_vaddr;
         Page = Address & ~ELF_PAGE_MASK;
@@ -362,14 +391,14 @@ MiReadElfPage(PMM_SECTION_SEGMENT Segment, PMM_ELF_IMAGE Elf, PMDL Mdl, PEXEFMT_
         return STATUS_INSUFFICIENT_RESOURCES;
 
     RtlZeroMemory(Mapping, PAGE_SIZE);
-    for (i = Segment->Image.ElfPageHeader - 1; i < Elf->Info.PhNum; ++i)
+    for (i = Segment->Image.ElfPageHeader - 1; i < Elf->LoadCount; ++i)
     {
         PVOID Allocation = NULL;
-        MiElfProgramHeader(Elf, i, &Ph);
-        if (Ph.p_type != PT_LOAD || !Ph.p_filesz)
-            continue;
+        MiElfProgramHeader(Elf, Elf->Loads[i].Index, &Ph);
         if (Ph.p_vaddr >= Page + PAGE_SIZE)
             break;
+        if (!Ph.p_filesz)
+            continue;
         Start = max(Page, Ph.p_vaddr);
         End = min(Page + PAGE_SIZE, Ph.p_vaddr + Ph.p_filesz);
         if (End <= Start)
@@ -390,6 +419,8 @@ MiReadElfPage(PMM_SECTION_SEGMENT Segment, PMM_ELF_IMAGE Elf, PMDL Mdl, PEXEFMT_
 VOID
 MiFreeElfImage(PMM_ELF_IMAGE Elf)
 {
+    if (Elf->Loads)
+        ExFreePoolWithTag(Elf->Loads, TAG_MM_SECTION_SEGMENT);
     if (Elf->HeaderBuffer)
         ExFreePool(Elf->HeaderBuffer);
     if (Elf->InterpreterBuffer)
@@ -437,6 +468,9 @@ ElfFmtCreateSection(
     if (!NT_SUCCESS(Status))
         return Status;
 
+    Elf->Loads = ExAllocatePoolWithTag(PagedPool, Info->PhNum * sizeof(*Elf->Loads), TAG_MM_SECTION_SEGMENT);
+    if (!Elf->Loads)
+        return STATUS_INSUFFICIENT_RESOURCES;
     if (!MiValidateElfLoads(Elf, FileSize.QuadPart, SectionInfo))
         return STATUS_INVALID_IMAGE_FORMAT;
 
@@ -466,6 +500,8 @@ ElfFmtCreateSection(
     }
     Image->BasedAddress = (PVOID)(ULONG_PTR)Base;
     SectionInfo->SubSystemType = IMAGE_SUBSYSTEM_ELF;
+    SectionInfo->MaximumStackSize = max(0x100000, (SIZE_T)Info->StackSize);
+    SectionInfo->CommittedStackSize = PAGE_SIZE;
     SectionInfo->Machine = MiElfMachine(Info);
     SectionInfo->ImageFileSize = (ULONG)min(Info->ImageSize, MAXULONG);
     SectionInfo->ImageCharacteristics = IMAGE_FILE_EXECUTABLE_IMAGE;

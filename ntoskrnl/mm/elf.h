@@ -6,9 +6,17 @@
 
 #pragma once
 
+typedef struct _MM_ELF_LOAD
+{
+    ULONGLONG Address;
+    ULONG Index;
+} MM_ELF_LOAD, *PMM_ELF_LOAD;
+
 typedef struct _MM_ELF_IMAGE
 {
     ELF_IMAGE_INFORMATION Info;
+    PMM_ELF_LOAD Loads;
+    ULONG LoadCount;
     PUCHAR Headers;
     PVOID HeaderBuffer;
     PUCHAR Interpreter;

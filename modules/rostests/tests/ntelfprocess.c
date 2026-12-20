@@ -232,7 +232,16 @@ CheckProcess(HANDLE File, PUNICODE_STRING Path, BOOLEAN UseRtl, PULONG ExpectedE
     Check(Elf.Type == ET_DYN || (Elf.Type == ET_EXEC && Elf.ImageBase == (ULONG_PTR)Peb.ImageBaseAddress));
     Check(NT_SUCCESS(NtQueryInformationProcess(Child, ProcessImageInformation, &Image, sizeof(Image), NULL)));
     Check(Image.SubSystemType == IMAGE_SUBSYSTEM_ELF && Image.Machine == IMAGE_FILE_MACHINE_NATIVE);
-    Check(Image.MaximumStackSize && Image.CommittedStackSize);
+    Check(Image.MaximumStackSize >= max(0x100000, Elf.StackSize) && Image.CommittedStackSize);
+    for (ULONG i = 0; i < Elf.PhNum; ++i)
+    {
+        PROGRAM_HEADER Ph;
+        ReadImage(File, Elf.PhOffset + i * Elf.PhEntSize, &Ph, sizeof(Ph));
+        if (Ph.p_type == PT_GNU_STACK)
+            Check(Elf.StackSize == Ph.p_memsz && Elf.StackFlags == Ph.p_flags);
+        if (Ph.p_type == PT_GNU_RELRO)
+            Check(Elf.RelroAddress == Ph.p_vaddr && Elf.RelroSize == Ph.p_memsz);
+    }
     Check(Image.ImageFileSize == min(Elf.ImageSize, MAXULONG));
     Check(Peb.ImageSubsystemMajorVersion == Image.SubSystemMajorVersion);
     Check(Peb.ImageSubsystemMinorVersion == Image.SubSystemMinorVersion);

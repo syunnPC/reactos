@@ -6,6 +6,8 @@
 
 #define IMAGE_SUBSYSTEM_ELF 0x454C
 #define RTL_USER_PROCESS_PARAMETERS_LINUX 0x01000000
+/* Initial thread's PT_TLS block for standalone native executables. */
+#define AT_REACTOS_TLS 0x454C
 #define ELF_ADDRESS_UNMAPPED ((ULONGLONG)-1)
 
 #define ThreadElfDispatcher ((THREADINFOCLASS)0x454C)
@@ -60,6 +62,10 @@ typedef struct _ELF_IMAGE_INFORMATION
     ULONGLONG TlsMemorySize;
     ULONGLONG TlsAlignment;
     ULONGLONG Alignment;
+    ULONGLONG StackSize;
+    ULONGLONG RelroAddress;
+    ULONGLONG RelroSize;
+    ULONG StackFlags;
 } ELF_IMAGE_INFORMATION, *PELF_IMAGE_INFORMATION;
 
 #endif/*_SYS_ELF_REACTOS_H_*/

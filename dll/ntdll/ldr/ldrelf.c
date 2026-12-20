@@ -12,6 +12,12 @@
 #endif
 #include <winioctl.h>
 #include <reactos/drivers/ksecdd/ksecioctl.h>
+#include <reactos/elf/common.h>
+#ifdef _WIN64
+#include <reactos/elf/elf64.h>
+#else
+#include <reactos/elf/elf32.h>
+#endif
 #include "ldrelf.h"
 
 enum
@@ -301,7 +307,7 @@ LdrpSplitElfArguments(PCHAR Line, PULONG Count)
 
 typedef struct _ELF_STACK_DATA
 {
-    ELF_AUXV Aux[18];
+    ELF_AUXV Aux[19];
     UCHAR Random[16];
     CHAR Platform[sizeof(ElfPlatform)];
 } ELF_STACK_DATA;
@@ -458,6 +464,289 @@ LdrpPrepareElfBackingStore(VOID)
 }
 #endif
 
+#ifdef _WIN64
+typedef Elf64_Dyn ELF_DYN;
+typedef Elf64_Rel ELF_REL;
+typedef Elf64_Rela ELF_RELA;
+#define ELF_R_TYPE(Info) ((ULONG)(Info))
+#else
+typedef Elf32_Dyn ELF_DYN;
+typedef Elf32_Rel ELF_REL;
+typedef Elf32_Rela ELF_RELA;
+#define ELF_R_TYPE ELF32_R_TYPE
+#endif
+
+#if defined(_M_IX86) || defined(_M_AMD64)
+#define ELF_RELATIVE 8 /* R_386_RELATIVE, R_X86_64_RELATIVE */
+#elif defined(_M_ARM64)
+#define ELF_RELATIVE 1027 /* R_AARCH64_RELATIVE */
+#elif defined(_M_IA64)
+#define ELF_RELATIVE 0x6f /* R_IA64_REL64LSB */
+#elif defined(_M_ARM)
+#define ELF_RELATIVE 23 /* R_ARM_RELATIVE */
+#endif
+
+typedef struct _ELF_RELOC_TABLE
+{
+    ULONG_PTR Address;
+    SIZE_T Size;
+    SIZE_T EntrySize;
+} ELF_RELOC_TABLE;
+
+static BOOLEAN
+LdrpElfRange(PELF_IMAGE_INFORMATION Elf, ULONGLONG Address, ULONGLONG Length)
+{
+    return Length <= Elf->ImageSize && Address - Elf->ImageBase <= Elf->ImageSize - Length;
+}
+
+static NTSTATUS
+LdrpElfFixup(
+    PELF_IMAGE_INFORMATION Elf,
+    ULONG_PTR Bias,
+    ULONG_PTR Offset,
+    const ULONG_PTR *Addend,
+    PMEMORY_BASIC_INFORMATION Region)
+{
+    PUCHAR Target = (PUCHAR)(Bias + Offset);
+    ULONG_PTR Value;
+    SIZE_T Part, Done = 0;
+    NTSTATUS Status;
+
+    if (!LdrpElfRange(Elf, Offset, sizeof(Value)))
+        return STATUS_INVALID_IMAGE_FORMAT;
+
+    if (Addend)
+        Value = *Addend;
+    else
+        RtlCopyMemory(&Value, Target, sizeof(Value));
+    Value += Bias;
+
+    /* An unaligned word can straddle two differently protected image pages. */
+    do
+    {
+        PVOID Page = Target + Done;
+        SIZE_T Size = PAGE_SIZE;
+        ULONG OldProtect, Ignored;
+        BOOLEAN Writable;
+
+        if ((ULONG_PTR)Page - (ULONG_PTR)Region->BaseAddress >= Region->RegionSize)
+        {
+            Status =
+                NtQueryVirtualMemory(NtCurrentProcess(), Page, MemoryBasicInformation, Region, sizeof(*Region), NULL);
+            if (!NT_SUCCESS(Status))
+                return Status;
+        }
+        if (Region->Protect == PAGE_NOACCESS)
+            return STATUS_INVALID_IMAGE_FORMAT;
+        Writable = !!(Region->Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY |
+                                        PAGE_EXECUTE_WRITECOPY));
+        Part = min(sizeof(Value) - Done, PAGE_SIZE - ((ULONG_PTR)Page & (PAGE_SIZE - 1)));
+        Page = ALIGN_DOWN_POINTER_BY(Page, PAGE_SIZE);
+        if (!Writable)
+        {
+            Status = NtProtectVirtualMemory(NtCurrentProcess(), &Page, &Size, PAGE_READWRITE, &OldProtect);
+            if (!NT_SUCCESS(Status))
+                return Status;
+        }
+        RtlCopyMemory(Target + Done, (PUCHAR)&Value + Done, Part);
+        if (!Writable)
+        {
+            Status = NtProtectVirtualMemory(NtCurrentProcess(), &Page, &Size, OldProtect, &Ignored);
+            if (!NT_SUCCESS(Status))
+                return Status;
+        }
+        if (Region->Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
+            NtFlushInstructionCache(NtCurrentProcess(), Target + Done, Part);
+        Done += Part;
+    } while (Done < sizeof(Value));
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+LdrpRelocateElf(PELF_IMAGE_INFORMATION Elf, ULONG_PTR Bias)
+{
+    ELF_RELOC_TABLE Rel = {0, 0, sizeof(ELF_REL)};
+    ELF_RELOC_TABLE Rela = {0, 0, sizeof(ELF_RELA)};
+    ELF_RELOC_TABLE Relr = {0, 0, sizeof(ULONG_PTR)};
+    MEMORY_BASIC_INFORMATION Region = {0};
+    const ELF_DYN *Dynamic;
+    SIZE_T i, Count;
+    ULONG_PTR Offset = 0;
+    NTSTATUS Status;
+
+    if (!LdrpElfRange(Elf, Elf->DynamicAddress, Elf->DynamicSize))
+        return STATUS_INVALID_IMAGE_FORMAT;
+    Dynamic = (const ELF_DYN *)(Bias + (ULONG_PTR)Elf->DynamicAddress);
+    Count = (SIZE_T)Elf->DynamicSize / sizeof(*Dynamic);
+    for (i = 0; i < Count && Dynamic[i].d_tag != DT_NULL; ++i)
+    {
+        ULONG_PTR Value = Dynamic[i].d_un.d_val;
+        switch (Dynamic[i].d_tag)
+        {
+            case DT_REL: Rel.Address = Value; break;
+            case DT_RELSZ: Rel.Size = Value; break;
+            case DT_RELENT: Rel.EntrySize = Value; break;
+            case DT_RELA: Rela.Address = Value; break;
+            case DT_RELASZ: Rela.Size = Value; break;
+            case DT_RELAENT: Rela.EntrySize = Value; break;
+            case DT_RELR: Relr.Address = Value; break;
+            case DT_RELRSZ: Relr.Size = Value; break;
+            case DT_RELRENT: Relr.EntrySize = Value; break;
+        }
+    }
+    if (i == Count ||
+        (Rel.Size && (Rel.EntrySize != sizeof(ELF_REL) || Rel.Size % sizeof(ELF_REL) ||
+                      !LdrpElfRange(Elf, Rel.Address, Rel.Size))) ||
+        (Rela.Size && (Rela.EntrySize != sizeof(ELF_RELA) || Rela.Size % sizeof(ELF_RELA) ||
+                       !LdrpElfRange(Elf, Rela.Address, Rela.Size))) ||
+        (Relr.Size && (Relr.EntrySize != sizeof(ULONG_PTR) || Relr.Size % sizeof(ULONG_PTR) ||
+                       !LdrpElfRange(Elf, Relr.Address, Relr.Size))))
+        return STATUS_INVALID_IMAGE_FORMAT;
+
+    for (i = 0; i < Rela.Size / sizeof(ELF_RELA); ++i)
+    {
+        const ELF_RELA *Entry = (const ELF_RELA *)(Bias + Rela.Address) + i;
+        ULONG_PTR Addend = Entry->r_addend;
+        if (ELF_R_TYPE(Entry->r_info) == ELF_RELATIVE)
+        {
+            Status = LdrpElfFixup(Elf, Bias, Entry->r_offset, &Addend, &Region);
+            if (!NT_SUCCESS(Status))
+                return Status;
+        }
+    }
+    if (!Bias)
+        return STATUS_SUCCESS;
+
+    for (i = 0; i < Rel.Size / sizeof(ELF_REL); ++i)
+    {
+        const ELF_REL *Entry = (const ELF_REL *)(Bias + Rel.Address) + i;
+        if (ELF_R_TYPE(Entry->r_info) == ELF_RELATIVE)
+        {
+            Status = LdrpElfFixup(Elf, Bias, Entry->r_offset, NULL, &Region);
+            if (!NT_SUCCESS(Status))
+                return Status;
+        }
+    }
+
+    /* Even entries relocate one word and establish the bitmap cursor. */
+    for (i = 0; i < Relr.Size / sizeof(ULONG_PTR); ++i)
+    {
+        ULONG_PTR Entry = ((PULONG_PTR)(Bias + Relr.Address))[i];
+        if (!(Entry & 1))
+        {
+            Status = LdrpElfFixup(Elf, Bias, Entry, NULL, &Region);
+            if (!NT_SUCCESS(Status))
+                return Status;
+            Offset = Entry + sizeof(ULONG_PTR);
+        }
+        else
+        {
+            ULONG Bit;
+            if (!i)
+                return STATUS_INVALID_IMAGE_FORMAT;
+            for (Bit = 1; Bit < sizeof(Entry) * 8; ++Bit, Offset += sizeof(ULONG_PTR))
+            {
+                if (Entry & ((ULONG_PTR)1 << Bit))
+                {
+                    Status = LdrpElfFixup(Elf, Bias, Offset, NULL, &Region);
+                    if (!NT_SUCCESS(Status))
+                        return Status;
+                }
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+LdrpInitializeStaticElf(PELF_IMAGE_INFORMATION Elf, ULONG_PTR Bias, PULONG_PTR Tls)
+{
+    NTSTATUS Status;
+
+    if (Elf->DynamicSize)
+    {
+        Status = LdrpRelocateElf(Elf, Bias);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+
+    if (Elf->RelroSize)
+    {
+        ULONG_PTR Address = Bias + (ULONG_PTR)Elf->RelroAddress;
+        ULONG_PTR End = ALIGN_DOWN_BY(Address + (SIZE_T)Elf->RelroSize, PAGE_SIZE);
+
+        if (!LdrpElfRange(Elf, Elf->RelroAddress, Elf->RelroSize))
+            return STATUS_INVALID_IMAGE_FORMAT;
+
+        /* A trailing partial page may contain writable data. Each section
+         * segment has its own memory area and must be protected separately. */
+        for (Address = ALIGN_DOWN_BY(Address, PAGE_SIZE); Address < End; Address += PAGE_SIZE)
+        {
+            PVOID Page = (PVOID)Address;
+            SIZE_T Size = PAGE_SIZE;
+            ULONG OldProtect;
+
+            Status = NtProtectVirtualMemory(NtCurrentProcess(), &Page, &Size, PAGE_READONLY, &OldProtect);
+            if (!NT_SUCCESS(Status))
+                return Status;
+        }
+    }
+
+    if (Elf->TlsMemorySize)
+    {
+        SIZE_T Alignment = max((SIZE_T)Elf->TlsAlignment, 1);
+        PVOID Allocation;
+
+        if (Elf->TlsMemorySize > MAXULONG_PTR - (Alignment - 1) ||
+            (Elf->TlsFileSize && !LdrpElfRange(Elf, Elf->TlsAddress, Elf->TlsFileSize)))
+            return STATUS_INVALID_IMAGE_FORMAT;
+        Allocation = RtlAllocateHeap(LdrpHeap, HEAP_ZERO_MEMORY, (SIZE_T)Elf->TlsMemorySize + Alignment - 1);
+        if (!Allocation)
+            return STATUS_NO_MEMORY;
+
+        /* Preserve the template's alignment residue. Native startup code
+         * owns the thread pointer and can obtain this block from auxv. */
+        *Tls = (ULONG_PTR)Allocation + (((ULONG_PTR)Elf->TlsAddress - (ULONG_PTR)Allocation) & (Alignment - 1));
+        if (Elf->TlsFileSize)
+            RtlCopyMemory((PVOID)*Tls, (PVOID)(Bias + (ULONG_PTR)Elf->TlsAddress), (SIZE_T)Elf->TlsFileSize);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+LdrpMakeElfStackExecutable(VOID)
+{
+    PTEB Teb = NtCurrentTeb();
+#ifdef _M_IA64
+    PUCHAR Limit = (PUCHAR)Teb->BStoreLimit + 2 * PAGE_SIZE;
+#else
+    PUCHAR Limit = (PUCHAR)Teb->DeallocationStack + PAGE_SIZE;
+#endif
+    PVOID Base = Limit;
+    SIZE_T Size;
+    ULONG OldProtect;
+    NTSTATUS Status;
+
+    /* Normal guard faults grow the stack with PAGE_READWRITE. Commit the
+     * usable range now so later frames retain the requested protection. */
+    if (Limit + PAGE_SIZE < (PUCHAR)Teb->NtTib.StackLimit)
+    {
+        Size = (PUCHAR)Teb->NtTib.StackLimit - Limit;
+        Status = NtAllocateVirtualMemory(NtCurrentProcess(), &Base, 0, &Size, MEM_COMMIT, PAGE_READWRITE);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        Size = PAGE_SIZE;
+        Status = NtProtectVirtualMemory(NtCurrentProcess(), &Base, &Size, PAGE_READWRITE | PAGE_GUARD, &OldProtect);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        Teb->NtTib.StackLimit = Limit + PAGE_SIZE;
+    }
+
+    Base = Teb->NtTib.StackLimit;
+    Size = (PUCHAR)Teb->NtTib.StackBase - (PUCHAR)Base;
+    return NtProtectVirtualMemory(NtCurrentProcess(), &Base, &Size, PAGE_EXECUTE_READWRITE, &OldProtect);
+}
+
 static NTSTATUS
 LdrpSetElfContext(PCONTEXT Context, ULONG_PTR Stack, ULONG_PTR Entry)
 {
@@ -505,7 +794,7 @@ LdrpInitializeElf(PELF_IMAGE_INFORMATION Elf, PLDRP_ELF_STARTUP Startup, PULONG_
 {
     ULONG_PTR Bias = (ULONG_PTR)NtCurrentPeb()->ImageBaseAddress - (ULONG_PTR)Elf->ImageBase;
     ULONG_PTR Entry = Bias + (ULONG_PTR)Elf->EntryPoint;
-    ULONG_PTR Start = Entry, Interpreter = 0;
+    ULONG_PTR Start = Entry, Interpreter = 0, Tls = 0;
     PULONG_PTR Vector = Stack;
     ELF_STACK_DATA *Data = (ELF_STACK_DATA *)(Stack + 3 + Startup->ArgCount + Startup->EnvCount);
     PCHAR String = (PCHAR)(Data + 1);
@@ -555,6 +844,13 @@ LdrpInitializeElf(PELF_IMAGE_INFORMATION Elf, PLDRP_ELF_STARTUP Startup, PULONG_
         if (!NT_SUCCESS(Status))
             return Status;
     }
+    else if (!Linux)
+    {
+        /* Static Linux libc performs its own relocation, RELRO and TLS setup. */
+        Status = LdrpInitializeStaticElf(Elf, Bias, &Tls);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
 
     Status = LdrpElfCredentials(Linux ? L"Linux" : L"ELF", &Uid, &Gid);
     if (!NT_SUCCESS(Status))
@@ -584,6 +880,13 @@ LdrpInitializeElf(PELF_IMAGE_INFORMATION Elf, PLDRP_ELF_STARTUP Startup, PULONG_
     }
 #endif
 
+    if (Elf->StackFlags & PF_X)
+    {
+        Status = LdrpMakeElfStackExecutable();
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+
     {
         const ELF_AUXV Aux[] = {
             {AT_PHDR, (ULONG_PTR)Headers},
@@ -603,6 +906,7 @@ LdrpInitializeElf(PELF_IMAGE_INFORMATION Elf, PLDRP_ELF_STARTUP Startup, PULONG_
             {AT_SECURE, 0},
             {AT_RANDOM, (ULONG_PTR)Data->Random},
             {AT_EXECFN, (ULONG_PTR)String},
+            {Tls ? AT_REACTOS_TLS : AT_NULL, Tls},
             {AT_NULL, 0}};
         C_ASSERT(sizeof(Aux) == sizeof(Data->Aux));
         RtlCopyMemory(Data->Aux, Aux, sizeof(Aux));

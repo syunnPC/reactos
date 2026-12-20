@@ -27,6 +27,8 @@ typedef unsigned char UCHAR;
 
 typedef ULONG(NTAPI *FIND_ENTRY)(void *, void ***);
 typedef void(NTAPI *TERMINATE)(void *, ULONG);
+typedef ULONG(NTAPI *WRITE_FILE)(void *, void *, void *, void *, ULONG_PTR *, const char *, ULONG, void *, void *);
+typedef ULONG(NTAPI *GET_DIRECTORY)(ULONG, USHORT *);
 typedef void *(NTAPI *ALLOCATE)(void *, ULONG, ULONG_PTR);
 typedef UCHAR(NTAPI *FREE)(void *, ULONG, void *);
 
@@ -35,6 +37,22 @@ extern const UCHAR _start[] __attribute__((visibility("hidden")));
 #else
 extern void
 _start(void);
+#endif
+
+typedef ULONG(NTAPI *QUERY)(void *, void *, ULONG, void *, ULONG_PTR, ULONG_PTR *);
+typedef struct
+{
+    void *Base, *Allocation;
+    ULONG AllocationProtect;
+    ULONG_PTR Size;
+    ULONG State, Protect, Type;
+} MEMORY_INFO;
+
+#ifdef TEST_RELOC
+static const char Marker[] = "relocated";
+static const char *const Pointers[] __attribute__((section(".data.rel.ro"))) = {Marker, Marker + 1, Marker + 2};
+static __thread ULONG Initialized __attribute__((used, aligned(64))) = 0x12345678;
+static __thread ULONG Zero __attribute__((used));
 #endif
 
 static int
@@ -81,8 +99,13 @@ CheckStack(ULONG_PTR *Stack, ULONG_PTR Finalizer)
     void *Block;
     ULONG_PTR Argc = Stack[0], *Aux, Value[32];
     char **Argv = (char **)(Stack + 1), **Env;
-    int Found = 0, Interpreted = 0;
+    int Found = 0, Interpreted = 0, Pipe = 0;
     ULONG_PTR i, FirstLoad = 0;
+    MEMORY_INFO Info;
+    QUERY Query;
+#ifdef TEST_RELOC
+    ULONG *Tls = 0;
+#endif
 
 #ifdef __x86_64__
     __asm__("mov %%gs:0x60,%0" : "=r"(Peb));
@@ -123,14 +146,33 @@ CheckStack(ULONG_PTR *Stack, ULONG_PTR Finalizer)
     {
         if (Equal(*Env, "NTELF_TEST=環境"))
             Found = 1;
+        if (Equal(*Env, "NTELF_PIPE=1"))
+            Pipe = 1;
     }
     Check(Argc == 1 || Found);
     for (Aux = (ULONG_PTR *)(Env + 1); Aux[0]; Aux += 2)
     {
+#ifdef TEST_RELOC
+        if (Aux[0] == 0x454c)
+            Tls = (ULONG *)Aux[1];
+#endif
         if (Aux[0] < 32)
             Value[Aux[0]] = Aux[1];
     }
     Check(!Aux[1]);
+    Query = FindExport(Base, "NtQueryVirtualMemory");
+    Check(Query && !Query((void *)-1, Stack, 0, &Info, sizeof(Info), 0));
+#ifdef TEST_RELOC
+    Check(Info.Protect == 0x40); /* PAGE_EXECUTE_READWRITE */
+    Check(Tls && !((ULONG_PTR)Tls & 63) && Tls[0] == 0x12345678 && Tls[1] == 0);
+    Tls[1] = 1;
+    for (i = 0; i < 3; ++i)
+        Check(((const char *volatile *)Pointers)[i] == Marker + i);
+    Check(!Query((void *)-1, (void *)Pointers, 0, &Info, sizeof(Info), 0));
+    Check(Info.Protect == 2); /* PAGE_READONLY */
+#else
+    Check(Info.Protect == 4); /* PAGE_READWRITE */
+#endif
     Headers = Peb[2];
     Check(Value[3] && Value[4] == PHENT && Value[5]);
 #if defined(__ia64__) || defined(__aarch64__)
@@ -141,7 +183,7 @@ CheckStack(ULONG_PTR *Stack, ULONG_PTR Finalizer)
     for (i = 0; i < Value[5]; i++)
     {
         ULONG_PTR Ph = Value[3] + i * PHENT;
-        if (*(ULONG *)Ph == 1 && !FirstLoad)
+        if (*(ULONG *)Ph == 1 && (!FirstLoad || ((ULONG_PTR *)Ph)[2] < ((ULONG_PTR *)FirstLoad)[2]))
             FirstLoad = Ph;
         if (*(ULONG *)Ph == 3)
             Interpreted = 1;
@@ -168,6 +210,21 @@ CheckStack(ULONG_PTR *Stack, ULONG_PTR Finalizer)
         return Value[9];
     }
     Check((Value[7] != 0) == Interpreted);
+    if (Pipe)
+    {
+        static const char Text[] = "native ELF passed\n";
+        WRITE_FILE Write = FindExport(Base, "NtWriteFile");
+        GET_DIRECTORY Directory = FindExport(Base, "RtlGetCurrentDirectory_U");
+        ULONG_PTR Io[2];
+        USHORT Path[4];
+        void **Params = Peb[4];
+        void *Output = Params[16 / sizeof(void *) + 3];
+
+        Check(Directory && Directory(sizeof(Path), Path) == 3 * sizeof(USHORT));
+        Check(Path[1] == ':' && Path[2] == '\\');
+        Check(Write && !Write(Output, 0, 0, 0, Io, Text, sizeof(Text) - 1, 0, 0));
+        Check(Io[1] == sizeof(Text) - 1);
+    }
     Terminate((void *)-1, 42);
     __builtin_unreachable();
 }

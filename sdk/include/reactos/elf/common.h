@@ -281,6 +281,9 @@ typedef struct {
 #define PT_PHDR		6	/* Location of program header itself. */
 #define	PT_TLS		7	/* Thread local storage segment */
 
+#define PT_GNU_STACK  0x6474e551
+#define PT_GNU_RELRO  0x6474e552
+
 #define PT_COUNT	8	/* Number of defined p_type values. */
 
 #define	PT_LOOS		0x60000000	/* OS-specific */
@@ -343,7 +346,11 @@ typedef struct {
 #define	DT_PREINIT_ARRAYSZ 33	/* Size in bytes of the array of
 				   pre-initialization functions. */
 
-#define	DT_COUNT	33	/* Number of defined d_tag values. */
+#define DT_RELRSZ       35      /* Size of packed relative relocations. */
+#define DT_RELR         36      /* Address of packed relative relocations. */
+#define DT_RELRENT      37      /* Size of one packed entry. */
+
+#define	DT_COUNT	38	/* Number of defined d_tag values. */
 
 #define	DT_LOOS		0x6000000d	/* First OS-specific */
 #define	DT_HIOS		0x6fff0000	/* Last OS-specific */
