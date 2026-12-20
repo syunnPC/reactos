@@ -81,6 +81,8 @@ LxVirtualType(PCWSTR Path)
     LX_TYPE Type;
     if (!LxVirtualFs(Path))
         return LxRegular;
+    if (LxVtNumber(Path) >= 0)
+        return LxTerminal;
     if (!wcscmp(Path, L"/dev/full"))
         return LxFull;
     if (!wcscmp(Path, L"/dev/ptmx"))
@@ -117,6 +119,16 @@ LxVirtualEntry(LX_FILE *File, PWSTR Name, PULONG Type)
     {
         _snwprintf(Name, 16, L"%lu", LxGetPid());
         return STATUS_SUCCESS;
+    }
+    if (!wcscmp(Path, L"/dev"))
+    {
+        if (Index <= LX_VT_COUNT)
+        {
+            *Type = 2;
+            _snwprintf(Name, 16, L"tty%lu", Index);
+            return STATUS_SUCCESS;
+        }
+        Index -= LX_VT_COUNT + 1;
     }
     if (Fds || !wcscmp(Path, L"/dev/pts"))
     {

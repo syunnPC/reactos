@@ -464,7 +464,7 @@ Available(LX_FILE *File, LX_INPUT_DEVICE *Device)
     LX_STATE *State = File->State;
     LX_INPUT_RECORD *Record;
 
-    if (!Device->Present || Device->Generation != State->Sequence)
+    if (State->Revoked || !Device->Present || Device->Generation != State->Sequence)
         return -19;
     /* A forked or transferred description can outlive its original reader. */
     if (LxMonotonicTime() >= Device->NextReaderCheck && StartReader(File->Socket))
@@ -576,7 +576,7 @@ LxInputControl(LX_FILE *File, ULONG Code, PVOID Data)
     PVOID Source = Bits;
 
     LxIpcLock();
-    if (!Device->Present || Device->Generation != File->State->Sequence)
+    if (File->State->Revoked || !Device->Present || Device->Generation != File->State->Sequence)
         Result = -19;
     else if (Code == 0x80044501)
         Result = FileCopyOut(Data, &Value, sizeof(Value));
@@ -589,6 +589,17 @@ LxInputControl(LX_FILE *File, ULONG Code, PVOID Data)
         else if (Data || Device->Grab == File->Id)
         {
             Device->Grab = Data ? File->Id : 0;
+            Result = 0;
+        }
+    }
+    else if (Code == 0x40044591) /* EVIOCREVOKE */
+    {
+        if (!Data)
+        {
+            if (Device->Grab == File->Id)
+                Device->Grab = 0;
+            File->State->Revoked = TRUE;
+            LxNotify();
             Result = 0;
         }
     }

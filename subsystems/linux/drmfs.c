@@ -13,6 +13,7 @@
 #include "drm.h"
 
 #define ROOT L"/sys/devices/ntdrm"
+#define BUS L"/sys/bus/platform"
 #define CLASS L"/sys/class/drm"
 #define CARD ROOT L"/drm/card0"
 #define OUTPUT CARD L"/card0-%s-1"
@@ -25,6 +26,10 @@ static const struct
     PCWSTR Target, Relative;
 } Entries[] = {
     {L"/dev/dri", 4}, {LX_DRM_CARD, 2}, {ROOT, 4}, {ROOT L"/drm", 4}, {CARD, 4},
+    {BUS, 4}, {BUS L"/devices", 4},
+    {BUS L"/devices/ntdrm", 10, ROOT, L"../../../devices/ntdrm"},
+    {ROOT L"/subsystem", 10, BUS, L"../../bus/platform"},
+    {ROOT L"/uevent", 8}, {ROOT L"/modalias", 8},
     {CLASS L"/card0", 10, CARD, L"../../devices/ntdrm/drm/card0"},
     {L"/sys/dev/char/226:0", 10, CARD, L"../../devices/ntdrm/drm/card0"},
     {CARD L"/subsystem", 10, CLASS, L"../../../../class/drm"},
@@ -54,7 +59,8 @@ FindEntry(PCWSTR Path, BOOLEAN Link)
 {
     WCHAR Name[96];
     ULONG i;
-    if (wcsncmp(Path, ROOT, wcslen(ROOT)) && wcsncmp(Path, CLASS L"/", wcslen(CLASS L"/")) &&
+    if (wcsncmp(Path, BUS, wcslen(BUS)) &&
+        wcsncmp(Path, ROOT, wcslen(ROOT)) && wcsncmp(Path, CLASS L"/", wcslen(CLASS L"/")) &&
         wcscmp(Path, L"/sys/dev/char/226:0") && wcscmp(Path, DATABASE) &&
         wcscmp(Path, L"/dev/dri") && wcscmp(Path, LX_DRM_CARD))
         return -1;
@@ -96,7 +102,8 @@ LxDrmEntry(PCWSTR Path, PULONG Position, PWSTR Name, PULONG Type)
 {
     WCHAR Entry[96];
     ULONG i, Length = wcslen(Path);
-    if (wcscmp(Path, L"/dev") && wcscmp(Path, L"/dev/dri") && wcscmp(Path, CLASS) &&
+    if (wcscmp(Path, L"/sys/bus") && wcscmp(Path, BUS) && wcscmp(Path, BUS L"/devices") &&
+        wcscmp(Path, L"/dev") && wcscmp(Path, L"/dev/dri") && wcscmp(Path, CLASS) &&
         wcscmp(Path, L"/sys/devices") && wcsncmp(Path, ROOT, wcslen(ROOT)) &&
         wcscmp(Path, L"/sys/dev/char") && wcscmp(Path, L"/run/udev/data"))
         return STATUS_NO_MORE_FILES;
@@ -123,6 +130,10 @@ LxDrmText(PCWSTR Path, PCHAR Text, ULONG Size)
     PCWSTR Leaf = wcsrchr(Path, '/') + 1;
     ULONG Used = 0, i;
 
+    if (!wcscmp(Path, ROOT L"/uevent"))
+        return _snprintf(Text, Size, "DRIVER=ntdrm\nMODALIAS=platform:ntdrm\n");
+    if (!wcscmp(Path, ROOT L"/modalias"))
+        return _snprintf(Text, Size, "platform:ntdrm\n");
     if (!wcscmp(Path, DATABASE))
         return _snprintf(Text, Size, "I:1\nE:ID_SEAT=seat0\nE:DEVNAME=/dev/dri/card0\nE:SUBSYSTEM=drm\n"
                          "E:TAGS=:seat:master-of-seat:\nG:seat\nG:master-of-seat\nQ:seat\nQ:master-of-seat\nV:1\n");

@@ -129,8 +129,13 @@ TestDrm(void)
 
     Check(!Sys(statx, -100, "/dev/dri/card0", 0, 0x7ff, Stat, 0));
     Check((Stat[7] & 0170000) == 0020000 && Stat[32] == 226 && !Stat[33]);
+    Check(Sys(readlinkat, -100, "/dev/dri", Buffer, 128, 0, 0) == -22);
+    Check(Sys(readlinkat, -100, "/dev/dri/card0", Buffer, 128, 0, 0) == -22);
     Attribute("/sys/class/drm/card0/dev", "226:0\n");
     Attribute("/sys/dev/char/226:0/uevent", "DEVNAME=dri/card0");
+    Check(Contains(Sys(readlinkat, -100, "/sys/dev/char/226:0/device/subsystem", Buffer, 128, 0, 0), "/platform"));
+    Attribute("/sys/dev/char/226:0/device/uevent", "MODALIAS=platform:ntdrm\n");
+    Attribute("/sys/bus/platform/devices/ntdrm/drm/card0/dev", "226:0\n");
     Attribute("/run/udev/data/c226:0", "ID_SEAT=seat0");
     Card = Open("/dev/dri/card0", O_RDWR | O_NONBLOCK);
     Check(Card >= 0 && !Kms(Card, SET_MASTER, 0));
@@ -165,6 +170,10 @@ TestDrm(void)
     Check(Modes[0].clock && Modes[0].vrefresh && (Modes[0].type & DRM_MODE_TYPE_PREFERRED));
     Encoder.encoder_id = Conn.encoder_id;
     Check(!Kms(Card, MODE_GETENCODER, &Encoder) && Encoder.possible_crtcs == 1);
+    Check(Encoder.crtc_id == Crtc);
+    Current.crtc_id = Crtc;
+    Check(!Kms(Card, MODE_GETCRTC, &Current) && Current.mode_valid);
+    Check(Current.mode.hdisplay && Current.mode.vdisplay);
     Planes.count_planes = 1;
     Planes.plane_id_ptr = UserAddress(&Plane);
     Check(!Kms(Card, MODE_GETPLANERESOURCES, &Planes) && Planes.count_planes == 1);

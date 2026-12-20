@@ -18,6 +18,7 @@
 #define LX_SEAL_GROW 4
 #define LX_SEAL_WRITE 8
 #define LX_SEAL_FUTURE_WRITE 16
+#define LX_SEAL_EXEC 32
 
 NTSTATUS
 LxAttachState(LX_FILE *File, HANDLE Section)
@@ -145,7 +146,7 @@ MemCreate(PCSTR Name, ULONG Flags)
     LONG Result;
     ULONG i;
 
-    if (Flags & ~3)
+    if ((Flags & ~0x1b) || (Flags & 0x18) == 0x18)
         return -22;
     for (i = 0; i <= 249; ++i)
     {
@@ -159,7 +160,8 @@ MemCreate(PCSTR Name, ULONG Flags)
     Result = LxNewIpcFile(LxMemfd, 0, 0, &File);
     if (Result)
         return Result;
-    File->State->Seals = Flags & 2 ? 0 : LX_SEAL_SEAL;
+    File->State->NoExec = !!(Flags & 8);
+    File->State->Seals = File->State->NoExec ? LX_SEAL_EXEC : Flags & 2 ? 0 : LX_SEAL_SEAL;
     return LxInstall(File, 0, FALSE, Flags & 1);
 }
 
@@ -202,17 +204,22 @@ LxSeals(LX_FILE *File, ULONG Command, ULONG Value)
     LxIpcLock();
     if (Command == 1034)
         Result = File->State->Seals;
-    else if (Value & ~31)
+    else if (Value & ~63)
         Result = -22;
     else if (File->State->Seals & LX_SEAL_SEAL)
         Result = -1;
-    else if ((Value & LX_SEAL_WRITE) && NT_SUCCESS(MemWriters(File->Id, &Writer, FALSE)))
+    else if (((Value & LX_SEAL_WRITE) || ((Value & LX_SEAL_EXEC) && !File->State->NoExec)) &&
+             NT_SUCCESS(MemWriters(File->Id, &Writer, FALSE)))
     {
         NtClose(Writer);
         Result = -16;
     }
     else
+    {
+        if ((Value & LX_SEAL_EXEC) && !File->State->NoExec)
+            Value |= LX_SEAL_SHRINK | LX_SEAL_GROW | LX_SEAL_WRITE | LX_SEAL_FUTURE_WRITE;
         File->State->Seals |= Value;
+    }
     LxIpcUnlock();
     return Result;
 }
@@ -597,6 +604,8 @@ LxIpcIo(LX_FILE *File, LX_IOVEC *Vector, ULONG Count, BOOLEAN Write, BOOLEAN Pos
         return -29;
     if (File->Type == LxSocket)
         return LxSocketIo(File, Vector, Count, Write);
+    if (File->Type == LxInotify)
+        return Write ? -9 : LxInotifyRead(File, Vector, Count);
     if (File->Type == LxSignal)
         return Write ? -22 : LxSignalRead(File, Vector, Count);
     if (File->Type == LxEpoll)

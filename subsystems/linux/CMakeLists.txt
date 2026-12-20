@@ -12,9 +12,11 @@ add_library(lxabi MODULE
     drmfs.c
     file.c
     ipc.c
+    inotify.c
     input.c
     inputfs.c
     pty.c
+    vt.c
     vfs.c
     signals.c
     frame.c

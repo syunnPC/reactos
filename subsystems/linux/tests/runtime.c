@@ -81,6 +81,7 @@ Call(word Number, word A, word B, word C, word D, word E, word F)
 
 static char Buffer[8192], Alt[262144], Stack[65536] __attribute__((aligned(16)));
 #include "input.h"
+#include "seat.h"
 #if defined(LX_TEST_DRM) || __has_include(<libdrm/drm.h>)
 #include "drm.h"
 #endif
@@ -376,8 +377,20 @@ Memory(void)
     int Fd;
     u64 Limits[2];
     struct clone_args Clone = {0};
-    word Id;
+    word Id, Clock[2], Resolution[2], Previous[2];
+    int i;
 
+    Check(!Sys(clock_gettime, 4, Clock, 0, 0, 0, 0));
+    Check(Clock[0] >= 0 && (unsigned long)Clock[1] < 1000000000);
+    for (i = 0; i < 128; ++i)
+    {
+        Previous[0] = Clock[0];
+        Previous[1] = Clock[1];
+        Check(!Sys(clock_gettime, 4, Clock, 0, 0, 0, 0));
+        Check(Clock[0] > Previous[0] || (Clock[0] == Previous[0] && Clock[1] >= Previous[1]));
+    }
+    Check(!Sys(clock_getres, 4, Resolution, 0, 0, 0, 0));
+    Check(!Resolution[0] && Resolution[1] > 0 && Resolution[1] < 1000000000);
     P = (char *)Map(-1, 3 * PageSize, 34);
     Check((__UINTPTR_TYPE__)P < (__UINTPTR_TYPE__)-4095);
     P[0] = 5;
@@ -490,6 +503,8 @@ Runtime(word *StackBase)
         Exit(77);
 #endif
     }
+    if (Test == 'c') TestConsole();
+    if (Test == 'n') TestInotify();
     if (Test == 'd') TestInput();
     if (Test == 'v') TestLiveInput();
     if (Test == 'o') TestOverflow();

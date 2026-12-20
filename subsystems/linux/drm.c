@@ -83,6 +83,8 @@ Inspect(HANDLE Screen)
             return -19;
     }
     LxDrm->Display = State;
+    /* The boot display has a current mode before a DRM framebuffer is installed. */
+    LxDrm->ModeValid = State.Mode.Width && State.Mode.Height;
     return 0;
 }
 
@@ -145,6 +147,27 @@ Acquire(LX_FILE *File, BOOLEAN Opening)
     return 0;
 }
 
+static NTSTATUS
+BlankDisplay(HANDLE Screen, BOOT_DISPLAY_MODE *Mode)
+{
+    BOOT_DISPLAY_UPDATE Update = {0};
+    NTSTATUS Status;
+    PVOID Pixels;
+    ULONG Size;
+
+    /* Firmware scanout has no power control or text cells to repaint. */
+    Update.Width = Mode->Width;
+    Update.Height = Mode->Height;
+    Update.Stride = Mode->Width * 4;
+    Size = Update.Stride * Update.Height;
+    Pixels = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, Size);
+    if (!Pixels)
+        return STATUS_NO_MEMORY;
+    Status = Control(Screen, IOCTL_BOOT_DISPLAY_UPDATE, &Update, sizeof(Update), Pixels, Size);
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Pixels);
+    return Status;
+}
+
 static LONG
 Drop(LX_FILE *File, BOOLEAN Closing)
 {
@@ -154,6 +177,8 @@ Drop(LX_FILE *File, BOOLEAN Closing)
     if (!Closing || (NT_SUCCESS(NtQueryObject(File->Handle, ObjectBasicInformation, &Info, sizeof(Info), NULL)) &&
                      Info.HandleCount == 1))
     {
+        if (LxDrm->Active && !LxDrm->Dpms)
+            BlankDisplay(File->Handle, &LxDrm->Display.Mode);
         Control(File->Handle, IOCTL_BOOT_DISPLAY_RESET_MODE, NULL, 0, NULL, 0);
         LxDrm->Master = LxDrm->Active = LxDrm->Dpms = 0;
         LxDrm->Display.ModeCount = 0;
@@ -587,13 +612,13 @@ ObjectProperties(ULONG Object, ULONG Type, ULONGLONG Props, ULONGLONG Data, PULO
         List = Connector;
         Total = COUNT(Connector);
         Values[0] = LxDrm->Dpms;
-        Values[1] = Active ? CRTC : 0;
+        Values[1] = LxDrm->ModeValid ? CRTC : 0;
     }
     else if (Object == CRTC && (!Type || Type == DRM_CRTC_TYPE))
     {
         List = Crtc;
         Total = COUNT(Crtc);
-        Values[0] = !!Active;
+        Values[0] = LxDrm->ModeValid;
     }
     else
         return -2;
@@ -679,20 +704,7 @@ Present(LX_FILE *File, ULONG Id, ULONG X, ULONG Y, BOOT_DISPLAY_MODE *Mode, BOOL
         Status = Control(File->Handle, IOCTL_BOOT_DISPLAY_SET_MODE, &Set, sizeof(Set), NULL, 0);
     }
     if (NT_SUCCESS(Status) && Blank)
-    {
-        /* Firmware scanout has no power control. Blank the output without
-         * destroying the client's framebuffer so it can be restored. */
-        Size = Update.Width * Update.Height * 4;
-        Pixels = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, Size);
-        if (Pixels)
-        {
-            Update.Stride = Update.Width * 4;
-            Status = Control(File->Handle, IOCTL_BOOT_DISPLAY_UPDATE, &Update, sizeof(Update), Pixels, Size);
-            RtlFreeHeap(RtlGetProcessHeap(), 0, Pixels);
-        }
-        else
-            Status = STATUS_NO_MEMORY;
-    }
+        Status = BlankDisplay(File->Handle, Mode);
     else if (NT_SUCCESS(Status))
         Status = Control(File->Handle, IOCTL_BOOT_DISPLAY_UPDATE, &Update, sizeof(Update), Pixels, Length);
     NtUnmapViewOfSection(NtCurrentProcess(), View);
@@ -701,6 +713,7 @@ Present(LX_FILE *File, ULONG Id, ULONG X, ULONG Y, BOOT_DISPLAY_MODE *Mode, BOOL
     if (!NT_SUCCESS(Status))
         return LxError(Status);
     LxDrm->Display.Mode = *Mode;
+    LxDrm->ModeValid = TRUE;
     LxDrm->Active = Id;
     LxDrm->X = X;
     LxDrm->Y = Y;
@@ -724,7 +737,10 @@ SetCrtc(LX_FILE *File, DRM_CRTC *Crtc)
         if (LxDrm->Active)
             Result = Present(File, LxDrm->Active, LxDrm->X, LxDrm->Y, &LxDrm->Display.Mode, TRUE);
         if (!Result)
+        {
+            LxDrm->ModeValid = FALSE;
             LxDrm->Active = 0;
+        }
         return Result;
     }
     if (Crtc->Count != 1)
@@ -989,7 +1005,7 @@ Dispatch(LX_FILE *File, ULONG Code, DRM_ARGUMENT *Arg)
             Arg->Crtc.X = LxDrm->X;
             Arg->Crtc.Y = LxDrm->Y;
             Arg->Crtc.Gamma = 0;
-            Arg->Crtc.Valid = !!LxDrm->Active;
+            Arg->Crtc.Valid = LxDrm->ModeValid;
             ModeInfo(&LxDrm->Display.Mode, &Arg->Crtc.Mode);
             return 0;
         case DRM_RDWR(0xa2, DRM_CRTC):
@@ -998,7 +1014,7 @@ Dispatch(LX_FILE *File, ULONG Code, DRM_ARGUMENT *Arg)
             if (Arg->Encoder.Id != ENCODER)
                 return -2;
             Arg->Encoder.Type = LxDrmConnector() == 7 ? 3 : LxDrmConnector() == 1 ? 1 : 2;
-            Arg->Encoder.Crtc = LxDrm->Active ? CRTC : 0;
+            Arg->Encoder.Crtc = LxDrm->ModeValid ? CRTC : 0;
             Arg->Encoder.Possible = 1;
             Arg->Encoder.Clones = 0;
             return 0;
@@ -1019,7 +1035,12 @@ Dispatch(LX_FILE *File, ULONG Code, DRM_ARGUMENT *Arg)
             if (!Object)
                 return -2;
             if (Object->Fb.Id && Object->Fb.Id == LxDrm->Active)
+            {
+                if (File->Handle && !LxDrm->Dpms)
+                    BlankDisplay(File->Handle, &LxDrm->Display.Mode);
+                LxDrm->ModeValid = FALSE;
                 LxDrm->Active = 0;
+            }
             RemoveObject(File, Object);
             return 0;
         case DRM_RDWR(0xb0, DRM_FLIP):

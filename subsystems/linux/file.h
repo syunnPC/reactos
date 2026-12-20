@@ -6,6 +6,9 @@
 
 #pragma once
 
+NTSTATUS NTAPI
+RtlUnicodeToUTF8N(PCHAR Destination, ULONG Capacity, PULONG Written, PCWSTR Source, ULONG Length);
+
 typedef enum
 {
     LxRegular,
@@ -21,6 +24,7 @@ typedef enum
     LxTimer,
     LxMemfd,
     LxSignal,
+    LxInotify,
     LxEpoll,
     LxPtyMaster,
     LxPtySlave,
@@ -38,7 +42,7 @@ typedef struct _LX_STATE
     ULONGLONG Counter;
     LONGLONG Due, Interval;
     LONGLONG Size, Offset;
-    BOOLEAN Semaphore, Relative, DmaBuf;
+    BOOLEAN Semaphore, Relative, DmaBuf, Revoked, NoExec;
 } LX_STATE;
 
 /* dup shares the open file description. Only FD_CLOEXEC belongs to a slot. */
@@ -177,8 +181,66 @@ typedef struct
     BOOLEAN Exclusive;
 } LX_FILE_LOCK;
 
+#define LX_VT_COUNT 63
+
 typedef struct
 {
+    UCHAR Process, Wait;
+    SHORT Release, Acquire, Force;
+} LX_VT_MODE;
+
+typedef struct
+{
+    LX_VT_MODE Mode;
+    ULONG Owner, Opens, Graphics, Keyboard, Meta;
+} LX_VT;
+
+LONG LxVtNumber(PCWSTR Path);
+LONG LxVtOpen(LX_FILE *File, ULONG Index);
+VOID LxVtClose(LX_FILE *File);
+LONG LxVtControl(LX_FILE *File, ULONG Code, PVOID Data);
+
+#define LX_IN_ACCESS    0x001
+#define LX_IN_MODIFY    0x002
+#define LX_IN_ATTRIB    0x004
+#define LX_IN_CLOSE_WR  0x008
+#define LX_IN_CLOSE_RD  0x010
+#define LX_IN_OPEN      0x020
+#define LX_IN_MOVE_FROM 0x040
+#define LX_IN_MOVE_TO   0x080
+#define LX_IN_CREATE    0x100
+#define LX_IN_DELETE    0x200
+#define LX_IN_DELETE_SELF 0x400
+#define LX_IN_MOVE_SELF   0x800
+
+typedef struct
+{
+    ULONG Queue, Mask;
+    LONG Id;
+    WCHAR Path[1024];
+} LX_WATCH;
+
+typedef struct
+{
+    ULONG Next, Sequence, Last, Length;
+    BOOLEAN Used, Overflow;
+    UCHAR Data[16384];
+} LX_NOTIFY_QUEUE;
+
+LONG LxInotifyInit(ULONG Flags);
+VOID LxInotifyClose(LX_FILE *File);
+LONG LxInotifyWatch(LX_FILE *File, PCWSTR Path, ULONG Mask, LONG Id);
+VOID LxFileEvent(PCWSTR Path, ULONG Mask, BOOLEAN Directory, PCWSTR Destination);
+ULONG LxInotifyBytes(LX_FILE *File, PULONG Sequence);
+LONG LxInotifyRead(LX_FILE *File, LX_IOVEC *Vector, ULONG Count);
+
+typedef struct
+{
+    ULONG Watches, Cookie;
+    LX_WATCH Watch[256];
+    LX_NOTIFY_QUEUE Queues[32];
+    ULONG Active, Pending;
+    LX_VT Console[LX_VT_COUNT];
     ULONG Edges, Locks, Modes;
     LX_EDGE Graph[4096];
     LX_FILE_LOCK Lock[4096];

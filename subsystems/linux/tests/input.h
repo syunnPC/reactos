@@ -145,6 +145,7 @@ TestInput(void)
     Attribute("/sys/class/input/event0/device/capabilities/ev", "\n");
     Attribute("/sys/devices/ntinput/input0/id/bustype", "\n");
     Attribute("/run/udev/data/c13:64", "E:ID_SEAT=seat0\n");
+    Attribute("/run/udev/data/c13:64", "E:ID_INPUT_KEY=1\n");
     Check(Contains(Sys(readlinkat, -100, "/sys/dev/char/13:64", Buffer, 128, 0, 0), "input0/event0"));
     Check(Contains(Sys(readlinkat, -100, "/sys/class/input/event0/subsystem", Buffer, 128, 0, 0), "class/input"));
     TestMonitors(Ep);
@@ -203,6 +204,13 @@ TestInput(void)
         Check(!Sys(ppoll, &Poll, 1, Zero, 0, 8, 0));
         Check(!Sys(epoll_ctl, Ep, 1, Fd, &Event, 0, 0));
         Check(!Sys(epoll_pwait, Ep, &Event, 1, 0, 0, 8));
+        int Copy = Sys(dup, Fd, 0, 0, 0, 0, 0);
+        Check(Copy >= 0 && Ioctl(Fd, 0x40044591, 1) == -22);
+        Check(!Ioctl(Copy, 0x40044591, 0));
+        Check(Ioctl(Fd, 0x80044501, &Value) == -19 && Read(Copy, sizeof(Buffer)) == -19);
+        Check(Sys(epoll_pwait, Ep, &Event, 1, 0, 0, 8) == 1 && (Event.Events & 24) == 24);
+        Event.Events = 1;
+        Close(Copy);
         Close(Fd);
     }
     Check(Keys && Mouse);

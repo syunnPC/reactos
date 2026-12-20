@@ -276,8 +276,8 @@ LxInputText(PCWSTR Path, PCHAR Text, ULONG Size)
         Index = _wtoi(Path + RTL_NUMBER_OF(INPUT_DATA L"/c13:") - 1) - 64;
         if (Index >= LX_INPUT_COUNT || !Present(Index))
             return -19;
-        return _snprintf(Text, Size, "I:%I64d\nE:ID_INPUT=1\nE:ID_INPUT_%s=1\nE:ID_SEAT=seat0\nG:seat\nQ:seat\nV:1\n",
-                         LxInput->Device[Index].Added, InputKind(Index));
+        return _snprintf(Text, Size, "I:%I64d\nE:ID_INPUT=1\nE:ID_INPUT_%s=1\n%sE:ID_SEAT=seat0\nG:seat\nQ:seat\nV:1\n",
+                         LxInput->Device[Index].Added, InputKind(Index), Index & 1 ? "" : "E:ID_INPUT_KEY=1\n");
     }
     if (!InputPath(Path, &Index, &Leaf, &Event) || !Present(Index))
         return -19;
@@ -360,8 +360,9 @@ LxInputNotify(ULONG Index, PCSTR Action)
     _snprintf(Path, sizeof(Path), "/devices/ntinput/input%lu/event%lu", Index, Index);
     Size = _snprintf(Properties, sizeof(Properties),
                      "ACTION=%s\nDEVPATH=%s\nSUBSYSTEM=input\nDEVNAME=input/event%lu\n"
-                     "MAJOR=13\nMINOR=%lu\nSEQNUM=%I64u\nID_INPUT=1\nID_INPUT_%s=1\nID_SEAT=seat0\nTAGS=:seat:\n",
-                     Action, Path, Index, 64 + Index, ++LxInput->Sequence, InputKind(Index));
+                     "MAJOR=13\nMINOR=%lu\nSEQNUM=%I64u\nID_INPUT=1\nID_INPUT_%s=1\n%sID_SEAT=seat0\nTAGS=:seat:\n",
+                     Action, Path, Index, 64 + Index, ++LxInput->Sequence, InputKind(Index),
+                     Index & 1 ? "" : "ID_INPUT_KEY=1\n");
     for (i = 0; i < Size; ++i)
         if (Properties[i] == '\n')
             Properties[i] = 0;

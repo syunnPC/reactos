@@ -692,6 +692,37 @@ TestNested(void)
 }
 
 static void
+TestAllocate(void)
+{
+    int Fd = Sys(memfd_create, "allocation", 11, 0, 0, 0, 0);
+    unsigned Stat[64];
+    char Byte;
+
+    Check(Fd >= 0 && Sys(fcntl, Fd, 1034, 0, 0, 0, 0) == 32);
+    Check(Write(Fd, "a", 1) == 1);
+#ifdef __i386__
+#define AllocateRange(Mode, Start, Length) Sys(fallocate, Fd, Mode, Start, 0, Length, 0)
+#else
+#define AllocateRange(Mode, Start, Length) Sys(fallocate, Fd, Mode, Start, Length, 0, 0)
+#endif
+    Check(!AllocateRange(0, 4096, 4096));
+    Check(!AllocateRange(0, 0, 4096));
+    Check(!AllocateRange(1, 8192, 4096));
+    Check(AllocateRange(0, 0, 0) == -22);
+    Check(!Sys(statx, Fd, "", 0x1000, 0x7ff, Stat, 0) && Stat[10] == 8192 && !(Stat[7] & 0111));
+    Check(Sys(pread64, Fd, &Byte, 1, 0, 0, 0) == 1 && Byte == 'a');
+    Check(!Sys(fcntl, Fd, 1033, 4, 0, 0, 0));
+    Check(AllocateRange(0, 8192, 1) == -1);
+#undef AllocateRange
+    Close(Fd);
+    Fd = Sys(memfd_create, "executable", 18, 0, 0, 0, 0);
+    Check(Fd >= 0 && !Sys(fcntl, Fd, 1033, 32, 0, 0, 0));
+    Check(Sys(fcntl, Fd, 1034, 0, 0, 0, 0) == 62);
+    Close(Fd);
+    Print(1, "file allocation passed\n");
+}
+
+static void
 TestResize(void)
 {
     int Fd = Sys(memfd_create, "pool", 2, 0, 0, 0, 0);
@@ -807,6 +838,7 @@ TestIpc(word *StackBase)
         AfterExec();
     TestRuntimeFiles();
     TestNested();
+    TestAllocate();
     TestResize();
     TestSenderExit(1);
     TestSenderExit(2);

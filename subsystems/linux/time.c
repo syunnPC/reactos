@@ -42,8 +42,11 @@ ReadClock(ULONG Id, PLARGE_INTEGER Time)
             Time->QuadPart = Times.KernelTime.QuadPart + Times.UserTime.QuadPart;
             return 0;
         case 1: /* CLOCK_MONOTONIC */
+        case 4: /* CLOCK_MONOTONIC_RAW */
         case 6: /* CLOCK_MONOTONIC_COARSE */
         case 7: /* CLOCK_BOOTTIME */
+            /* Interrupt time is independent of wall clock corrections and
+             * shared across CPUs even when their counters are unsynchronized. */
             do
             {
                 Time->HighPart = SharedUserData->InterruptTime.High1Time;

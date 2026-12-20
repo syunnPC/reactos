@@ -29,9 +29,6 @@
 #include <reactos/drivers/blue/ntddblue.h>
 #include <reactos/drivers/blue/ntconio.h>
 
-NTSTATUS NTAPI
-RtlUnicodeToUTF8N(PCHAR Destination, ULONG Capacity, PULONG Written, PCWSTR Source, ULONG Length);
-
 #define FILE_PIPE_CONNECTED_STATE 3
 #define LX_PATH_MAX 4096
 #define LX_ENTRY_SIZE (FIELD_OFFSET(LX_DIRECTORY_ENTRY, FileName) + LX_PATH_MAX * sizeof(WCHAR))
@@ -220,6 +217,13 @@ LxRelease(LX_FILE *File)
 {
     if (File && !InterlockedDecrement(&File->References))
     {
+        if (File->Type == LxInotify && File->Socket && File->Shared)
+            LxInotifyClose(File);
+        if ((File->Type == LxRegular || File->Type == LxDirectory) && !(File->Flags & LX_O_PATH))
+            LxFileEvent(File->Path, File->Flags & LX_O_ACCMODE ? LX_IN_CLOSE_WR : LX_IN_CLOSE_RD,
+                        File->Type == LxDirectory, NULL);
+        if (File->Type == LxTerminal && File->Socket && File->Shared)
+            LxVtClose(File);
         if (File->Type == LxSocket)
             LxCloseSocket(File);
         if (File->Type == LxDrmCard && File->State)
@@ -1916,6 +1920,15 @@ Open(LONG Dir, PCSTR User, ULONG Flags, ULONG Mode)
     }
     if (Type == LxTerminal)
         File->Device = DeviceType(Handle);
+    if (Type == LxTerminal && LxVtNumber(Path) >= 0 && !(Flags & LX_O_PATH))
+    {
+        Result = LxVtOpen(File, LxVtNumber(Path));
+        if (Result)
+        {
+            LxRelease(File);
+            return Result;
+        }
+    }
     if (LX_PTY(File) || Type == LxEvdev || Type == LxDrmCard)
     {
         Result = Type == LxDrmCard ? LxDrmOpen(File) : Type == LxEvdev ? LxInputOpen(File) : LxPtyOpen(File);
@@ -1924,6 +1937,14 @@ Open(LONG Dir, PCSTR User, ULONG Flags, ULONG Mode)
             LxRelease(File);
             return Result;
         }
+    }
+    if ((Type == LxRegular || Type == LxDirectory) && !(Flags & LX_O_PATH))
+    {
+        if (Created)
+            LxFileEvent(Path, LX_IN_CREATE, Type == LxDirectory, NULL);
+        if (Flags & LX_O_TRUNC)
+            LxFileEvent(Path, LX_IN_MODIFY, FALSE, NULL);
+        LxFileEvent(Path, LX_IN_OPEN, Type == LxDirectory, NULL);
     }
     return LxInstall(File, 0, FALSE, !!(Flags & LX_O_CLOEXEC));
 }
@@ -2887,6 +2908,8 @@ ReadWrite(ULONG Fd, PVOID Buffer, SIZE_T Size, BOOLEAN Write, BOOLEAN Vector, BO
 Unlock:
     if (!LX_PTY(File) && File->Type != LxEvdev && File->Type != LxDrmCard)
         LX_UNLOCK(File->Lock);
+    if (Total && File->Type == LxRegular)
+        LxFileEvent(File->Path, Write ? LX_IN_MODIFY : LX_IN_ACCESS, FALSE, NULL);
     if (File->Type == LxPipe && Write && Result == -32 && !Total)
         LxBrokenPipe();
     if (File->Type == LxPipe && (Total || Result > 0))
@@ -2953,7 +2976,11 @@ Ioctl(ULONG Fd, ULONG Code, PVOID Data)
 
     if (!File)
         return -9;
-    if (Code == 0x5450 || Code == 0x5451)
+    if (File->Flags & LX_O_PATH)
+        Result = -9;
+    else if (File->Type == LxTerminal && File->Socket && ((Code >> 8) == 0x56 || (Code >> 8) == 0x4b))
+        Result = LxVtControl(File, Code, Data);
+    else if (Code == 0x5450 || Code == 0x5451)
         Result = Fcntl(Fd, 2, Code == 0x5451);
     else if (Code == 0x5421)
         Result = !FileCopyIn(&Value, Data, sizeof(Value))
@@ -2981,7 +3008,9 @@ Ioctl(ULONG Fd, ULONG Code, PVOID Data)
         Result = LxPtyControl(File, Code, Data);
     else if (Code == 0x541b)
     {
-        if (File->Type == LxSocket)
+        if (File->Type == LxInotify)
+            Value = LxInotifyBytes(File, NULL);
+        else if (File->Type == LxSocket)
             LxSocketEvents(File, &Value, NULL, NULL);
         else if (File->Type == LxPipe)
             PipeStatus(File, &Value);
@@ -3081,6 +3110,8 @@ LxReadyEvents(LONG Fd, SHORT Events, LX_WAIT_SET *Set, ULONGLONG Id, PULONG Sequ
         Result = LxPtyEvents(File, Sequence);
     else if (File->Type == LxSocket)
         Result = LxSocketEvents(File, &Available, Sequence, Set);
+    else if (File->Type == LxInotify)
+        Result = LxInotifyBytes(File, Sequence) ? LX_POLLIN | LX_POLLRDNORM : 0;
     else if (File->Type == LxSignal)
         Result = LxSignalEvents(File, Sequence);
     else if (File->Type == LxEpoll)
@@ -3418,7 +3449,6 @@ PathOperation(LONG Dir, PCSTR User, ULONG Disposition, ULONG Options, ACCESS_MAS
         return Disposition == FILE_CREATE ? -17 : Access & DELETE ? -1 : 0;
     }
     Status = OpenNative(&Handle, Path, Access, Disposition, Options, FILE_ATTRIBUTE_NORMAL);
-    Free(Path);
     if (NT_SUCCESS(Status))
     {
         if (Disposition == FILE_CREATE)
@@ -3432,7 +3462,11 @@ PathOperation(LONG Dir, PCSTR User, ULONG Disposition, ULONG Options, ACCESS_MAS
                 ForgetMode(Handle);
         }
         NtClose(Handle);
+        if (NT_SUCCESS(Status) && (Disposition == FILE_CREATE || (Access & DELETE)))
+            LxFileEvent(Path, Disposition == FILE_CREATE ? LX_IN_CREATE : LX_IN_DELETE,
+                        !!(Options & FILE_DIRECTORY_FILE), NULL);
     }
+    Free(Path);
     return Error(Status);
 }
 
@@ -3469,6 +3503,8 @@ Rename(LONG OldDir, PCSTR Old, LONG NewDir, PCSTR New, ULONG Flags, BOOLEAN Link
     HANDLE Handle;
     UNICODE_STRING Name;
     PFILE_RENAME_INFORMATION RenameInfo;
+    FILE_STANDARD_INFORMATION Info;
+    BOOLEAN Directory = FALSE;
     IO_STATUS_BLOCK Io;
     ULONG Size;
     NTSTATUS Status;
@@ -3486,9 +3522,11 @@ Rename(LONG OldDir, PCSTR Old, LONG NewDir, PCSTR New, ULONG Flags, BOOLEAN Link
         return Result;
     }
     Status = OpenNative(&Handle, Source, Link ? FILE_WRITE_ATTRIBUTES : DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0);
-    Free(Source);
     if (NT_SUCCESS(Status))
     {
+        if (LxSessionFiles->Watches &&
+            NT_SUCCESS(NtQueryInformationFile(Handle, &Io, &Info, sizeof(Info), FileStandardInformation)))
+            Directory = Info.Directory;
         Status = NtPath(Destination, &Name);
         if (NT_SUCCESS(Status))
         {
@@ -3509,8 +3547,75 @@ Rename(LONG OldDir, PCSTR Old, LONG NewDir, PCSTR New, ULONG Flags, BOOLEAN Link
         }
         NtClose(Handle);
     }
+    if (NT_SUCCESS(Status))
+    {
+        if (Link)
+            LxFileEvent(Destination, LX_IN_CREATE, FALSE, NULL);
+        else
+            LxFileEvent(Source, LX_IN_MOVE_FROM, Directory, Destination);
+    }
+    Free(Source);
     Free(Destination);
     return Error(Status);
+}
+
+static LONG
+AllocateRange(ULONG Fd, ULONG Mode, LONGLONG Offset, LONGLONG Length)
+{
+    LX_FILE *File = LxLookup(Fd);
+    LONG Result = 0;
+    LONGLONG End;
+
+    if (!File)
+        return -9;
+    if (Offset < 0 || Length <= 0)
+        Result = -22;
+    else if (Mode & ~1U)
+        Result = -95;
+    else if (Length > MAXLONGLONG - Offset)
+        Result = -27;
+    else if ((File->Flags & LX_O_PATH) || !(File->Flags & LX_O_ACCMODE))
+        Result = -9;
+    else if (File->Type == LxMemfd)
+    {
+        End = Offset + Length;
+        LxIpcLock();
+        if (End > LX_MEM_LIMIT)
+            Result = -27;
+        else if (!Mode && End > File->State->Size)
+            Result = LxMemTruncate(File, End);
+        LxIpcUnlock();
+    }
+    else if (File->Type == LxRegular)
+    {
+        FILE_STANDARD_INFORMATION Info;
+        FILE_ALLOCATION_INFORMATION Allocation;
+        FILE_END_OF_FILE_INFORMATION Eof;
+        IO_STATUS_BLOCK Io;
+        NTSTATUS Status;
+
+        End = Offset + Length;
+        LX_LOCK(File->Lock);
+        Status = NtQueryInformationFile(File->Handle, &Io, &Info, sizeof(Info), FileStandardInformation);
+        if (NT_SUCCESS(Status) && End > Info.AllocationSize.QuadPart)
+        {
+            Allocation.AllocationSize.QuadPart = End;
+            Status = NtSetInformationFile(File->Handle, &Io, &Allocation, sizeof(Allocation), FileAllocationInformation);
+        }
+        if (NT_SUCCESS(Status) && !Mode && End > Info.EndOfFile.QuadPart)
+        {
+            Eof.EndOfFile.QuadPart = End;
+            Status = NtSetInformationFile(File->Handle, &Io, &Eof, sizeof(Eof), FileEndOfFileInformation);
+        }
+        LX_UNLOCK(File->Lock);
+        Result = Error(Status);
+        if (!Result)
+            LxFileEvent(File->Path, LX_IN_MODIFY, FALSE, NULL);
+    }
+    else
+        Result = File->Type == LxPipe ? -29 : -19;
+    LxRelease(File);
+    return Result;
 }
 
 static LONG
@@ -3530,9 +3635,11 @@ FileControl(LONG Fd, PCSTR User, BOOLEAN Flush, LONGLONG Length)
         if (Result)
             return Result;
         Status = OpenNative(&Handle, Path, FILE_WRITE_DATA, FILE_OPEN, FILE_NON_DIRECTORY_FILE, 0);
-        Free(Path);
         if (!NT_SUCCESS(Status))
+        {
+            Free(Path);
             return Error(Status);
+        }
     }
     else
     {
@@ -3561,10 +3668,15 @@ FileControl(LONG Fd, PCSTR User, BOOLEAN Flush, LONGLONG Length)
         End.QuadPart = Length;
         Status = NtSetInformationFile(Handle, &Io, &End, sizeof(End), FileEndOfFileInformation);
     }
+    if (!Flush && NT_SUCCESS(Status))
+        LxFileEvent(File ? File->Path : Path, LX_IN_MODIFY, FALSE, NULL);
     if (File)
         LxRelease(File);
     else
+    {
+        Free(Path);
         NtClose(Handle);
+    }
     return Error(Status);
 }
 
@@ -3781,6 +3893,8 @@ ReadLink(LONG Dir, PCSTR User, PCHAR Buffer, SIZE_T Size)
             LxRelease(File);
         }
     }
+    else if (DevicePath(Path) != LxRegular)
+        Result = -22;
     else
     {
         HANDLE Handle;
@@ -4170,6 +4284,11 @@ VirtualMetadata(PCWSTR Path, LX_STATX *Info)
     Info->Inode = Hash ? Hash : 1;
     Info->Minor = Path[1] == 's' ? 1 : Path[1] == 'p' ? 2 : Path[1] == 'r' ? 3 : 4;
     Info->MountId = Info->Minor;
+    if (LxVtNumber(Path) >= 0)
+    {
+        Info->RdevMajor = 4;
+        Info->RdevMinor = LxVtNumber(Path);
+    }
     if (DeviceLink(Path, Target, FALSE))
     {
         Info->Mode = 0120777;
@@ -4273,7 +4392,7 @@ StatAt(LONG Dir, PCSTR User, PVOID Buffer, ULONG Flags, ULONG Format)
                     Info.Mode |= 0140000;
                 if (File->Type == LxMemfd)
                 {
-                    Info.Mode |= LX_S_IFREG | 0177;
+                    Info.Mode |= LX_S_IFREG | (File->State->NoExec ? 0066 : 0177);
                     LxIpcLock();
                     Info.Size = File->State->Size;
                     LxIpcUnlock();
@@ -4442,9 +4561,11 @@ ChangeAttributes(LONG Dir, PCSTR User, ULONG Flags, BOOLEAN OwnerChange, ULONG M
     }
     Status = OpenNative(&Handle, Path, FILE_READ_ATTRIBUTES | (OwnerChange ? WRITE_OWNER : FILE_WRITE_ATTRIBUTES),
                         FILE_OPEN, Flags & LX_AT_NOFOLLOW ? FILE_OPEN_REPARSE_POINT : 0, 0);
-    Free(Path);
     if (!NT_SUCCESS(Status))
+    {
+        Free(Path);
         return Error(Status);
+    }
     if (OwnerChange)
         Status = ChangeOwner(Handle, Mode, Gid);
     else
@@ -4463,8 +4584,59 @@ ChangeAttributes(LONG Dir, PCSTR User, ULONG Flags, BOOLEAN OwnerChange, ULONG M
     if (NT_SUCCESS(Status))
         Status = OwnerChange ? SetMode(Handle, MAXULONG, Mode, Gid, FALSE)
                              : SetMode(Handle, Mode & 07777, MAXULONG, MAXULONG, FALSE);
+    if (NT_SUCCESS(Status))
+    {
+        FILE_STANDARD_INFORMATION Info;
+        BOOLEAN Directory = NT_SUCCESS(NtQueryInformationFile(Handle, &Io, &Info, sizeof(Info),
+                                                               FileStandardInformation)) && Info.Directory;
+        LxFileEvent(Path, LX_IN_ATTRIB, Directory, NULL);
+    }
+    Free(Path);
     NtClose(Handle);
     return Error(Status);
+}
+
+static LONG
+InotifyWatch(ULONG Fd, PCSTR User, ULONG Mask, LONG Id)
+{
+    LX_FILE *File = LxLookup(Fd);
+    PWSTR Path = NULL;
+    LONG Result = 0;
+
+    if (!File)
+        return -9;
+    if (File->Type != LxInotify)
+        Result = -22;
+    else if (User)
+    {
+        Result = Resolve(LX_AT_FDCWD, User, &Path);
+        if (!Result && !(Mask & 0x02000000))
+            Result = FollowVirtual(&Path);
+        if (!Result)
+        {
+            LX_TYPE Type = DevicePath(Path);
+            if (Type == LxRegular)
+            {
+                HANDLE Handle;
+                ULONG Options = (Mask & 0x01000000) ? FILE_DIRECTORY_FILE : 0;
+                NTSTATUS Status;
+                if (Mask & 0x02000000)
+                    Options |= FILE_OPEN_REPARSE_POINT;
+                Status = OpenNative(&Handle, Path, FILE_READ_ATTRIBUTES | FILE_READ_DATA, FILE_OPEN, Options, 0);
+                if (NT_SUCCESS(Status))
+                    NtClose(Handle);
+                else
+                    Result = Error(Status);
+            }
+            else if ((Mask & 0x01000000) && Type != LxDirectory)
+                Result = -20;
+        }
+    }
+    if (!Result)
+        Result = LxInotifyWatch(File, Path, Mask, Id);
+    Free(Path);
+    LxRelease(File);
+    return Result;
 }
 
 LONG_PTR
@@ -4472,6 +4644,22 @@ LxFileSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR 
 {
     switch (Number)
     {
+#ifdef LX_LEGACY_NR
+        case LX_LEGACY_NR(291, 253, 1277):
+            return LxInotifyInit(0);
+#endif
+        case LX_NR(332, 294, 26, 1318):
+            return LxInotifyInit(A);
+        case LX_NR(292, 254, 27, 1278):
+            return B ? InotifyWatch(A, (PCSTR)B, C, 0) : -14;
+        case LX_NR(293, 255, 28, 1279):
+            return InotifyWatch(A, NULL, 0, B);
+        case LX_NR(324, 285, 47, 1303):
+#ifdef _M_IX86
+            return AllocateRange(A, B, LX_OFFSET(C, D), LX_OFFSET(E, F));
+#else
+            return AllocateRange(A, B, C, D);
+#endif
         case LX_NR(143, 73, 32, 1145):
             return Flock(A, B);
         case LX_NR(3, 0, 63, 1026):

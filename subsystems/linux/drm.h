@@ -18,6 +18,7 @@ typedef struct
     BOOT_DISPLAY_MODE Modes[LX_DRM_MODES];
     ULONGLONG Master;
     ULONG Magic[128], NextFb, Active, X, Y, Dpms;
+    BOOLEAN ModeValid;
 } LX_DRM_SESSION;
 
 extern LX_DRM_SESSION *LxDrm;
