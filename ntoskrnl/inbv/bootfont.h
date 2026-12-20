@@ -8,6 +8,7 @@
 
 #define BOOT_MAX_POINTS 128
 #define BOOT_MAX_CONTOURS 16
+#define BOOT_MAX_LAYERS 16
 
 /* Simple glyph point flags. Y uses the corresponding X flag shifted by one. */
 #define FONT_ON_CURVE 0x01
@@ -32,6 +33,12 @@ typedef struct _BOOT_FONT
     FONT_BYTES Loca, Glyf;
     ULONG Length, Glyphs, Em, LongOffsets;
 } BOOT_FONT;
+
+typedef struct _BOOT_LAYER
+{
+    USHORT Glyph;
+    UCHAR Alpha;
+} BOOT_LAYER;
 
 typedef struct _BOOT_OUTLINE
 {
@@ -178,6 +185,74 @@ FontOffset(const BOOT_FONT *Font, ULONG Index)
     return 2 * FontWord(Font->Loca + 2 * Index);
 }
 
+/* COLR v0 with white layers from the first CPAL palette. Unsupported
+ * colors and missing or malformed records use the base outline. */
+static ULONG
+FontLayers(FONT_BYTES Data, ULONG Length, ULONG Index, ULONG Glyphs, BOOT_LAYER *Layers)
+{
+    ULONG Size, Bases, Records, Offset, First, Count, Entries, Colors;
+    FONT_BYTES Base, Record, Palette;
+    FONT_BYTES Colr = FontTable(Data, Length, 'COLR', 14, &Size);
+
+    if (!Colr || FontWord(Colr) != 0)
+        return 0;
+
+    Bases = FontWord(Colr + 2);
+    Offset = FontDword(Colr + 4);
+    if (Offset < 14 || Offset > Size || 6 * Bases > Size - Offset)
+        return 0;
+
+    Base = Colr + Offset;
+    while (Bases && FontWord(Base) < Index)
+    {
+        Base += 6;
+        --Bases;
+    }
+    if (!Bases || FontWord(Base) != Index)
+        return 0;
+
+    First = FontWord(Base + 2);
+    Count = FontWord(Base + 4);
+    Offset = FontDword(Colr + 8);
+    Records = FontWord(Colr + 12);
+    if (!Count || Count > BOOT_MAX_LAYERS || First + Count > Records ||
+        Offset < 14 || Offset > Size || 4 * Records > Size - Offset)
+    {
+        return 0;
+    }
+    Record = Colr + Offset + 4 * First;
+
+    Palette = FontTable(Data, Length, 'CPAL', 14, &Size);
+    if (!Palette || FontWord(Palette) != 0 || !FontWord(Palette + 4))
+        return 0;
+
+    Entries = FontWord(Palette + 2);
+    Colors = FontWord(Palette + 6);
+    Offset = FontDword(Palette + 8);
+    First = FontWord(Palette + 12);
+    if (First + Entries > Colors || Offset < 12 + 2 * FontWord(Palette + 4) ||
+        Offset > Size || 4 * Colors > Size - Offset)
+    {
+        return 0;
+    }
+    Palette += Offset + 4 * First;
+
+    for (ULONG i = 0; i < Count; ++i, Record += 4)
+    {
+        ULONG Color = FontWord(Record + 2);
+        FONT_BYTES Bgra;
+
+        Layers[i].Glyph = FontWord(Record);
+        if (Layers[i].Glyph >= Glyphs || Color >= Entries)
+            return 0;
+        Bgra = Palette + 4 * Color;
+        if (Bgra[0] != 255 || Bgra[1] != 255 || Bgra[2] != 255)
+            return 0;
+        Layers[i].Alpha = Bgra[3];
+    }
+    return Count;
+}
+
 static BOOLEAN
 FontSimple(BOOT_OUTLINE *Outline, FONT_BYTES P, FONT_BYTES End, ULONG Contours)
 {
@@ -279,7 +354,11 @@ FontGlyph(const BOOT_FONT *Font, BOOT_OUTLINE *Outline, ULONG Index, ULONG Depth
 
     Start = FontOffset(Font, Index);
     Limit = FontOffset(Font, Index + 1);
-    if (Limit > Font->Length || Start > Limit || Limit - Start < 10)
+    if (Limit > Font->Length || Start > Limit)
+        return FALSE;
+    if (Start == Limit)
+        return Depth == 0;
+    if (Limit - Start < 10)
         return FALSE;
 
     P = Font->Glyf + Start;
