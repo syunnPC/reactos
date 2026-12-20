@@ -19,7 +19,7 @@ __C_specific_handler(
     struct _DISPATCHER_CONTEXT *DispatcherContext)
 {
     PSCOPE_TABLE ScopeTable;
-    ULONG i, BeginAddress, EndAddress, Handler;
+    ULONG i, j, BeginAddress, EndAddress, Handler;
     ULONG64 ImageBase, JumpTarget, IpOffset, TargetIpOffset;
     EXCEPTION_POINTERS ExceptionPointers;
     PTERMINATION_HANDLER TerminationHandler;
@@ -46,7 +46,7 @@ __C_specific_handler(
         /* Use i as index and update the dispatcher context */
         i = DispatcherContext->ScopeIndex++;
 
-        /* Get the start and end of the scrope */
+        /* Get the start and end of the scope */
         BeginAddress = ScopeTable->ScopeRecord[i].BeginAddress;
         EndAddress = ScopeTable->ScopeRecord[i].EndAddress;
 
@@ -67,6 +67,22 @@ __C_specific_handler(
                     (TargetIpOffset <  EndAddress))
                 {
                     return ExceptionContinueSearch;
+                }
+
+                /* A single finally funclet can protect disjoint code ranges. */
+                if (ScopeTable->ScopeRecord[i].JumpTarget == 0)
+                {
+                    Handler = ScopeTable->ScopeRecord[i].HandlerAddress;
+                    for (j = 0; j < ScopeTable->Count; ++j)
+                    {
+                        if (ScopeTable->ScopeRecord[j].JumpTarget == 0 &&
+                            ScopeTable->ScopeRecord[j].HandlerAddress == Handler &&
+                            TargetIpOffset >= ScopeTable->ScopeRecord[j].BeginAddress &&
+                            TargetIpOffset < ScopeTable->ScopeRecord[j].EndAddress)
+                        {
+                            return ExceptionContinueSearch;
+                        }
+                    }
                 }
             }
 

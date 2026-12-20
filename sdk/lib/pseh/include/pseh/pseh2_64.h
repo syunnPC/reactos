@@ -22,7 +22,7 @@ __asm__(
     ".p2align 4, 0x90\n"
     ".seh_proc __seh2_global_filter_func\n"
     "__seh2_global_filter_func:\n"
-    /* r8 is rbp - frame-offset. Calculate the negative frame-offset */
+    /* rax is rbp - frame-offset. Calculate the negative frame-offset */
     "\tsub %rbp, %rax\n"
     /* Save all callee-saved registers that the funclet may clobber */
     "\tpush %rbp\n"
@@ -64,59 +64,37 @@ __asm__(
     "\tret\n"
     "\t.seh_endproc");
 
-#define STRINGIFY(a) #a
-#define EMIT_PRAGMA_(params) \
-    _Pragma( STRINGIFY(params) )
-#define EMIT_PRAGMA(type,line) \
-    EMIT_PRAGMA_(REACTOS seh(type,line))
+/* GCC runs this marker on every normal exit, including goto and return. */
+static __inline__ __attribute__((__always_inline__)) void
+__seh2_leave_try(int *scope)
+{
+    (void)scope;
+    __asm__ __volatile__("# seh leave" : : : "memory");
+}
 
-#define _SEH3$_EMIT_DEFS_AND_PRAGMA__(Line, Type)                                   \
-    /* Emit assembler constants with line number to be individual */                \
-    __asm__ __volatile__ goto ("\n"                                                 \
-        "\t__seh2$$begin_try__" #Line "=%l0\n" /* Begin of tried code */            \
-        "\t__seh2$$end_try__" #Line "=%l1 + 1\n" /* End of tried code */            \
-        "\t__seh2$$filter__" #Line "=%l2\n" /* Filter function */                   \
-        "\t__seh2$$begin_except__" #Line "=%l3\n" /* Called on except */            \
-            : /* No output */                                                       \
-            : /* No input */                                                        \
-            : /* No clobber */                                                      \
-            : __seh2$$begin_try__,                                                  \
-              __seh2$$end_try__,                                                    \
-              __seh2$$filter__,                                                     \
-              __seh2$$begin_except__);                                              \
-    /* Call our home-made pragma */                                                 \
-    EMIT_PRAGMA(Type,Line)
-
-#define _SEH3$_EMIT_DEFS_AND_PRAGMA_(Line, Type) _SEH3$_EMIT_DEFS_AND_PRAGMA__(Line, Type)
-#define _SEH3$_EMIT_DEFS_AND_PRAGMA(Type) _SEH3$_EMIT_DEFS_AND_PRAGMA_(__LINE__, Type)
-
-#define _SEH2_TRY                                                                   \
+#define _SEH2_PRAGMA_(params) _Pragma(#params)
+#define _SEH2_TRY_(Id) _SEH2_TRY__(Id)
+#define _SEH2_TRY__(Id)                                                             \
 {                                                                                   \
     __label__ __seh2$$filter__;                                                     \
     __label__ __seh2$$begin_except__;                                               \
-    __label__ __seh2$$begin_try__;                                                  \
-    __label__ __seh2$$end_try__;                                                    \
-    /*                                                                              \
-     * We close the current SEH block for this function and install our own.        \
-     * At this point GCC emitted its prologue, and if it saves more                 \
-     * registers, the relevant instruction will be valid for our scope as well.     \
-     * We also count the number of try blocks at assembly level                     \
-     * to properly set the handler data when we're done.                            \
-     */                                                                             \
-__seh2$$begin_try__:                                                                \
+    _SEH2_PRAGMA_(REACTOS seh(push, Id))                                            \
+    __asm__ __volatile__ goto("# seh enter " #Id                                    \
+        : : : "memory" : __seh2$$filter__, __seh2$$begin_except__);                 \
     {                                                                               \
-        __label__ __seh2$$leave_scope__;
+        __label__ __seh2$$leave_scope__;                                            \
+        int __seh2$$scope__ __attribute__((__cleanup__(__seh2_leave_try)));
+
+#define _SEH2_TRY _SEH2_TRY_(__COUNTER__)
 
 #define _SEH2_EXCEPT(...)                                                                       \
 __seh2$$leave_scope__: __MINGW_ATTRIB_UNUSED;                                                   \
     }                                                                                           \
-__seh2$$end_try__:(void)0;                                                                      \
-    /* Call our home-made pragma */                                                             \
-    _SEH3$_EMIT_DEFS_AND_PRAGMA(__seh$$except);                                                 \
+    _SEH2_PRAGMA_(REACTOS seh(except))                                                          \
     if (0)                                                                                      \
     {                                                                                           \
         __label__ __seh2$$leave_scope__;                                                        \
-        long __MINGW_ATTRIB_UNUSED __seh2$$exception_code__;                                    \
+        volatile long __MINGW_ATTRIB_UNUSED __seh2$$exception_code__;                           \
         /* Add our handlers to the list */                                                      \
         if (0)                                                                                  \
         {                                                                                       \
@@ -131,7 +109,7 @@ __seh2$$end_try__:(void)0;                                                      
                 : "%r8"                                                                         \
                 : __seh2$$filter_funclet__);                                                    \
             /* Actually declare our filter funclet */                                           \
-            struct _SEH$$_EXCEPTION_POINTERS* __seh2$$exception_ptr__;                                \
+            struct _SEH$$_EXCEPTION_POINTERS* __seh2$$exception_ptr__;                          \
             __seh2$$filter_funclet__:                                                           \
             /* At this point, the compiler can't count on any register being valid */           \
             __asm__ __volatile__(""                                                             \
@@ -148,33 +126,32 @@ __seh2$$end_try__:(void)0;                                                      
             __asm__ __volatile__("jmp __seh2_global_filter_func_exit"                           \
                 : /* No output */                                                               \
                 : "a"(__seh2$$filter_funclet_ret));                                             \
+            __builtin_unreachable();                                                            \
         }                                                                                       \
-        /* Protect us from emitting instructions to jump back to the filter function */         \
         enum                                                                                    \
         {                                                                                       \
             __seh2$$abnormal_termination__ = 0                                                  \
         };                                                                                      \
-        __seh2$$begin_except__:
+        __seh2$$begin_except__:                                                                 \
+        /* The filter saved the code in this frame before unwinding. */                         \
+        __asm__ __volatile__("" : "=m"(__seh2$$exception_code__) : :                            \
+            "memory", "%rax", "%rbx", "%rcx", "%rdx", "%rdi", "%rsi",                            \
+            "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15");
 
 #define _SEH2_FINALLY                                                                       \
 __seh2$$leave_scope__: __MINGW_ATTRIB_UNUSED;                                               \
     }                                                                                       \
-__seh2$$end_try__:                                                                          \
-__seh2$$begin_except__: __MINGW_ATTRIB_UNUSED;                                              \
-    /* Call our home-made pragma */                                                         \
-    _SEH3$_EMIT_DEFS_AND_PRAGMA(__seh$$finally);                                            \
+    _SEH2_PRAGMA_(REACTOS seh(finally))                                                     \
     if (1)                                                                                  \
     {                                                                                       \
-        __label__ __seh2$$finally__;                                                        \
         __label__ __seh2$$begin_finally__;                                                  \
         __label__ __seh2$$leave_scope__;                                                    \
-        __asm__ __volatile__ goto("" : : : : __seh2$$finally__);                            \
         int __seh2$$abnormal_termination__;                                                 \
         if (0)                                                                              \
         {                                                                                   \
             /* Jump to the global trampoline. Tell it where the unwind code really lies */  \
+            __seh2$$begin_except__:                                                         \
             __seh2$$filter__: __MINGW_ATTRIB_UNUSED;                                        \
-            __seh2$$finally__: __MINGW_ATTRIB_UNUSED;                                       \
             __asm__ __volatile__ goto(                                                      \
                 "\t\n"                                                                      \
                 "\tleaq %l1(%%rip), %%r8\n"                                                 \
@@ -202,6 +179,7 @@ __seh2$$begin_except__: __MINGW_ATTRIB_UNUSED;                                  
         if (__seh2$$abnormal_termination__)                                         \
         {                                                                           \
             __asm__("jmp __seh2_global_filter_func_exit");                          \
+            __builtin_unreachable();                                                \
         }                                                                           \
     }                                                                               \
 }

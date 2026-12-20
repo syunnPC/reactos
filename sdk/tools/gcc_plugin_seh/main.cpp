@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS SDK
  * LICENSE:     BSD Zero Clause License (https://spdx.org/licenses/0BSD)
- * PURPOSE:     Helper pragma implementation for pseh library (amd64)
+ * PURPOSE:     AMD64 PSEH scope tracking and unwind table generation
  * COPYRIGHT:   Copyright 2021 Jérôme Gardou
  *              Copyright 2024 Timo Kreuzer <timo.kreuzer@reactos.org>
  */
@@ -11,21 +11,17 @@
 #include <function.h>
 #include <tree.h>
 #include <c-family/c-pragma.h>
-#include <c-family/c-common.h>
+#include <diagnostic-core.h>
+#include <context.h>
+#include <tree-pass.h>
+#include <rtl.h>
+#include <stringpool.h>
+#include <attribs.h>
 
-#include <iostream>
+#include <algorithm>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
-#include <cstdio>
-
-#if 0 // To enable tracing
-#define trace(...) fprintf(stderr, __VA_ARGS__)
-#else
-#define trace(...)
-#endif
-
-#define is_alpha(c) (((c)>64 && (c)<91) || ((c)>96 && (c)<123))
 
 #if defined(_WIN32) || defined(WIN32)
 #define VISIBLE __declspec(dllexport)
@@ -33,215 +29,312 @@
 #define VISIBLE __attribute__((__visibility__("default")))
 #endif
 
-#define UNUSED __attribute__((__unused__))
+int VISIBLE plugin_is_GPL_compatible = 1;
 
-int
-VISIBLE
-plugin_is_GPL_compatible = 1;
-
-constexpr size_t k_header_statement_max_size = 20000;
-
-struct seh_handler
+struct seh_scope
 {
     bool is_except;
-    unsigned int line;
+    int filter;
+    int target;
+    seh_scope *parent;
+    unsigned int depth;
 };
 
-struct seh_function
+static void
+prepare_seh_function(tree decl)
 {
-    bool unwind;
-    bool except;
-    tree asm_header_text;
-    tree asm_header;
-    size_t count;
-    std::vector<seh_handler> handlers;
+    /* Each function has one frame and one language-specific handler. */
+    DECL_UNINLINABLE(decl) = 1;
+    DECL_DECLARED_INLINE_P(decl) = 0;
+    DECL_ATTRIBUTES(decl) = tree_cons(get_identifier("noclone"), NULL_TREE, DECL_ATTRIBUTES(decl));
+    cfun->machine->accesses_prev_frame = 1;
 
-    seh_function(struct function* fun)
-        : unwind(false)
-        , except(false)
-        , count(0)
-    {
-        /* Reserve space for our header statement */
-#if 0 // FIXME: crashes on older GCC
-        asm_header_text = build_string(k_header_statement_max_size, "");
-#else
-        char buf[k_header_statement_max_size];
-        memset(buf, 0, sizeof(buf));
-        asm_header_text = build_string(sizeof(buf), buf);
-#endif
-        asm_header = build_stmt(fun->function_start_locus, ASM_EXPR, asm_header_text, NULL_TREE, NULL_TREE, NULL_TREE, NULL_TREE);
-        ASM_VOLATILE_P(asm_header) = 1;
-        add_stmt(asm_header);
-    }
-};
+    gcc_options opts = global_options;
+    gcc_options set = global_options_set;
+    cl_optimization_restore(&opts, &set, opts_for_fn(decl));
 
-static std::unordered_map<struct function*, struct seh_function*> func_seh_map = {};
-
-static
-struct seh_function*
-get_seh_function()
-{
-    auto search = func_seh_map.find(cfun);
-    if (search != func_seh_map.end())
-        return search->second;
-
-    auto seh_fun = new seh_function(cfun);
-    func_seh_map.insert({cfun, seh_fun});
-
-    return seh_fun;
+    /* Do not generate a second personality for the cleanup markers. */
+    opts.x_flag_exceptions = 0;
+    /* A shared tail cannot have two different exception continuations. */
+    opts.x_flag_tree_tail_merge = 0;
+    opts.x_flag_crossjumping = 0;
+    /* Keep protected calls and their return PCs in this runtime function. */
+    opts.x_flag_reorder_blocks_and_partition = 0;
+    opts.x_flag_optimize_sibling_calls = 0;
+    DECL_FUNCTION_SPECIFIC_OPTIMIZATION(decl) = build_optimization_node(&opts, &set);
 }
 
-/*
- * SEH handlerdata is emitted per source function by this plugin.
- * If such a function gets inlined, GCC concatenates multiple handlerdata
- * blocks in the caller's xdata. __C_specific_handler expects one block.
- * Prevent inlining/cloning at the producer side to keep one canonical block.
- */
-static
-void
-mark_seh_function_noinline(void)
+static void
+handle_seh_pragma(cpp_reader *)
 {
-    tree fndecl = current_function_decl;
-
-    if (fndecl == NULL_TREE)
-        return;
-
-    DECL_UNINLINABLE(fndecl) = 1;
-    DECL_DECLARED_INLINE_P(fndecl) = 0;
-}
-
-static
-void
-handle_seh_pragma(cpp_reader* UNUSED parser)
-{
-    tree x, arg, line;
-    std::stringstream label_decl;
-    bool is_except;
-
-    if (!cfun)
+    tree x, arg, id;
+    if (!cfun || pragma_lex(&x) != CPP_OPEN_PAREN || pragma_lex(&arg) != CPP_NAME)
     {
-        error("%<#pragma REACTOS seh%> is not allowed outside functions");
+        error("invalid %<#pragma REACTOS seh%>");
         return;
     }
 
-    if ((pragma_lex(&x) != CPP_OPEN_PAREN) ||
-        (pragma_lex(&arg) != CPP_NAME) || // except or finally
-        (pragma_lex(&x) != CPP_COMMA) ||
-        (pragma_lex(&line) != CPP_NUMBER) || // Line number
-        (pragma_lex(&x) != CPP_CLOSE_PAREN) ||
-        (pragma_lex(&x) != CPP_EOF)
-        )
+    /* Keep the scope descriptors on the declaration so that C++ template
+     * instantiations inherit them together with their optimization flags. */
+    tree &attrs = DECL_ATTRIBUTES(current_function_decl);
+    tree seh = lookup_attribute("reactos_seh", attrs);
+    const char *op = IDENTIFIER_POINTER(arg);
+    if (!strcmp(op, "push") && pragma_lex(&x) == CPP_COMMA &&
+        pragma_lex(&id) == CPP_NUMBER && tree_fits_uhwi_p(id))
     {
-        error("%<#pragma REACTOS seh%> needs two parameters%>");
-        return;
+        if (!seh)
+        {
+            prepare_seh_function(current_function_decl);
+            seh = attrs = tree_cons(get_identifier("reactos_seh"), NULL_TREE, attrs);
+        }
+        TREE_VALUE(seh) = tree_cons(id, NULL_TREE, TREE_VALUE(seh));
     }
-
-    trace(stderr, "Pragma: %s, %u\n", IDENTIFIER_POINTER(arg), TREE_INT_CST_LOW(line));
-
-    const char* op = IDENTIFIER_POINTER(arg);
-
-    seh_function* seh_fun = get_seh_function();
-    if (strcmp(op, "__seh$$except") == 0)
+    else if (seh && (!strcmp(op, "except") || !strcmp(op, "finally")))
     {
-        is_except = true;
-        seh_fun->except = true;
-    }
-    else if (strcmp(op, "__seh$$finally") == 0)
-    {
-        is_except = false;
-        seh_fun->unwind = true;
+        tree scope = TREE_VALUE(seh);
+        while (scope && TREE_VALUE(scope))
+            scope = TREE_CHAIN(scope);
+        if (!scope)
+        {
+            error("unmatched PSEH handler");
+            return;
+        }
+        TREE_VALUE(scope) = !strcmp(op, "except") ? integer_one_node : integer_zero_node;
     }
     else
     {
-        error("Wrong argument for %<#pragma REACTOS seh%>. Expected \"except\" or \"finally\"");
+        error("unmatched %<#pragma REACTOS seh%>");
         return;
     }
-    seh_fun->count++;
 
-    seh_fun->handlers.push_back({is_except, (unsigned int)TREE_INT_CST_LOW(line)});
-
-    /* Make sure we use a frame pointer. REACTOS' PSEH depends on this */
-    cfun->machine->accesses_prev_frame = 1;
-
-    /* Keep handlerdata generation canonical: one SEH block per function. */
-    mark_seh_function_noinline();
+    if (pragma_lex(&x) != CPP_CLOSE_PAREN || pragma_lex(&x) != CPP_EOF)
+        error("invalid %<#pragma REACTOS seh%>");
 }
 
-static
-void
-finish_seh_function(void* event_data, void* UNUSED user_data)
-{
-    tree fndef = (tree)event_data;
-    struct function* fun = DECL_STRUCT_FUNCTION(fndef);
-
-    auto search = func_seh_map.find(fun);
-    if (search == func_seh_map.end())
-        return;
-
-    /* Get our SEH details and remove us from the map */
-    seh_function* seh_fun = search->second;
-    func_seh_map.erase(search);
-
-    if (DECL_FUNCTION_PERSONALITY(fndef) != nullptr)
-    {
-        error("Function %s has a personality. Are you mixing SEH with C++ exceptions ?",
-              IDENTIFIER_POINTER(fndef));
-        return;
-    }
-
-    /* Update asm statement */
-    std::stringstream asm_str;
-    asm_str << ".seh_handler __C_specific_handler";
-    if (seh_fun->unwind)
-        asm_str << ", @unwind";
-    if (seh_fun->except)
-        asm_str << ", @except";
-    asm_str << "\n";
-    asm_str << "\t.seh_handlerdata\n";
-    asm_str << "\t.long " << seh_fun->count << "\n";
-
-    for (auto& handler : seh_fun->handlers)
-    {
-        asm_str << "\n\t.rva " << "__seh2$$begin_try__" << handler.line; /* Begin of tried code */
-        asm_str << "\n\t.rva " << "__seh2$$end_try__" << handler.line; /* End of tried code */
-        asm_str << "\n\t.rva " << "__seh2$$filter__" << handler.line; /* Filter function */
-        if (handler.is_except)
-            asm_str << "\n\t.rva " << "__seh2$$begin_except__" << handler.line; /* Called on except */
-        else
-            asm_str << "\n\t.long 0"; /* No unwind handler */
-    }
-    asm_str << "\n\t.seh_code\n";
-
-    strncpy(const_cast<char*>(TREE_STRING_POINTER(seh_fun->asm_header_text)),
-            asm_str.str().c_str(),
-            TREE_STRING_LENGTH(seh_fun->asm_header_text));
-
-    trace(stderr, "ASM: %s\n", asm_str.str().c_str());
-
-    delete seh_fun;
-}
-
-static
-void
-register_seh_pragmas(void* UNUSED event_data, void* UNUSED user_data)
+static void
+register_seh_pragmas(void *, void *)
 {
     c_register_pragma("REACTOS", "seh", handle_seh_pragma);
 }
 
-/* Return 0 on success or error code on failure */
-extern "C"
-VISIBLE
-int plugin_init(struct plugin_name_args   *info,  /* Argument infor */
-                struct plugin_gcc_version *version)   /* Version of GCC */
+struct seh_range
 {
-    if (!plugin_default_version_check (version, &gcc_version))
+    seh_scope *scope;
+    rtx_insn *first;
+    rtx_insn *last;
+};
+
+static void
+emit_asm(rtx_insn *insn, const std::string &text, bool before)
+{
+    rtx pattern = gen_rtx_ASM_INPUT_loc(VOIDmode, ggc_strdup(text.c_str()), DECL_SOURCE_LOCATION(cfun->decl));
+    MEM_VOLATILE_P(pattern) = 1;
+    if (before)
+        emit_insn_before(pattern, insn);
+    else
+        emit_insn_after(pattern, insn);
+}
+
+static void
+emit_table(std::vector<seh_range> &ranges)
+{
+    if (ranges.empty())
+        return;
+
+    /* The dispatcher searches from the innermost protected region out. */
+    std::sort(ranges.begin(), ranges.end(), [](const seh_range &a, const seh_range &b)
     {
-        std::cerr << "This GCC plugin is for version " << GCCPLUGIN_VERSION_MAJOR << "." << GCCPLUGIN_VERSION_MINOR << "\n";
+        return a.scope->depth > b.scope->depth;
+    });
+
+    std::ostringstream table;
+    bool unwind = false, except = false;
+    for (auto &range : ranges)
+    {
+        except |= range.scope->is_except;
+        unwind |= !range.scope->is_except;
+    }
+
+    table << ".seh_handler __C_specific_handler";
+    if (unwind)
+        table << ", @unwind";
+    if (except)
+        table << ", @except";
+    table << "\n\t.seh_handlerdata\n\t.long " << ranges.size();
+
+    static unsigned int serial;
+    std::unordered_map<rtx_insn *, std::string> ends;
+    for (auto &range : ranges)
+    {
+        std::string label = ".Lseh" + std::to_string(serial++);
+        emit_asm(range.first, label + "b:", true);
+
+        /* A call's return PC must also be inside the half-open interval. */
+        auto end = ends.emplace(range.last, label + "e");
+        if (end.second)
+            emit_asm(range.last, (CALL_P(range.last) ? "nop\n\t" : "") + label + "e:", false);
+
+        table << "\n\t.rva " << label << "b, " << end.first->second << ", .L" << range.scope->filter;
+        if (range.scope->is_except)
+            table << ", .L" << range.scope->target;
+        else
+            table << "\n\t.long 0";
+    }
+    table << "\n\t.seh_code";
+    emit_asm(ranges.front().first, table.str(), true);
+}
+
+static const pass_data seh_pass_data =
+{
+    RTL_PASS, "pseh", OPTGROUP_NONE, TV_NONE, PROP_rtl | PROP_cfg, 0, 0, 0, 0
+};
+
+class seh_pass : public rtl_opt_pass
+{
+public:
+    seh_pass(gcc::context *ctxt) : rtl_opt_pass(seh_pass_data, ctxt) {}
+
+    bool gate(function *fn) override
+    {
+        return lookup_attribute("reactos_seh", DECL_ATTRIBUTES(fn->decl));
+    }
+
+    unsigned int execute(function *fn) override
+    {
+        if (DECL_FUNCTION_PERSONALITY(fn->decl))
+        {
+            error("cannot mix PSEH with C++ exception handling");
+            return 0;
+        }
+
+        std::unordered_map<unsigned int, seh_scope> scopes;
+        tree seh = lookup_attribute("reactos_seh", DECL_ATTRIBUTES(fn->decl));
+        for (tree item = TREE_VALUE(seh); item; item = TREE_CHAIN(item))
+        {
+            if (!TREE_VALUE(item))
+            {
+                error("unterminated PSEH scope");
+                return 0;
+            }
+            scopes[TREE_INT_CST_LOW(TREE_PURPOSE(item))].is_except = integer_onep(TREE_VALUE(item));
+        }
+
+        /* Only the fallthrough of an enter marker enters the protected
+         * region. Its filter and handler execute in the enclosing scope. */
+        basic_block start = single_succ(ENTRY_BLOCK_PTR_FOR_FN(fn));
+        std::vector<basic_block> work = {start};
+        std::unordered_map<basic_block, seh_scope *> incoming = {{start, nullptr}};
+        std::unordered_map<rtx_insn *, seh_scope *> membership;
+        while (!work.empty())
+        {
+            basic_block bb = work.back();
+            work.pop_back();
+            seh_scope *scope = incoming.at(bb);
+            seh_scope *enter = nullptr;
+            rtx_insn *insn;
+            FOR_BB_INSNS(bb, insn)
+            {
+                if (!NONDEBUG_INSN_P(insn) || GET_CODE(PATTERN(insn)) == USE ||
+                    GET_CODE(PATTERN(insn)) == CLOBBER)
+                    continue;
+
+                rtx op = extract_asm_operands(PATTERN(insn));
+                if (op)
+                {
+                    const char *text = ASM_OPERANDS_TEMPLATE(op);
+                    if (!strcmp(text, "# seh leave"))
+                    {
+                        if (!scope)
+                        {
+                            error("unmatched PSEH exit");
+                            return 0;
+                        }
+                        scope = scope->parent;
+                        continue;
+                    }
+                    static const char prefix[] = "# seh enter ";
+                    if (ASM_OPERANDS_LABEL_LENGTH(op) == 2 && startswith(text, prefix))
+                    {
+                        auto it = scopes.find(atoi(text + sizeof(prefix) - 1));
+                        if (it == scopes.end())
+                        {
+                            error("unknown PSEH scope");
+                            return 0;
+                        }
+                        enter = &it->second;
+                        enter->parent = scope;
+                        enter->depth = scope ? scope->depth + 1 : 1;
+                        enter->filter = CODE_LABEL_NUMBER(XEXP(ASM_OPERANDS_LABEL(op, 0), 0));
+                        enter->target = CODE_LABEL_NUMBER(XEXP(ASM_OPERANDS_LABEL(op, 1), 0));
+                        continue;
+                    }
+                    if (!*text)
+                        continue;
+                }
+                membership[insn] = scope;
+            }
+
+            edge e;
+            edge_iterator ei;
+            FOR_EACH_EDGE(e, ei, bb->succs)
+            {
+                if (e->dest == EXIT_BLOCK_PTR_FOR_FN(fn))
+                    continue;
+                auto next = enter && (e->flags & EDGE_FALLTHRU) ? enter : scope;
+                auto result = incoming.emplace(e->dest, next);
+                if (result.second)
+                    work.push_back(e->dest);
+                else if (result.first->second != next)
+                {
+                    error("inconsistent PSEH scopes at control flow join");
+                    return 0;
+                }
+            }
+        }
+
+        /* Keep enclosing intervals open across nested scopes. */
+        std::vector<seh_range> ranges;
+        std::vector<size_t> active;
+        basic_block bb;
+        FOR_EACH_BB_FN(bb, fn)
+        {
+            rtx_insn *insn;
+            FOR_BB_INSNS(bb, insn)
+            {
+                auto it = membership.find(insn);
+                if (it == membership.end())
+                    continue;
+                auto scope = it->second;
+                active.resize(scope ? scope->depth : 0, SIZE_MAX);
+                while (scope)
+                {
+                    auto &index = active[scope->depth - 1];
+                    if (index == SIZE_MAX || ranges[index].scope != scope)
+                    {
+                        index = ranges.size();
+                        ranges.push_back({scope, insn, insn});
+                    }
+                    ranges[index].last = insn;
+                    scope = scope->parent;
+                }
+            }
+        }
+        emit_table(ranges);
+        return 0;
+    }
+};
+
+extern "C" VISIBLE int
+plugin_init(struct plugin_name_args *info, struct plugin_gcc_version *version)
+{
+    if (!plugin_default_version_check(version, &gcc_version))
+    {
+        error("expected GCC %d.%d", GCCPLUGIN_VERSION_MAJOR, GCCPLUGIN_VERSION_MINOR);
         return 1;
     }
 
-    register_callback(info->base_name, PLUGIN_PRAGMAS, register_seh_pragmas, NULL);
-    register_callback(info->base_name, PLUGIN_FINISH_PARSE_FUNCTION, finish_seh_function, NULL);
-
+    register_callback(info->base_name, PLUGIN_PRAGMAS, register_seh_pragmas, nullptr);
+    register_pass_info pass = {new seh_pass(g), "alignments", 1, PASS_POS_INSERT_BEFORE};
+    register_callback(info->base_name, PLUGIN_PASS_MANAGER_SETUP, nullptr, &pass);
     return 0;
 }

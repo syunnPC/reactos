@@ -434,6 +434,9 @@ TestCompletion(VOID)
 {
     FILE_IO_COMPLETION_INFORMATION Entries[33];
     LARGE_INTEGER Poll = {{0}};
+#ifdef _M_AMD64
+    LARGE_INTEGER Unaligned[2] = {{{0}}};
+#endif
     HANDLE Port, Thread;
     ULONG i, Count;
     BOOLEAN Called = FALSE;
@@ -444,6 +447,10 @@ TestCompletion(VOID)
         Check(NtSetIoCompletion(Port, UlongToPtr(i), Port, STATUS_CANCELLED, i + 10) == STATUS_SUCCESS);
     Check(NtRemoveIoCompletionEx(Port, (PVOID)((PUCHAR)Entries + 1), 1, &Count, &Poll, FALSE) == STATUS_DATATYPE_MISALIGNMENT);
     Check(NtRemoveIoCompletionEx(Port, (PVOID)(ULONG_PTR)-PAGE_SIZE, 1, &Count, &Poll, FALSE) == STATUS_ACCESS_VIOLATION);
+    Check(NtRemoveIoCompletionEx(Port, Entries, 1, (PVOID)(ULONG_PTR)-PAGE_SIZE, &Poll, FALSE) == STATUS_ACCESS_VIOLATION);
+    Check(NtRemoveIoCompletionEx(Port, Entries, 1, &Count, (PVOID)(ULONG_PTR)-PAGE_SIZE, FALSE) == STATUS_ACCESS_VIOLATION);
+    Check(NtRemoveIoCompletionEx(Port, Entries, 1, NULL, &Poll, FALSE) == STATUS_ACCESS_VIOLATION);
+    Check(NtRemoveIoCompletionEx(Port, Entries, 1, &Count, (PVOID)(ULONG_PTR)8, FALSE) == STATUS_ACCESS_VIOLATION);
     Check(NtRemoveIoCompletionEx(Port, Entries, RTL_NUMBER_OF(Entries), &Count, &Poll, FALSE) == STATUS_SUCCESS);
     Check(Count == RTL_NUMBER_OF(Entries));
     for (i = 0; i < Count; ++i)
@@ -454,6 +461,11 @@ TestCompletion(VOID)
     Check(ZwRemoveIoCompletionEx(Port, Entries, 3, &Count, NULL, TRUE) == STATUS_SUCCESS);
     Check(Count == 1 && Entries[0].KeyContext == UlongToPtr(RTL_NUMBER_OF(Entries)));
     Check(NtRemoveIoCompletionEx(Port, Entries, 3, &Count, &Poll, FALSE) == STATUS_TIMEOUT && Count == 0);
+#ifdef _M_AMD64
+    /* Scalar probes allow unaligned accesses on AMD64. */
+    Check(NtRemoveIoCompletionEx(Port, Entries, 1, (PVOID)((PUCHAR)Unaligned + 1), &Poll, FALSE) == STATUS_TIMEOUT);
+    Check(NtRemoveIoCompletionEx(Port, Entries, 1, &Count, (PVOID)((PUCHAR)Unaligned + 1), FALSE) == STATUS_TIMEOUT);
+#endif
     Thread = Start(PostCompletion, Port);
     Check(NT_SUCCESS(NtSetEvent(Proceed, NULL)));
     Check(NtRemoveIoCompletionEx(Port, Entries, 3, &Count, &Limit, TRUE) == STATUS_SUCCESS);

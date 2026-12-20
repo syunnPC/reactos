@@ -2,6 +2,7 @@
 add_host_module(gcc_plugin_seh main.cpp)
 target_include_directories(gcc_plugin_seh PRIVATE ${GCC_PLUGIN_DIR}/include)
 set_target_properties(gcc_plugin_seh PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_options(gcc_plugin_seh PRIVATE -fno-rtti)
 
 if (CMAKE_HOST_SYSTEM MATCHES "Windows")
     # On windows, GCC plugins need to be linked to the main executable
