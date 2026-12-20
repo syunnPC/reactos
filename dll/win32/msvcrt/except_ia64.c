@@ -12,6 +12,7 @@
 #include <winbase.h>
 #include <winternl.h>
 #include "msvcrt.h"
+#include "wine/debug.h"
 #include "cppexcept.h"
 
 typedef void *(__cdecl *CXX_HANDLER)(ULONG_PTR, ULONG_PTR);
