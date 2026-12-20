@@ -289,6 +289,13 @@ C_ASSERT(HEAP_CREATE_VALID_MASK == 0x0007F0FF);
 
 #ifdef NTOS_MODE_USER
 
+typedef struct _TP_ALPC TP_ALPC, *PTP_ALPC;
+typedef VOID (NTAPI *PTP_ALPC_CALLBACK)(
+    _Inout_ PTP_CALLBACK_INSTANCE Instance,
+    _Inout_opt_ PVOID Context,
+    _Inout_ PTP_ALPC Alpc
+);
+
 //
 // String Hash Algorithms
 //

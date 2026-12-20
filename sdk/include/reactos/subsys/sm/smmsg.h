@@ -42,7 +42,8 @@ typedef enum _SMSRV_API_NUMBER
 //
 typedef struct _SM_CREATE_FOREIGN_SESSION_MSG
 {
-    ULONG NotImplemented;
+    RTL_USER_PROCESS_INFORMATION ProcessInformation;
+    ULONG SessionId;
 } SM_CREATE_FOREIGN_SESSION_MSG, *PSM_CREATE_FOREIGN_SESSION_MSG;
 
 typedef struct _SM_SESSION_COMPLETE_MSG
@@ -53,7 +54,7 @@ typedef struct _SM_SESSION_COMPLETE_MSG
 
 typedef struct _SM_TERMINATE_FOREIGN_SESSION_MSG
 {
-    ULONG NotImplemented;
+    ULONG SessionId;
 } SM_TERMINATE_FOREIGN_SESSION_MSG, *PSM_TERMINATE_FOREIGN_SESSION_MSG;
 
 typedef struct _SM_EXEC_PGM_MSG
@@ -108,7 +109,7 @@ typedef struct _SM_API_MSG
     {
         SM_CREATE_FOREIGN_SESSION_MSG CreateForeignSession;
         SM_SESSION_COMPLETE_MSG SessionComplete;
-        SM_TERMINATE_FOREIGN_SESSION_MSG TerminateForeignComplete;
+        SM_TERMINATE_FOREIGN_SESSION_MSG TerminateForeignSession;
         SM_EXEC_PGM_MSG ExecPgm;
         SM_LOAD_DEFERED_SUBSYSTEM_MSG LoadDefered;
         SM_START_CSR_MSG StartCsr;
@@ -284,6 +285,19 @@ NTAPI
 SmSendMsgToSm(
     _In_ HANDLE SmApiPort,
     _Inout_ PSM_API_MSG SmApiMsg);
+
+NTSTATUS
+NTAPI
+SmCreateForeignSession(
+    _In_ HANDLE SmApiPort,
+    _In_ PRTL_USER_PROCESS_INFORMATION ProcessInformation,
+    _Out_ PULONG SessionId);
+
+NTSTATUS
+NTAPI
+SmTerminateForeignSession(
+    _In_ HANDLE SmApiPort,
+    _In_ ULONG SessionId);
 
 NTSTATUS
 NTAPI

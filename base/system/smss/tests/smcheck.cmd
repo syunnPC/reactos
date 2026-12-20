@@ -18,3 +18,7 @@ smtest /probe
 echo disconnect=%ERRORLEVEL%
 smsecond
 echo final=%ERRORLEVEL%
+smtest /sessions
+echo sessions=%ERRORLEVEL%
+smtest /foreign
+echo foreign=%ERRORLEVEL%

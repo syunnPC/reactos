@@ -302,6 +302,161 @@ ConnectWorker(PVOID Client)
     return STATUS_SUCCESS;
 }
 
+typedef struct _ALPC_TEST
+{
+    HANDLE Server;
+    PTP_ALPC Alpc;
+    PVOID List;
+    LONG Count;
+    LONG Sum;
+    HANDLE Entered, Resume, Waiting;
+} ALPC_TEST;
+
+static VOID NTAPI
+Completion(PTP_CALLBACK_INSTANCE Instance, PVOID Context, PTP_ALPC Alpc)
+{
+    ALPC_TEST *Test = Context;
+    PACKET Packet, *Entry;
+    SIZE_T Size = sizeof(Packet);
+
+    Check(Instance && Alpc == Test->Alpc);
+    if (Test->Entered)
+    {
+        Ok(NtSetEvent(Test->Entered, NULL));
+        Ok(NtWaitForSingleObject(Test->Resume, FALSE, &Timeout));
+    }
+    if (Test->List)
+    {
+        Entry = (PACKET *)AlpcGetMessageFromCompletionList(Test->List, NULL);
+        Check(Entry != NULL);
+        Packet = *Entry;
+        AlpcFreeCompletionListMessage(Test->List, &Entry->Header);
+    }
+    else
+    {
+        Ok(NtAlpcSendWaitReceivePort(Test->Server, 0, NULL, NULL, &Packet.Header, &Size, NULL, &Poll));
+    }
+    Check(Packet.Checksum == ~Packet.Value);
+    InterlockedExchangeAdd(&Test->Sum, Packet.Value);
+    InterlockedIncrement(&Test->Count);
+}
+
+static NTSTATUS NTAPI
+Burst(PVOID Client)
+{
+    PACKET Packet;
+    ULONG i;
+
+    for (i = 1; i <= 16; ++i)
+    {
+        Prepare(&Packet, i);
+        Ok(Send(Client, ALPC_MSGFLG_RELEASE_MESSAGE, &Packet));
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI
+CancelCallbacks(PVOID Context)
+{
+    ALPC_TEST *Test = Context;
+
+    Ok(NtSetEvent(Test->Waiting, NULL));
+    TpWaitForAlpcCompletion(Test->Alpc, TRUE);
+    return STATUS_SUCCESS;
+}
+
+static VOID
+CheckThreadpool(HANDLE Listener)
+{
+    ALPC_TEST Test = {0};
+    ALPC_PORT_COMPLETION_LIST_INFORMATION Info;
+    PTP_ALPC Other;
+    HANDLE Client, Threads[4];
+    PACKET Packet;
+    ULONG i, Pass, Received, Sum;
+
+    Ok(NtCreateThreadEx(&Threads[0], SYNCHRONIZE, NULL, NtCurrentProcess(), ConnectWorker, &Client, 0, 0, 0, 0, NULL));
+    Receive(Listener, &Packet, NULL);
+    Ok(NtAlpcAcceptConnectPort(&Test.Server, Listener, 0, NULL, NULL, NULL, &Packet.Header, NULL, TRUE));
+    Ok(NtWaitForSingleObject(Threads[0], FALSE, &Timeout));
+    NtClose(Threads[0]);
+
+    Check(!NT_SUCCESS(TpAllocAlpcCompletion(&Other, NULL, Completion, &Test, NULL)));
+    Ok(TpAllocAlpcCompletion(&Test.Alpc, Test.Server, Completion, &Test, NULL));
+    Check(TpAllocAlpcCompletion(&Other, Test.Server, Completion, &Test, NULL) == STATUS_PORT_ALREADY_SET);
+    Ok(NtCreateEvent(&Test.Entered, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE));
+    Ok(NtCreateEvent(&Test.Resume, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE));
+    Ok(NtCreateEvent(&Test.Waiting, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE));
+    Prepare(&Packet, 42);
+    Ok(Send(Client, ALPC_MSGFLG_RELEASE_MESSAGE, &Packet));
+    Ok(NtWaitForSingleObject(Test.Entered, FALSE, &Timeout));
+    Ok(NtCreateThreadEx(&Threads[0], SYNCHRONIZE, NULL, NtCurrentProcess(), CancelCallbacks, &Test, 0, 0, 0, 0, NULL));
+    Ok(NtWaitForSingleObject(Test.Waiting, FALSE, &Timeout));
+    Check(NtWaitForSingleObject(Threads[0], FALSE, &Poll) == STATUS_TIMEOUT);
+    Ok(NtSetEvent(Test.Resume, NULL));
+    Ok(NtWaitForSingleObject(Threads[0], FALSE, &Timeout));
+    Check(Test.Count == 1 && Test.Sum == 42);
+    NtClose(Threads[0]);
+    NtClose(Test.Waiting);
+    NtClose(Test.Resume);
+    NtClose(Test.Entered);
+    Test.Entered = NULL;
+    Test.Count = Test.Sum = 0;
+
+    /* A cancelled notification leaves its message available to the receiver. */
+    Ok(Burst(Client));
+    TpWaitForAlpcCompletion(Test.Alpc, TRUE);
+    Received = Test.Count;
+    Sum = Test.Sum;
+    Check(Received <= 16);
+    for (i = Received; i < 16; ++i)
+    {
+        Receive(Test.Server, &Packet, NULL);
+        Sum += Packet.Value;
+    }
+    Check(Sum == 136 && Test.Count == Received);
+    Test.Count = Test.Sum = 0;
+
+    for (Pass = 0; Pass < 2; ++Pass)
+    {
+        if (Pass)
+        {
+            Ok(TpAlpcRegisterCompletionList(Test.Alpc));
+            Check(TpAlpcRegisterCompletionList(Test.Alpc) == STATUS_PORT_ALREADY_HAS_COMPLETION_LIST);
+            Ok(NtAlpcQueryInformation(Test.Server, AlpcRegisterCompletionListInformation, &Info, sizeof(Info), NULL));
+            Test.List = Info.Buffer;
+            Check(Test.List != NULL);
+        }
+        for (i = 0; i < ARRAYSIZE(Threads); ++i)
+            Ok(NtCreateThreadEx(&Threads[i], SYNCHRONIZE, NULL, NtCurrentProcess(), Burst, Client, 0, 0, 0, 0, NULL));
+        for (i = 0; i < ARRAYSIZE(Threads); ++i)
+        {
+            Ok(NtWaitForSingleObject(Threads[i], FALSE, &Timeout));
+            NtClose(Threads[i]);
+        }
+        TpWaitForAlpcCompletion(Test.Alpc);
+        Check(Test.Count == (Pass + 1) * 64);
+        Check(Test.Sum == (Pass + 1) * 4 * 136);
+    }
+    Ok(TpAlpcUnregisterCompletionList(Test.Alpc));
+    Check(NtAlpcQueryInformation(Test.Server, AlpcRegisterCompletionListInformation, &Info, sizeof(Info), NULL)
+          == STATUS_NOT_FOUND);
+    Ok(TpAlpcRegisterCompletionList(Test.Alpc));
+    TpReleaseAlpcCompletion(Test.Alpc);
+    Check(NtAlpcQueryInformation(Test.Server, AlpcRegisterCompletionListInformation, &Info, sizeof(Info), NULL)
+          == STATUS_NOT_FOUND);
+
+    /* The kernel may still post notifications until the port is closed. */
+    Prepare(&Packet, 1234);
+    Ok(Send(Client, ALPC_MSGFLG_RELEASE_MESSAGE, &Packet));
+    Receive(Test.Server, &Packet, NULL);
+    Check(Packet.Value == 1234 && Test.Count == 128);
+    NtClose(Client);
+    Receive(Listener, &Packet, NULL);
+    NtClose(Test.Server);
+    DbgPrint("ntalpc: threadpool passed\n");
+}
+
 static VOID
 CheckSender(HANDLE Port, PPORT_MESSAGE Header)
 {
@@ -621,6 +776,7 @@ Server(PUNICODE_STRING Image)
         NtClose(Port[i]);
     }
     CheckDisconnect(Listener);
+    CheckThreadpool(Listener);
     CheckConcurrentRequests(Listener, &Settings);
     CheckSecurity(Listener);
     Ok(ZwAlpcDisconnectPort(Listener, 0));

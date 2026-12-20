@@ -9,6 +9,7 @@
 /* INCLUDES *******************************************************************/
 
 #include "smss.h"
+#include <ndk/sefuncs.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -35,43 +36,12 @@ NTSTATUS
 
 /* API HANDLERS ***************************************************************/
 
-NTSTATUS
-NTAPI
-SmpCreateForeignSession(IN PSM_API_MSG SmApiMsg,
-                        IN PSMP_CLIENT_CONTEXT ClientContext,
-                        IN HANDLE SmApiPort)
-{
-    DPRINT1("%s is not yet implemented\n", __FUNCTION__);
-    return STATUS_NOT_IMPLEMENTED;
-}
-
-NTSTATUS
-NTAPI
-SmpSessionComplete(IN PSM_API_MSG SmApiMsg,
-                   IN PSMP_CLIENT_CONTEXT ClientContext,
-                   IN HANDLE SmApiPort)
-{
-    return SmpDeleteSession(SmApiMsg->u.SessionComplete.SessionId, ClientContext->Subsystem);
-}
-
-NTSTATUS
-NTAPI
-SmpTerminateForeignSession(IN PSM_API_MSG SmApiMsg,
-                           IN PSMP_CLIENT_CONTEXT ClientContext,
-                           IN HANDLE SmApiPort)
-{
-    DPRINT1("%s is not yet implemented\n", __FUNCTION__);
-    return STATUS_NOT_IMPLEMENTED;
-}
-
-NTSTATUS
-NTAPI
-SmpExecPgm(IN PSM_API_MSG SmApiMsg,
-           IN PSMP_CLIENT_CONTEXT ClientContext,
-           IN HANDLE SmApiPort)
+static NTSTATUS
+SmpCreateClientSession(PSM_API_MSG SmApiMsg, PSMP_CLIENT_CONTEXT ClientContext, BOOLEAN Foreign)
 {
     PSM_EXEC_PGM_MSG Request = &SmApiMsg->u.ExecPgm;
-    RTL_USER_PROCESS_INFORMATION Info = Request->ProcessInformation;
+    PSM_CREATE_FOREIGN_SESSION_MSG Create = &SmApiMsg->u.CreateForeignSession;
+    RTL_USER_PROCESS_INFORMATION Info = Foreign ? Create->ProcessInformation : Request->ProcessInformation;
     PROCESS_BASIC_INFORMATION Process;
     THREAD_BASIC_INFORMATION Thread;
     ULONG SessionId, CallerSession;
@@ -127,13 +97,49 @@ SmpExecPgm(IN PSM_API_MSG SmApiMsg,
     if (NT_SUCCESS(Status))
     {
         Info.Size = sizeof(Info);
-        Status = SmpSbCreateSession(SessionId, &Info, Request->DebugFlag ? &SmApiMsg->h.ClientId : NULL);
+        if (Foreign)
+        {
+            if (SessionId != ClientContext->Subsystem->MuSessionId)
+                Status = STATUS_ACCESS_DENIED;
+            else
+                Status = SmpSbCreateSessionEx(SessionId, &Info, NULL, ClientContext->Subsystem, &Create->SessionId);
+        }
+        else
+            Status = SmpSbCreateSession(SessionId, &Info, Request->DebugFlag ? &SmApiMsg->h.ClientId : NULL);
     }
 
 Done:
     NtClose(Info.ThreadHandle);
     NtClose(Info.ProcessHandle);
     return Status;
+}
+
+NTSTATUS
+NTAPI
+SmpCreateForeignSession(PSM_API_MSG Message, PSMP_CLIENT_CONTEXT Client, HANDLE Port)
+{
+    return SmpCreateClientSession(Message, Client, TRUE);
+}
+
+NTSTATUS
+NTAPI
+SmpSessionComplete(PSM_API_MSG Message, PSMP_CLIENT_CONTEXT Client, HANDLE Port)
+{
+    return SmpCompleteSession(Message->u.SessionComplete.SessionId, Client->Subsystem);
+}
+
+NTSTATUS
+NTAPI
+SmpTerminateForeignSession(PSM_API_MSG Message, PSMP_CLIENT_CONTEXT Client, HANDLE Port)
+{
+    return SmpTerminateSession(Message->u.TerminateForeignSession.SessionId, Client->Subsystem);
+}
+
+NTSTATUS
+NTAPI
+SmpExecPgm(PSM_API_MSG Message, PSMP_CLIENT_CONTEXT Client, HANDLE Port)
+{
+    return SmpCreateClientSession(Message, Client, FALSE);
 }
 
 NTSTATUS
@@ -167,66 +173,49 @@ SmpLoadDeferedSubsystem(
     return SmpLoadDeferredSubsystem(MuSessionId, &DeferedSubsystem, IMAGE_SUBSYSTEM_UNKNOWN);
 }
 
-NTSTATUS
-NTAPI
-SmpStartCsr(IN PSM_API_MSG SmApiMsg,
-            IN PSMP_CLIENT_CONTEXT ClientContext,
-            IN HANDLE SmApiPort)
+static NTSTATUS
+SmpCheckSessionPrivilege(PSMP_CLIENT_CONTEXT Client)
 {
-    PSM_START_CSR_MSG SmStartCsr = &SmApiMsg->u.StartCsr;
-    UNICODE_STRING InitialCommand;
-    HANDLE InitialCommandProcess, InitialCommandProcessId, WindowsSubSysProcessId;
+    PRIVILEGE_SET Required = {0};
+    BOOLEAN Granted;
+    HANDLE Token;
     NTSTATUS Status;
 
-    if (SmpMinWin)
-        return STATUS_NOT_SUPPORTED;
-
-    if (SmStartCsr->Length > sizeof(SmStartCsr->Buffer) || SmStartCsr->Length % sizeof(WCHAR))
-        return STATUS_INVALID_PARAMETER;
-
-    Status = SmpLoadSubSystemsForMuSession(&SmStartCsr->MuSessionId,
-                                           &WindowsSubSysProcessId,
-                                           &InitialCommand);
+    Status = NtOpenProcessToken(Client->ProcessHandle, TOKEN_QUERY, &Token);
     if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("SMSS: SmpLoadSubSystemsForMuSession failed with status 0x%08x\n", Status);
         return Status;
-    }
-
-    if (SmStartCsr->Length)
-    {
-        InitialCommand.Length = InitialCommand.MaximumLength = SmStartCsr->Length;
-        InitialCommand.Buffer = SmStartCsr->Buffer;
-    }
-
-    Status = SmpExecuteInitialCommand(SmStartCsr->MuSessionId,
-                                      &InitialCommand,
-                                      &InitialCommandProcess,
-                                      &InitialCommandProcessId);
+    Required.PrivilegeCount = 1;
+    Required.Privilege[0].Luid = RtlConvertUlongToLuid(SE_TCB_PRIVILEGE);
+    Status = NtPrivilegeCheck(Token, &Required, &Granted);
+    NtClose(Token);
     if (!NT_SUCCESS(Status))
-    {
-        DPRINT1("SMSS: SmpExecuteInitialCommand failed with status 0x%08x\n", Status);
-        /* FIXME: undo effects of SmpLoadSubSystemsForMuSession */
-        ASSERT(FALSE);
         return Status;
-    }
-
-    NtClose(InitialCommandProcess);
-
-    SmStartCsr->WindowsSubSysProcessId = WindowsSubSysProcessId;
-    SmStartCsr->SmpInitialCommandProcessId = InitialCommandProcessId;
-
-    return STATUS_SUCCESS;
+    return Granted ? STATUS_SUCCESS : STATUS_PRIVILEGE_NOT_HELD;
 }
 
 NTSTATUS
 NTAPI
-SmpStopCsr(IN PSM_API_MSG SmApiMsg,
-           IN PSMP_CLIENT_CONTEXT ClientContext,
-           IN HANDLE SmApiPort)
+SmpStartCsr(PSM_API_MSG Message, PSMP_CLIENT_CONTEXT Client, HANDLE Port)
 {
-    DPRINT1("%s is not yet implemented\n", __FUNCTION__);
-    return STATUS_NOT_IMPLEMENTED;
+    PSM_START_CSR_MSG Request = &Message->u.StartCsr;
+    NTSTATUS Status;
+
+    if (Request->Length > sizeof(Request->Buffer) || Request->Length % sizeof(WCHAR))
+        return STATUS_INVALID_PARAMETER;
+    Status = SmpCheckSessionPrivilege(Client);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    return SmpStartMuSession(Request);
+}
+
+NTSTATUS
+NTAPI
+SmpStopCsr(PSM_API_MSG Message, PSMP_CLIENT_CONTEXT Client, HANDLE Port)
+{
+    NTSTATUS Status = SmpCheckSessionPrivilege(Client);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    return SmpStopMuSession(Message->u.StopCsr.MuSessionId);
 }
 
 const PSM_API_HANDLER SmpApiDispatch[SmpMaxApiNumber - SmpCreateForeignSessionApi] =
@@ -561,9 +550,9 @@ SmpApiLoop(
             {
                 static const USHORT Sizes[SmpMaxApiNumber] =
                 {
-                    0,
+                    sizeof(SM_CREATE_FOREIGN_SESSION_MSG),
                     sizeof(SM_SESSION_COMPLETE_MSG),
-                    0,
+                    sizeof(SM_TERMINATE_FOREIGN_SESSION_MSG),
                     sizeof(SM_EXEC_PGM_MSG),
                     sizeof(SM_LOAD_DEFERED_SUBSYSTEM_MSG),
                     sizeof(SM_START_CSR_MSG),
@@ -587,8 +576,10 @@ SmpApiLoop(
                 else if (RequestMsg.ApiNumber <= SmpTerminateForeignSessionApi && !ClientContext->Subsystem)
                     Status = STATUS_ACCESS_DENIED;
                 else if (
-                    SmpMinWin &&
-                    (RequestMsg.ApiNumber == SmpLoadDeferedSubsystemApi || RequestMsg.ApiNumber == SmpExecPgmApi))
+                    RequestMsg.ApiNumber == SmpCreateForeignSessionApi ||
+                    RequestMsg.ApiNumber == SmpTerminateForeignSessionApi ||
+                    RequestMsg.ApiNumber == SmpStartCsrApi || RequestMsg.ApiNumber == SmpStopCsrApi ||
+                    RequestMsg.ApiNumber == SmpLoadDeferedSubsystemApi || (SmpMinWin && RequestMsg.ApiNumber == SmpExecPgmApi))
                 {
                     /* Keep receivers available for registration and session completion. */
                     Status = SmpQueueRequest(&RequestMsg, ClientContext, SmApiPort);

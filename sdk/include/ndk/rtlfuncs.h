@@ -36,6 +36,30 @@ extern "C" {
 
 #ifdef NTOS_MODE_USER
 
+NTSYSAPI
+NTSTATUS
+NTAPI
+TpAllocAlpcCompletion(
+    _Out_ PTP_ALPC *Alpc,
+    _In_ HANDLE Port,
+    _In_ PTP_ALPC_CALLBACK Callback,
+    _Inout_opt_ PVOID Context,
+    _In_opt_ PTP_CALLBACK_ENVIRON Environment
+);
+
+NTSYSAPI NTSTATUS NTAPI TpAlpcRegisterCompletionList(_Inout_ PTP_ALPC Alpc);
+NTSYSAPI NTSTATUS NTAPI TpAlpcUnregisterCompletionList(_Inout_ PTP_ALPC Alpc);
+NTSYSAPI VOID NTAPI TpReleaseAlpcCompletion(_Inout_ PTP_ALPC Alpc);
+NTSYSAPI VOID NTAPI TpWaitForAlpcCompletion(_Inout_ PTP_ALPC Alpc);
+NTSYSAPI VOID NTAPI TpWaitForAlpcCompletionEx(_Inout_ PTP_ALPC Alpc, _In_ BOOL CancelPendingCallbacks);
+
+/* Preserve the native one-argument ABI for callers that do not request cancellation. */
+#ifndef _NTDLLBUILD_
+#define RTL_TP_SELECT_WAIT(_1, _2, Routine, ...) Routine
+#define TpWaitForAlpcCompletion(...) \
+    RTL_TP_SELECT_WAIT(__VA_ARGS__, TpWaitForAlpcCompletionEx, TpWaitForAlpcCompletion)(__VA_ARGS__)
+#endif
+
 //
 // List Functions
 //

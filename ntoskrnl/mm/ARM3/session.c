@@ -233,7 +233,7 @@ MiReleaseProcessReferenceToSessionDataPage(IN PMM_SESSION_SPACE SessionGlobal)
 
     /* Get the session ID */
     SessionId = SessionGlobal->SessionId;
-    DPRINT1("Last process in session %lu going down!!!\n", SessionId);
+    DPRINT("Releasing session %lu\n", SessionId);
 
     /* Free the session page tables */
 #if _MI_PAGING_LEVELS < 4
@@ -320,6 +320,7 @@ MiCreateSessionTables(VOID)
     MiInitializePfnForOtherProcess(Table, Ppe, Directory);
     return TRUE;
 }
+#endif
 
 static
 VOID
@@ -351,11 +352,22 @@ MiDeleteSessionTables(
     PMMPTE Pte, FirstData = MiAddressToPte(MmSessionSpace);
     PMMPDE Pde, EndPde = MiAddressToPde(MiSessionSpaceEnd);
 
+#if _MI_PAGING_LEVELS < 4
+    /* A table created by another process may never have faulted into the
+     * last process. Restore those PDEs before unmapping views and pages. */
+    for (Pde = MiAddressToPde(MmSessionBase); Pde < EndPde; Pde++)
+    {
+        Index = Pde - MiAddressToPde(MmSessionBase);
+        if (!Pde->u.Hard.Valid && MmSessionSpace->PageTables[Index].u.Hard.Valid)
+            MI_WRITE_VALID_PDE(Pde, MmSessionSpace->PageTables[Index]);
+    }
+#endif
+
     for (Index = 0; Index < Session->SystemSpaceHashSize; Index++)
     {
         ULONG_PTR Entry = Session->SystemSpaceViewTable[Index].Entry;
         if (Entry)
-            MmUnmapViewInSessionSpace((PVOID)(Entry & ~0xFFFFULL));
+            MmUnmapViewInSessionSpace((PVOID)(Entry & ~(ULONG_PTR)0xFFFF));
     }
     if (Session->SystemSpaceViewTable)
         ExFreePoolWithTag(Session->SystemSpaceViewTable, TAG_MM);
@@ -377,11 +389,15 @@ MiDeleteSessionTables(
         }
         MiDeleteSessionEntry(Pde, FALSE);
     }
+#ifdef MI_PRIVATE_SESSION_PXE
     MiDeleteSessionEntry(MiAddressToPpe(MmSessionBase), FALSE);
     MiDeleteSessionEntry(MiAddressToPxe(MmSessionBase), FALSE);
+#endif
+#if defined(_M_IX86) || defined(_M_AMD64)
+    KeFlushCurrentTb();
+#endif
     MiReleasePfnLock(OldIrql);
 }
-#endif
 
 VOID
 NTAPI
@@ -452,12 +468,10 @@ MiDereferenceSessionFinal(VOID)
     if (KeGetCurrentThread()->ServiceTable == SessionGlobal->Win32Session.ServiceTable)
         KeGetCurrentThread()->ServiceTable = KeServiceDescriptorTable;
     RtlZeroMemory(&SessionGlobal->Win32Session, sizeof(SessionGlobal->Win32Session));
-#ifdef MI_PRIVATE_SESSION_PXE
     MiDeleteSessionTables(&SessionGlobal->Session);
     if (PsGetCurrentProcess()->Vm.Flags.SessionLeader)
         MiReleaseProcessReferenceToSessionDataPage(SessionGlobal);
     RtlInterlockedClearBits(&PsGetCurrentProcess()->Flags, PSF_PROCESS_IN_SESSION_BIT);
-#endif
 }
 
 
@@ -468,9 +482,7 @@ MiDereferenceSession(VOID)
     PMM_SESSION_SPACE SessionGlobal;
     PEPROCESS Process;
     ULONG ReferenceCount, SessionId;
-#ifdef MI_PRIVATE_SESSION_PXE
     KIRQL OldIrql;
-#endif
 
     /* Sanity checks */
     ASSERT(PsGetCurrentProcess()->ProcessInSession ||
@@ -485,49 +497,35 @@ MiDereferenceSession(VOID)
     /* Get the current process */
     Process = PsGetCurrentProcess();
 
-#ifdef MI_PRIVATE_SESSION_PXE
-    /* Detach this root before another process can free the shared tables. */
+    /* Stop using the local mapping before another process can free the tables. */
     OldIrql = MiAcquireExpansionLock();
     SessionGlobal = MmSessionSpace->GlobalVirtualAddress;
-#endif
-
-    /* Decrement the process count */
     InterlockedDecrement(&MmSessionSpace->ResidentProcessCount);
-
-    /* Decrement the reference count and check if was the last reference */
     ReferenceCount = InterlockedDecrement(&MmSessionSpace->ReferenceCount);
-#ifdef MI_PRIVATE_SESSION_PXE
     if (ReferenceCount != 0)
+    {
+#ifdef MI_PRIVATE_SESSION_PXE
         MI_ERASE_PTE(MiAddressToPxe(MmSessionBase));
-    MiReleaseExpansionLock(OldIrql);
+#else
+        PMMPDE First = MiAddressToPde(MmSessionBase);
+        PMMPDE End = MiAddressToPde(MiSessionSpaceEnd);
+
+        /* Each process owns the directory entries, but shares the tables. */
+        RtlZeroMemory(First, (End - First) * sizeof(*First));
 #endif
+#if defined(_M_IX86) || defined(_M_AMD64)
+        KeFlushCurrentTb();
+#endif
+    }
+    MiReleaseExpansionLock(OldIrql);
     if (ReferenceCount == 0)
     {
-        /* No more references left, kill the session completely */
         MiDereferenceSessionFinal();
         return;
     }
 
-#ifdef MI_PRIVATE_SESSION_PXE
     if (Process->Vm.Flags.SessionLeader)
         MiReleaseProcessReferenceToSessionDataPage(SessionGlobal);
-#else
-    /* Check if this is the session leader */
-    if (Process->Vm.Flags.SessionLeader)
-    {
-        /* Get the global session address before we kill the session mapping */
-        SessionGlobal = MmSessionSpace->GlobalVirtualAddress;
-
-        /* Delete all session PDEs and flush the TB */
-        //RtlZeroMemory(MiAddressToPde(MmSessionBase),
-        //              BYTES_TO_PAGES(MmSessionSize) * sizeof(MMPDE));
-        KeFlushEntireTb(FALSE, FALSE);
-
-        /* Clean up the references here. */
-        ASSERT(Process->Session == NULL);
-        MiReleaseProcessReferenceToSessionDataPage(SessionGlobal);
-    }
-#endif
 
     /* Reset the current process' session flag */
     RtlInterlockedClearBits(&Process->Flags, PSF_PROCESS_IN_SESSION_BIT);
@@ -602,29 +600,6 @@ MiSessionAddProcess(IN PEPROCESS NewProcess)
     PspSetProcessFlag(NewProcess, PSF_PROCESS_IN_SESSION_BIT);
 }
 
-static
-PFN_NUMBER
-MiGetSessionPage(
-    _In_ ULONG Color,
-    _Inout_ PKIRQL OldIrql)
-{
-#ifdef MI_PRIVATE_SESSION_PXE
-    /* Keep the PFN lock across the allocation covered by the session charge. */
-    UNREFERENCED_PARAMETER(OldIrql);
-    return MiRemoveZeroPage(Color);
-#else
-    PFN_NUMBER Page = MiRemoveZeroPageSafe(Color);
-    if (!Page)
-    {
-        Page = MiRemoveAnyPage(Color);
-        MiReleasePfnLock(*OldIrql);
-        MiZeroPhysicalPage(Page);
-        *OldIrql = MiAcquirePfnLock();
-    }
-    return Page;
-#endif
-}
-
 NTSTATUS
 NTAPI
 MiSessionInitializeWorkingSetList(VOID)
@@ -656,10 +631,8 @@ MiSessionInitializeWorkingSetList(VOID)
     if (PointerPde->u.Hard.Valid == 1)
     {
         /* Nope, we'll have to do it */
-#ifdef MI_PRIVATE_SESSION_PXE
+#ifndef _M_ARM
         ASSERT(!MI_IS_PAGE_GLOBAL(PointerPde));
-#elif !defined(_M_ARM)
-        ASSERT(PointerPde->u.Hard.Global == 0);
 #endif
         AllocatedPageTable = FALSE;
     }
@@ -678,19 +651,17 @@ MiSessionInitializeWorkingSetList(VOID)
     OldIrql = MiAcquirePfnLock();
 
     /* Check if we need a page table */
-#ifdef MI_PRIVATE_SESSION_PXE
     if (MmAvailablePages < (AllocatedPageTable ? 2 : 1))
     {
         MiReleasePfnLock(OldIrql);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-#endif
     if (AllocatedPageTable != FALSE)
     {
         /* Get a zeroed colored zero page */
         MI_SET_USAGE(MI_USAGE_INIT_MEMORY);
         Color = MI_GET_NEXT_COLOR();
-        PageFrameIndex = MiGetSessionPage(Color, &OldIrql);
+        PageFrameIndex = MiRemoveZeroPage(Color);
 
         /* Write a valid PDE for it */
         TempPde = ValidKernelPdeLocal;
@@ -699,7 +670,7 @@ MiSessionInitializeWorkingSetList(VOID)
 
         /* Add this into the list */
 #if _MI_PAGING_LEVELS < 4
-        Index = ((ULONG_PTR)WorkingSetList - (ULONG_PTR)MmSessionBase) >> 22;
+        Index = PointerPde - MiAddressToPde(MmSessionBase);
         MmSessionSpace->PageTables[Index] = TempPde;
 #endif
         /* Initialize the page directory page, and now zero the working set list itself */
@@ -712,7 +683,7 @@ MiSessionInitializeWorkingSetList(VOID)
     /* Get a zeroed colored zero page */
     MI_SET_USAGE(MI_USAGE_INIT_MEMORY);
     Color = MI_GET_NEXT_COLOR();
-    PageFrameIndex = MiGetSessionPage(Color, &OldIrql);
+    PageFrameIndex = MiRemoveZeroPage(Color);
 
     /* Write a valid PTE for it */
     TempPte = ValidKernelPteLocal;
@@ -761,9 +732,9 @@ MiSessionCreateInternal(OUT PULONG SessionId)
 {
     PEPROCESS Process = PsGetCurrentProcess();
     ULONG NewFlags, Flags, i, Color;
-#if (_MI_PAGING_LEVELS < 3)
-    ULONG Size;
-#endif // (_MI_PAGING_LEVELS < 3)
+#if _MI_PAGING_LEVELS < 4
+    SIZE_T Size;
+#endif
     PMMPDE PageTables = NULL;
     KIRQL OldIrql;
     PMMPTE PointerPte, SessionPte;
@@ -776,15 +747,12 @@ MiSessionCreateInternal(OUT PULONG SessionId)
     PFN_NUMBER TagPage[MI_SESSION_TAG_PAGES_MAXIMUM];
     PFN_NUMBER DataPage[MI_SESSION_DATA_PAGES_MAXIMUM];
 
-    /* This should not exist yet */
-    ASSERT(MmIsAddressValid(MmSessionSpace) == FALSE);
-
     /* Loop so we can set the session-is-creating flag */
     Flags = Process->Flags;
     while (TRUE)
     {
         /* Check if it's already set */
-        if (Flags & PSF_SESSION_CREATION_UNDERWAY_BIT)
+        if (Flags & (PSF_SESSION_CREATION_UNDERWAY_BIT | PSF_PROCESS_IN_SESSION_BIT))
         {
             /* Bail out */
             DPRINT1("Lost session race\n");
@@ -803,17 +771,18 @@ MiSessionCreateInternal(OUT PULONG SessionId)
 
     /* Now we should own the flag */
     ASSERT(Process->Flags & PSF_SESSION_CREATION_UNDERWAY_BIT);
+    ASSERT(!MmIsAddressValid(MmSessionSpace));
 
-#if (_MI_PAGING_LEVELS < 3)
-    /*
-     * Session space covers everything from 0xA0000000 to 0xC0000000.
-     * Allocate enough page tables to describe the entire region
-     */
-    Size = (0x20000000 / PDE_MAPPED_VA) * sizeof(MMPTE);
+#if _MI_PAGING_LEVELS < 4
+    Size = (MiAddressToPde(MiSessionSpaceEnd) - MiAddressToPde(MmSessionBase)) * sizeof(*PageTables);
     PageTables = ExAllocatePoolWithTag(NonPagedPool, Size, 'tHmM');
-    ASSERT(PageTables != NULL);
+    if (!PageTables)
+    {
+        PspClearProcessFlag(Process, PSF_SESSION_CREATION_UNDERWAY_BIT);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     RtlZeroMemory(PageTables, Size);
-#endif // (_MI_PAGING_LEVELS < 3)
+#endif
 
     /* Lock the session ID creation mutex */
     KeAcquireGuardedMutex(&MiSessionIdMutex);
@@ -824,9 +793,8 @@ MiSessionCreateInternal(OUT PULONG SessionId)
     {
         /* We ran out of session IDs, we should expand */
         DPRINT1("Too many sessions created. Expansion not yet supported\n");
-#if (_MI_PAGING_LEVELS < 3)
-        ExFreePoolWithTag(PageTables, 'tHmM');
-#endif // (_MI_PAGING_LEVELS < 3)
+        if (PageTables)
+            ExFreePoolWithTag(PageTables, 'tHmM');
         KeReleaseGuardedMutex(&MiSessionIdMutex);
         PspClearProcessFlag(Process, PSF_SESSION_CREATION_UNDERWAY_BIT);
         return STATUS_NO_MEMORY;
@@ -837,26 +805,28 @@ MiSessionCreateInternal(OUT PULONG SessionId)
 
     /* Reserve the global PTEs */
     SessionPte = MiReserveSystemPtes(MiSessionDataPages, SystemPteSpace);
-#ifndef MI_PRIVATE_SESSION_PXE
-    ASSERT(SessionPte != NULL);
-#endif
 
-    /* Acquire the PFN lock while we set everything up */
+    /* Hold the PFN lock across all allocations covered by the session charge. */
     OldIrql = MiAcquirePfnLock();
 
+    Result = SessionPte && MmAvailablePages >= MiSessionCreateCharge;
 #ifdef MI_PRIVATE_SESSION_PXE
-    if (!SessionPte || MmAvailablePages < MiSessionCreateCharge || !MiCreateSessionTables())
+    if (Result)
+        Result = MiCreateSessionTables();
+#endif
+    if (!Result)
     {
         MiReleasePfnLock(OldIrql);
         if (SessionPte)
             MiReleaseSystemPtes(SessionPte, MiSessionDataPages, SystemPteSpace);
+        if (PageTables)
+            ExFreePoolWithTag(PageTables, 'tHmM');
         KeAcquireGuardedMutex(&MiSessionIdMutex);
         RtlClearBit(MiSessionIdBitmap, *SessionId);
         KeReleaseGuardedMutex(&MiSessionIdMutex);
         PspClearProcessFlag(Process, PSF_SESSION_CREATION_UNDERWAY_BIT);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-#endif
     /* Loop the global PTEs */
     TempPte = ValidKernelPte;
     for (i = 0; i < MiSessionDataPages; i++)
@@ -864,7 +834,7 @@ MiSessionCreateInternal(OUT PULONG SessionId)
         /* Get a zeroed colored zero page */
         MI_SET_USAGE(MI_USAGE_INIT_MEMORY);
         Color = MI_GET_NEXT_COLOR();
-        DataPage[i] = MiGetSessionPage(Color, &OldIrql);
+        DataPage[i] = MiRemoveZeroPage(Color);
 
         /* Fill the PTE out */
         TempPte.u.Hard.PageFrameNumber = DataPage[i];
@@ -877,7 +847,7 @@ MiSessionCreateInternal(OUT PULONG SessionId)
     /* Get a zeroed colored zero page */
     MI_SET_USAGE(MI_USAGE_INIT_MEMORY);
     Color = MI_GET_NEXT_COLOR();
-    SessionPageDirIndex = MiGetSessionPage(Color, &OldIrql);
+    SessionPageDirIndex = MiRemoveZeroPage(Color);
 
     /* Fill the PTE out */
     TempPde = ValidKernelPdeLocal;
@@ -890,9 +860,9 @@ MiSessionCreateInternal(OUT PULONG SessionId)
 #ifdef MI_PRIVATE_SESSION_PXE
     MiInitializePfnForOtherProcess(SessionPageDirIndex, PointerPde, PFN_FROM_PPE(MiAddressToPpe(MmSessionSpace)));
 #else
-    MiInitializePfnForOtherProcess(SessionPageDirIndex,
-                                   PointerPde,
-                                   SessionPageDirIndex);
+    /* The session table has no permanent parent in any process directory. */
+    MiInitializePfnForOtherProcess(SessionPageDirIndex, PointerPde, 0);
+    MiGetPfnEntry(SessionPageDirIndex)->u4.PteFrame = 0;
 #endif
     ASSERT(MI_PFN_ELEMENT(SessionPageDirIndex)->u1.WsIndex == 0);
 
@@ -913,7 +883,7 @@ MiSessionCreateInternal(OUT PULONG SessionId)
         /* Grab a zeroed colored page */
         MI_SET_USAGE(MI_USAGE_INIT_MEMORY);
         Color = MI_GET_NEXT_COLOR();
-        TagPage[i] = MiGetSessionPage(Color, &OldIrql);
+        TagPage[i] = MiRemoveZeroPage(Color);
 
         /* Fill the PTE out */
         TempPte.u.Hard.PageFrameNumber = TagPage[i];
@@ -946,23 +916,16 @@ MiSessionCreateInternal(OUT PULONG SessionId)
 #endif
     InitializeListHead(&MmSessionSpace->ImageList);
 
-    DPRINT1("Session %lu is ready to go: 0x%p 0x%p, %lx 0x%p\n",
+    DPRINT("Session %lu is ready to go: 0x%p 0x%p, %lx 0x%p\n",
             *SessionId, MmSessionSpace, SessionGlobal, SessionPageDirIndex, PageTables);
 
     /* Initialize the session view allocator. */
     Result = MiInitializeSystemSpaceMap(&SessionGlobal->Session);
-#ifndef MI_PRIVATE_SESSION_PXE
-    ASSERT(Result == TRUE);
-#endif
 
-    /* Initialize the process list, make sure the workign set list is empty */
+    /* Initialize the process list, make sure the working set list is empty */
     ASSERT(SessionGlobal->WsListEntry.Flink == NULL);
     ASSERT(SessionGlobal->WsListEntry.Blink == NULL);
     InitializeListHead(&SessionGlobal->ProcessList);
-
-    /* We're done, clear the flag */
-    ASSERT(Process->Flags & PSF_SESSION_CREATION_UNDERWAY_BIT);
-    PspClearProcessFlag(Process, PSF_SESSION_CREATION_UNDERWAY_BIT);
 
     /* Insert the process into the session  */
     ASSERT(Process->Session == NULL);
@@ -971,13 +934,12 @@ MiSessionCreateInternal(OUT PULONG SessionId)
 
     /* We're done */
     InterlockedIncrement(&MmSessionDataPages);
-#ifdef MI_PRIVATE_SESSION_PXE
     if (!Result)
     {
         MiDereferenceSession();
+        PspClearProcessFlag(Process, PSF_SESSION_CREATION_UNDERWAY_BIT);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-#endif
     return STATUS_SUCCESS;
 }
 
@@ -1024,21 +986,16 @@ MmSessionCreate(OUT PULONG SessionId)
     Status = MiSessionInitializeWorkingSetList();
     if (!NT_SUCCESS(Status))
     {
-#ifdef MI_PRIVATE_SESSION_PXE
         MiDereferenceSession();
-#else
-        ASSERT(FALSE);
-#endif
-        KeLeaveCriticalRegion();
-        return Status;
     }
-
-    /* All done */
+    else
+    {
+        MmSessionSpace->u.Flags.Initialized = 1;
+        PspSetProcessFlag(Process, PSF_PROCESS_IN_SESSION_BIT);
+    }
+    /* Keep competing creates out until publication or rollback is complete. */
+    PspClearProcessFlag(Process, PSF_SESSION_CREATION_UNDERWAY_BIT);
     KeLeaveCriticalRegion();
-
-    /* Set and assert the flags, and return */
-    MmSessionSpace->u.Flags.Initialized = 1;
-    PspSetProcessFlag(Process, PSF_PROCESS_IN_SESSION_BIT);
     ASSERT(MiSessionLeaderExists == 1);
     return Status;
 }
@@ -1062,6 +1019,9 @@ MmSessionDelete(IN ULONG SessionId)
         DPRINT1("Not a session leader!\n");
         return STATUS_UNABLE_TO_FREE_VM;
     }
+
+    if (MmSessionSpace->SessionId != SessionId)
+        return STATUS_INVALID_PARAMETER;
 
     /* Remove one reference count */
     KeEnterCriticalRegion();

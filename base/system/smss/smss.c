@@ -90,6 +90,7 @@ SmpExecuteImage(IN PUNICODE_STRING FileName,
     ProcessParameters->Flags |= RTL_USER_PROCESS_PARAMETERS_NX;
 
     /* Now create the process in suspended state */
+    RtlEnterCriticalSection(&SmpMuSessionLock);
     Status = RtlCreateUserProcess(FileName,
                                   OBJ_CASE_INSENSITIVE,
                                   ProcessParameters,
@@ -100,6 +101,7 @@ SmpExecuteImage(IN PUNICODE_STRING FileName,
                                   NULL,
                                   NULL,
                                   ProcessInfo);
+    RtlLeaveCriticalSection(&SmpMuSessionLock);
     RtlDestroyProcessParameters(ProcessParameters);
     if (!NT_SUCCESS(Status))
     {
@@ -285,7 +287,7 @@ SmpExecuteInitialCommand(IN ULONG MuSessionId,
     ULONG Flags = 0;
 
     /* Check if we haven't yet connected to ourselves */
-    if (!SmpMinWin && !SmApiPort)
+    if (!MuSessionId && !SmpMinWin && !SmApiPort)
     {
         /* Connect to ourselves, as a client */
         Status = SmConnectToSm(NULL, NULL, 0, &SmApiPort);
@@ -334,7 +336,7 @@ SmpExecuteInitialCommand(IN ULONG MuSessionId,
     /* Bail out if we couldn't execute the initial command */
     if (!NT_SUCCESS(Status)) return Status;
 
-    if (SmpMinWin)
+    if (SmpMinWin || MuSessionId)
     {
         Status = SmpSbCreateSession(MuSessionId, &ProcessInfo, NULL);
         NtClose(ProcessInfo.ThreadHandle);
@@ -396,6 +398,10 @@ SmpRunNativeSession(
         Status = SmpExecuteInitialCommand(SessionId, Command, &Process, NULL);
         if (NT_SUCCESS(Status))
         {
+            RtlEnterCriticalSection(&SmpMuSessionLock);
+            if (AttachedSessionId == SessionId)
+                SmpDetachSession();
+            RtlLeaveCriticalSection(&SmpMuSessionLock);
             Status = NtWaitForSingleObject(Process, FALSE, NULL);
             if (Status == STATUS_WAIT_0)
             {
@@ -506,7 +512,6 @@ _main(IN INT argc,
     KPRIORITY SetBasePriority;
     ULONG_PTR Parameters[4];
     HANDLE Handles[2];
-    PVOID State;
     ULONG Flags;
     PROCESS_BASIC_INFORMATION ProcessInfo;
     UNICODE_STRING DbgString, InitialCommand;
@@ -572,18 +577,8 @@ _main(IN INT argc,
             _SEH2_LEAVE;
         }
 
-        /*  Check if we're already attached to a session */
-        Status = SmpAcquirePrivilege(SE_LOAD_DRIVER_PRIVILEGE, &State);
-        if (AttachedSessionId != -1)
-        {
-            /* Detach from it, we should be in no session right now */
-            Status = NtSetSystemInformation(SystemSessionDetach,
-                                            &AttachedSessionId,
-                                            sizeof(AttachedSessionId));
-            ASSERT(NT_SUCCESS(Status));
-            AttachedSessionId = -1;
-        }
-        SmpReleasePrivilege(State);
+        Status = SmpDetachSession();
+        ASSERT(NT_SUCCESS(Status));
 
         /* Wait on either CSRSS or the initial command to die */
         Status = NtWaitForMultipleObjects(RTL_NUMBER_OF(Handles),

@@ -2575,6 +2575,7 @@ SmpInit(IN PUNICODE_STRING InitialCommand,
 
     /* Initialize the subsystem list and the session list, plus their locks */
     RtlInitializeCriticalSection(&SmpKnownSubSysLock);
+    RtlInitializeCriticalSection(&SmpMuSessionLock);
     InitializeListHead(&SmpKnownSubSysHead);
     InitializeListHead(&SmpSessionListHead);
 

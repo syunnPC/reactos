@@ -20,6 +20,9 @@ typedef struct _SMP_SESSION
     LIST_ENTRY Entry;
     ULONG SessionId;
     PSMP_SUBSYSTEM Subsystem;
+    PSMP_SUBSYSTEM Owner;
+    BOOLEAN Creating;
+    BOOLEAN Terminating;
     HANDLE ProcessId;
 } SMP_SESSION, *PSMP_SESSION;
 
@@ -116,6 +119,128 @@ SmpDeleteSession(IN ULONG SessionId, IN PSMP_SUBSYSTEM Subsystem)
     return Status;
 }
 
+/* Never wait on a subsystem's reply while holding the database lock or
+ * servicing a port-close notification on an SM receiver thread. */
+static VOID NTAPI
+SmpNotifySessionPeer(PVOID Context)
+{
+    PSMP_SESSION Session = Context;
+    PSMP_SUBSYSTEM Peer = Session->Owner ? Session->Owner : Session->Subsystem;
+
+    SmpSbSessionControl(Peer, Session->Owner ? SbpForeignSessionComplete : SbpTerminateSession, Session->SessionId);
+    SmpDereferenceSubsystem(Peer);
+    RtlFreeHeap(SmpHeap, 0, Session);
+}
+
+static VOID
+SmpUnlinkSession(PSMP_SESSION Session, PSMP_SUBSYSTEM Closing)
+{
+    PSMP_SUBSYSTEM Peer = NULL;
+
+    RemoveEntryList(&Session->Entry);
+    if (Session->Owner && !Session->Terminating)
+    {
+        if (Closing == Session->Owner)
+        {
+            Session->Owner = NULL;
+            Peer = Session->Subsystem;
+        }
+        else
+            Peer = Session->Owner;
+
+        ++Peer->ReferenceCount;
+        if (NT_SUCCESS(RtlQueueWorkItem(SmpNotifySessionPeer, Session, WT_EXECUTELONGFUNCTION)))
+            return;
+        SmpDereferenceSubsystem(Peer);
+    }
+    RtlFreeHeap(SmpHeap, 0, Session);
+}
+
+VOID
+NTAPI
+SmpFinishForeignCreate(ULONG SessionId)
+{
+    PSMP_SESSION Session;
+
+    RtlEnterCriticalSection(&SmpKnownSubSysLock);
+    Session = SmpSessionIdToSession(SessionId);
+    if (Session)
+    {
+        Session->Creating = FALSE;
+        if (Session->Owner->Terminating)
+            SmpUnlinkSession(Session, Session->Owner);
+    }
+    RtlLeaveCriticalSection(&SmpKnownSubSysLock);
+}
+
+NTSTATUS
+NTAPI
+SmpCompleteSession(IN ULONG SessionId, IN PSMP_SUBSYSTEM Server)
+{
+    PSMP_SESSION Session;
+    NTSTATUS Status = STATUS_NOT_FOUND;
+
+    RtlEnterCriticalSection(&SmpKnownSubSysLock);
+    Session = SmpSessionIdToSession(SessionId);
+    if (Session)
+    {
+        if (Session->Subsystem != Server)
+            Status = STATUS_ACCESS_DENIED;
+        else
+        {
+            SmpUnlinkSession(Session, Server);
+            Status = STATUS_SUCCESS;
+        }
+    }
+    RtlLeaveCriticalSection(&SmpKnownSubSysLock);
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+SmpTerminateSession(IN ULONG SessionId, IN PSMP_SUBSYSTEM Owner)
+{
+    PSMP_SESSION Session;
+    PSMP_SUBSYSTEM Server = NULL;
+    NTSTATUS Status = STATUS_NOT_FOUND;
+
+    RtlEnterCriticalSection(&SmpKnownSubSysLock);
+    Session = SmpSessionIdToSession(SessionId);
+    if (Session)
+    {
+        if (Session->Owner != Owner)
+            Status = STATUS_ACCESS_DENIED;
+        else if (Session->Creating)
+            Status = STATUS_DEVICE_BUSY;
+        else if (Session->Terminating)
+            Status = STATUS_PROCESS_IS_TERMINATING;
+        else
+        {
+            Session->Terminating = TRUE;
+            Server = Session->Subsystem;
+            ++Server->ReferenceCount;
+        }
+    }
+    RtlLeaveCriticalSection(&SmpKnownSubSysLock);
+
+    if (Server)
+    {
+        Status = SmpSbSessionControl(Server, SbpTerminateSession, SessionId);
+        RtlEnterCriticalSection(&SmpKnownSubSysLock);
+        Session = SmpSessionIdToSession(SessionId);
+        if (Session && Session->Subsystem == Server)
+        {
+            if (NT_SUCCESS(Status) || Owner->Terminating)
+                SmpDeleteSession(SessionId, Server);
+            else
+                Session->Terminating = FALSE;
+        }
+        RtlLeaveCriticalSection(&SmpKnownSubSysLock);
+        SmpDereferenceSubsystem(Server);
+    }
+    return Status;
+}
+
 VOID
 NTAPI
 SmpDeleteSubsystemSessions(IN PSMP_SUBSYSTEM Subsystem)
@@ -129,11 +254,9 @@ SmpDeleteSubsystemSessions(IN PSMP_SUBSYSTEM Subsystem)
     {
         Session = CONTAINING_RECORD(Entry, SMP_SESSION, Entry);
         Entry = Entry->Flink;
-        if (Session->Subsystem == Subsystem)
-        {
-            RemoveEntryList(&Session->Entry);
-            RtlFreeHeap(SmpHeap, 0, Session);
-        }
+        /* The create worker holds the owner reference until the server replies. */
+        if (Session->Subsystem == Subsystem || (Session->Owner == Subsystem && !Session->Creating))
+            SmpUnlinkSession(Session, Subsystem);
     }
 }
 
@@ -141,6 +264,7 @@ NTSTATUS
 NTAPI
 SmpAllocateSessionId(IN PSMP_SUBSYSTEM Subsystem,
                      IN HANDLE ProcessId,
+                     IN PSMP_SUBSYSTEM Owner OPTIONAL,
                      OUT PULONG SessionId)
 {
     PSMP_SESSION Session;
@@ -148,7 +272,7 @@ SmpAllocateSessionId(IN PSMP_SUBSYSTEM Subsystem,
     NTSTATUS Status;
 
     RtlEnterCriticalSection(&SmpKnownSubSysLock);
-    Status = Subsystem->Status;
+    Status = Owner && Owner->Terminating ? STATUS_PORT_DISCONNECTED : Subsystem->Status;
     if (!NT_SUCCESS(Status))
         goto Done;
 
@@ -175,6 +299,9 @@ SmpAllocateSessionId(IN PSMP_SUBSYSTEM Subsystem,
 
     Session->SessionId = *SessionId;
     Session->Subsystem = Subsystem;
+    Session->Owner = Owner;
+    Session->Creating = Owner != NULL;
+    Session->Terminating = FALSE;
     Session->ProcessId = ProcessId;
     InsertTailList(&SmpSessionListHead, &Session->Entry);
 Done:

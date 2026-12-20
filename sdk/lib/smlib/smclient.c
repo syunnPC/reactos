@@ -155,9 +155,9 @@ SmSendMsgToSm(
 {
     static ULONG RtlpSmMessageInfo[SmpMaxApiNumber] =
     {
-        0 /*sizeof(SM_CREATE_FOREIGN_SESSION_MSG)*/,
+        sizeof(SM_CREATE_FOREIGN_SESSION_MSG),
         sizeof(SM_SESSION_COMPLETE_MSG),
-        0 /*sizeof(SM_TERMINATE_FOREIGN_SESSION_MSG)*/,
+        sizeof(SM_TERMINATE_FOREIGN_SESSION_MSG),
         sizeof(SM_EXEC_PGM_MSG),
         sizeof(SM_LOAD_DEFERED_SUBSYSTEM_MSG),
         sizeof(SM_START_CSR_MSG),
@@ -509,4 +509,35 @@ SmStopCsr(
     /* Send the message and wait for a reply */
     SmApiMsg.ApiNumber = SmpStopCsrApi;
     return SmSendMsgToSm(SmApiPort, &SmApiMsg);
+}
+
+NTSTATUS
+NTAPI
+SmCreateForeignSession(
+    _In_ HANDLE SmApiPort,
+    _In_ PRTL_USER_PROCESS_INFORMATION ProcessInformation,
+    _Out_ PULONG SessionId)
+{
+    SM_API_MSG Message = {0};
+    NTSTATUS Status;
+
+    Message.ApiNumber = SmpCreateForeignSessionApi;
+    Message.u.CreateForeignSession.ProcessInformation = *ProcessInformation;
+    Status = SmSendMsgToSm(SmApiPort, &Message);
+    if (NT_SUCCESS(Status))
+        *SessionId = Message.u.CreateForeignSession.SessionId;
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+SmTerminateForeignSession(
+    _In_ HANDLE SmApiPort,
+    _In_ ULONG SessionId)
+{
+    SM_API_MSG Message = {0};
+
+    Message.ApiNumber = SmpTerminateForeignSessionApi;
+    Message.u.TerminateForeignSession.SessionId = SessionId;
+    return SmSendMsgToSm(SmApiPort, &Message);
 }

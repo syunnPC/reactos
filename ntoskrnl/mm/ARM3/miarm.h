@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#if defined(_M_ARM64) || defined(_M_IA64)
+#if defined(_M_AMD64) || defined(_M_ARM64) || defined(_M_IA64)
 #define MI_PRIVATE_SESSION_PXE
 #endif
 

@@ -22,6 +22,7 @@
 
 #ifdef __REACTOS__
 #include <rtl_vista.h>
+#include <ndk/alpcfuncs.h>
 #define NDEBUG
 #include "wine/list.h"
 #include <debug.h>
@@ -165,6 +166,7 @@ enum threadpool_objtype
     TP_OBJECT_TYPE_TIMER,
     TP_OBJECT_TYPE_WAIT,
     TP_OBJECT_TYPE_IO,
+    TP_OBJECT_TYPE_ALPC,
 };
 
 struct io_completion
@@ -244,6 +246,16 @@ struct threadpool_object
             BOOL            shutting_down;
             struct io_completion *completions;
         } io;
+        struct
+        {
+            PTP_ALPC_CALLBACK callback;
+            HANDLE          port;
+            void           *list; /* protected by pool->cs */
+            /* protected by ioqueue.cs */
+            struct list     entry;
+            PVOID           key;
+            unsigned int    cancel_count;
+        } alpc;
     } u;
 };
 
@@ -364,6 +376,8 @@ static struct
     LONG                    objcount;
     BOOL                    thread_running;
     HANDLE                  port;
+    struct list             alpc_objects;
+    ULONG_PTR               next_key;
     RTL_CONDITION_VARIABLE  update_event;
 }
 ioqueue =
@@ -1634,9 +1648,23 @@ static void CALLBACK ioqueue_thread_proc( void *param )
     for (;;)
     {
         RtlLeaveCriticalSection( &ioqueue.cs );
-        if ((status = NtRemoveIoCompletion( ioqueue.port, &key, &value, &iosb, NULL )))
-            ERR("NtRemoveIoCompletion failed, status %#lx.\n", status);
+        status = NtRemoveIoCompletion( ioqueue.port, &key, &value, &iosb, NULL );
         RtlEnterCriticalSection( &ioqueue.cs );
+        if (status) continue;
+
+        if ((ULONG_PTR)key & 1)
+        {
+            /* ALPC associations live as long as the port. Ignore retired keys. */
+            LIST_FOR_EACH_ENTRY( io, &ioqueue.alpc_objects, struct threadpool_object, u.alpc.entry )
+            {
+                if (io->u.alpc.key != key) continue;
+                if (value) --io->u.alpc.cancel_count;
+                else if (!io->u.alpc.cancel_count) tp_object_submit( io, FALSE );
+                break;
+            }
+            key = NULL;
+        }
+        if (!key && value) NtSetEvent( value, NULL );
 
         destroy = skip = FALSE;
         io = (struct threadpool_object *)key;
@@ -1725,7 +1753,7 @@ static NTSTATUS tp_ioqueue_lock( struct threadpool_object *io, HANDLE file )
 {
     NTSTATUS status = STATUS_SUCCESS;
 
-    assert( io->type == TP_OBJECT_TYPE_IO );
+    assert( io->type == TP_OBJECT_TYPE_IO || io->type == TP_OBJECT_TYPE_ALPC );
 
     RtlEnterCriticalSection( &ioqueue.cs );
 
@@ -1748,7 +1776,20 @@ static NTSTATUS tp_ioqueue_lock( struct threadpool_object *io, HANDLE file )
         }
     }
 
-    if (status == STATUS_SUCCESS)
+    if (!status && io->type == TP_OBJECT_TYPE_ALPC)
+    {
+        ALPC_PORT_ASSOCIATE_COMPLETION_PORT info;
+
+        info.CompletionPort = ioqueue.port;
+        info.CompletionKey = (void *)((++ioqueue.next_key << 1) | 1);
+        status = NtAlpcSetInformation( file, AlpcAssociateCompletionPortInformation, &info, sizeof(info) );
+        if (!status)
+        {
+            io->u.alpc.key = info.CompletionKey;
+            list_add_tail( &ioqueue.alpc_objects, &io->u.alpc.entry );
+        }
+    }
+    else if (!status)
     {
         FILE_COMPLETION_INFORMATION info;
         IO_STATUS_BLOCK iosb;
@@ -2169,6 +2210,13 @@ static void tp_object_cancel( struct threadpool_object *object )
 
         if (object->type == TP_OBJECT_TYPE_WAIT)
             object->u.wait.signaled = 0;
+        if (object->type == TP_OBJECT_TYPE_ALPC)
+        {
+            /* The queue holds one busy worker reservation per object. */
+            --pool->num_busy_workers;
+            if (!object->num_associated_callbacks) RtlWakeAllConditionVariable( &object->finished_event );
+            if (!object->num_running_callbacks) RtlWakeAllConditionVariable( &object->group_finished_event );
+        }
     }
     if (object->type == TP_OBJECT_TYPE_IO)
     {
@@ -2217,10 +2265,17 @@ static void tp_object_wait( struct threadpool_object *object, BOOL group_wait )
 
 static void tp_ioqueue_unlock( struct threadpool_object *io )
 {
-    assert( io->type == TP_OBJECT_TYPE_IO );
-
     RtlEnterCriticalSection( &ioqueue.cs );
-
+    if (io->type == TP_OBJECT_TYPE_ALPC)
+    {
+        if (!io->u.alpc.key)
+        {
+            RtlLeaveCriticalSection( &ioqueue.cs );
+            return;
+        }
+        list_remove( &io->u.alpc.entry );
+        io->u.alpc.key = NULL;
+    }
     assert(ioqueue.objcount);
 
     if (!io->shutdown && !--ioqueue.objcount)
@@ -2240,7 +2295,7 @@ static void tp_object_prepare_shutdown( struct threadpool_object *object )
         tp_timerqueue_unlock( object );
     else if (object->type == TP_OBJECT_TYPE_WAIT)
         tp_waitqueue_unlock( object );
-    else if (object->type == TP_OBJECT_TYPE_IO)
+    else if (object->type == TP_OBJECT_TYPE_IO || object->type == TP_OBJECT_TYPE_ALPC)
         tp_ioqueue_unlock( object );
 }
 
@@ -2275,6 +2330,12 @@ static BOOL tp_object_release( struct threadpool_object *object )
         RtlLeaveCriticalSection( &group->cs );
 
         tp_group_release( group );
+    }
+
+    if (object->type == TP_OBJECT_TYPE_ALPC)
+    {
+        if (object->u.alpc.list) TpAlpcUnregisterCompletionList( (TP_ALPC *)object );
+        NtClose( object->u.alpc.port );
     }
 
     tp_threadpool_unlock( object->pool );
@@ -2388,6 +2449,10 @@ static void tp_object_execute( struct threadpool_object *object, BOOL wait_threa
             TRACE( "callback %p returned\n", object->u.wait.callback );
             break;
         }
+
+        case TP_OBJECT_TYPE_ALPC:
+            object->u.alpc.callback( callback_instance, object->userdata, (TP_ALPC *)object );
+            break;
 
         case TP_OBJECT_TYPE_IO:
         {
@@ -2536,6 +2601,122 @@ NTSTATUS WINAPI TpAllocCleanupGroup( TP_CLEANUP_GROUP **out )
     TRACE( "%p\n", out );
 
     return tp_group_alloc( (struct threadpool_group **)out );
+}
+
+NTSTATUS WINAPI TpAllocAlpcCompletion( TP_ALPC **out, HANDLE port, PTP_ALPC_CALLBACK callback,
+                                      void *userdata, TP_CALLBACK_ENVIRON *environment )
+{
+    struct threadpool_object *object;
+    struct threadpool *pool;
+    NTSTATUS status;
+
+    if (!out || !callback) return STATUS_INVALID_PARAMETER;
+    if (!(object = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*object) )))
+        return STATUS_NO_MEMORY;
+
+    status = NtDuplicateObject( GetCurrentProcess(), port, GetCurrentProcess(), &object->u.alpc.port,
+                                0, 0, DUPLICATE_SAME_ACCESS );
+    if (!status) status = tp_threadpool_lock( &pool, environment );
+    if (status)
+    {
+        if (object->u.alpc.port) NtClose( object->u.alpc.port );
+        RtlFreeHeap( GetProcessHeap(), 0, object );
+        return status;
+    }
+
+    object->type = TP_OBJECT_TYPE_ALPC;
+    object->u.alpc.callback = callback;
+    tp_object_initialize( object, pool, userdata, environment );
+    if ((status = tp_ioqueue_lock( object, object->u.alpc.port )))
+    {
+        object->shutdown = TRUE;
+        tp_object_release( object );
+        return status;
+    }
+
+    *out = (TP_ALPC *)object;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WINAPI TpAlpcRegisterCompletionList( TP_ALPC *alpc )
+{
+    struct threadpool_object *object = (struct threadpool_object *)alpc;
+    SIZE_T size = 0x10000;
+    void *buffer = NULL;
+    NTSTATUS status;
+
+    RtlEnterCriticalSection( &object->pool->cs );
+    status = NtAllocateVirtualMemory( GetCurrentProcess(), &buffer, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE );
+    if (!status)
+    {
+        status = AlpcRegisterCompletionList( object->u.alpc.port, buffer, size, 0, 0 );
+        if (!status)
+            object->u.alpc.list = buffer;
+        else
+        {
+            size = 0;
+            NtFreeVirtualMemory( GetCurrentProcess(), &buffer, &size, MEM_RELEASE );
+        }
+    }
+    RtlLeaveCriticalSection( &object->pool->cs );
+    return status;
+}
+
+NTSTATUS WINAPI TpAlpcUnregisterCompletionList( TP_ALPC *alpc )
+{
+    struct threadpool_object *object = (struct threadpool_object *)alpc;
+    SIZE_T size = 0;
+    NTSTATUS status = STATUS_NOT_FOUND;
+
+    RtlEnterCriticalSection( &object->pool->cs );
+    if (object->u.alpc.list)
+    {
+        status = AlpcUnregisterCompletionList( object->u.alpc.port );
+        if (!status || status == STATUS_NOT_FOUND)
+        {
+            NtFreeVirtualMemory( GetCurrentProcess(), &object->u.alpc.list, &size, MEM_RELEASE );
+            object->u.alpc.list = NULL;
+        }
+    }
+    RtlLeaveCriticalSection( &object->pool->cs );
+    return status;
+}
+
+void WINAPI TpReleaseAlpcCompletion( TP_ALPC *alpc )
+{
+    struct threadpool_object *object = (struct threadpool_object *)alpc;
+
+    tp_object_prepare_shutdown( object );
+    object->shutdown = TRUE;
+    tp_object_release( object );
+}
+
+void WINAPI TpWaitForAlpcCompletionEx( TP_ALPC *alpc, BOOL cancel_pending )
+{
+    struct threadpool_object *object = (struct threadpool_object *)alpc;
+    HANDLE event = NULL;
+    NTSTATUS status;
+
+    /* ALPC notifications carry a null context. An event in that slot marks
+     * the end of the backlog, including notifications not yet submitted. */
+    status = NtCreateEvent( &event, EVENT_ALL_ACCESS, NULL, SynchronizationEvent, FALSE );
+    RtlEnterCriticalSection( &ioqueue.cs );
+    if (cancel_pending) tp_object_cancel( object );
+    if (!status)
+    {
+        status = NtSetIoCompletion( ioqueue.port, cancel_pending ? object->u.alpc.key : NULL,
+                                    event, STATUS_SUCCESS, 0 );
+        if (!status && cancel_pending) ++object->u.alpc.cancel_count;
+    }
+    RtlLeaveCriticalSection( &ioqueue.cs );
+    if (!status) NtWaitForSingleObject( event, FALSE, NULL );
+    if (event) NtClose( event );
+    tp_object_wait( object, FALSE );
+}
+
+void WINAPI TpWaitForAlpcCompletion( TP_ALPC *alpc )
+{
+    TpWaitForAlpcCompletionEx( alpc, FALSE );
 }
 
 /***********************************************************************
@@ -3512,5 +3693,6 @@ RtlpInitializeThreadPooling(
     RtlInitializeCriticalSection(&timerqueue.cs);
     RtlInitializeCriticalSection(&waitqueue.cs);
     RtlInitializeCriticalSection(&ioqueue.cs);
+    list_init(&ioqueue.alpc_objects);
 }
 #endif

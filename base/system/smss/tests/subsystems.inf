@@ -7,5 +7,7 @@ HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Second",0,"s
 HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Duplicate",0,"smtest.exe /duplicate"
 HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Broken",0,"smtest.exe /broken"
 HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Disconnect",0,"smtest.exe /disconnect"
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Remote",0,"smtest.exe /remote"
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Owner",0,"smtest.exe /owner"
 HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Required",0x00010000,"First"
-HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Optional",0x00010000,"Second","Duplicate","Broken","Disconnect"
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems","Optional",0x00010000,"Second","Duplicate","Broken","Disconnect","Remote","Owner"

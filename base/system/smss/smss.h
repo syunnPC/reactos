@@ -83,6 +83,8 @@ typedef struct _SMP_SUBSYSTEM
 /* EXTERNALS ******************************************************************/
 
 extern RTL_CRITICAL_SECTION SmpKnownSubSysLock;
+extern RTL_CRITICAL_SECTION SmpMuSessionLock;
+extern PISECURITY_DESCRIPTOR SmpPrimarySecurityDescriptor, SmpLiberalSecurityDescriptor;
 extern LIST_ENTRY SmpKnownSubSysHead;
 extern LIST_ENTRY SmpSessionListHead;
 extern ULONG SmpNextSessionId;
@@ -174,7 +176,32 @@ SmpSbCreateSession(
     IN PCLIENT_ID DbgUiClientId
 );
 
+NTSTATUS
+NTAPI
+SmpSbCreateSessionEx(
+    IN ULONG MuSessionId,
+    IN PRTL_USER_PROCESS_INFORMATION ProcessInformation,
+    IN PCLIENT_ID DbgUiClientId OPTIONAL,
+    IN PSMP_SUBSYSTEM Owner OPTIONAL,
+    OUT PULONG ForeignId OPTIONAL
+);
+
+NTSTATUS
+NTAPI
+SmpSbSessionControl(IN PSMP_SUBSYSTEM Server, IN SB_API_NUMBER Api, IN ULONG SessionId);
+
 /* smsessn.c */
+
+VOID NTAPI SmpFinishForeignCreate(ULONG SessionId);
+
+NTSTATUS
+NTAPI
+SmpTerminateSession(IN ULONG SessionId, IN PSMP_SUBSYSTEM Owner);
+
+NTSTATUS
+NTAPI
+SmpCompleteSession(IN ULONG SessionId, IN PSMP_SUBSYSTEM Server);
+
 
 BOOLEAN
 NTAPI
@@ -200,6 +227,7 @@ NTAPI
 SmpAllocateSessionId(
     IN PSMP_SUBSYSTEM Subsystem,
     IN HANDLE ProcessId,
+    IN PSMP_SUBSYSTEM Owner OPTIONAL,
     OUT PULONG SessionId
 );
 
@@ -259,6 +287,10 @@ SmpUnhandledExceptionFilter(
     _In_ PEXCEPTION_POINTERS ExceptionInfo);
 
 /* smsubsys.c */
+
+NTSTATUS NTAPI SmpStartMuSession(PSM_START_CSR_MSG Request);
+NTSTATUS NTAPI SmpStopMuSession(ULONG Id);
+NTSTATUS NTAPI SmpDetachSession(VOID);
 
 NTSTATUS
 NTAPI

@@ -1,7 +1,7 @@
 @ stdcall SmConnectToSm(ptr ptr long ptr)
-@ stub SmCreateForeignSession
+@ stdcall SmCreateForeignSession(ptr ptr ptr)
 @ stdcall SmSessionComplete(ptr long long)
-@ stub SmTerminateForeignSession
+@ stdcall SmTerminateForeignSession(ptr long)
 @ stdcall SmExecPgm(ptr ptr long)
 @ stdcall SmLoadDeferedSubsystem(ptr ptr)
 @ stdcall SmStartCsr(ptr ptr ptr ptr ptr)

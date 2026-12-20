@@ -27,6 +27,8 @@ WCHAR InitialCommandBuffer[256];
 
 /* FUNCTIONS ******************************************************************/
 
+static NTSTATUS SmpEndSessionProcess(HANDLE Process);
+
 NTSTATUS
 NTAPI
 SmpCallCsrCreateProcess(IN PSB_API_MSG SbApiMsg,
@@ -187,11 +189,10 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
     PSMP_SUBSYSTEM Subsystem, NewSubsystem, KnownSubsystem = NULL;
     HANDLE WaitHandles[2];
     PLIST_ENTRY Entry;
-    NTSTATUS Status, DetachStatus;
+    NTSTATUS Status;
     SB_API_MSG SbApiMsg = {0};
     RTL_USER_PROCESS_INFORMATION ProcessInformation = {0};
     LARGE_INTEGER Timeout;
-    PVOID State;
     PSB_CREATE_PROCESS_MSG CreateProcess = &SbApiMsg.u.CreateProcess;
 
     /* Make sure this is a found subsystem */
@@ -349,11 +350,11 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
     if (!NT_SUCCESS(Status))
         goto Terminate;
 
-    if (!SmpMinWin && NewSubsystem->ImageType == IMAGE_SUBSYSTEM_WINDOWS_GUI)
+    if (NewSubsystem->ImageType == IMAGE_SUBSYSTEM_WINDOWS_GUI)
     {
         if (ProcessId)
             *ProcessId = ProcessInformation.ClientId.UniqueProcess;
-        if (!MuSessionId)
+        if (!SmpMinWin && !MuSessionId)
         {
             Status = NtDuplicateObject(
                 NtCurrentProcess(), ProcessInformation.ProcessHandle, NtCurrentProcess(), &SmpWindowsSubSysProcess, 0,
@@ -367,20 +368,7 @@ SmpLoadSubSystem(IN PUNICODE_STRING FileName,
     goto Cleanup;
 
 Terminate:
-    if (AttachedSessionId != -1 && !(Flags & (SMP_POSIX_FLAG | SMP_OS2_FLAG)))
-    {
-        DetachStatus = SmpAcquirePrivilege(SE_LOAD_DRIVER_PRIVILEGE, &State);
-        if (NT_SUCCESS(DetachStatus))
-        {
-            DetachStatus = NtSetSystemInformation(SystemSessionDetach, &AttachedSessionId, sizeof(AttachedSessionId));
-            if (NT_SUCCESS(DetachStatus))
-                AttachedSessionId = -1;
-            SmpReleasePrivilege(State);
-        }
-        if (!NT_SUCCESS(DetachStatus))
-            DPRINT1("SMSS: Cannot detach session %lu, status %lx\n", AttachedSessionId, DetachStatus);
-    }
-    NtTerminateProcess(ProcessInformation.ProcessHandle, Status);
+    SmpEndSessionProcess(ProcessInformation.ProcessHandle);
     NtClose(ProcessInformation.ThreadHandle);
 
 Cleanup:
@@ -388,6 +376,349 @@ Cleanup:
     if (!NT_SUCCESS(Status))
         SmpRemoveSubsystem(NewSubsystem, Status);
     SmpDereferenceSubsystem(NewSubsystem);
+    return Status;
+}
+
+typedef struct _SMP_MU_SESSION
+{
+    LIST_ENTRY Entry;
+    ULONG Id;
+    HANDLE Directory;
+    HANDLE BaseNamedObjects;
+    HANDLE InitialProcess;
+} SMP_MU_SESSION, *PSMP_MU_SESSION;
+
+static LIST_ENTRY SmpMuSessions = {&SmpMuSessions, &SmpMuSessions};
+RTL_CRITICAL_SECTION SmpMuSessionLock;
+
+static NTSTATUS
+SmpCreateSessionDirectories(PSMP_MU_SESSION Session)
+{
+    WCHAR Buffer[16];
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    NTSTATUS Status;
+
+    RtlStringCchPrintfW(Buffer, ARRAYSIZE(Buffer), L"%lu", Session->Id);
+    RtlInitUnicodeString(&Name, Buffer);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, SmpSessionsObjectDirectory,
+                               SmpPrimarySecurityDescriptor);
+    Status = NtCreateDirectoryObject(&Session->Directory, DIRECTORY_ALL_ACCESS, &Attributes);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    RtlInitUnicodeString(&Name, L"BaseNamedObjects");
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, Session->Directory,
+                               SmpLiberalSecurityDescriptor);
+    return NtCreateDirectoryObject(&Session->BaseNamedObjects, DIRECTORY_ALL_ACCESS, &Attributes);
+}
+
+static NTSTATUS
+SmpCreateSessionSpace(PULONG SessionId)
+{
+    NTSTATUS Status;
+    PVOID State;
+
+    Status = SmpAcquirePrivilege(SE_LOAD_DRIVER_PRIVILEGE, &State);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = NtSetSystemInformation(SystemSessionCreate, SessionId, sizeof(*SessionId));
+    if (NT_SUCCESS(Status))
+        AttachedSessionId = *SessionId;
+    SmpReleasePrivilege(State);
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+SmpDetachSession(VOID)
+{
+    NTSTATUS Status;
+    PVOID State;
+
+    if (AttachedSessionId == MAXULONG)
+        return STATUS_SUCCESS;
+    Status = SmpAcquirePrivilege(SE_LOAD_DRIVER_PRIVILEGE, &State);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = NtSetSystemInformation(SystemSessionDetach, &AttachedSessionId, sizeof(AttachedSessionId));
+    if (NT_SUCCESS(Status))
+        AttachedSessionId = MAXULONG;
+    SmpReleasePrivilege(State);
+    return Status;
+}
+
+static NTSTATUS
+SmpLoadRequiredSubsystems(ULONG MuSessionId, PHANDLE ProcessId)
+{
+    PLIST_ENTRY Entry;
+    PSMP_REGISTRY_VALUE Command;
+    UNICODE_STRING Driver = RTL_CONSTANT_STRING(DEFAULT_KMODE_SUBSYSTEM);
+    NTSTATUS Status;
+    PVOID State;
+    ULONG Flags;
+
+    *ProcessId = NULL;
+    if (!SmpMinWin || SmpWindowsRequired)
+    {
+        for (Entry = SmpSubSystemList.Flink; Entry != &SmpSubSystemList; Entry = Entry->Flink)
+        {
+            Command = CONTAINING_RECORD(Entry, SMP_REGISTRY_VALUE, Entry);
+            if (_wcsicmp(Command->Name.Buffer, L"Kmode"))
+                continue;
+
+            Status = SmpAcquirePrivilege(SE_LOAD_DRIVER_PRIVILEGE, &State);
+            if (!NT_SUCCESS(Status))
+                return Status;
+            Status = NtSetSystemInformation(SystemExtendServiceTableInformation, &Driver, sizeof(Driver));
+            SmpReleasePrivilege(State);
+            if (!NT_SUCCESS(Status))
+                return Status;
+            break;
+        }
+    }
+
+    for (Entry = SmpSubSystemsToLoad.Flink; Entry != &SmpSubSystemsToLoad; Entry = Entry->Flink)
+    {
+        Command = CONTAINING_RECORD(Entry, SMP_REGISTRY_VALUE, Entry);
+        Flags = SMP_SUBSYSTEM_FLAG;
+        if (!_wcsicmp(Command->Name.Buffer, L"Debug"))
+            Flags |= SMP_DEBUG_FLAG;
+        else if (!_wcsicmp(Command->Name.Buffer, L"Windows"))
+            Flags |= SMP_WINDOWS_FLAG;
+
+        Status = SmpExecuteCommand(&Command->Value, MuSessionId, ProcessId, Flags);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+SmpEndSessionProcess(HANDLE Process)
+{
+    ULONG Critical;
+    NTSTATUS Status;
+    PVOID State;
+
+    /* Session servers can opt into break-on-termination during startup. */
+    Status = NtQueryInformationProcess(Process, ProcessBreakOnTermination, &Critical, sizeof(Critical), NULL);
+    if (NT_SUCCESS(Status) && Critical)
+    {
+        Status = SmpAcquirePrivilege(SE_DEBUG_PRIVILEGE, &State);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        Critical = FALSE;
+        Status = NtSetInformationProcess(Process, ProcessBreakOnTermination, &Critical, sizeof(Critical));
+        SmpReleasePrivilege(State);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    Status = NtTerminateProcess(Process, STATUS_PROCESS_IS_TERMINATING);
+    if (NT_SUCCESS(Status) || Status == STATUS_PROCESS_IS_TERMINATING)
+        return NtWaitForSingleObject(Process, FALSE, NULL);
+    return Status;
+}
+
+/* A session can also contain descendants of the initial command and servers.
+ * Query each live process handle because the system snapshot may be stale. */
+static NTSTATUS
+SmpEndSessionChildren(ULONG SessionId)
+{
+    PSYSTEM_PROCESS_INFORMATION Info;
+    PVOID Buffer;
+    ULONG Size = 0x10000, Needed, Id;
+    OBJECT_ATTRIBUTES Attributes;
+    CLIENT_ID ClientId = {0};
+    HANDLE Process;
+    NTSTATUS Status;
+    BOOLEAN Found;
+    LARGE_INTEGER Poll = {{0}};
+
+    InitializeObjectAttributes(&Attributes, NULL, 0, NULL, NULL);
+    do
+    {
+        Buffer = RtlAllocateHeap(SmpHeap, HEAP_ZERO_MEMORY, Size);
+        if (!Buffer)
+            return STATUS_NO_MEMORY;
+        Status = NtQuerySystemInformation(SystemProcessInformation, Buffer, Size, &Needed);
+        if (Status == STATUS_INFO_LENGTH_MISMATCH)
+        {
+            RtlFreeHeap(SmpHeap, 0, Buffer);
+            Size = Needed + 0x10000;
+            continue;
+        }
+        if (!NT_SUCCESS(Status))
+        {
+            RtlFreeHeap(SmpHeap, 0, Buffer);
+            return Status;
+        }
+
+        Found = FALSE;
+        Info = Buffer;
+        for (;;)
+        {
+            ClientId.UniqueProcess = Info->UniqueProcessId;
+            if (Info->NumberOfThreads && ClientId.UniqueProcess &&
+                NT_SUCCESS(NtOpenProcess(&Process, PROCESS_QUERY_INFORMATION | PROCESS_TERMINATE |
+                                         PROCESS_SET_INFORMATION | SYNCHRONIZE, &Attributes, &ClientId)))
+            {
+                if (NT_SUCCESS(SmpGetProcessMuSessionId(Process, &Id)) && Id == SessionId &&
+                    NtWaitForSingleObject(Process, FALSE, &Poll) == STATUS_TIMEOUT)
+                {
+                    Status = SmpEndSessionProcess(Process);
+                    Found = TRUE;
+                }
+                NtClose(Process);
+                if (!NT_SUCCESS(Status))
+                    break;
+            }
+            if (!Info->NextEntryOffset)
+                break;
+            Info = (PSYSTEM_PROCESS_INFORMATION)((PUCHAR)Info + Info->NextEntryOffset);
+        }
+        RtlFreeHeap(SmpHeap, 0, Buffer);
+        if (!NT_SUCCESS(Status) || !Found)
+            return Status;
+    } while (TRUE);
+}
+
+static NTSTATUS
+SmpDestroyMuSession(PSMP_MU_SESSION Session)
+{
+    PSMP_SUBSYSTEM Server;
+    PLIST_ENTRY Entry;
+    NTSTATUS Status = STATUS_SUCCESS, Result;
+
+    if (Session->InitialProcess)
+    {
+        Status = SmpEndSessionProcess(Session->InitialProcess);
+        NtClose(Session->InitialProcess);
+    }
+
+    RtlEnterCriticalSection(&SmpKnownSubSysLock);
+    for (;;)
+    {
+        for (Entry = SmpKnownSubSysHead.Blink; Entry != &SmpKnownSubSysHead; Entry = Entry->Blink)
+        {
+            Server = CONTAINING_RECORD(Entry, SMP_SUBSYSTEM, Entry);
+            if (Server->MuSessionId == Session->Id)
+                break;
+        }
+        if (Entry == &SmpKnownSubSysHead)
+            break;
+
+        ++Server->ReferenceCount;
+        SmpRemoveSubsystem(Server, STATUS_PROCESS_IS_TERMINATING);
+        RtlLeaveCriticalSection(&SmpKnownSubSysLock);
+        if (Server->ProcessHandle)
+        {
+            Result = SmpEndSessionProcess(Server->ProcessHandle);
+            if (!NT_SUCCESS(Result))
+                Status = Result;
+        }
+        SmpDereferenceSubsystem(Server);
+        RtlEnterCriticalSection(&SmpKnownSubSysLock);
+    }
+    RtlLeaveCriticalSection(&SmpKnownSubSysLock);
+
+    Result = SmpEndSessionChildren(Session->Id);
+    if (!NT_SUCCESS(Result))
+        Status = Result;
+    if (Session->BaseNamedObjects)
+        NtClose(Session->BaseNamedObjects);
+    if (Session->Directory)
+        NtClose(Session->Directory);
+    RtlFreeHeap(SmpHeap, 0, Session);
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+SmpStartMuSession(PSM_START_CSR_MSG Request)
+{
+    PSMP_MU_SESSION Session;
+    PSMP_REGISTRY_VALUE Command;
+    UNICODE_STRING InitialCommand;
+    NTSTATUS Status, DetachStatus;
+
+    Session = RtlAllocateHeap(SmpHeap, HEAP_ZERO_MEMORY, sizeof(*Session));
+    if (!Session)
+        return STATUS_NO_MEMORY;
+
+    if (Request->Length)
+    {
+        InitialCommand.Length = InitialCommand.MaximumLength = (USHORT)Request->Length;
+        InitialCommand.Buffer = Request->Buffer;
+    }
+    else if (!IsListEmpty(&SmpExecuteList))
+    {
+        Command = CONTAINING_RECORD(SmpExecuteList.Blink, SMP_REGISTRY_VALUE, Entry);
+        InitialCommand = Command->Name;
+    }
+    else
+        RtlInitUnicodeString(&InitialCommand, DEFAULT_INITIAL_COMMAND);
+
+    /* Session attachment is process-wide. Serialize it with other SM launches. */
+    RtlEnterCriticalSection(&SmpMuSessionLock);
+    Status = SmpCreateSessionSpace(&Session->Id);
+    if (!NT_SUCCESS(Status))
+    {
+        RtlFreeHeap(SmpHeap, 0, Session);
+        goto Done;
+    }
+
+    if (!Session->Id)
+    {
+        SmpDetachSession();
+        RtlFreeHeap(SmpHeap, 0, Session);
+        Status = STATUS_BAD_LOGON_SESSION_STATE;
+        goto Done;
+    }
+
+    Status = SmpCreateSessionDirectories(Session);
+    if (NT_SUCCESS(Status))
+        Status = SmpLoadRequiredSubsystems(Session->Id, &Request->WindowsSubSysProcessId);
+    if (NT_SUCCESS(Status))
+        Status = SmpExecuteInitialCommand(Session->Id, &InitialCommand, &Session->InitialProcess,
+                                          &Request->SmpInitialCommandProcessId);
+
+    DetachStatus = SmpDetachSession();
+    if (NT_SUCCESS(Status))
+        Status = DetachStatus;
+    if (NT_SUCCESS(Status))
+    {
+        Request->MuSessionId = Session->Id;
+        InsertTailList(&SmpMuSessions, &Session->Entry);
+    }
+    else
+        SmpDestroyMuSession(Session);
+Done:
+    RtlLeaveCriticalSection(&SmpMuSessionLock);
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+SmpStopMuSession(ULONG Id)
+{
+    PLIST_ENTRY Entry;
+    PSMP_MU_SESSION Session;
+    NTSTATUS Status = STATUS_NOT_FOUND;
+
+    if (!Id)
+        return STATUS_ACCESS_DENIED;
+    RtlEnterCriticalSection(&SmpMuSessionLock);
+    for (Entry = SmpMuSessions.Flink; Entry != &SmpMuSessions; Entry = Entry->Flink)
+    {
+        Session = CONTAINING_RECORD(Entry, SMP_MU_SESSION, Entry);
+        if (Session->Id != Id)
+            continue;
+        RemoveEntryList(Entry);
+        Status = SmpDestroyMuSession(Session);
+        break;
+    }
+    RtlLeaveCriticalSection(&SmpMuSessionLock);
     return Status;
 }
 
@@ -399,10 +730,8 @@ SmpLoadSubSystemsForMuSession(IN PULONG MuSessionId,
 {
     NTSTATUS Status = STATUS_SUCCESS, Status2;
     PSMP_REGISTRY_VALUE RegEntry;
-    UNICODE_STRING DestinationString, NtPath;
     PLIST_ENTRY NextEntry;
     LARGE_INTEGER Timeout;
-    PVOID State;
 
     /* Write a few last registry keys with the boot partition information */
     SmpTranslateSystemPartitionInformation();
@@ -417,100 +746,15 @@ SmpLoadSubSystemsForMuSession(IN PULONG MuSessionId,
         NextEntry = NextEntry->Flink;
     }
 
-    /* Now process the subsystems */
-    NextEntry = SmpSubSystemList.Flink;
-    while ((!SmpMinWin || SmpWindowsRequired) && NextEntry != &SmpSubSystemList)
+    /* Reserve session zero even when the native profile has no Win32k server. */
+    Status = SmpCreateSessionSpace(MuSessionId);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = SmpLoadRequiredSubsystems(*MuSessionId, ProcessId);
+    if (!NT_SUCCESS(Status))
     {
-        /* Get the entry and check if this is the special Win32k entry */
-        RegEntry = CONTAINING_RECORD(NextEntry, SMP_REGISTRY_VALUE, Entry);
-        if (_wcsicmp(RegEntry->Name.Buffer, L"Kmode") == 0)
-        {
-            /* Translate it */
-            if (!RtlDosPathNameToNtPathName_U(RegEntry->Value.Buffer,
-                                              &NtPath,
-                                              NULL,
-                                              NULL))
-            {
-                Status = STATUS_OBJECT_PATH_SYNTAX_BAD;
-                DPRINT1("Failed: %lx\n", Status);
-            }
-            else
-            {
-                /* Get the driver privilege */
-                Status = SmpAcquirePrivilege(SE_LOAD_DRIVER_PRIVILEGE, &State);
-                if (NT_SUCCESS(Status))
-                {
-                    /* Create the new session */
-                    ASSERT(AttachedSessionId == -1);
-                    Status = NtSetSystemInformation(SystemSessionCreate,
-                                                    MuSessionId,
-                                                    sizeof(*MuSessionId));
-                    if (!NT_SUCCESS(Status))
-                    {
-                        DPRINT1("SMSS: Session space creation failed\n");
-                        SmpReleasePrivilege(State);
-                        RtlFreeHeap(RtlGetProcessHeap(), 0, NtPath.Buffer);
-                        return Status;
-                    }
-                    AttachedSessionId = *MuSessionId;
-
-                    /*
-                     * Start Win32k.sys on this session. Use a hardcoded value
-                     * instead of the Kmode one...
-                     */
-                    RtlInitUnicodeString(&DestinationString,
-                                         DEFAULT_KMODE_SUBSYSTEM);
-                    Status = NtSetSystemInformation(SystemExtendServiceTableInformation,
-                                                    &DestinationString,
-                                                    sizeof(DestinationString));
-                    RtlFreeHeap(RtlGetProcessHeap(), 0, NtPath.Buffer);
-                    SmpReleasePrivilege(State);
-                    if (!NT_SUCCESS(Status))
-                    {
-                        DPRINT1("SMSS: Load of WIN32K failed.\n");
-                        return Status;
-                    }
-                }
-            }
-        }
-
-        /* Next entry */
-        NextEntry = NextEntry->Flink;
-    }
-
-    /* Now parse the required subsystem list */
-    NextEntry = SmpSubSystemsToLoad.Flink;
-    while (NextEntry != &SmpSubSystemsToLoad)
-    {
-        /* Get each entry and check if it's the internal debug or not */
-        RegEntry = CONTAINING_RECORD(NextEntry, SMP_REGISTRY_VALUE, Entry);
-        if (_wcsicmp(RegEntry->Name.Buffer, L"Debug") == 0)
-        {
-            /* Load the internal debug system */
-            Status = SmpExecuteCommand(&RegEntry->Value,
-                                       *MuSessionId,
-                                       ProcessId,
-                                       SMP_DEBUG_FLAG | SMP_SUBSYSTEM_FLAG);
-        }
-        else
-        {
-            ULONG Flags = SMP_SUBSYSTEM_FLAG;
-            if (_wcsicmp(RegEntry->Name.Buffer, L"Windows") == 0)
-                Flags |= SMP_WINDOWS_FLAG;
-
-            Status = SmpExecuteCommand(&RegEntry->Value,
-                                       *MuSessionId,
-                                       ProcessId,
-                                       Flags);
-        }
-        if (!NT_SUCCESS(Status))
-        {
-            DPRINT1("SMSS: Subsystem execute failed (%wZ)\n", &RegEntry->Value);
-            return Status;
-        }
-
-        /* Move to the next entry */
-        NextEntry = NextEntry->Flink;
+        SmpDetachSession();
+        return Status;
     }
 
     if (SmpMinWin)
