@@ -58,49 +58,6 @@ PKDP_INIT_ROUTINE InitRoutines[KdMax] =
 #endif
 };
 
-/* LOCKING FUNCTIONS *********************************************************/
-
-KIRQL
-NTAPI
-KdbpAcquireLock(
-    _In_ PKSPIN_LOCK SpinLock)
-{
-    KIRQL OldIrql;
-
-    /* Acquire the spinlock without waiting at raised IRQL */
-    while (TRUE)
-    {
-        /* Loop until the spinlock becomes available */
-        while (!KeTestSpinLock(SpinLock));
-
-        /* Spinlock is free, raise IRQL to high level */
-        KeRaiseIrql(HIGH_LEVEL, &OldIrql);
-
-        /* Try to get the spinlock */
-        if (KeTryToAcquireSpinLockAtDpcLevel(SpinLock))
-            break;
-
-        /* Someone else got the spinlock, lower IRQL back */
-        KeLowerIrql(OldIrql);
-    }
-
-    return OldIrql;
-}
-
-VOID
-NTAPI
-KdbpReleaseLock(
-    _In_ PKSPIN_LOCK SpinLock,
-    _In_ KIRQL OldIrql)
-{
-    /* Release the spinlock */
-    KiReleaseSpinLock(SpinLock);
-    // KeReleaseSpinLockFromDpcLevel(SpinLock);
-
-    /* Restore the old IRQL */
-    KeLowerIrql(OldIrql);
-}
-
 /* FILE DEBUG LOG FUNCTIONS **************************************************/
 
 static VOID

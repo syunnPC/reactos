@@ -22,10 +22,20 @@
 
 KIRQL
 NTAPI
-KdpAcquireLock(
+KdbpAcquireLock(
     _In_ PKSPIN_LOCK SpinLock)
 {
     KIRQL OldIrql;
+
+#ifdef _M_AMD64
+    /* An interrupt gate already excludes maskable interrupts. Keep the
+     * interrupted task priority across debugger port I/O. */
+    if (!(__readeflags() & EFLAGS_INTERRUPT_MASK))
+    {
+        KiAcquireSpinLock(SpinLock);
+        return KeGetCurrentIrql();
+    }
+#endif
 
     /* Acquire the spinlock without waiting at raised IRQL */
     while (TRUE)
@@ -49,15 +59,17 @@ KdpAcquireLock(
 
 VOID
 NTAPI
-KdpReleaseLock(
+KdbpReleaseLock(
     _In_ PKSPIN_LOCK SpinLock,
     _In_ KIRQL OldIrql)
 {
     /* Release the spinlock */
     KiReleaseSpinLock(SpinLock);
-    // KeReleaseSpinLockFromDpcLevel(SpinLock);
 
-    /* Restore the old IRQL */
+#ifdef _M_AMD64
+    if (OldIrql == KeGetCurrentIrql())
+        return;
+#endif
     KeLowerIrql(OldIrql);
 }
 
@@ -78,7 +90,7 @@ KdLogDbgPrint(
         return;
 
     /* Acquire the log spinlock without waiting at raised IRQL */
-    OldIrql = KdpAcquireLock(&KdpPrintSpinLock);
+    OldIrql = KdbpAcquireLock(&KdpPrintSpinLock);
 
     Length = min(String->Length, KdPrintBufferSize);
     Remaining = KdPrintCircularBuffer + KdPrintBufferSize - KdPrintWritePointer;
@@ -104,7 +116,7 @@ KdLogDbgPrint(
     }
 
     /* Release the spinlock */
-    KdpReleaseLock(&KdpPrintSpinLock, OldIrql);
+    KdbpReleaseLock(&KdpPrintSpinLock, OldIrql);
 }
 
 BOOLEAN
@@ -525,11 +537,11 @@ KdpPrint(
      * interrupting all processors with an NMI for each line of output. */
     if (!(KeGetCurrentPrcb()->IpiFrozen & IPI_FROZEN_FLAG_ACTIVE))
     {
-        KIRQL OldIrql = KdpAcquireLock(&KdpDebuggerLock);
+        KIRQL OldIrql = KdbpAcquireLock(&KdpDebuggerLock);
         KdSave(FALSE);
         Status = KdpPrintString(&OutputString) ? STATUS_BREAKPOINT : STATUS_SUCCESS;
         KdRestore(FALSE);
-        KdpReleaseLock(&KdpDebuggerLock, OldIrql);
+        KdbpReleaseLock(&KdpDebuggerLock, OldIrql);
         *Handled = TRUE;
         return Status;
     }

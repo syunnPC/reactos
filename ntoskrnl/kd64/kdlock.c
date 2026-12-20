@@ -92,9 +92,12 @@ KdPollBreakIn(VOID)
         }
         else
         {
+#ifndef _M_AMD64
             KIRQL OldIrql;
+
             /* Try to acquire the lock */
             KeRaiseIrql(HIGH_LEVEL, &OldIrql);
+#endif
             if (KeTryToAcquireSpinLockAtDpcLevel(&KdpDebuggerLock))
             {
                 /* Now get a packet */
@@ -112,7 +115,9 @@ KdPollBreakIn(VOID)
                 /* Let go of the port */
                 KdpPortUnlock();
             }
+#ifndef _M_AMD64
             KeLowerIrql(OldIrql);
+#endif
         }
 
         /* Re-enable interrupts */
