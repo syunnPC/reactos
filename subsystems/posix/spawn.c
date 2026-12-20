@@ -105,6 +105,7 @@ ApplyActions(PSX_FD *Files, int Capacity, PSX_ACTION *Action)
             NtClose(Copy);
             return -1;
         }
+        PsxRestoreDescription(i, Files[i].Description);
     }
     for (; Action; Action = Action->Next)
     {
@@ -186,10 +187,13 @@ Spawn(
     char *const Env[],
     BOOLEAN UsePath)
 {
-    PSX_FD *Files = PsxFiles;
-    int Capacity = PsxCapacity, i, Result = -1, Error;
+    PSX_FD *Files;
+    int Capacity, i, Result = -1, Error;
     if (Attributes)
         return ENOTSUP;
+    PsxEnter();
+    Files = PsxFiles;
+    Capacity = PsxCapacity;
     if (Actions && *Actions)
     {
         PsxFiles = NULL;
@@ -209,6 +213,7 @@ Done:
         PsxFiles = Files;
         PsxCapacity = Capacity;
     }
+    PsxLeave();
     return Error;
 }
 

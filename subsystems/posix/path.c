@@ -5,6 +5,20 @@
  */
 
 #include "psx.h"
+#include <winioctl.h>
+
+mode_t PsxMask = 0022;
+
+mode_t
+umask(mode_t Mask)
+{
+    mode_t Previous;
+    PsxEnter();
+    Previous = PsxMask;
+    PsxMask = Mask & 0777;
+    PsxLeave();
+    return Previous;
+}
 
 static SIZE_T
 RootLength(void)
@@ -151,21 +165,14 @@ chdir(const char *Path)
     return NT_SUCCESS(Status) ? 0 : PsxError(Status);
 }
 
-char *
-getcwd(char *Buffer, size_t Size)
+static char *
+UnixPath(PWSTR Dos)
 {
-    WCHAR Dos[MAX_PATH];
-    ULONG Length = RtlGetCurrentDirectory_U(sizeof(Dos), Dos) / sizeof(WCHAR);
-    size_t Prefix = RootLength(), Bytes;
+    size_t Prefix = RootLength();
     BOOLEAN Mounted;
     PWSTR p;
     char *Text;
 
-    if (!Length || Length >= ARRAYSIZE(Dos))
-    {
-        errno = ENAMETOOLONG;
-        return NULL;
-    }
     Mounted = _wcsnicmp(Dos, PsxRoot.Buffer, Prefix) || (Dos[Prefix] && Dos[Prefix] != L'\\');
     p = Dos + (Mounted ? 2 : Prefix);
     for (PWSTR q = p; *q; ++q)
@@ -189,6 +196,24 @@ getcwd(char *Buffer, size_t Size)
         if (!Text)
             return NULL;
     }
+    return Text;
+}
+
+char *
+getcwd(char *Buffer, size_t Size)
+{
+    WCHAR Dos[MAX_PATH];
+    ULONG Length = RtlGetCurrentDirectory_U(sizeof(Dos), Dos) / sizeof(WCHAR);
+    char *Text;
+    size_t Bytes;
+    if (!Length || Length >= ARRAYSIZE(Dos))
+    {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+    Text = UnixPath(Dos);
+    if (!Text)
+        return NULL;
     Bytes = strlen(Text) + 1;
     if (!Buffer && !Size)
         return Text;
@@ -211,6 +236,13 @@ getcwd(char *Buffer, size_t Size)
 int
 PsxOpen(const char *Path, ACCESS_MASK Access, ULONG Disposition, ULONG Options, PHANDLE File)
 {
+    return PsxCreate(Path, Access, Disposition, Options, 0666, File);
+}
+
+int
+PsxCreate(const char *Path, ACCESS_MASK Access, ULONG Disposition, ULONG Options, mode_t Mode, PHANDLE File)
+{
+    ULONG FileAttributes = FILE_ATTRIBUTE_NORMAL;
     UNICODE_STRING Name;
     OBJECT_ATTRIBUTES Attributes;
     IO_STATUS_BLOCK Io;
@@ -228,8 +260,15 @@ PsxOpen(const char *Path, ACCESS_MASK Access, ULONG Disposition, ULONG Options, 
         Options |= FILE_DIRECTORY_FILE;
     }
     InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (Disposition == FILE_CREATE || Disposition == FILE_OPEN_IF || Disposition == FILE_OVERWRITE_IF)
+    {
+        PsxEnter();
+        if (!(Mode & ~PsxMask & 0222))
+            FileAttributes = FILE_ATTRIBUTE_READONLY;
+        PsxLeave();
+    }
     Status = NtCreateFile(
-        File, Access | SYNCHRONIZE, &Attributes, &Io, NULL, FILE_ATTRIBUTE_NORMAL,
+        File, Access | SYNCHRONIZE, &Attributes, &Io, NULL, FileAttributes,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, Disposition, Options | FILE_SYNCHRONOUS_IO_NONALERT,
         NULL, 0);
     RtlFreeUnicodeString(&Name);
@@ -260,7 +299,7 @@ int
 mkdir(const char *Path, mode_t Mode)
 {
     HANDLE File;
-    if (PsxOpen(Path, FILE_READ_ATTRIBUTES, FILE_CREATE, FILE_DIRECTORY_FILE, &File) < 0)
+    if (PsxCreate(Path, FILE_READ_ATTRIBUTES, FILE_CREATE, FILE_DIRECTORY_FILE, Mode, &File) < 0)
         return -1;
     NtClose(File);
     return 0;
@@ -274,7 +313,7 @@ DeletePath(const char *Path, ULONG Options)
     FILE_DISPOSITION_INFORMATION Info = {TRUE};
     NTSTATUS Status;
 
-    if (PsxOpen(Path, DELETE, FILE_OPEN, Options, &File) < 0)
+    if (PsxOpen(Path, DELETE, FILE_OPEN, Options | FILE_OPEN_REPARSE_POINT, &File) < 0)
         return -1;
     Status = NtSetInformationFile(File, &Io, &Info, sizeof(Info), FileDispositionInformation);
     NtClose(File);
@@ -313,7 +352,7 @@ rename(const char *Old, const char *New)
         return -1;
     Size = sizeof(*Info) + Name.Length;
     Info = malloc(Size);
-    if (!Info || PsxOpen(Old, DELETE, FILE_OPEN, 0, &File) < 0)
+    if (!Info || PsxOpen(Old, DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, &File) < 0)
     {
         RtlFreeUnicodeString(&Name);
         free(Info);
@@ -400,7 +439,7 @@ stat(const char *Path, struct stat *Info)
 {
     HANDLE File;
     int Result;
-    if (!strcmp(Path, "/dev/null"))
+    if (!strcmp(Path, "/dev/null") || !strcmp(Path, "/dev/tty"))
     {
         int Number = open(Path, O_RDONLY);
         if (Number < 0)
@@ -417,8 +456,8 @@ stat(const char *Path, struct stat *Info)
     return Result;
 }
 
-int
-fstat(int Number, struct stat *Info)
+static int
+FstatLocked(int Number, struct stat *Info)
 {
     PSX_FD *File = PsxLookup(Number);
     if (!File)
@@ -434,6 +473,16 @@ fstat(int Number, struct stat *Info)
         return 0;
     }
     return QueryStat(File->Handle, Info);
+}
+
+int
+fstat(int Number, struct stat *Info)
+{
+    int Result;
+    PsxEnter();
+    Result = FstatLocked(Number, Info);
+    PsxLeave();
+    return Result;
 }
 
 struct _DIR
@@ -483,8 +532,8 @@ dirfd(DIR *Directory)
     return Directory->Number;
 }
 
-struct dirent *
-readdir(DIR *Directory)
+static struct dirent *
+ReaddirLocked(DIR *Directory)
 {
     union
     {
@@ -521,6 +570,16 @@ readdir(DIR *Directory)
     return &Directory->Entry;
 }
 
+struct dirent *
+readdir(DIR *Directory)
+{
+    struct dirent *Result;
+    PsxEnter();
+    Result = ReaddirLocked(Directory);
+    PsxLeave();
+    return Result;
+}
+
 void
 rewinddir(DIR *Directory)
 {
@@ -533,4 +592,328 @@ closedir(DIR *Directory)
     int Result = close(Directory->Number);
     free(Directory);
     return Result;
+}
+
+static int
+ChangeMode(HANDLE File, mode_t Mode)
+{
+    FILE_BASIC_INFORMATION Basic;
+    IO_STATUS_BLOCK Io;
+    NTSTATUS Status;
+    ULONG Attributes;
+
+    Status = NtQueryInformationFile(File, &Io, &Basic, sizeof(Basic), FileBasicInformation);
+    if (!NT_SUCCESS(Status))
+        return PsxError(Status);
+    Attributes = Basic.FileAttributes & ~(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_READONLY);
+    if (!(Mode & 0222))
+        Attributes |= FILE_ATTRIBUTE_READONLY;
+    memset(&Basic, 0, sizeof(Basic));
+    Basic.FileAttributes = Attributes ? Attributes : FILE_ATTRIBUTE_NORMAL;
+    Status = NtSetInformationFile(File, &Io, &Basic, sizeof(Basic), FileBasicInformation);
+    return NT_SUCCESS(Status) ? 0 : PsxError(Status);
+}
+
+int
+chmod(const char *Path, mode_t Mode)
+{
+    HANDLE File;
+    int Result;
+    if (PsxOpen(Path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_OPEN, 0, &File) < 0)
+        return -1;
+    Result = ChangeMode(File, Mode);
+    NtClose(File);
+    return Result;
+}
+
+int
+fchmod(int Number, mode_t Mode)
+{
+    PSX_FD File;
+    int Result;
+    if (PsxReference(Number, &File) < 0)
+        return -1;
+    Result = ChangeMode(File.Handle, Mode);
+    NtClose(File.Handle);
+    return Result;
+}
+
+#define LINK_HEADER FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer)
+
+static char *
+LinkTarget(HANDLE File)
+{
+    PREPARSE_DATA_BUFFER Data;
+    IO_STATUS_BLOCK Io;
+    NTSTATUS Status;
+    ULONG Offset, Length;
+    PWSTR Name;
+    char *Result = NULL;
+
+    Data = malloc(MAXIMUM_REPARSE_DATA_BUFFER_SIZE + sizeof(WCHAR));
+    if (!Data)
+        return NULL;
+    Status = NtFsControlFile(
+        File, NULL, NULL, NULL, &Io, FSCTL_GET_REPARSE_POINT, NULL, 0, Data, MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+    if (!NT_SUCCESS(Status))
+    {
+        if (Status == STATUS_NOT_A_REPARSE_POINT || Status == STATUS_INVALID_DEVICE_REQUEST)
+            errno = EINVAL;
+        else
+            PsxError(Status);
+        goto Done;
+    }
+    if (Io.Information < LINK_HEADER || Data->ReparseTag != IO_REPARSE_TAG_SYMLINK)
+    {
+        errno = EINVAL;
+        goto Done;
+    }
+    Offset = Data->SymbolicLinkReparseBuffer.PrintNameOffset;
+    Length = Data->SymbolicLinkReparseBuffer.PrintNameLength;
+    if (!Length)
+    {
+        Offset = Data->SymbolicLinkReparseBuffer.SubstituteNameOffset;
+        Length = Data->SymbolicLinkReparseBuffer.SubstituteNameLength;
+    }
+    if (LINK_HEADER + Offset + Length > Io.Information || ((Offset | Length) & 1))
+    {
+        errno = EIO;
+        goto Done;
+    }
+    Name = Data->SymbolicLinkReparseBuffer.PathBuffer + Offset / sizeof(WCHAR);
+    Name[Length / sizeof(WCHAR)] = 0;
+    if (!wcsncmp(Name, L"\\??\\", 4))
+        Name += 4;
+    if (Name[0] && Name[1] == ':')
+        Result = UnixPath(Name);
+    else
+    {
+        for (PWSTR p = Name; *p; ++p)
+            if (*p == L'\\')
+                *p = '/';
+        Result = PsxUtf8(Name, wcslen(Name) * sizeof(WCHAR));
+    }
+Done:
+    free(Data);
+    return Result;
+}
+
+ssize_t
+readlink(const char *Path, char *Buffer, size_t Size)
+{
+    HANDLE File;
+    char *Target;
+    if (!Size)
+        return PsxFail(EINVAL);
+    if (PsxOpen(Path, FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT, &File) < 0)
+        return -1;
+    Target = LinkTarget(File);
+    NtClose(File);
+    if (!Target)
+        return -1;
+    Size = min(Size, strlen(Target));
+    memcpy(Buffer, Target, Size);
+    free(Target);
+    return Size;
+}
+
+int
+lstat(const char *Path, struct stat *Info)
+{
+    HANDLE File;
+    IO_STATUS_BLOCK Io;
+    FILE_BASIC_INFORMATION Basic;
+    char *Target;
+    int Result;
+    if (!strcmp(Path, "/dev/null") || !strcmp(Path, "/dev/tty"))
+        return stat(Path, Info);
+    if (PsxOpen(Path, FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_OPEN, FILE_OPEN_REPARSE_POINT, &File) < 0 &&
+        (errno != EACCES || PsxOpen(Path, FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT, &File) < 0))
+        return -1;
+    Result = QueryStat(File, Info);
+    if (!Result && NT_SUCCESS(NtQueryInformationFile(File, &Io, &Basic, sizeof(Basic), FileBasicInformation)) &&
+        (Basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+    {
+        Target = LinkTarget(File);
+        if (Target)
+        {
+            Info->st_mode = S_IFLNK | 0777;
+            Info->st_size = strlen(Target);
+            free(Target);
+        }
+        else if (errno != EINVAL)
+            Result = -1;
+    }
+    NtClose(File);
+    return Result;
+}
+
+int
+symlink(const char *Target, const char *Path)
+{
+    UNICODE_STRING Absolute = {0};
+    PWSTR Print, Substitute;
+    PREPARSE_DATA_BUFFER Data;
+    ULONG PrintBytes, SubstituteBytes, Size;
+    IO_STATUS_BLOCK Io;
+    HANDLE File;
+    NTSTATUS Status;
+    int Result = -1;
+
+    if (!*Target)
+        return PsxFail(ENOENT);
+    Print = PsxWide(Target);
+    if (!Print)
+        return -1;
+    if (*Target == '/' && PsxPath(Target, &Absolute) < 0)
+        goto Done;
+    Substitute = Absolute.Buffer ? Absolute.Buffer : Print;
+    PrintBytes = wcslen(Print) * sizeof(WCHAR);
+    SubstituteBytes = wcslen(Substitute) * sizeof(WCHAR);
+    Size = LINK_HEADER + PrintBytes + SubstituteBytes + 2 * sizeof(WCHAR);
+    if (Size > MAXIMUM_REPARSE_DATA_BUFFER_SIZE)
+    {
+        errno = ENAMETOOLONG;
+        goto Done;
+    }
+    Data = calloc(1, Size);
+    if (!Data)
+        goto Done;
+    Data->ReparseTag = IO_REPARSE_TAG_SYMLINK;
+    Data->ReparseDataLength = Size - FIELD_OFFSET(REPARSE_DATA_BUFFER, GenericReparseBuffer.DataBuffer);
+    Data->SymbolicLinkReparseBuffer.SubstituteNameLength = SubstituteBytes;
+    Data->SymbolicLinkReparseBuffer.PrintNameOffset = SubstituteBytes + sizeof(WCHAR);
+    Data->SymbolicLinkReparseBuffer.PrintNameLength = PrintBytes;
+    memcpy(Data->SymbolicLinkReparseBuffer.PathBuffer + SubstituteBytes / sizeof(WCHAR) + 1, Print, PrintBytes);
+    if (!Absolute.Buffer)
+    {
+        Data->SymbolicLinkReparseBuffer.Flags = SYMLINK_FLAG_RELATIVE;
+        for (PWSTR p = Substitute; *p; ++p)
+            if (*p == '/')
+                *p = L'\\';
+    }
+    memcpy(Data->SymbolicLinkReparseBuffer.PathBuffer, Substitute, SubstituteBytes);
+    if (PsxOpen(Path, FILE_GENERIC_WRITE | DELETE, FILE_CREATE, FILE_OPEN_REPARSE_POINT, &File) == 0)
+    {
+        Status = NtFsControlFile(File, NULL, NULL, NULL, &Io, FSCTL_SET_REPARSE_POINT, Data, Size, NULL, 0);
+        if (NT_SUCCESS(Status))
+            Result = 0;
+        else
+        {
+            FILE_DISPOSITION_INFORMATION Remove = {TRUE};
+            NtSetInformationFile(File, &Io, &Remove, sizeof(Remove), FileDispositionInformation);
+            if (Status == STATUS_INVALID_DEVICE_REQUEST || Status == STATUS_NOT_IMPLEMENTED ||
+                Status == STATUS_INVALID_PARAMETER)
+                errno = ENOTSUP;
+            else
+                PsxError(Status);
+        }
+        NtClose(File);
+    }
+    free(Data);
+Done:
+    RtlFreeUnicodeString(&Absolute);
+    free(Print);
+    return Result;
+}
+
+/* Resolve one component at a time so that ".." follows a link's target. */
+char *
+realpath(const char *Path, char *Resolved)
+{
+    char *Pending, *Current, *Part, *Rest, *Next, *End;
+    struct stat Info;
+    unsigned Links = 0;
+    size_t Length;
+
+    if (!*Path)
+    {
+        errno = ENOENT;
+        return NULL;
+    }
+    Pending = strdup(Path);
+    Current = *Path == '/' ? strdup("/") : getcwd(NULL, 0);
+    if (!Current || !Pending)
+        goto Failed;
+    Part = Pending;
+    for (;;)
+    {
+        while (*Part == '/')
+            ++Part;
+        if (!*Part)
+            break;
+        Rest = strchr(Part, '/');
+        Length = Rest ? (size_t)(Rest - Part) : strlen(Part);
+        if (Length == 2 && !strncmp(Part, "..", 2))
+        {
+            End = strrchr(Current, '/');
+            if (End)
+                End[End == Current] = 0;
+        }
+        else if (Length != 1 || *Part != '.')
+        {
+            Next = malloc(strlen(Current) + Length + 2);
+            if (!Next)
+                goto Failed;
+            strcpy(Next, Current);
+            if (strcmp(Current, "/"))
+                strcat(Next, "/");
+            End = Next + strlen(Next);
+            memcpy(End, Part, Length);
+            End[Length] = 0;
+            if (strcmp(Next, "/mnt") && strcmp(Next, "/dev"))
+            {
+                if (lstat(Next, &Info) < 0)
+                {
+                    free(Next);
+                    goto Failed;
+                }
+                if (S_ISLNK(Info.st_mode))
+                {
+                    char *Target;
+                    if (++Links > 40)
+                    {
+                        free(Next);
+                        errno = ELOOP;
+                        goto Failed;
+                    }
+                    Target = malloc(Info.st_size + (Rest ? strlen(Rest) : 0) + 1);
+                    if (!Target || readlink(Next, Target, Info.st_size) != Info.st_size)
+                    {
+                        free(Next);
+                        free(Target);
+                        goto Failed;
+                    }
+                    free(Next);
+                    strcpy(Target + Info.st_size, Rest ? Rest : "");
+                    if (*Target == '/')
+                        strcpy(Current, "/");
+                    free(Pending);
+                    Pending = Part = Target;
+                    continue;
+                }
+                if (Rest && !S_ISDIR(Info.st_mode))
+                {
+                    free(Next);
+                    errno = ENOTDIR;
+                    goto Failed;
+                }
+            }
+            free(Current);
+            Current = Next;
+        }
+        if (!Rest)
+            break;
+        Part = Rest;
+    }
+    free(Pending);
+    if (!Resolved)
+        return Current;
+    strcpy(Resolved, Current);
+    free(Current);
+    return Resolved;
+Failed:
+    free(Pending);
+    free(Current);
+    return NULL;
 }

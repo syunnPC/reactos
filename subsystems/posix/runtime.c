@@ -27,6 +27,8 @@ PsxError(NTSTATUS Status)
         case STATUS_OBJECT_PATH_NOT_FOUND:
         case STATUS_DELETE_PENDING:
             return PsxFail(ENOENT);
+        case STATUS_REPARSE_POINT_NOT_RESOLVED:
+            return PsxFail(ELOOP);
         case STATUS_INVALID_HANDLE:
             return PsxFail(EBADF);
         case STATUS_NO_MEMORY:
@@ -61,6 +63,12 @@ PsxError(NTSTATUS Status)
         case STATUS_PIPE_CLOSING:
         case STATUS_PIPE_DISCONNECTED:
             return PsxFail(EPIPE);
+        case STATUS_PIPE_EMPTY:
+            return PsxFail(EAGAIN);
+        case STATUS_PIPE_BUSY:
+            return PsxFail(EBUSY);
+        case STATUS_PRIVILEGE_NOT_HELD:
+            return PsxFail(EPERM);
         case STATUS_INVALID_DEVICE_REQUEST:
             return PsxFail(ESPIPE);
         case STATUS_INVALID_PARAMETER:
@@ -125,6 +133,18 @@ strerror(int Error)
             return "Result out of range";
         case EILSEQ:
             return "Invalid character sequence";
+        case EAGAIN:
+            return "Resource temporarily unavailable";
+        case EINTR:
+            return "Interrupted system call";
+        case ESRCH:
+            return "No such process";
+        case ETIMEDOUT:
+            return "Timed out";
+        case EDEADLK:
+            return "Resource deadlock avoided";
+        case ENOTTY:
+            return "Inappropriate ioctl for device";
         case EIO:
             return "Input/output error";
         default:
@@ -243,42 +263,79 @@ char *
 getenv(const char *Name)
 {
     size_t Length = strlen(Name);
-    char *Entry = environ[FindVariable(Name, Length)];
+    char *Entry;
+    PsxEnter();
+    Entry = environ[FindVariable(Name, Length)];
+    PsxLeave();
     return Entry ? Entry + Length + 1 : NULL;
 }
 
-int
-setenv(const char *Name, const char *Value, int Overwrite)
+/* Returned strings may still be in use by other threads. Intern assignments
+ * so replacing or removing an entry never invalidates a getenv result. */
+typedef struct _PSX_VARIABLE
+{
+    struct _PSX_VARIABLE *Next;
+    char Text[1];
+} PSX_VARIABLE;
+
+static PSX_VARIABLE *Variables;
+static size_t Capacity;
+
+static int
+SetVariable(const char *Name, const char *Value, int Overwrite)
 {
     size_t Length = strlen(Name), i;
-    char **New, *Entry;
+    char **New;
+    PSX_VARIABLE *Variable;
 
     if (!Length || strchr(Name, '='))
         return PsxFail(EINVAL);
     i = FindVariable(Name, Length);
     if (environ[i] && !Overwrite)
         return 0;
-    Entry = malloc(Length + strlen(Value) + 2);
-    if (!Entry)
-        return -1;
-    strcpy(Entry, Name);
-    Entry[Length] = '=';
-    strcpy(Entry + Length + 1, Value);
+    for (Variable = Variables; Variable; Variable = Variable->Next)
+    {
+        if (!strncmp(Variable->Text, Name, Length) && Variable->Text[Length] == '=' &&
+            !strcmp(Variable->Text + Length + 1, Value))
+            break;
+    }
+    if (!Variable)
+    {
+        Variable = malloc(sizeof(*Variable) + Length + strlen(Value) + 1);
+        if (!Variable)
+            return -1;
+        strcpy(Variable->Text, Name);
+        Variable->Text[Length] = '=';
+        strcpy(Variable->Text + Length + 1, Value);
+        Variable->Next = Variables;
+        Variables = Variable;
+    }
     if (!environ[i])
     {
-        New = realloc(environ, (i + 2) * sizeof(*New));
-        if (!New)
+        /* An earlier vector may still be passed as envp to exec or spawn. */
+        if (i + 2 > Capacity)
         {
-            free(Entry);
-            return -1;
+            New = malloc((i + 2) * 2 * sizeof(*New));
+            if (!New)
+                return -1;
+            memcpy(New, environ, (i + 1) * sizeof(*New));
+            Capacity = (i + 2) * 2;
+            environ = New;
         }
-        environ = New;
         environ[i + 1] = NULL;
     }
-    else
-        free(environ[i]);
-    environ[i] = Entry;
+    environ[i] = Variable->Text;
     return 0;
+}
+
+int
+setenv(const char *Name, const char *Value, int Overwrite)
+{
+    int Result;
+    PsxEnter();
+    Result = SetVariable(Name, Value, Overwrite);
+    PsxLeave();
+    return Result;
 }
 
 int
@@ -287,15 +344,16 @@ unsetenv(const char *Name)
     size_t Length = strlen(Name), i;
     if (!Length || strchr(Name, '='))
         return PsxFail(EINVAL);
+    PsxEnter();
     i = FindVariable(Name, Length);
     if (environ[i])
     {
-        free(environ[i]);
         do
         {
             environ[i] = environ[i + 1];
         } while (environ[i++]);
     }
+    PsxLeave();
     return 0;
 }
 
@@ -306,7 +364,8 @@ ReadEnvironment(PCWSTR Block)
     size_t i = 0;
     for (p = Block; p && *p; p += wcslen(p) + 1)
         ++i;
-    environ = calloc(i + 1, sizeof(*environ));
+    Capacity = i + 1;
+    environ = calloc(Capacity, sizeof(*environ));
     if (!environ)
         return -1;
     for (i = 0, p = Block; p && *p; p += wcslen(p) + 1)
@@ -378,11 +437,17 @@ static size_t ExitCount;
 int
 atexit(EXIT_ROUTINE Function)
 {
-    EXIT_ROUTINE *New = realloc(ExitRoutines, (ExitCount + 1) * sizeof(*New));
+    EXIT_ROUTINE *New;
+    PsxEnter();
+    New = realloc(ExitRoutines, (ExitCount + 1) * sizeof(*New));
     if (!New)
+    {
+        PsxLeave();
         return -1;
+    }
     ExitRoutines = New;
     ExitRoutines[ExitCount++] = Function;
+    PsxLeave();
     return 0;
 }
 
@@ -402,15 +467,23 @@ _Exit(int Code)
 void
 exit(int Code)
 {
+    PsxEnter();
     while (ExitCount)
-        ExitRoutines[--ExitCount]();
+    {
+        EXIT_ROUTINE Routine = ExitRoutines[--ExitCount];
+        PsxLeave();
+        Routine();
+        PsxEnter();
+    }
+    PsxLeave();
     _exit(Code);
 }
 
 void
 abort(void)
 {
-    NtTerminateProcess(NtCurrentProcess(), STATUS_FATAL_APP_EXIT);
+    raise(SIGABRT);
+    NtTerminateProcess(NtCurrentProcess(), PSX_SIGNAL_STATUS(SIGABRT));
     RtlRaiseStatus(STATUS_FATAL_APP_EXIT);
 }
 
@@ -422,6 +495,8 @@ NtProcessStartup(PPEB Peb)
     char **Args;
     int Count;
 
+    if (PsxInitializeThreads() < 0)
+        _exit(127);
     Status = RtlQueryUnixRoot(NULL, &PsxRoot);
     if (!NT_SUCCESS(Status))
     {

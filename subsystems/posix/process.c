@@ -5,6 +5,7 @@
  */
 
 #include "psx.h"
+#include <reactos/elf/reactos.h>
 #include "../unix/process.h"
 
 pid_t PsxPid, PsxParent;
@@ -16,6 +17,7 @@ typedef struct _PSX_RECORD
     ULONG Handle;
     int Number;
     int Flags;
+    ULONG Description;
 } PSX_RECORD;
 
 typedef struct _PSX_STARTUP
@@ -23,10 +25,12 @@ typedef struct _PSX_STARTUP
     ULONG Version;
     pid_t Pid, Parent;
     ULONG Files, Children;
+    mode_t Mask;
+    sigset_t Blocked, Ignored;
     PSX_RECORD Records[ANYSIZE_ARRAY];
 } PSX_STARTUP;
 
-#define PSX_VERSION 0x50535801
+#define PSX_VERSION 0x50535802
 #define PSX_HEADER FIELD_OFFSET(PSX_STARTUP, Records)
 
 static ULONG
@@ -122,11 +126,17 @@ PsxInitializeProcess(PRTL_USER_PROCESS_PARAMETERS Parameters)
     if (Data->Pid)
         PsxPid = Data->Pid;
     PsxParent = Data->Parent;
+    umask(Data->Mask);
+    pthread_self()->Mask = Data->Blocked;
+    for (i = 1; i < NSIG; ++i)
+        if (Data->Ignored & (1U << i))
+            signal(i, SIG_IGN);
     Record = Data->Records;
     for (i = 0; i < Data->Files; ++i, ++Record)
     {
         if (Record->Number < 0 || PsxInstall(Record->Number, UlongToHandle(Record->Handle), Record->Flags) < 0)
             return -1;
+        PsxRestoreDescription(Record->Number, Record->Description);
     }
     for (i = 0; i < Data->Children; ++i, ++Record)
     {
@@ -134,6 +144,7 @@ PsxInitializeProcess(PRTL_USER_PROCESS_PARAMETERS Parameters)
         if (!Child)
             return -1;
         UnixTrackChild(&PsxChildren, Child, UlongToHandle(Record->Handle), Record->Number, FALSE);
+        Child->Notified = Record->Flags;
     }
     return 0;
 }
@@ -144,12 +155,16 @@ fork(void)
     UNIX_CHILD *Child = malloc(sizeof(*Child));
     RTL_USER_PROCESS_INFORMATION Info;
     NTSTATUS Status;
+    pthread_t Self = pthread_self();
+    pid_t Id;
 
     if (!Child)
         return -1;
+    PsxEnter();
     Status = RtlCloneUserProcess(RTL_CLONE_PROCESS_FLAGS_INHERIT_HANDLES, NULL, NULL, NULL, &Info);
     if (Status == STATUS_PROCESS_CLONED)
     {
+        PsxAfterFork(Self);
         PsxParent = PsxPid;
         PsxPid = HandleToUlong(NtCurrentTeb()->ClientId.UniqueProcess);
         UnixDiscardChildren(&PsxChildren);
@@ -158,12 +173,65 @@ fork(void)
     }
     if (!NT_SUCCESS(Status))
     {
+        PsxLeave();
         free(Child);
         return PsxError(Status);
     }
     NtClose(Info.ThreadHandle);
     UnixTrackChild(&PsxChildren, Child, Info.ProcessHandle, HandleToUlong(Info.ClientId.UniqueProcess), FALSE);
-    return Child->Id;
+    Id = Child->Id;
+    PsxWatchChildren();
+    PsxLeave();
+    return Id;
+}
+
+BOOLEAN
+PsxCheckChildren(void)
+{
+    UNIX_CHILD *Child;
+    BOOLEAN Watching = FALSE;
+    LARGE_INTEGER Zero = {0};
+
+    for (Child = PsxChildren; Child; Child = Child->Next)
+    {
+        if (!Child->Notified && NtWaitForSingleObject(Child->Handle, FALSE, &Zero) == STATUS_SUCCESS)
+        {
+            Child->Notified = TRUE;
+            PsxPostSignal(SIGCHLD);
+        }
+        if (!Child->Notified)
+            Watching = TRUE;
+    }
+    return Watching;
+}
+
+int
+PsxKillChild(pid_t Id, int Number)
+{
+    UNIX_CHILD *Child;
+    NTSTATUS Status = STATUS_NOT_FOUND;
+
+    PsxEnter();
+    for (Child = PsxChildren; Child; Child = Child->Next)
+    {
+        if (Id != Child->Id)
+            continue;
+        if (!Number)
+            Status = STATUS_SUCCESS;
+        else if (Number == SIGKILL || Number == SIGTERM)
+            Status = NtTerminateProcess(Child->Handle, PSX_SIGNAL_STATUS(Number));
+        else if (Number == SIGCONT)
+            Status = NtResumeProcess(Child->Handle);
+        else if (Number == SIGSTOP)
+            Status = NtSuspendProcess(Child->Handle);
+        else
+            Status = STATUS_NOT_SUPPORTED;
+        break;
+    }
+    PsxLeave();
+    if (Status == STATUS_NOT_FOUND)
+        return PsxFail(ESRCH);
+    return NT_SUCCESS(Status) ? 0 : PsxError(Status);
 }
 
 pid_t
@@ -176,7 +244,20 @@ waitpid(pid_t Id, int *Code, int Options)
         return PsxFail(EINVAL);
     if (Id == 0 || Id < -1)
         return PsxFail(ENOTSUP);
-    Status = UnixWaitChild(&PsxChildren, Id, Options & WNOHANG ? UNIX_WAIT_NONBLOCK : 0, &Child);
+    for (;;)
+    {
+        int Signal;
+        PsxEnter();
+        Status = UnixWaitChild(&PsxChildren, Id, UNIX_WAIT_NONBLOCK, &Child);
+        if (Status == STATUS_SUCCESS && !Child->Notified)
+            PsxPostSignal(SIGCHLD);
+        PsxLeave();
+        if (Status != STATUS_TIMEOUT || (Options & WNOHANG))
+            break;
+        Signal = PsxPause(100000);
+        if (Signal && Signal != SIGCHLD && !pthread_self()->Restart)
+            return PsxFail(EINTR);
+    }
     if (Status == STATUS_TIMEOUT)
         return 0;
     if (Status == STATUS_NOT_FOUND)
@@ -185,10 +266,22 @@ waitpid(pid_t Id, int *Code, int Options)
         return PsxError(Status);
     Status = UnixExitStatus(Child->Handle);
     if (Code)
-        *Code = NT_SUCCESS(Status) ? (Status & 255) << 8 : 9;
+    {
+        if ((Status & ~255) == PSX_SIGNAL_STATUS(0))
+            *Code = Status & 255;
+        else if (Status == STATUS_ACCESS_VIOLATION)
+            *Code = SIGSEGV;
+        else if (Status == STATUS_ILLEGAL_INSTRUCTION)
+            *Code = SIGILL;
+        else if (Status == STATUS_INTEGER_DIVIDE_BY_ZERO)
+            *Code = SIGFPE;
+        else
+            *Code = NT_SUCCESS(Status) ? (Status & 255) << 8 : SIGKILL;
+    }
     Id = Child->Id;
     NtClose(Child->Handle);
     free(Child);
+    PsxDispatch();
     return Id;
 }
 
@@ -238,6 +331,7 @@ CopyHandles(HANDLE Process, PRTL_USER_PROCESS_PARAMETERS Params, PSX_STARTUP *Da
         Record->Handle = HandleToUlong(Copy);
         Record->Number = i;
         Record->Flags = PsxFiles[i].Flags;
+        Record->Description = PsxFiles[i].Description;
         ++Record;
     }
     if (Data->Children)
@@ -249,6 +343,7 @@ CopyHandles(HANDLE Process, PRTL_USER_PROCESS_PARAMETERS Params, PSX_STARTUP *Da
                 return Status;
             Record->Handle = HandleToUlong(Copy);
             Record->Number = Child->Id;
+            Record->Flags = Child->Notified;
             ++Record;
         }
     }
@@ -258,7 +353,11 @@ CopyHandles(HANDLE Process, PRTL_USER_PROCESS_PARAMETERS Params, PSX_STARTUP *Da
     Status = NtReadVirtualMemory(Process, &Basic.PebBaseAddress->ProcessParameters, &Remote, sizeof(Remote), NULL);
     if (!NT_SUCCESS(Status))
         return Status;
-    /* RTL stores relative offsets until the loader normalizes the block. */
+    /* Only POSIX images receive the private descriptor block. RTL stores
+     * relative offsets until the loader normalizes the parameters. */
+    Status = NtWriteVirtualMemory(Process, &Remote->RuntimeData, &Params->RuntimeData, sizeof(UNICODE_STRING), NULL);
+    if (!NT_SUCCESS(Status))
+        return Status;
     return NtWriteVirtualMemory(
         Process, (PBYTE)Remote + (ULONG_PTR)Params->RuntimeData.Buffer, Data, Params->RuntimeData.Length, NULL);
 }
@@ -311,17 +410,29 @@ CreateImage(
     Data = calloc(1, Size);
     if (!Data)
         goto Done;
-    Data->Version = PSX_VERSION;
+    Data->Mask = PsxMask;
+    Data->Blocked = pthread_self()->Mask;
+    for (i = 1; i < NSIG; ++i)
+    {
+        struct sigaction Action;
+        sigaction(i, NULL, &Action);
+        if (Action.sa_handler == SIG_IGN)
+            Data->Ignored |= 1U << i;
+    }
     Data->Pid = Replace ? PsxPid : 0;
     Data->Parent = Replace ? PsxParent : PsxPid;
     Data->Files = Files;
     Data->Children = Children;
     Runtime.Buffer = (PWSTR)Data;
-    Runtime.Length = (USHORT)Size;
-    Runtime.MaximumLength = Runtime.Length + sizeof(WCHAR);
+    Runtime.Length = 0;
+    Runtime.MaximumLength = (USHORT)Size + sizeof(WCHAR);
     Status = RtlCreateProcessParameters(&Params, &Image, NULL, NULL, &Line, Environment, NULL, NULL, NULL, &Runtime);
     if (NT_SUCCESS(Status))
     {
+        Runtime = Params->RuntimeData;
+        Runtime.Length = (USHORT)Size;
+        memset(&Params->RuntimeData, 0, sizeof(Params->RuntimeData));
+        Params->ConsoleHandle = INVALID_HANDLE_VALUE;
         Params->StandardInput = Standard[0];
         Params->StandardOutput = Standard[1];
         Params->StandardError = Standard[2];
@@ -331,10 +442,23 @@ CreateImage(
         Status = RtlCreateUserProcess(&Image, OBJ_CASE_INSENSITIVE, Params, NULL, NULL, NULL, FALSE, NULL, NULL, Info);
         if (NT_SUCCESS(Status))
         {
-            if (Info->ImageInformation.SubSystemType != IMAGE_SUBSYSTEM_POSIX_CUI)
-                Status = STATUS_INVALID_IMAGE_FORMAT;
-            else
-                Status = CopyHandles(Info->ProcessHandle, Params, Data);
+            switch (Info->ImageInformation.SubSystemType)
+            {
+                case IMAGE_SUBSYSTEM_POSIX_CUI:
+                    Data->Version = PSX_VERSION;
+                    Params->RuntimeData = Runtime;
+                    Status = CopyHandles(Info->ProcessHandle, Params, Data);
+                    break;
+                case IMAGE_SUBSYSTEM_ELF:
+                case IMAGE_SUBSYSTEM_NATIVE:
+                case IMAGE_SUBSYSTEM_WINDOWS_CUI:
+                case IMAGE_SUBSYSTEM_WINDOWS_GUI:
+                    /* RTL already duplicated the three standard handles. */
+                    break;
+                default:
+                    Status = STATUS_INVALID_IMAGE_FORMAT;
+                    break;
+            }
             if (NT_SUCCESS(Status))
                 Status = SmResumeUserProcess(Info);
             else
@@ -369,8 +493,10 @@ PsxStart(pid_t *Id, const char *Path, char *const Args[], char *const Env[], BOO
         if (!Child)
             return -1;
     }
+    PsxEnter();
     if (CreateImage(Path, Args, Env, Replace, &Info) < 0)
     {
+        PsxLeave();
         free(Child);
         return -1;
     }
@@ -379,6 +505,8 @@ PsxStart(pid_t *Id, const char *Path, char *const Args[], char *const Env[], BOO
         UnixTrackChild(&PsxChildren, Child, Info.ProcessHandle, HandleToUlong(Info.ClientId.UniqueProcess), FALSE);
         if (Id)
             *Id = Child->Id;
+        PsxWatchChildren();
+        PsxLeave();
         return 0;
     }
 

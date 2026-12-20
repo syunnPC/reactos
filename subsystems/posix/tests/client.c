@@ -15,6 +15,8 @@
 #include <string.h>
 #include <unistd.h>
 
+int TestRuntime(void);
+
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s (errno %d)\n", \
                                                 __LINE__, #expr, errno); return 1; } } while (0)
 
@@ -28,7 +30,12 @@ TestFiles(void)
     struct dirent *Entry;
     char Data[8], *Path;
     FILE *Stream;
+    mode_t Mask = umask(0222);
 
+    File = open("masked", O_CREAT | O_EXCL | O_RDWR, 0666);
+    CHECK(File >= 0 && !close(File) && umask(Mask) == 0222);
+    CHECK(!stat("masked", &Info) && !(Info.st_mode & 0222));
+    CHECK(!chmod("masked", 0600) && !unlink("masked"));
     CHECK(mkdir("作業", 0700) == 0);
     CHECK(chdir("作業") == 0);
     Path = getcwd(NULL, 0);
@@ -48,6 +55,23 @@ TestFiles(void)
     CHECK(fstat(File, &Info) == 0 && S_ISREG(Info.st_mode) && Info.st_size == 3);
     CHECK(ftruncate(Other, 5) == 0 && lseek(File, 0, SEEK_END) == 5);
     CHECK(ftruncate(File, 3) == 0);
+    CHECK(!fchmod(File, 0444) && !fstat(File, &Info) && !(Info.st_mode & 0222));
+    CHECK(!chmod(Name, 0644) && !lstat(Name, &Info) && (Info.st_mode & S_IWUSR));
+    Path = realpath(Name, NULL);
+    CHECK(Path && strstr(Path, "/作業/日本語.txt"));
+    free(Path);
+    if (!symlink(Name, "link"))
+    {
+        char Target[64];
+        CHECK(!lstat("link", &Info) && S_ISLNK(Info.st_mode));
+        CHECK(readlink("link", Target, sizeof(Target)) == (ssize_t)strlen(Name));
+        CHECK(!memcmp(Target, Name, strlen(Name)) && !unlink("link"));
+    }
+    else
+    {
+        CHECK(errno == ENOTSUP || errno == EPERM || errno == EACCES);
+        CHECK(lstat("link", &Info) == -1 && errno == ENOENT);
+    }
     CHECK(close(Other) == 0 && close(File) == 0);
     CHECK(close(File) == -1 && errno == EBADF);
     Stream = fopen(Name, "a");
@@ -188,6 +212,7 @@ main(int argc, char **argv, char **envp)
     CHECK(TestFiles() == 0);
     CHECK(access("", F_OK) == -1 && errno == ENOENT);
     CHECK(TestProcess(argv[4]) == 0);
+    CHECK(!TestRuntime());
     puts("POSIX passed");
-    return 17;
+    return 0;
 }

@@ -4,7 +4,8 @@ target_link_libraries(psxss smlib)
 add_importlibs(psxss ntdll)
 add_dependencies(psxss psdk)
 
-add_library(psxrt STATIC EXCLUDE_FROM_ALL runtime.c file.c path.c stdio.c process.c spawn.c)
+add_library(psxrt STATIC EXCLUDE_FROM_ALL runtime.c file.c path.c stdio.c process.c spawn.c
+    pthread.c signal.c poll.c termios.c)
 add_dependencies(psxrt psdk)
 target_link_libraries(psxrt smlib ntcon rtl_vista)
 
@@ -18,5 +19,5 @@ function(add_posix_program target)
     add_dependencies(${target} psdk)
 endfunction()
 
-add_posix_program(psxtest tests/client.c)
+add_posix_program(psxtest tests/client.c tests/runtime.c)
 add_posix_program(psxcat tests/cat.c)

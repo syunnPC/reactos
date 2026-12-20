@@ -44,3 +44,6 @@ int execvp(const char *, char *const[]);
 int execl(const char *, const char *, ...);
 int execlp(const char *, const char *, ...);
 int execle(const char *, const char *, ...);
+ssize_t readlink(const char *, char *, size_t);
+int symlink(const char *, const char *);
+unsigned alarm(unsigned);

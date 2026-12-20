@@ -12,6 +12,11 @@
 #define EBADF 9
 #define ECHILD 10
 #define EAGAIN 11
+#undef EWOULDBLOCK
+#define EWOULDBLOCK EAGAIN
+#define EDEADLK 36
+#define ELOOP 114
+#define ETIMEDOUT 138
 #define ENOMEM 12
 #define EACCES 13
 #define EFAULT 14

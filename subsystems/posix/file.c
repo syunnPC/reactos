@@ -6,16 +6,41 @@
 
 #include "psx.h"
 #include <limits.h>
-#include <ntddkbd.h>
-#include <winnls.h>
-#include <reactos/libs/ntcon.h>
-#include <reactos/drivers/blue/ntconio.h>
 
 int __cdecl
 _snwprintf(wchar_t *, size_t, const wchar_t *, ...);
 
 PSX_FD *PsxFiles;
 int PsxCapacity;
+static ULONG Description;
+
+void
+PsxRestoreDescription(int Number, ULONG Id)
+{
+    PsxFiles[Number].Description = Id;
+    if (Id > Description)
+        Description = Id;
+}
+
+int
+PsxReference(int Number, PSX_FD *Copy)
+{
+    PSX_FD *File;
+    NTSTATUS Status = STATUS_INVALID_HANDLE;
+
+    /* A blocking transfer must survive close, dup2 and table growth without
+     * keeping the descriptor lock held while the peer runs. */
+    PsxEnter();
+    File = PsxLookup(Number);
+    if (File)
+    {
+        *Copy = *File;
+        Status = NtDuplicateObject(
+            NtCurrentProcess(), File->Handle, NtCurrentProcess(), &Copy->Handle, 0, 0, DUPLICATE_SAME_ACCESS);
+    }
+    PsxLeave();
+    return NT_SUCCESS(Status) ? 0 : PsxError(Status);
+}
 
 PSX_FD *
 PsxLookup(int Number)
@@ -73,10 +98,44 @@ PsxInstall(int Number, HANDLE Handle, int Flags)
     if (!NT_SUCCESS(Status))
         return PsxError(Status);
     Status = NtQueryVolumeInformationFile(Handle, &Io, &Device, sizeof(Device), FileFsDeviceInformation);
+    PsxFiles[Number].Description = ++Description;
     PsxFiles[Number].Handle = Handle;
-    PsxFiles[Number].Flags = Flags & (O_ACCMODE | O_CLOEXEC | O_APPEND);
+    PsxFiles[Number].Flags = Flags & (O_ACCMODE | O_CLOEXEC | O_APPEND | O_NONBLOCK);
     PsxFiles[Number].Device = NT_SUCCESS(Status) ? Device.DeviceType : 0;
     return Number;
+}
+
+static int
+OpenTerminal(int Flags)
+{
+    int i, Number = -1;
+    BOOLEAN Write = (Flags & O_ACCMODE) == O_WRONLY;
+    NTSTATUS Status = STATUS_NO_SUCH_DEVICE;
+    HANDLE Copy;
+
+    PsxEnter();
+    for (i = 0; i < PsxCapacity; ++i)
+    {
+        PSX_FD *File = &PsxFiles[i];
+        if (!File->Handle || !PsxIsTerminal(File))
+            continue;
+        if (File->Device == (Write ? FILE_DEVICE_KEYBOARD : FILE_DEVICE_SCREEN) ||
+            (File->Flags & O_ACCMODE) == (Write ? O_RDONLY : O_WRONLY))
+            continue;
+        Status =
+            NtDuplicateObject(NtCurrentProcess(), File->Handle, NtCurrentProcess(), &Copy, 0, 0, DUPLICATE_SAME_ACCESS);
+        if (NT_SUCCESS(Status))
+        {
+            Number = PsxInstall(Available(0), Copy, Flags);
+            if (Number < 0)
+                NtClose(Copy);
+        }
+        break;
+    }
+    PsxLeave();
+    if (Status == STATUS_NO_SUCH_DEVICE)
+        return PsxFail(ENXIO);
+    return NT_SUCCESS(Status) ? Number : PsxError(Status);
 }
 
 int
@@ -86,11 +145,18 @@ open(const char *Path, int Flags, ...)
     ULONG Options = 0, Disposition;
     HANDLE File;
     int Number;
+    mode_t Mode = 0666;
 
-    if (Flags & ~(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_CLOEXEC | O_DIRECTORY))
+    if (Flags & ~(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_CLOEXEC | O_DIRECTORY | O_NONBLOCK))
         return PsxFail(EINVAL);
     if ((Flags & O_ACCMODE) == O_ACCMODE)
         return PsxFail(EINVAL);
+    if (!strcmp(Path, "/dev/tty"))
+    {
+        if (Flags & O_DIRECTORY)
+            return PsxFail(ENOTDIR);
+        return OpenTerminal(Flags);
+    }
     if ((Flags & O_ACCMODE) != O_WRONLY)
         Access |= FILE_READ_DATA;
     if ((Flags & O_ACCMODE) != O_RDONLY)
@@ -110,9 +176,22 @@ open(const char *Path, int Flags, ...)
         Disposition = (Flags & O_CREAT) ? FILE_OVERWRITE_IF : FILE_OVERWRITE;
     else
         Disposition = (Flags & O_CREAT) ? FILE_OPEN_IF : FILE_OPEN;
-    if (PsxOpen(Path, Access, Disposition, Options, &File) < 0)
-        return -1;
+    if (Flags & O_CREAT)
+    {
+        va_list Args;
+        va_start(Args, Flags);
+        Mode = va_arg(Args, mode_t);
+        va_end(Args);
+    }
+    /* Obtain attribute access for fchmod when the ACL permits it. */
+    if (PsxCreate(Path, Access | FILE_WRITE_ATTRIBUTES, Disposition, Options, Mode, &File) < 0)
+    {
+        if ((errno != EACCES && errno != EROFS) || PsxCreate(Path, Access, Disposition, Options, Mode, &File) < 0)
+            return -1;
+    }
+    PsxEnter();
     Number = PsxInstall(Available(0), File, Flags);
+    PsxLeave();
     if (Number < 0)
         NtClose(File);
     return Number;
@@ -127,12 +206,17 @@ creat(const char *Path, mode_t Mode)
 int
 close(int Number)
 {
-    PSX_FD *File = PsxLookup(Number);
-    NTSTATUS Status;
-    if (!File)
-        return -1;
-    Status = NtClose(File->Handle);
-    File->Handle = NULL;
+    PSX_FD *File;
+    NTSTATUS Status = STATUS_INVALID_HANDLE;
+
+    PsxEnter();
+    File = PsxLookup(Number);
+    if (File)
+    {
+        Status = NtClose(File->Handle);
+        File->Handle = NULL;
+    }
+    PsxLeave();
     return NT_SUCCESS(Status) ? 0 : PsxError(Status);
 }
 
@@ -165,21 +249,52 @@ Duplicate(int Old, int New, int Flags)
 int
 dup(int Old)
 {
-    return Duplicate(Old, Available(0), 0);
+    int Number;
+    PsxEnter();
+    Number = Duplicate(Old, Available(0), 0);
+    PsxLeave();
+    return Number;
 }
 
 int
 dup2(int Old, int New)
 {
-    return Duplicate(Old, New, 0);
+    int Number;
+    PsxEnter();
+    Number = Duplicate(Old, New, 0);
+    PsxLeave();
+    return Number;
 }
 
-int
-fcntl(int Number, int Command, ...)
+static int
+SetFlags(PSX_FD *File, int Flags)
+{
+    int i;
+    const int Mutable = O_NONBLOCK | O_APPEND;
+    if (File->Device == FILE_DEVICE_NAMED_PIPE && ((File->Flags ^ Flags) & O_NONBLOCK))
+    {
+        IO_STATUS_BLOCK Io;
+        NTSTATUS Status;
+        FILE_PIPE_INFORMATION Info;
+        Info.ReadMode = FILE_PIPE_BYTE_STREAM_MODE;
+        Info.CompletionMode = Flags & O_NONBLOCK ? FILE_PIPE_COMPLETE_OPERATION : FILE_PIPE_QUEUE_OPERATION;
+        Status = NtSetInformationFile(File->Handle, &Io, &Info, sizeof(Info), FilePipeInformation);
+        if (!NT_SUCCESS(Status))
+            return PsxError(Status);
+    }
+    for (i = 0; i < PsxCapacity; ++i)
+    {
+        if (PsxFiles[i].Handle && PsxFiles[i].Description == File->Description)
+            PsxFiles[i].Flags = (PsxFiles[i].Flags & ~Mutable) | (Flags & Mutable);
+    }
+    return 0;
+}
+
+static int
+Control(int Number, int Command, va_list Args)
 {
     PSX_FD *File = PsxLookup(Number);
     int Arg;
-    va_list Args;
 
     if (!File)
         return -1;
@@ -189,12 +304,12 @@ fcntl(int Number, int Command, ...)
             return (File->Flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
         case F_GETFL:
             return File->Flags & ~O_CLOEXEC;
+        case F_SETFL:
+            return SetFlags(File, va_arg(Args, int));
         case F_SETFD:
         case F_DUPFD:
         case F_DUPFD_CLOEXEC:
-            va_start(Args, Command);
             Arg = va_arg(Args, int);
-            va_end(Args);
             if (Command == F_SETFD)
             {
                 File->Flags = (File->Flags & ~O_CLOEXEC) | ((Arg & FD_CLOEXEC) ? O_CLOEXEC : 0);
@@ -209,16 +324,33 @@ fcntl(int Number, int Command, ...)
 }
 
 int
+fcntl(int Number, int Command, ...)
+{
+    int Result;
+    va_list Args;
+    va_start(Args, Command);
+    PsxEnter();
+    Result = Control(Number, Command, Args);
+    PsxLeave();
+    va_end(Args);
+    return Result;
+}
+
+int
 isatty(int Number)
 {
-    PSX_FD *File = PsxLookup(Number);
-    if (!File)
-        return 0;
-    if (File->Device == FILE_DEVICE_KEYBOARD || File->Device == FILE_DEVICE_SCREEN ||
-        File->Device == FILE_DEVICE_SERIAL_PORT)
-        return 1;
-    errno = ENOTTY;
-    return 0;
+    PSX_FD *File;
+    int Terminal = 0;
+    PsxEnter();
+    File = PsxLookup(Number);
+    if (File)
+    {
+        Terminal = PsxIsTerminal(File);
+        if (!Terminal)
+            errno = ENOTTY;
+    }
+    PsxLeave();
+    return Terminal;
 }
 
 static NTSTATUS
@@ -231,107 +363,32 @@ FinishIo(HANDLE Handle, NTSTATUS Status, PIO_STATUS_BLOCK Io)
 }
 
 static ssize_t
-ReadKeyboard(HANDLE Handle, void *Buffer, ULONG Size)
+Transfer(PSX_FD *File, void *Buffer, size_t Count, BOOLEAN Write)
 {
-    static char Bytes[4];
-    static ULONG Remaining;
-    KEYBOARD_INPUT_DATA Input;
-    IO_STATUS_BLOCK Io;
-    LARGE_INTEGER Offset = {0};
-    WCHAR Key[2];
-    ULONG Count;
-    NTSTATUS Status;
-
-    if (!Remaining)
-    {
-        if (!NtConTranslateInput(NULL, Key))
-        {
-            do
-            {
-                Status = NtReadFile(Handle, NULL, NULL, NULL, &Io, &Input, sizeof(Input), &Offset, NULL);
-                Status = FinishIo(Handle, Status, &Io);
-                if (!NT_SUCCESS(Status))
-                    return PsxError(Status);
-                if (Io.Information != sizeof(Input))
-                    return PsxFail(EIO);
-            } while (!NtConTranslateInput(&Input, Key));
-        }
-        if (Key[0] == L'\r')
-            Key[0] = L'\n';
-        if (Key[0] == 4)
-            return 0;
-        Count = 1;
-        if (IS_HIGH_SURROGATE(Key[0]) && NtConTranslateInput(NULL, Key + 1))
-            ++Count;
-        Status = RtlUnicodeToUTF8N(Bytes, sizeof(Bytes), &Remaining, Key, Count * sizeof(WCHAR));
-        if (!NT_SUCCESS(Status))
-            return PsxError(Status);
-    }
-    Count = min(Remaining, Size);
-    memcpy(Buffer, Bytes, Count);
-    Remaining -= Count;
-    memmove(Bytes, Bytes + Count, Remaining);
-    return Count;
-}
-
-static ssize_t
-WriteScreen(HANDLE Handle, const char *Bytes, ULONG Size)
-{
-    WCHAR Text[512];
-    IO_STATUS_BLOCK Io;
-    NTSTATUS Status;
-    ULONG Count, Length, Used = 0;
-
-    while (Used < Size)
-    {
-        Count = min(Size - Used, ARRAYSIZE(Text));
-        if (Used + Count < Size)
-        {
-            while (Count && (Bytes[Used + Count] & 0xc0) == 0x80)
-                --Count;
-            if (!Count)
-                Count = ARRAYSIZE(Text);
-        }
-        Status = RtlUTF8ToUnicodeN(Text, sizeof(Text), &Length, Bytes + Used, Count);
-        if (NT_SUCCESS(Status))
-        {
-            Status = NtDeviceIoControlFile(
-                Handle, NULL, NULL, NULL, &Io, IOCTL_CONSOLE_WRITE_UNICODE, Text, Length, NULL, 0);
-            Status = FinishIo(Handle, Status, &Io);
-        }
-        if (!NT_SUCCESS(Status))
-        {
-            if (Used)
-                return Used;
-            return PsxError(Status);
-        }
-        Used += Count;
-    }
-    return Used;
-}
-
-static ssize_t
-Transfer(int Number, void *Buffer, size_t Count, BOOLEAN Write)
-{
-    PSX_FD *File = PsxLookup(Number);
     IO_STATUS_BLOCK Io;
     NTSTATUS Status;
     LARGE_INTEGER Offset = {0};
     PLARGE_INTEGER Position = NULL;
     ULONG Size = (ULONG)min(Count, INT_MAX);
 
-    if (!File)
-        return -1;
     if ((File->Flags & O_ACCMODE) == (Write ? O_RDONLY : O_WRONLY))
         return PsxFail(EBADF);
     if (!Size)
         return 0;
-    if (!Write && File->Device == FILE_DEVICE_KEYBOARD)
-        return ReadKeyboard(File->Handle, Buffer, Size);
-    if (Write && File->Device == FILE_DEVICE_SCREEN)
-        return WriteScreen(File->Handle, Buffer, Size);
-    if (File->Device == FILE_DEVICE_SERIAL_PORT)
-        Position = &Offset;
+    if (PsxDispatch() && !pthread_self()->Restart)
+        return PsxFail(EINTR);
+    if (PsxIsTerminal(File))
+        return Write ? PsxTerminalWrite(File, Buffer, Size) : PsxTerminalRead(File, Buffer, Size);
+    if (File->Device == FILE_DEVICE_NAMED_PIPE)
+    {
+        while (!(PsxEvents(File) & ((Write ? POLLOUT : POLLIN) | POLLERR | POLLHUP)))
+        {
+            if (File->Flags & O_NONBLOCK)
+                return PsxFail(EAGAIN);
+            if (PsxPause(100000) && !pthread_self()->Restart)
+                return PsxFail(EINTR);
+        }
+    }
     else if (Write && (File->Flags & O_APPEND))
     {
         Offset.QuadPart = -1;
@@ -347,23 +404,39 @@ Transfer(int Number, void *Buffer, size_t Count, BOOLEAN Write)
         return 0;
     if (!NT_SUCCESS(Status))
         return PsxError(Status);
+    if (Write && !Io.Information && (File->Flags & O_NONBLOCK))
+        return PsxFail(EAGAIN);
     return Io.Information;
 }
 
 ssize_t
 read(int Number, void *Buffer, size_t Count)
 {
-    return Transfer(Number, Buffer, Count, FALSE);
+    PSX_FD File;
+    ssize_t Result;
+    if (PsxReference(Number, &File) < 0)
+        return -1;
+    Result = Transfer(&File, Buffer, Count, FALSE);
+    NtClose(File.Handle);
+    return Result;
 }
 
 ssize_t
 write(int Number, const void *Buffer, size_t Count)
 {
-    return Transfer(Number, (void *)Buffer, Count, TRUE);
+    PSX_FD File;
+    ssize_t Result;
+    if (PsxReference(Number, &File) < 0)
+        return -1;
+    Result = Transfer(&File, (void *)Buffer, Count, TRUE);
+    NtClose(File.Handle);
+    if (Result < 0 && errno == EPIPE)
+        raise(SIGPIPE);
+    return Result;
 }
 
-off_t
-lseek(int Number, off_t Offset, int Origin)
+static off_t
+LseekLocked(int Number, off_t Offset, int Origin)
 {
     PSX_FD *File = PsxLookup(Number);
     FILE_POSITION_INFORMATION Position;
@@ -403,8 +476,18 @@ lseek(int Number, off_t Offset, int Origin)
     return NT_SUCCESS(Status) ? Position.CurrentByteOffset.QuadPart : PsxError(Status);
 }
 
-int
-ftruncate(int Number, off_t Size)
+off_t
+lseek(int Number, off_t Offset, int Origin)
+{
+    off_t Result;
+    PsxEnter();
+    Result = LseekLocked(Number, Offset, Origin);
+    PsxLeave();
+    return Result;
+}
+
+static int
+FtruncateLocked(int Number, off_t Size)
 {
     PSX_FD *File = PsxLookup(Number);
     FILE_END_OF_FILE_INFORMATION End;
@@ -421,14 +504,25 @@ ftruncate(int Number, off_t Size)
 }
 
 int
+ftruncate(int Number, off_t Size)
+{
+    int Result;
+    PsxEnter();
+    Result = FtruncateLocked(Number, Size);
+    PsxLeave();
+    return Result;
+}
+
+int
 fsync(int Number)
 {
-    PSX_FD *File = PsxLookup(Number);
+    PSX_FD File;
     IO_STATUS_BLOCK Io;
     NTSTATUS Status;
-    if (!File)
+    if (PsxReference(Number, &File) < 0)
         return -1;
-    Status = NtFlushBuffersFile(File->Handle, &Io);
+    Status = NtFlushBuffersFile(File.Handle, &Io);
+    NtClose(File.Handle);
     return NT_SUCCESS(Status) ? 0 : PsxError(Status);
 }
 
@@ -445,9 +539,11 @@ pipe(int Pair[2])
     NTSTATUS Status;
     int Input, Output;
 
+    PsxEnter();
     _snwprintf(
         Buffer, ARRAYSIZE(Buffer), L"\\Device\\NamedPipe\\psx.%p.%lu", NtCurrentTeb()->ClientId.UniqueProcess,
         ++Serial);
+    PsxLeave();
     RtlInitUnicodeString(&Name, Buffer);
     InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
     Timeout.QuadPart = -1200000000;
@@ -458,23 +554,26 @@ pipe(int Pair[2])
     if (!NT_SUCCESS(Status))
         return PsxError(Status);
     Status = NtOpenFile(
-        &Writer, FILE_GENERIC_WRITE, &Attributes, &Io, FILE_SHARE_READ,
+        &Writer, FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES, &Attributes, &Io, FILE_SHARE_READ,
         FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
     if (!NT_SUCCESS(Status))
     {
         NtClose(Reader);
         return PsxError(Status);
     }
+    PsxEnter();
     Input = PsxInstall(Available(0), Reader, O_RDONLY);
     Output = Input < 0 ? -1 : PsxInstall(Available(0), Writer, O_WRONLY);
     if (Output < 0)
     {
         if (Input >= 0)
             PsxFiles[Input].Handle = NULL;
+        PsxLeave();
         NtClose(Reader);
         NtClose(Writer);
         return -1;
     }
+    PsxLeave();
     Pair[0] = Input;
     Pair[1] = Output;
     return 0;

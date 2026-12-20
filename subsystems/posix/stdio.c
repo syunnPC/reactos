@@ -11,6 +11,9 @@
 #include "include/fcntl.h"
 #include <limits.h>
 #include "include/errno.h"
+#include "include/pthread.h"
+
+extern pthread_mutex_t PsxLock;
 
 int
 _vsnprintf(char *, size_t, const char *, va_list);
@@ -19,10 +22,25 @@ struct _PSX_STREAM
 {
     int Number;
     int Error, End;
+    pthread_mutex_t Lock;
+    FILE *Next;
 };
 
-static FILE Standard[] = {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}};
+#define STREAM_LOCK {NULL, NULL, 0, PTHREAD_MUTEX_RECURSIVE}
+static FILE Standard[] = {{0, 0, 0, STREAM_LOCK, NULL}, {1, 0, 0, STREAM_LOCK, NULL}, {2, 0, 0, STREAM_LOCK, NULL}};
+static FILE *Streams;
 FILE *stdin = Standard, *stdout = Standard + 1, *stderr = Standard + 2;
+
+void
+PsxResetStreams(void)
+{
+    FILE *Stream;
+    pthread_mutex_t Lock = STREAM_LOCK;
+    for (Stream = Standard; Stream < Standard + 3; ++Stream)
+        Stream->Lock = Lock;
+    for (Stream = Streams; Stream; Stream = Stream->Next)
+        Stream->Lock = Lock;
+}
 
 static int
 StreamMode(const char *Mode)
@@ -83,7 +101,14 @@ fdopen(int Number, const char *Mode)
     }
     Stream = calloc(1, sizeof(*Stream));
     if (Stream)
+    {
         Stream->Number = Number;
+        Stream->Lock.Type = PTHREAD_MUTEX_RECURSIVE;
+        pthread_mutex_lock(&PsxLock);
+        Stream->Next = Streams;
+        Streams = Stream;
+        pthread_mutex_unlock(&PsxLock);
+    }
     return Stream;
 }
 
@@ -106,17 +131,31 @@ fopen(const char *Path, const char *Mode)
 int
 fileno(FILE *Stream)
 {
-    return Stream->Number;
+    int Result;
+    pthread_mutex_lock(&Stream->Lock);
+    Result = Stream->Number;
+    pthread_mutex_unlock(&Stream->Lock);
+    return Result;
 }
 
 int
 fclose(FILE *Stream)
 {
-    int Result = close(Stream->Number);
-    if (Stream == stdin || Stream == stdout || Stream == stderr)
-        Stream->Number = -1;
-    else
+    int Result;
+    pthread_mutex_lock(&Stream->Lock);
+    Result = close(Stream->Number);
+    Stream->Number = -1;
+    pthread_mutex_unlock(&Stream->Lock);
+    if (Stream != stdin && Stream != stdout && Stream != stderr)
+    {
+        FILE **Link;
+        pthread_mutex_lock(&PsxLock);
+        for (Link = &Streams; *Link != Stream; Link = &(*Link)->Next)
+            ;
+        *Link = Stream->Next;
+        pthread_mutex_unlock(&PsxLock);
         free(Stream);
+    }
     return Result;
 }
 
@@ -124,25 +163,35 @@ int
 fflush(FILE *Stream)
 {
     /* No user-space buffer. */
-    return Stream && fcntl(Stream->Number, F_GETFD) < 0 ? EOF : 0;
+    return Stream && fcntl(fileno(Stream), F_GETFD) < 0 ? EOF : 0;
 }
 
 int
 feof(FILE *Stream)
 {
-    return Stream->End;
+    int Result;
+    pthread_mutex_lock(&Stream->Lock);
+    Result = Stream->End;
+    pthread_mutex_unlock(&Stream->Lock);
+    return Result;
 }
 
 int
 ferror(FILE *Stream)
 {
-    return Stream->Error;
+    int Result;
+    pthread_mutex_lock(&Stream->Lock);
+    Result = Stream->Error;
+    pthread_mutex_unlock(&Stream->Lock);
+    return Result;
 }
 
 void
 clearerr(FILE *Stream)
 {
+    pthread_mutex_lock(&Stream->Lock);
     Stream->End = Stream->Error = 0;
+    pthread_mutex_unlock(&Stream->Lock);
 }
 
 static size_t
@@ -180,13 +229,21 @@ Transfer(FILE *Stream, void *Buffer, size_t Size, size_t Count, int Write)
 size_t
 fread(void *Buffer, size_t Size, size_t Count, FILE *Stream)
 {
-    return Transfer(Stream, Buffer, Size, Count, 0);
+    size_t Result;
+    pthread_mutex_lock(&Stream->Lock);
+    Result = Transfer(Stream, Buffer, Size, Count, 0);
+    pthread_mutex_unlock(&Stream->Lock);
+    return Result;
 }
 
 size_t
 fwrite(const void *Buffer, size_t Size, size_t Count, FILE *Stream)
 {
-    return Transfer(Stream, (void *)Buffer, Size, Count, 1);
+    size_t Result;
+    pthread_mutex_lock(&Stream->Lock);
+    Result = Transfer(Stream, (void *)Buffer, Size, Count, 1);
+    pthread_mutex_unlock(&Stream->Lock);
+    return Result;
 }
 
 int
@@ -234,14 +291,24 @@ fputs(const char *Text, FILE *Stream)
     return fwrite(Text, 1, Length, Stream) == Length ? 0 : EOF;
 }
 
-int
-puts(const char *Text)
+static int
+PutsLocked(const char *Text)
 {
     return fputs(Text, stdout) == EOF ? EOF : putchar('\n');
 }
 
-char *
-fgets(char *Buffer, int Capacity, FILE *Stream)
+int
+puts(const char *Text)
+{
+    int Result;
+    pthread_mutex_lock(&stdout->Lock);
+    Result = PutsLocked(Text);
+    pthread_mutex_unlock(&stdout->Lock);
+    return Result;
+}
+
+static char *
+FgetsLocked(char *Buffer, int Capacity, FILE *Stream)
 {
     int i = 0, Character;
     if (Capacity <= 0)
@@ -263,8 +330,18 @@ fgets(char *Buffer, int Capacity, FILE *Stream)
     return Buffer;
 }
 
-int
-fseek(FILE *Stream, long Offset, int Origin)
+char *
+fgets(char *Buffer, int Capacity, FILE *Stream)
+{
+    char *Result;
+    pthread_mutex_lock(&Stream->Lock);
+    Result = FgetsLocked(Buffer, Capacity, Stream);
+    pthread_mutex_unlock(&Stream->Lock);
+    return Result;
+}
+
+static int
+FseekLocked(FILE *Stream, long Offset, int Origin)
 {
     if (lseek(Stream->Number, Offset, Origin) < 0)
         return -1;
@@ -272,8 +349,18 @@ fseek(FILE *Stream, long Offset, int Origin)
     return 0;
 }
 
-long
-ftell(FILE *Stream)
+int
+fseek(FILE *Stream, long Offset, int Origin)
+{
+    int Result;
+    pthread_mutex_lock(&Stream->Lock);
+    Result = FseekLocked(Stream, Offset, Origin);
+    pthread_mutex_unlock(&Stream->Lock);
+    return Result;
+}
+
+static long
+FtellLocked(FILE *Stream)
 {
     off_t Position = lseek(Stream->Number, 0, SEEK_CUR);
     if (Position > LONG_MAX)
@@ -284,11 +371,23 @@ ftell(FILE *Stream)
     return (long)Position;
 }
 
+long
+ftell(FILE *Stream)
+{
+    long Result;
+    pthread_mutex_lock(&Stream->Lock);
+    Result = FtellLocked(Stream);
+    pthread_mutex_unlock(&Stream->Lock);
+    return Result;
+}
+
 void
 rewind(FILE *Stream)
 {
+    pthread_mutex_lock(&Stream->Lock);
     fseek(Stream, 0, SEEK_SET);
     clearerr(Stream);
+    pthread_mutex_unlock(&Stream->Lock);
 }
 
 static int

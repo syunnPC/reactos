@@ -21,3 +21,4 @@ int atexit(void (*)(void));
 void exit(int);
 void _Exit(int);
 void abort(void);
+char *realpath(const char *, char *);

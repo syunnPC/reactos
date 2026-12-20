@@ -21,3 +21,4 @@ typedef unsigned long gid_t;
 typedef unsigned int mode_t;
 typedef unsigned long nlink_t;
 typedef int pid_t;
+typedef struct _PSX_THREAD *pthread_t;
