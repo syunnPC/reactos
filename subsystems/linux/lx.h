@@ -244,3 +244,18 @@ LxCopyIn(PVOID Destination, const VOID *Source, SIZE_T Size)
     RtlCopyMemory(Destination, Source, Size);
     return 0;
 }
+
+ULONG LxGroup(VOID);
+ULONG LxSession(VOID);
+ULONG LxThreadCount(VOID);
+ULONG LxTerminalId(VOID);
+VOID LxSetTerminal(ULONG Session, ULONG Terminal);
+BOOLEAN LxSessionGroup(ULONG Group);
+ULONG LxParent(VOID);
+LONG LxKill(LONG Pid, ULONG Signal);
+BOOLEAN LxInterrupted(VOID);
+extern CHAR LxName[16];
+LONG_PTR LxMemoryCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, ULONG_PTR E);
+ULONG LxFileLimit(VOID);
+VOID LxBrokenPipe(VOID);
+VOID LxRestoreWaitMask(ULONGLONG Mask, LONG_PTR Result);

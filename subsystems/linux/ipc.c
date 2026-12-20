@@ -493,7 +493,9 @@ CounterIo(LX_FILE *File, LX_IOVEC *Vector, ULONG Count, BOOLEAN Write)
         LxIpcUnlock();
         if (!Wait)
             return -12;
-        Result = LxError(NtWaitForSingleObject(Wait, FALSE, NULL));
+        Result = LxError(NtWaitForSingleObject(Wait, TRUE, NULL));
+        if (LxInterrupted())
+            Result = -4;
         if (Write)
             NtClose(Wait);
         if (Result)

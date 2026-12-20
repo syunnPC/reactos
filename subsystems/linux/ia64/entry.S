@@ -35,26 +35,15 @@ LxIa64SwitchStore:
     br.sptk.many LxIa64Invoke
     .endp LxIa64SwitchStore
 
-    .global LxCallHandler
-    .proc LxCallHandler
-LxCallHandler:
-    .prologue
-    .save ar.pfs, r35
-    alloc loc0 = ar.pfs, 3, 4, 1, 0
-    .save rp, r36
-    mov loc1 = rp
-    .body
-    mov loc2 = gp
-    mov loc3 = r13
-    ld8 r14 = [in0], 8
-    mov out0 = in1
-    mov r13 = in2
-    ld8 gp = [in0]
-    mov b6 = r14
-    br.call.sptk.many rp = b6
-    mov r13 = loc3
-    mov gp = loc2
-    mov rp = loc1
-    mov ar.pfs = loc0
-    br.ret.sptk.many rp
-    .endp LxCallHandler
+    .global LxRestorer
+    .proc LxRestorer
+LxRestorer:
+    /* Allocate the handler's register frame after switching out of the dispatcher. */
+    alloc r2 = ar.pfs, 0, 0, 3, 0
+    mov out0 = r14
+    mov out1 = r15
+    mov out2 = r16
+    br.call.sptk.many b0 = b6
+    mov r15 = 1181
+    break.i 0x100000
+    .endp LxRestorer

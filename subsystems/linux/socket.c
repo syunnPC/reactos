@@ -93,7 +93,7 @@ typedef struct
 
 static LX_TRANSPORT *Transport;
 static HANDLE Mutant, Arena;
-static LUID Logon;
+LUID LxLogon;
 
 VOID
 LxIpcLock(VOID)
@@ -111,7 +111,7 @@ static VOID
 ObjectName(PUNICODE_STRING Name, PWSTR Buffer, ULONG Kind, ULONG Generation)
 {
     _snwprintf(
-        Buffer, 80, L"\\RPC Control\\LxIo-%08lx%08lx-%lu-%08lx", Logon.HighPart, Logon.LowPart, Kind, Generation);
+        Buffer, 80, L"\\RPC Control\\LxIo-%08lx%08lx-%lu-%08lx", LxLogon.HighPart, LxLogon.LowPart, Kind, Generation);
     RtlInitUnicodeString(Name, Buffer);
 }
 
@@ -135,7 +135,7 @@ LxInitializeIpc(VOID)
     NtClose(Token);
     if (!NT_SUCCESS(Status))
         return Status;
-    Logon = Stats.AuthenticationId;
+    LxLogon = Stats.AuthenticationId;
     ObjectName(&Name, Buffer, 0, 0);
     InitializeObjectAttributes(&Attributes, &Name, OBJ_OPENIF | OBJ_INHERIT, NULL, NULL);
     Status = NtCreateMutant(&Mutant, SYNCHRONIZE, &Attributes, FALSE);
@@ -209,13 +209,17 @@ SleepSocket(LX_FILE *File, ULONG Flags)
 
     if ((File->State->Flags & LX_O_NONBLOCK) || (Flags & LX_DONTWAIT))
         return -11;
+    if (LxInterrupted())
+        return -4;
     Event = LxWatchChanges();
     if (!Event)
         return -12;
     LxIpcUnlock();
-    Status = NtWaitForSingleObject(Event, FALSE, NULL);
+    Status = NtWaitForSingleObject(Event, TRUE, NULL);
     NtClose(Event);
     LxIpcLock();
+    if (LxInterrupted())
+        return -4;
     return LxError(Status);
 }
 
@@ -1159,6 +1163,8 @@ MessageIo(LX_FILE *File, LX_MESSAGE *Message, ULONG Flags, BOOLEAN Write)
     else
         Result = ReceivePacket(File, Socket, Message, Flags, Data, min(Length, Limit));
     LxIpcUnlock();
+    if (Write && Result == -32 && !(Flags & 0x4000))
+        LxBrokenPipe();
     if (!Write && Result > 0)
     {
         Length = min(Length, (ULONG)Result);

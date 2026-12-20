@@ -12,16 +12,120 @@
 #include <reactos/subsys/sm/smmsg.h>
 #include "../unix/process.h"
 
-#define LX_SIGCHLD             17
-#define LX_CHILD_MASK (1ULL << (LX_SIGCHLD - 1))
-#define LX_UNBLOCKABLE ((1ULL << (9 - 1)) | (1ULL << (19 - 1)))
-#define LX_SA_NOCLDWAIT 0x00000002
-#define LX_SA_SIGINFO   0x00000004
-#define LX_SA_NODEFER   0x40000000
-#define LX_SA_RESETHAND 0x80000000
+#include "file.h"
+#include "signals.h"
+
+#define ChildAction LxActions[17]
 
 #define LX_CSIGNAL             0x000000ff
 #define LX_CLONE_VFORK         0x00004000
+
+typedef struct
+{
+    ULONGLONG Soft, Hard;
+} LX_LIMIT;
+
+typedef struct
+{
+    LX_LIMIT Limits[16];
+    ULONG Dumpable, NoNewPrivileges, DeathSignal;
+    ULONGLONG Ignored;
+} LX_ATTRIBUTES;
+
+static LX_ATTRIBUTES Attributes;
+
+ULONG
+LxFileLimit(VOID)
+{
+    return LxGetPid() ? min(Attributes.Limits[7].Soft, MAXLONG) : MAXLONG;
+}
+
+static LONG
+Limit(ULONG Id, ULONG Resource, PVOID Input, PVOID Output, BOOLEAN Wide)
+{
+    LX_LIMIT Old, Value;
+    ULONG_PTR Pair[2];
+
+    if (Id && Id != LxGetPid())
+        return -3;
+    if (Resource >= RTL_NUMBER_OF(Attributes.Limits))
+        return -22;
+    Old = Attributes.Limits[Resource];
+    if (Input)
+    {
+        if (Wide)
+        {
+            if (LxCopyIn(&Value, Input, sizeof(Value)))
+                return -14;
+        }
+        else
+        {
+            if (LxCopyIn(Pair, Input, sizeof(Pair)))
+                return -14;
+            Value.Soft = Pair[0] == MAXULONG_PTR ? ~0ULL : Pair[0];
+            Value.Hard = Pair[1] == MAXULONG_PTR ? ~0ULL : Pair[1];
+        }
+        if (Value.Soft > Value.Hard)
+            return -22;
+        if (Value.Hard > Old.Hard && LxUserId)
+            return -1;
+        Attributes.Limits[Resource] = Value;
+    }
+    if (!Output)
+        return 0;
+    if (Wide)
+        return LxCopyOut(Output, &Old, sizeof(Old));
+    Pair[0] = min(Old.Soft, MAXULONG_PTR);
+    Pair[1] = min(Old.Hard, MAXULONG_PTR);
+    return LxCopyOut(Output, Pair, sizeof(Pair));
+}
+
+static LONG
+Control(ULONG Option, ULONG_PTR Value)
+{
+    CHAR Name[16] = {0};
+    ULONG i;
+    switch (Option)
+    {
+        case 1:
+            if (Value > 64)
+                return -22;
+            LxDeathSignal = Value;
+            return 0;
+        case 2:
+            return LxCopyOut((PVOID)Value, &LxDeathSignal, sizeof(LxDeathSignal));
+        case 3:
+            return Attributes.Dumpable;
+        case 4:
+            if (Value > 1)
+                return -22;
+            Attributes.Dumpable = Value;
+            return 0;
+        case 15:
+            for (i = 0; i < sizeof(Name) - 1; ++i)
+            {
+                if (LxCopyIn(Name + i, (PCHAR)Value + i, 1))
+                    return -14;
+                if (!Name[i])
+                    break;
+            }
+            RtlCopyMemory(LxCurrentSignals()->Name, Name, sizeof(Name));
+            if (LxCurrentSignals()->Leader)
+                RtlCopyMemory(LxName, Name, sizeof(Name));
+            return 0;
+        case 16:
+            return LxCopyOut((PVOID)Value, LxCurrentSignals()->Name, sizeof(Name));
+        case 38:
+            if (Value != 1)
+                return -22;
+            Attributes.NoNewPrivileges = 1;
+            return 0;
+        case 39:
+            return Attributes.NoNewPrivileges;
+        default:
+            return -22;
+    }
+}
 
 #define LX_WNOHANG    1
 #define LX_WUNTRACED  2
@@ -43,7 +147,7 @@ typedef struct
     ULONG Version;
     ULONG Pid, Parent, Group;
     ULONGLONG Mask;
-    ULONG IgnoreChild;
+    LX_ATTRIBUTES Attributes;
     LX_CHILD_RECORD Children[ANYSIZE_ARRAY];
 } LX_STARTUP;
 
@@ -56,112 +160,20 @@ typedef struct
     LONG_PTR InBlock, OutBlock, Sent, Received, Signals, Voluntary, Involuntary;
 } LX_RUSAGE;
 
-#include <pshpack4.h>
-typedef struct
-{
-    ULONG_PTR Handler, Flags;
-#ifndef _M_IA64
-    ULONG_PTR Restorer;
-#endif
-    ULONGLONG Mask;
-} LX_ACTION;
-#include <poppack.h>
-
-static ULONG Pid, Parent, Group;
+static ULONG Pid, Parent;
 static RTL_SRWLOCK ProcessLock;
 static UNIX_CHILD *Children;
 static HANDLE VforkEvent;
-static LX_ACTION ChildAction;
-
-extern VOID __cdecl
-LxCallHandler(ULONG_PTR Handler, ULONG Signal, ULONG_PTR Register);
-
-/* UserReserved[0..1] holds the blocked signal set, [2..3] the clone return stack. */
-static ULONGLONG
-GetMask(VOID)
+ULONG
+LxParent(VOID)
 {
-    ULONGLONG Mask;
-    RtlCopyMemory(&Mask, NtCurrentTeb()->UserReserved, sizeof(Mask));
-    return Mask;
-}
-
-static VOID
-SetMask(ULONGLONG Mask)
-{
-    Mask &= ~LX_UNBLOCKABLE;
-    RtlCopyMemory(NtCurrentTeb()->UserReserved, &Mask, sizeof(Mask));
-}
-
-LONG
-LxSignalMask(ULONG How, PVOID Set, PVOID Previous, SIZE_T Size)
-{
-    ULONGLONG Old = GetMask(), Mask;
-
-    if (Size != sizeof(Mask))
-        return -22;
-    if (Set)
-    {
-        if (LxCopyIn(&Mask, Set, Size))
-            return -14;
-        switch (How)
-        {
-            case 0:
-                Mask |= Old;
-                break;
-            case 1:
-                Mask = Old & ~Mask;
-                break;
-            case 2:
-                break;
-            default:
-                return -22;
-        }
-        SetMask(Mask);
-    }
-    return Previous ? LxCopyOut(Previous, &Old, Size) : 0;
-}
-
-static LONG
-SignalAction(ULONG Signal, LX_ACTION *Set, LX_ACTION *Previous, SIZE_T Size)
-{
-    LX_ACTION Old = ChildAction, Action;
-
-    if (Size != sizeof(Old.Mask) || !Signal || Signal > 64 || Signal == 9 || Signal == 19)
-        return -22;
-    if (Signal != LX_SIGCHLD)
-        return -38;
-    if (Set)
-    {
-        if (LxCopyIn(&Action, Set, sizeof(Action)))
-            return -14;
-        if (Action.Flags & LX_SA_SIGINFO)
-            return -95;
-        Action.Mask &= ~LX_UNBLOCKABLE;
-        ChildAction = Action;
-    }
-    return Previous ? LxCopyOut(Previous, &Old, sizeof(Old)) : 0;
-}
-
-static VOID
-DeliverChildSignal(ULONGLONG Mask, PULONG_PTR Frame)
-{
-    LX_ACTION Action = ChildAction;
-    ULONGLONG Old = GetMask();
-
-    if (Action.Flags & LX_SA_RESETHAND)
-        RtlZeroMemory(&ChildAction, sizeof(ChildAction));
-    if (!(Action.Flags & LX_SA_NODEFER))
-        Mask |= LX_CHILD_MASK;
-    SetMask(Mask | Action.Mask);
-    RtlReleaseSRWLockExclusive(&ProcessLock);
-    LxCallHandler(Action.Handler, LX_SIGCHLD, Frame[7]);
-    RtlAcquireSRWLockExclusive(&ProcessLock);
-    SetMask(Old);
+    return Parent;
 }
 
 static VOID
 ReleaseChild(UNIX_CHILD *Child)
 {
+    LxForgetChild(Child->Id);
     NtClose(Child->Handle);
     RtlFreeHeap(RtlGetProcessHeap(), 0, Child);
 }
@@ -169,7 +181,7 @@ ReleaseChild(UNIX_CHILD *Child)
 /* No child record may be retained across a blocking wait. A competing
  * waiter can reap it or exec can replace the table while we sleep. */
 static NTSTATUS
-WaitChild(LONG Id, ULONG Flags, UNIX_CHILD **Result)
+WaitChild(LONG Id, ULONG Flags, ULONG Options, UNIX_CHILD **Result, PLONG Change)
 {
     HANDLE Handles[MAXIMUM_WAIT_OBJECTS];
     UNIX_CHILD *Child;
@@ -179,6 +191,21 @@ WaitChild(LONG Id, ULONG Flags, UNIX_CHILD **Result)
 
     for (;;)
     {
+        if (Options & (LX_WUNTRACED | LX_WCONTINUED))
+        {
+            for (Child = Children; Child; Child = Child->Next)
+            {
+                if ((Id != -1 && Child->Id != Id) ||
+                    (!(Flags & UNIX_WAIT_ALL) && !!(Flags & UNIX_WAIT_CLONE) != Child->Clone))
+                    continue;
+                *Change = LxJobStatus(Child->Id, Options & LX_WUNTRACED, Options & LX_WCONTINUED);
+                if (*Change)
+                {
+                    *Result = Child;
+                    return STATUS_SUCCESS;
+                }
+            }
+        }
         Status = UnixWaitChild(&Children, Id, Flags | UNIX_WAIT_NONBLOCK, Result);
         if (Status != STATUS_TIMEOUT || (Flags & UNIX_WAIT_NONBLOCK))
             return Status;
@@ -197,43 +224,15 @@ WaitChild(LONG Id, ULONG Flags, UNIX_CHILD **Result)
         RtlReleaseSRWLockExclusive(&ProcessLock);
         Delay.QuadPart = -1000000;
         if (NT_SUCCESS(Status) && Count)
-            Status = NtWaitForMultipleObjects(Count, Handles, WaitAny, FALSE, &Delay);
+            Status = NtWaitForMultipleObjects(Count, Handles, WaitAny, TRUE, &Delay);
         while (Count)
             NtClose(Handles[--Count]);
         RtlAcquireSRWLockExclusive(&ProcessLock);
+        if (Status == STATUS_ALERTED && LxInterrupted())
+            return STATUS_ALERTED;
         if (!NT_SUCCESS(Status))
             return Status;
     }
-}
-
-static LONG
-Suspend(PVOID Set, SIZE_T Size, PULONG_PTR Frame)
-{
-    ULONGLONG Mask;
-    UNIX_CHILD *Child;
-    NTSTATUS Status;
-
-    if (Size != sizeof(Mask))
-        return -22;
-    if (LxCopyIn(&Mask, Set, Size))
-        return -14;
-    if ((Mask & LX_CHILD_MASK) || ChildAction.Handler <= 1)
-        return -95;
-
-    /* SIGCHLD interrupts sigsuspend without consuming the wait status. */
-    Status = WaitChild(-1, UNIX_WAIT_NOTIFY, &Child);
-    if (!NT_SUCCESS(Status))
-        return Status == STATUS_NOT_FOUND ? -10 : LxError(Status);
-    if (ChildAction.Flags & LX_SA_NOCLDWAIT)
-        ReleaseChild(Child);
-    else
-    {
-        Child->Notified = TRUE;
-        Child->Next = Children;
-        Children = Child;
-    }
-    DeliverChildSignal(Mask, Frame);
-    return -4;
 }
 
 ULONG
@@ -265,8 +264,14 @@ LxInitializeProcess(VOID)
         Status = NtQueryInformationProcess(NtCurrentProcess(), ProcessBasicInformation, &Basic, sizeof(Basic), NULL);
         if (!NT_SUCCESS(Status))
             return Status;
-        Group = Pid = (ULONG)Basic.UniqueProcessId;
+        Pid = (ULONG)Basic.UniqueProcessId;
         Parent = (ULONG)Basic.InheritedFromUniqueProcessId;
+        RtlFillMemory(Attributes.Limits, sizeof(Attributes.Limits), 0xff);
+        Attributes.Limits[3].Soft = 8 * 1024 * 1024;
+        Attributes.Limits[4].Soft = 0;
+        Attributes.Limits[7].Soft = 1024;
+        Attributes.Limits[7].Hard = 1048576;
+        Attributes.Dumpable = 1;
         return STATUS_SUCCESS;
     }
 
@@ -274,9 +279,12 @@ LxInitializeProcess(VOID)
         return STATUS_INVALID_PARAMETER;
     Pid = Data->Pid;
     Parent = Data->Parent;
-    Group = Data->Group;
-    SetMask(Data->Mask);
-    ChildAction.Handler = Data->IgnoreChild;
+    RtlCopyMemory(NtCurrentTeb()->UserReserved, &Data->Mask, sizeof(Data->Mask));
+    Attributes = Data->Attributes;
+    LxDeathSignal = Attributes.DeathSignal;
+    for (i = 1; i <= 64; ++i)
+        if (Attributes.Ignored & LX_BIT(i))
+            LxActions[i].Handler = 1;
     Count = (Runtime->Length - LX_HEADER) / sizeof(LX_CHILD_RECORD);
     for (i = 0; i < Count; ++i)
     {
@@ -297,7 +305,7 @@ Clone(ULONG Flags, ULONG_PTR Stack, PULONG ParentTid, PULONG ChildTid)
     OBJECT_ATTRIBUTES Attributes;
     UNIX_CHILD *Child;
     HANDLE Event = NULL;
-    ULONGLONG Mask = GetMask();
+    ULONGLONG Mask = LxCurrentSignals()->Mask;
     PVOID Original = NtCurrentTeb()->SubProcessTag;
     NTSTATUS Status;
 
@@ -322,12 +330,23 @@ Clone(ULONG Flags, ULONG_PTR Stack, PULONG ParentTid, PULONG ChildTid)
             return LxError(Status);
         }
     }
+#ifdef _M_IA64
+    LxStopSignalWorker();
+#endif
     LxLockMemory();
     LxLockFiles();
     Status = RtlCloneUserProcess(RTL_CLONE_PROCESS_FLAGS_INHERIT_HANDLES, NULL, NULL, NULL, &Info);
     LxUnlockMemory(Status == STATUS_PROCESS_CLONED);
+    if (Status != STATUS_PROCESS_CLONED && NT_SUCCESS(Status))
+        LxRegisterChild(HandleToUlong(Info.ClientId.UniqueProcess));
     if (Status != STATUS_PROCESS_CLONED)
+    {
         LxUnlockFiles(NT_SUCCESS(Status) ? HandleToUlong(Info.ClientId.UniqueProcess) : 0);
+#ifdef _M_IA64
+        if (!NT_SUCCESS(LxCreateSignalWorker()))
+            NtTerminateProcess(NtCurrentProcess(), STATUS_INSUFFICIENT_RESOURCES);
+#endif
+    }
     if (Status == STATUS_PROCESS_CLONED)
     {
         RtlInitializeSRWLock(&ProcessLock);
@@ -335,13 +354,15 @@ Clone(ULONG Flags, ULONG_PTR Stack, PULONG ParentTid, PULONG ChildTid)
         if (VforkEvent)
             NtClose(VforkEvent);
         VforkEvent = Event;
-        SetMask(Mask);
+        RtlCopyMemory(NtCurrentTeb()->UserReserved, &Mask, sizeof(Mask));
         Parent = Pid;
         Pid = HandleToUlong(NtCurrentTeb()->ClientId.UniqueProcess);
         UnixDiscardChildren(&Children);
         RtlFreeHeap(RtlGetProcessHeap(), 0, Child);
         LxAfterForkFiles();
-        Status = LxAfterForkThread(Original, Flags & LX_CLONE_CHILD_CLEARTID ? ChildTid : NULL);
+        Status = LxStartSignals(TRUE);
+        if (NT_SUCCESS(Status))
+            Status = LxAfterForkThread(Original, Flags & LX_CLONE_CHILD_CLEARTID ? ChildTid : NULL);
         if (!NT_SUCCESS(Status))
             NtTerminateProcess(NtCurrentProcess(), Status);
         if (Flags & LX_CLONE_CHILD_SETTID)
@@ -377,6 +398,8 @@ Clone(ULONG Flags, ULONG_PTR Stack, PULONG ParentTid, PULONG ChildTid)
 static LONG
 WaitStatus(NTSTATUS Status)
 {
+    if ((Status & ~255UL) == LX_SIGEXIT)
+        return Status & 127;
     switch (Status)
     {
         case STATUS_ACCESS_VIOLATION:
@@ -398,6 +421,28 @@ WaitStatus(NTSTATUS Status)
         default:
             return NT_SUCCESS(Status) ? (Status & 255) << 8 : 9;
     }
+}
+
+VOID
+LxCheckChildren(VOID)
+{
+    UNIX_CHILD *Child;
+    if (!RtlTryAcquireSRWLockExclusive(&ProcessLock))
+        return;
+    while (UnixWaitChild(&Children, -1, UNIX_WAIT_NONBLOCK | UNIX_WAIT_NOTIFY, &Child) == STATUS_SUCCESS)
+    {
+        if (ChildAction.Handler != 1)
+            LxChildSignal(Child->Id, WaitStatus(UnixExitStatus(Child->Handle)));
+        if (ChildAction.Handler == 1 || (ChildAction.Flags & LX_SA_NOCLDWAIT))
+            ReleaseChild(Child);
+        else
+        {
+            Child->Notified = TRUE;
+            Child->Next = Children;
+            Children = Child;
+        }
+    }
+    RtlReleaseSRWLockExclusive(&ProcessLock);
 }
 
 static VOID
@@ -429,11 +474,12 @@ Wait(LONG Id, PLONG Code, ULONG Options, LX_RUSAGE *Usage, PULONG_PTR Frame)
     NTSTATUS Status;
     LONG Result;
     BOOLEAN Discard;
+    LONG Change = 0;
     ULONG Flags = 0;
 
     if (Options & ~(LX_WNOHANG | LX_WUNTRACED | LX_WCONTINUED | LX_WNOTHREAD | LX_WALL | LX_WCLONE))
         return -22;
-    if (!Id || Id == -(LONG)Group)
+    if (!Id || Id == -(LONG)LxGroup())
         Id = -1;
     if (Options & LX_WNOHANG)
         Flags |= UNIX_WAIT_NONBLOCK;
@@ -444,7 +490,11 @@ Wait(LONG Id, PLONG Code, ULONG Options, LX_RUSAGE *Usage, PULONG_PTR Frame)
 
     for (;;)
     {
-        Status = WaitChild(Id, Flags, &Child);
+        Status = WaitChild(Id, Flags, Options, &Child, &Change);
+        if (Change)
+            break;
+        if (Status == STATUS_ALERTED)
+            return -4;
         if (Status == STATUS_TIMEOUT)
             return 0;
         if (Status == STATUS_NOT_FOUND)
@@ -452,14 +502,14 @@ Wait(LONG Id, PLONG Code, ULONG Options, LX_RUSAGE *Usage, PULONG_PTR Frame)
         if (!NT_SUCCESS(Status))
             return LxError(Status);
         Discard = !Child->Clone && (ChildAction.Handler == 1 || (ChildAction.Flags & LX_SA_NOCLDWAIT));
-        if (!Child->Clone && !Child->Notified && ChildAction.Handler > 1 && !(GetMask() & LX_CHILD_MASK))
-            DeliverChildSignal(GetMask(), Frame);
+        if (!Child->Clone && !Child->Notified && ChildAction.Handler != 1)
+            LxChildSignal(Child->Id, WaitStatus(UnixExitStatus(Child->Handle)));
         if (!Discard)
             break;
         ReleaseChild(Child);
     }
     Id = Child->Id;
-    Result = WaitStatus(UnixExitStatus(Child->Handle));
+    Result = Change ? Change : WaitStatus(UnixExitStatus(Child->Handle));
     if (Code && LxCopyOut(Code, &Result, sizeof(Result)))
         Id = -14;
     if (Usage)
@@ -468,7 +518,8 @@ Wait(LONG Id, PLONG Code, ULONG Options, LX_RUSAGE *Usage, PULONG_PTR Frame)
         if (LxCopyOut(Usage, &Resources, sizeof(Resources)))
             Id = -14;
     }
-    ReleaseChild(Child);
+    if (!Change)
+        ReleaseChild(Child);
     return Id;
 }
 
@@ -529,7 +580,7 @@ ExportChildren(HANDLE Process, PRTL_USER_PROCESS_PARAMETERS Params, LX_STARTUP *
 }
 
 static NTSTATUS
-CreateImage(PUNICODE_STRING Image, PWSTR Command, PWSTR Environment, PRTL_USER_PROCESS_INFORMATION Info)
+CreateImage(PUNICODE_STRING Image, PWSTR Command, PWSTR Environment, BOOLEAN Linux, PRTL_USER_PROCESS_INFORMATION Info)
 {
     UNICODE_STRING Line, Runtime;
     PRTL_USER_PROCESS_PARAMETERS Params;
@@ -548,25 +599,50 @@ CreateImage(PUNICODE_STRING Image, PWSTR Command, PWSTR Environment, PRTL_USER_P
     Data->Version = LX_STARTUP_VERSION;
     Data->Pid = Pid;
     Data->Parent = Parent;
-    Data->Group = Group;
-    Data->Mask = GetMask();
-    Data->IgnoreChild = ChildAction.Handler == 1;
+    Data->Group = LxGroup();
+    Data->Mask = LxCurrentSignals()->Mask;
+    Data->Attributes = Attributes;
+    Data->Attributes.DeathSignal = LxDeathSignal;
+    Data->Attributes.Ignored = 0;
+    for (ULONG i = 1; i <= 64; ++i)
+        if (LxActions[i].Handler == 1)
+            Data->Attributes.Ignored |= LX_BIT(i);
     Runtime.Buffer = (PWSTR)Data;
     Runtime.Length = (USHORT)Size;
     Runtime.MaximumLength = Runtime.Length + sizeof(WCHAR);
-    Status = RtlCreateProcessParameters(&Params, Image, NULL, NULL, &Line, Environment, NULL, NULL, NULL, &Runtime);
+    Status = RtlCreateProcessParameters(&Params, Image, NULL, NULL, &Line, Environment, NULL, NULL, NULL, Linux ? &Runtime : NULL);
     if (NT_SUCCESS(Status))
     {
-        Params->Flags |= RTL_USER_PROCESS_PARAMETERS_NX | RTL_USER_PROCESS_PARAMETERS_LINUX;
+        LX_FILE *Files[3] = {NULL};
+        Params->Flags |= RTL_USER_PROCESS_PARAMETERS_NX;
+        if (Linux)
+            Params->Flags |= RTL_USER_PROCESS_PARAMETERS_LINUX;
+        else
+        {
+            for (ULONG i = 0; i < 3; ++i)
+            {
+                Files[i] = LxLookup(i);
+                if (Files[i] && Files[i]->Type != LxRegular && Files[i]->Type != LxPipe &&
+                    Files[i]->Type != LxTerminal)
+                {
+                    LxRelease(Files[i]);
+                    Files[i] = NULL;
+                }
+            }
+            Params->StandardInput = Files[0] ? Files[0]->Handle : NULL;
+            Params->StandardOutput = Files[1] ? Files[1]->Handle : NULL;
+            Params->StandardError = Files[2] ? Files[2]->Handle : NULL;
+            Params->WindowFlags |= STARTF_USESTDHANDLES;
+        }
         Info->Size = sizeof(*Info);
         Status = RtlCreateUserProcess(Image, OBJ_CASE_INSENSITIVE, Params, NULL, NULL, NULL, FALSE, NULL, NULL, Info);
+        for (ULONG i = 0; i < 3; ++i)
+            LxRelease(Files[i]);
         if (NT_SUCCESS(Status))
         {
-            if (Info->ImageInformation.SubSystemType != IMAGE_SUBSYSTEM_ELF)
-                Status = STATUS_INVALID_IMAGE_FORMAT;
-            if (NT_SUCCESS(Status) && Children)
+            if (Linux && Children)
                 Status = ExportChildren(Info->ProcessHandle, Params, Data);
-            if (NT_SUCCESS(Status))
+            if (Linux && NT_SUCCESS(Status))
                 Status = LxExportFiles(Info);
             if (NT_SUCCESS(Status))
                 Status = SmResumeUserProcess(Info);
@@ -585,7 +661,66 @@ CreateImage(PUNICODE_STRING Image, PWSTR Command, PWSTR Environment, PRTL_USER_P
 }
 
 static LONG_PTR
-Exec(PCSTR Path, char *const Args[], char *const Env[])
+Exec(LONG Dir, PCSTR Path, char *const Args[], char *const Env[], ULONG Flags, ULONG Depth);
+
+static LONG_PTR
+Script(PCHAR Line, PCSTR Path, char *const Args[], char *const Env[], ULONG Depth)
+{
+    PCHAR End, Interpreter, Option;
+    PCHAR *Vector;
+    ULONG Count = 0, Index = 0;
+    LONG_PTR Result;
+
+    if (Depth >= 5)
+        return -40;
+    End = strchr(Line, '\n');
+    if (!End)
+        End = Line + strlen(Line);
+    while (End > Line && (End[-1] == ' ' || End[-1] == '\t'))
+        --End;
+    *End = 0;
+    Interpreter = Line + strspn(Line, " \t");
+    if (!*Interpreter)
+        return -8;
+    Option = Interpreter + strcspn(Interpreter, " \t");
+    if (*Option)
+    {
+        *Option++ = 0;
+        Option += strspn(Option, " \t");
+    }
+    while (Args && Args[Count])
+        ++Count;
+    Vector = RtlAllocateHeap(RtlGetProcessHeap(), 0, (Count + 4) * sizeof(PCHAR));
+    if (!Vector)
+        return -12;
+    Vector[Index++] = Interpreter;
+    if (*Option)
+        Vector[Index++] = Option;
+    Vector[Index++] = (PCHAR)Path;
+    for (ULONG i = 1; i < Count; ++i)
+        Vector[Index++] = Args[i];
+    Vector[Index] = NULL;
+    Result = Exec(LX_AT_FDCWD, Interpreter, Vector, Env, 0, Depth + 1);
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Vector);
+    return Result;
+}
+
+/* Native-architecture System V and GNU/Linux ELF images stay in the Linux
+ * subsystem; PE and foreign-architecture images launch via their own loader. */
+static BOOLEAN
+LinuxImage(PCHAR Header, ULONG Size)
+{
+    USHORT Machine;
+    if (Size < 20 || memcmp(Header, "\177ELF", 4))
+        return FALSE;
+    Machine = (UCHAR)Header[18] | ((USHORT)(UCHAR)Header[19] << 8);
+    if (Machine != LX_NR(3, 62, 183, 50))
+        return FALSE;
+    return Header[7] == 0 || Header[7] == 3;
+}
+
+static LONG_PTR
+Exec(LONG Dir, PCSTR Path, char *const Args[], char *const Env[], ULONG Flags, ULONG Depth)
 {
     RTL_USER_PROCESS_INFORMATION Info;
     UNICODE_STRING Image;
@@ -594,17 +729,50 @@ Exec(PCSTR Path, char *const Args[], char *const Env[])
     NTSTATUS Status;
     LONG_PTR Result;
     char *Empty[] = {"", NULL};
+    CHAR Header[4097], ScriptPath[4096];
+    BOOLEAN Linux;
+    OBJECT_ATTRIBUTES Object;
+    IO_STATUS_BLOCK Io;
+    HANDLE File;
+
+    if (Flags & ~(LX_AT_EMPTY_PATH | LX_AT_NOFOLLOW))
+        return -22;
 
     if (CheckVector(Args) || CheckVector(Env))
         return -14;
-    Result = LxResolvePath(LX_AT_FDCWD, Path, &Image);
+    Result = LxExecPath(Dir, Path, Flags, ScriptPath, sizeof(ScriptPath));
     if (Result)
         return Result;
+    Result = LxResolvePath(LX_AT_FDCWD, ScriptPath, &Image);
+    if (Result)
+        return Result;
+    InitializeObjectAttributes(&Object, &Image, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtOpenFile(&File, FILE_READ_DATA | SYNCHRONIZE, &Object, &Io,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
+    if (NT_SUCCESS(Status))
+    {
+        Status = NtReadFile(File, NULL, NULL, NULL, &Io, Header, sizeof(Header) - 1, NULL, NULL);
+        NtClose(File);
+    }
+    if (!NT_SUCCESS(Status))
+    {
+        RtlFreeUnicodeString(&Image);
+        return Status == STATUS_END_OF_FILE ? -8 : Status == STATUS_FILE_IS_A_DIRECTORY ? -13 : LxError(Status);
+    }
+    Header[Io.Information] = 0;
+    if (Io.Information >= 2 && Header[0] == '#' && Header[1] == '!')
+    {
+        RtlFreeUnicodeString(&Image);
+        Header[256] = 0;
+        return Script(Header + 2, ScriptPath, Args, Env, Depth);
+    }
+    Linux = LinuxImage(Header, Io.Information);
     Status = UnixBuildVector(Args && Args[0] ? Args : Empty, TRUE, &Command);
     if (NT_SUCCESS(Status))
         Status = UnixBuildVector(Env, FALSE, &Environment);
     if (NT_SUCCESS(Status))
-        Status = CreateImage(&Image, Command, Environment, &Info);
+        Status = CreateImage(&Image, Command, Environment, Linux, &Info);
     RtlFreeUnicodeString(&Image);
     if (Command)
         RtlFreeHeap(RtlGetProcessHeap(), 0, Command);
@@ -653,12 +821,47 @@ ProcessCall(
 {
     switch (Number)
     {
-        case LX_NR(174, 13, 134, 1177):
-            return SignalAction((ULONG)A, (LX_ACTION *)B, (LX_ACTION *)C, D);
-        case LX_NR(175, 14, 135, 1179):
-            return LxSignalMask((ULONG)A, (PVOID)B, (PVOID)C, D);
-        case LX_NR(179, 130, 133, 1182):
-            return Suspend((PVOID)A, B, Frame);
+        case LX_NR(340, 302, 261, 1325):
+            return Limit(A, B, (PVOID)C, (PVOID)D, TRUE);
+#ifdef _M_IX86
+        case 191:
+#endif
+        case LX_NR(76, 97, 163, 1085):
+            return Limit(0, A, NULL, (PVOID)B, FALSE);
+        case LX_NR(75, 160, 164, 1084):
+            return Limit(0, A, (PVOID)B, NULL, FALSE);
+        case LX_NR(172, 157, 167, 1170):
+            return Control(A, B);
+        case LX_NR(435, 435, 435, 1459):
+        {
+            struct
+            {
+                ULONGLONG Flags, PidFd, ChildTid, ParentTid, Signal, Stack, Size, Tls, SetTid, Count, Cgroup;
+            } CloneArgs = {0};
+            if (B < 64)
+                return -22;
+            if (LxCopyIn(&CloneArgs, (PVOID)A, min(B, sizeof(CloneArgs))))
+                return -14;
+            if (CloneArgs.Count || CloneArgs.Flags > MAXULONG || CloneArgs.Signal > 64 ||
+                (CloneArgs.Flags & 255) || CloneArgs.Stack > MAXULONG_PTR ||
+                CloneArgs.Size > MAXULONG_PTR - CloneArgs.Stack || !!CloneArgs.Stack != !!CloneArgs.Size)
+                return -22;
+            A = CloneArgs.Flags | CloneArgs.Signal;
+            B = CloneArgs.Stack + CloneArgs.Size;
+            C = CloneArgs.ParentTid;
+            D = CloneArgs.ChildTid;
+            E = CloneArgs.Tls;
+#ifdef _M_IA64
+            if (CloneArgs.Size < STACK_SCRATCH_AREA && CloneArgs.Stack)
+                return -22;
+            Frame[2] = CloneArgs.Stack;
+            if (B)
+                B -= STACK_SCRATCH_AREA;
+#endif
+            if (A & LX_CLONE_THREAD)
+                return LxCloneThread(A, B, (PULONG)C, (PULONG)D, E, Frame);
+            return Clone(A, B, (PULONG)C, (PULONG)D);
+        }
 #if defined(_M_IX86) || defined(_M_AMD64)
         case LX_X86_NR(2, 57):
             return Clone(LX_SIGCHLD, 0, NULL, NULL);
@@ -733,17 +936,22 @@ ProcessCall(
             return Wait(A, (PLONG)B, C, NULL, Frame);
 #endif
         case LX_NR(11, 59, 221, 1033):
-            return Exec((PCSTR)A, (char **)B, (char **)C);
+            return Exec(LX_AT_FDCWD, (PCSTR)A, (char **)B, (char **)C, 0, 0);
+        case LX_NR(358, 322, 281, 1342):
+            return Exec(A, (PCSTR)B, (char **)C, (char **)D, E, 0);
         case LX_NR(114, 61, 260, 1126):
             return Wait((LONG)A, (PLONG)B, (ULONG)C, (LX_RUSAGE *)D, Frame);
         case LX_NR(64, 110, 173, 1042):
             return Parent;
 #if defined(_M_IX86) || defined(_M_AMD64)
         case LX_X86_NR(65, 111):
-            return Group;
+            return LxGroup();
 #endif
         case LX_NR(132, 121, 155, 1079):
-            return !A || A == Pid ? (LONG_PTR)Group : -3;
+        case LX_NR(147, 124, 156, 1082):
+        case LX_NR(66, 112, 157, 1081):
+        case LX_NR(57, 109, 154, 1080):
+            return LxJobControl(Number, A, B);
         default:
             return -38;
     }

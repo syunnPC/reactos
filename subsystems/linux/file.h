@@ -20,7 +20,11 @@ typedef enum
     LxEvent,
     LxTimer,
     LxMemfd,
-    LxEpoll
+    LxEpoll,
+    LxPtyMaster,
+    LxPtySlave,
+    LxFull,
+    LxVirtualFile
 } LX_TYPE;
 
 typedef struct _LX_DIRECTORY_ENTRY LX_DIRECTORY_ENTRY;
@@ -136,3 +140,20 @@ LONG
 LxWaitSet(LX_WAIT_SET *Set, LONGLONG Remaining);
 VOID
 LxBeginWait(LX_WAIT_SET *Set, BOOLEAN Wait);
+
+extern LUID LxLogon;
+#define LX_PTY_COUNT 256
+#define LX_PTY(File) ((File)->Type == LxPtyMaster || (File)->Type == LxPtySlave)
+BOOLEAN LxPtyExists(ULONG Index);
+LONG LxPtyOpen(LX_FILE *File);
+LONG LxPtyControl(LX_FILE *File, ULONG Code, PVOID Data);
+LONG LxPtyTransfer(LX_FILE *File, PUCHAR Buffer, ULONG Count, BOOLEAN Write);
+SHORT LxPtyEvents(LX_FILE *File, PULONG Sequence);
+VOID LxPtyClose(LX_FILE *File);
+ULONG LxVirtualFs(PCWSTR Path);
+LX_TYPE LxVirtualType(PCWSTR Path);
+NTSTATUS LxVirtualEntry(LX_FILE *File, PWSTR Name, PULONG Type);
+LONG LxVirtualRead(LX_FILE *File, PVOID Buffer, ULONG Count, PLARGE_INTEGER Offset);
+VOID LxVirtualArgs(PULONG_PTR Args);
+ULONG LxDescriptorCount(VOID);
+LONG LxExecPath(LONG Dir, PCSTR User, ULONG Flags, PCHAR Buffer, ULONG Size);

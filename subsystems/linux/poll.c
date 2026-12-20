@@ -57,7 +57,7 @@ LxWaitSet(LX_WAIT_SET *Set, LONGLONG Remaining)
     LARGE_INTEGER Delay;
     NTSTATUS Status = STATUS_SUCCESS;
 
-    if (Remaining > 0)
+    if (Remaining > 0 && !LxInterrupted())
     {
         /* NPFS and console handles do not signal all readiness changes. */
         if (Set->Rescan)
@@ -71,7 +71,7 @@ LxWaitSet(LX_WAIT_SET *Set, LONGLONG Remaining)
     }
     while (Set->Count)
         NtClose(Set->Handles[--Set->Count]);
-    if (Status == STATUS_ALERTED || Status == STATUS_USER_APC)
+    if (Remaining > 0 && LxInterrupted())
         return -4;
     return LxError(Status);
 }
@@ -255,7 +255,7 @@ LxEpollCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, UL
         {
             Result = EpollWait((LX_EPOLL *)(File->State + 1), (LX_EPOLL_EVENT *)B, C, Timeout);
             if (Replace)
-                LxSignalMask(2, &OldMask, NULL, sizeof(OldMask));
+                LxRestoreWaitMask(OldMask, Result);
         }
     }
     LxRelease(File);

@@ -60,6 +60,12 @@ static RTL_CRITICAL_SECTION TableLock;
 static RTL_CRITICAL_SECTION InputLock;
 static LX_FD *Table;
 static ULONG Capacity;
+ULONG
+LxDescriptorCount(VOID)
+{
+    return Capacity;
+}
+
 static ULONG CreationMask = 0022;
 static BOOLEAN InMounts, UseDrivePath;
 static UNICODE_STRING UnixRoot;
@@ -110,6 +116,8 @@ Error(NTSTATUS Status)
         case STATUS_PIPE_DISCONNECTED:
         case STATUS_PIPE_CLOSING:
             return -32;
+        case STATUS_REPARSE_POINT_NOT_RESOLVED:
+            return -40;
         case STATUS_NOT_A_DIRECTORY:
             return -20;
         case STATUS_FILE_IS_A_DIRECTORY:
@@ -182,6 +190,8 @@ LxRelease(LX_FILE *File)
     {
         if (File->Type == LxSocket)
             LxCloseSocket(File);
+        if (LX_PTY(File) && File->Handle)
+            LxPtyClose(File);
         if (File->State)
             NtUnmapViewOfSection(NtCurrentProcess(), File->State);
         if (File->Shared)
@@ -251,6 +261,8 @@ LxInstall(LX_FILE *File, ULONG Fd, BOOLEAN Exact, BOOLEAN CloseOnExec)
     if (!Exact)
         while (Fd < Capacity && Table[Fd].File)
             ++Fd;
+    if (Fd >= LxFileLimit())
+        goto Done;
     if (Fd >= Capacity)
     {
         if (Fd >= Limit)
@@ -463,6 +475,7 @@ LxExportFiles(PRTL_USER_PROCESS_INFORMATION Child)
             Item->Socket = File->Socket;
             Item->Flags = File->Flags;
             Item->Type = File->Type;
+            Item->Position = File->Position;
             if (File->Path)
             {
                 Item->PathBytes = (wcslen(File->Path) + 1) * sizeof(WCHAR);
@@ -938,6 +951,7 @@ LxInitializePaths(PULONG_PTR Argv0, PCHAR *ExecName)
             if (*p == '\\')
                 *p = '/';
     }
+    LxVirtualArgs(Argv0);
     return STATUS_SUCCESS;
 }
 
@@ -970,8 +984,26 @@ FilePath(LX_FILE *File)
     ULONG Size = UNICODE_STRING_MAX_BYTES;
     PWSTR Dos;
 
+    if (File->Path && LxVirtualFs(File->Path))
+    {
+        Path = Allocate((wcslen(File->Path) + 1) * sizeof(WCHAR));
+        if (Path)
+            wcscpy(Path, File->Path);
+        return Path;
+    }
     if (!File->Path)
-        return NULL;
+    {
+        PCWSTR Name = File->Type == LxPipe ? L"pipe" : File->Type == LxSocket ? L"socket" : L"anon_inode";
+        Path = Allocate(64 * sizeof(WCHAR));
+        if (Path)
+        {
+            if (File->Type == LxTerminal)
+                wcscpy(Path, L"/dev/tty");
+            else
+                _snwprintf(Path, 64, L"%s:[%I64u]", Name, File->Id);
+        }
+        return Path;
+    }
     Drive = MountedDrive(File->Path) ? File->Path[5] : UnixRoot.Buffer[0];
     Name = Allocate(Size + sizeof(WCHAR));
     if (!Name)
@@ -1070,6 +1102,24 @@ Resolve(LONG Dir, PCSTR User, PWSTR *Result)
         *End++ = L'/';
     *End = 0;
     Free(Input);
+    if (!wcsncmp(Path, L"/proc/", 6))
+    {
+        WCHAR Id[16];
+        ULONG Length = _snwprintf(Id, RTL_NUMBER_OF(Id), L"%lu", LxGetPid());
+        if (!wcsncmp(Path + 6, Id, Length) && Path[6 + Length] == '/')
+        {
+            PWSTR Canonical = Allocate((wcslen(Path) + 5) * sizeof(WCHAR));
+            if (!Canonical)
+            {
+                Free(Path);
+                return -12;
+            }
+            wcscpy(Canonical, L"/proc/self");
+            wcscat(Canonical, Path + 6 + Length);
+            Free(Path);
+            Path = Canonical;
+        }
+    }
     *Result = Path;
     return 0;
 }
@@ -1082,9 +1132,39 @@ NtPath(PCWSTR Path, PUNICODE_STRING Name)
     PWSTR Text, Ptr;
     SIZE_T Length;
 
+    WCHAR Shared[80];
     if (!wcscmp(Path, L"/mnt"))
         return STATUS_FILE_IS_A_DIRECTORY;
-    if (MountedDrive(Path))
+    if (!wcsncmp(Path, L"/dev/shm", 8) && (!Path[8] || Path[8] == '/'))
+    {
+        UNICODE_STRING Directory;
+        OBJECT_ATTRIBUTES Attributes;
+        IO_STATUS_BLOCK Io;
+        HANDLE Handle;
+        NTSTATUS Status;
+        WCHAR Drive;
+
+        for (Drive = 'C'; Drive <= 'Z'; ++Drive)
+        {
+            _snwprintf(Shared, RTL_NUMBER_OF(Shared), L"\\??\\%c:\\LxShm-%08lx%08lx",
+                       Drive, LxLogon.HighPart, LxLogon.LowPart);
+            RtlInitUnicodeString(&Directory, Shared);
+            InitializeObjectAttributes(&Attributes, &Directory, OBJ_CASE_INSENSITIVE, NULL, NULL);
+            Status = NtCreateFile(&Handle, FILE_LIST_DIRECTORY | FILE_ADD_FILE | SYNCHRONIZE, &Attributes, &Io, NULL,
+                                  FILE_ATTRIBUTE_DIRECTORY, LX_SHARE, FILE_OPEN_IF,
+                                  FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+            if (NT_SUCCESS(Status))
+            {
+                NtClose(Handle);
+                break;
+            }
+        }
+        if (Drive > 'Z')
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        Base = Shared + 4;
+        Path += 8;
+    }
+    else if (MountedDrive(Path))
     {
         Mount[0] = RtlUpcaseUnicodeChar(Path[5]);
         Base = Mount;
@@ -1125,7 +1205,7 @@ LxResolvePath(LONG Dir, PCSTR User, PUNICODE_STRING NtName)
 }
 
 static NTSTATUS
-OpenNative(PHANDLE Handle, PCWSTR Path, ACCESS_MASK Access, ULONG Disposition, ULONG Options, ULONG Attributes)
+OpenRaw(PHANDLE Handle, PCWSTR Path, ACCESS_MASK Access, ULONG Disposition, ULONG Options, ULONG Attributes)
 {
     UNICODE_STRING Name;
     OBJECT_ATTRIBUTES Object;
@@ -1139,6 +1219,110 @@ OpenNative(PHANDLE Handle, PCWSTR Path, ACCESS_MASK Access, ULONG Disposition, U
         Handle, Access | SYNCHRONIZE, &Object, &Io, NULL, Attributes, LX_SHARE, Disposition,
         Options | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
     Free(Name.Buffer);
+    return Status;
+}
+
+static LONG
+ReparseTarget(HANDLE Handle, PWSTR *Target);
+
+/* The NT I/O manager can return an unhandled tag for symbolic links.
+ * Resolve the component in the Linux namespace, including relative links. */
+static NTSTATUS
+ExpandLink(PCWSTR Path, BOOLEAN Final, PWSTR *Result)
+{
+    PWSTR Copy, End, Target = NULL, Joined;
+    PCHAR Bytes;
+    HANDLE Handle;
+    NTSTATUS Status;
+    SIZE_T Prefix, Length;
+    ULONG Count;
+    WCHAR Separator;
+    LONG ErrorCode;
+
+    Copy = Allocate((wcslen(Path) + 1) * sizeof(WCHAR));
+    if (!Copy)
+        return STATUS_NO_MEMORY;
+    wcscpy(Copy, Path);
+    for (End = Copy + 1;; ++End)
+    {
+        if (*End && *End != '/')
+            continue;
+        if (!*End && !Final)
+            break;
+        Separator = *End;
+        *End = 0;
+        Status = OpenRaw(&Handle, Copy, FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0);
+        *End = Separator;
+        if (NT_SUCCESS(Status))
+        {
+            FILE_BASIC_INFORMATION Basic;
+            IO_STATUS_BLOCK Io;
+            Status = NtQueryInformationFile(Handle, &Io, &Basic, sizeof(Basic), FileBasicInformation);
+            if (NT_SUCCESS(Status) && (Basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                ReparseTarget(Handle, &Target);
+            NtClose(Handle);
+        }
+        if (Target || !Separator)
+            break;
+    }
+    if (!Target)
+    {
+        Free(Copy);
+        return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+    }
+    Prefix = End - Copy;
+    while (Prefix && Copy[Prefix - 1] != '/')
+        --Prefix;
+    if (*Target == '/')
+        Prefix = 0;
+    Length = Prefix + wcslen(Target) + wcslen(End);
+    Joined = Allocate((Length + 1) * sizeof(WCHAR));
+    Bytes = Allocate(Length * 3 + 1);
+    Status = STATUS_NO_MEMORY;
+    if (Bytes && Joined)
+    {
+        RtlCopyMemory(Joined, Copy, Prefix * sizeof(WCHAR));
+        wcscpy(Joined + Prefix, Target);
+        wcscat(Joined, End);
+        Status = RtlUnicodeToUTF8N(Bytes, Length * 3, &Count, Joined, Length * sizeof(WCHAR));
+        if (NT_SUCCESS(Status))
+        {
+            ErrorCode = Resolve(LX_AT_FDCWD, Bytes, Result);
+            if (ErrorCode)
+                Status = ErrorCode == -36 ? STATUS_NAME_TOO_LONG : STATUS_OBJECT_PATH_NOT_FOUND;
+        }
+    }
+    Free(Joined);
+    Free(Bytes);
+    Free(Copy);
+    Free(Target);
+    return Status;
+}
+
+static NTSTATUS
+OpenNative(PHANDLE Handle, PCWSTR Path, ACCESS_MASK Access, ULONG Disposition, ULONG Options, ULONG Attributes)
+{
+    NTSTATUS Status;
+    PWSTR Expanded = NULL, Next;
+    ULONG Depth;
+
+    for (Depth = 0; ; ++Depth)
+    {
+        Status = OpenRaw(Handle, Path, Access, Disposition, Options, Attributes);
+        if (Status != STATUS_IO_REPARSE_TAG_NOT_HANDLED)
+            break;
+        if (Depth == 40)
+        {
+            Status = STATUS_REPARSE_POINT_NOT_RESOLVED;
+            break;
+        }
+        Status = ExpandLink(Path, !(Options & FILE_OPEN_REPARSE_POINT), &Next);
+        if (!NT_SUCCESS(Status))
+            break;
+        Free(Expanded);
+        Path = Expanded = Next;
+    }
+    Free(Expanded);
     return Status;
 }
 
@@ -1185,8 +1369,30 @@ DevicePath(PCWSTR Path)
     if (!wcscmp(Path, L"/dev/urandom"))
         return LxUrandom;
     if (!wcscmp(Path, L"/dev/tty"))
-        return LxTerminal;
-    return LxRegular;
+        return LxTerminalId() ? LxPtySlave : LxTerminal;
+    return LxVirtualType(Path);
+}
+
+static BOOLEAN
+VirtualLink(PCWSTR Path)
+{
+    return SpecialFd(Path) >= 0 || !wcscmp(Path, L"/dev/fd") || !wcscmp(Path, L"/proc/self") ||
+           !wcscmp(Path, L"/proc/self/cwd") || !wcscmp(Path, L"/proc/self/exe");
+}
+
+static LONG
+FollowVirtual(PWSTR *Path)
+{
+    PWSTR Target;
+    if (!wcscmp(*Path, L"/proc/self/exe"))
+        Target = LxImagePath();
+    else if (!wcscmp(*Path, L"/proc/self/cwd"))
+        Target = CurrentPath();
+    else
+        return 0;
+    Free(*Path);
+    *Path = Target;
+    return Target ? 0 : -12;
 }
 
 static LONG
@@ -1213,6 +1419,14 @@ Open(LONG Dir, PCSTR User, ULONG Flags, ULONG Mode)
         Free(Path);
         return -95;
     }
+    if ((Flags & LX_O_NOFOLLOW) && VirtualLink(Path) && !(Flags & LX_O_PATH))
+    {
+        Free(Path);
+        return -40;
+    }
+    Result = FollowVirtual(&Path);
+    if (Result)
+        return Result;
     Fd = SpecialFd(Path);
     if (Fd >= 0)
     {
@@ -1220,6 +1434,11 @@ Open(LONG Dir, PCSTR User, ULONG Flags, ULONG Mode)
         return Dup(Fd, 0, FALSE, Flags & LX_O_CLOEXEC);
     }
     Type = DevicePath(Path);
+    if (Type == LxVirtualFile && (Flags & LX_O_ACCMODE))
+    {
+        Free(Path);
+        return -13;
+    }
     if (Type != LxRegular && (Flags & (LX_O_CREAT | LX_O_EXCL)) == (LX_O_CREAT | LX_O_EXCL))
     {
         Free(Path);
@@ -1278,6 +1497,17 @@ Open(LONG Dir, PCSTR User, ULONG Flags, ULONG Mode)
             Free(Path);
             return Error(Status);
         }
+        if ((Flags & LX_O_NOFOLLOW) && !(Flags & LX_O_PATH))
+        {
+            FILE_BASIC_INFORMATION Basic;
+            if (NT_SUCCESS(NtQueryInformationFile(Handle, &Io, &Basic, sizeof(Basic), FileBasicInformation)) &&
+                (Basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            {
+                NtClose(Handle);
+                Free(Path);
+                return -40;
+            }
+        }
         if (NT_SUCCESS(NtQueryInformationFile(Handle, &Io, &Info, sizeof(Info), FileStandardInformation)) &&
             Info.Directory)
             Type = LxDirectory;
@@ -1323,6 +1553,15 @@ Open(LONG Dir, PCSTR User, ULONG Flags, ULONG Mode)
     }
     if (Type == LxTerminal)
         File->Device = DeviceType(Handle);
+    if (LX_PTY(File))
+    {
+        Result = LxPtyOpen(File);
+        if (Result)
+        {
+            LxRelease(File);
+            return Result;
+        }
+    }
     return LxInstall(File, 0, FALSE, !!(Flags & LX_O_CLOEXEC));
 }
 
@@ -1343,7 +1582,7 @@ SetFlags(LX_FILE *File, ULONG Flags)
             return Error(Status);
     }
     File->Flags = (File->Flags & ~Mask) | (Flags & Mask);
-    if (File->State)
+    if (File->State && !LX_PTY(File))
         File->State->Flags = File->Flags;
     return 0;
 }
@@ -1372,13 +1611,13 @@ Pipe(PLONG Pair, ULONG Flags)
     Timeout.QuadPart = -1200000000;
     Status = NtCreateNamedPipeFile(
         &Handles[0], FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES, &Attributes, &Io, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        FILE_CREATE, FILE_SYNCHRONOUS_IO_NONALERT, FILE_PIPE_BYTE_STREAM_TYPE, FILE_PIPE_BYTE_STREAM_MODE,
+        FILE_CREATE, FILE_SYNCHRONOUS_IO_ALERT, FILE_PIPE_BYTE_STREAM_TYPE, FILE_PIPE_BYTE_STREAM_MODE,
         FILE_PIPE_QUEUE_OPERATION, 1, 65536, 65536, &Timeout);
     if (!NT_SUCCESS(Status))
         return Error(Status);
     Status = NtOpenFile(
         &Handles[1], FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES, &Attributes, &Io, FILE_SHARE_READ,
-        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
+        FILE_SYNCHRONOUS_IO_ALERT | FILE_NON_DIRECTORY_FILE);
     if (!NT_SUCCESS(Status))
     {
         NtClose(Handles[0]);
@@ -1444,7 +1683,7 @@ Fcntl(ULONG Fd, ULONG Command, ULONG Value)
     switch (Command)
     {
         case 3:
-            Result = File->State ? File->State->Flags : File->Flags;
+            Result = File->State && !LX_PTY(File) ? File->State->Flags : File->Flags;
             break;
         case 4:
             Result = SetFlags(File, Value);
@@ -1545,8 +1784,9 @@ NextDrive(LX_FILE *File)
 static NTSTATUS
 NextEntry(LX_FILE *File)
 {
+    static PCWSTR const Mounts[] = {L"mnt", L"proc", L"sys", L"dev"};
     BOOLEAN IsRoot = File->Path && !wcscmp(File->Path, L"/");
-    BOOLEAN Restart = File->Position == (IsRoot ? 1 : 0);
+    BOOLEAN Restart = File->Position == (IsRoot ? RTL_NUMBER_OF(Mounts) : 0);
     IO_STATUS_BLOCK Io;
     NTSTATUS Status;
 
@@ -1558,10 +1798,21 @@ NextEntry(LX_FILE *File)
         if (!File->Entry)
             return STATUS_NO_MEMORY;
     }
+    if (!File->Handle && LxVirtualFs(File->Path))
+    {
+        WCHAR Name[64];
+        ULONG Type;
+        Status = LxVirtualEntry(File, Name, &Type);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        MountEntry(File, Name, File->Position + 1);
+        File->Entry->FileIndex = Type;
+        return STATUS_SUCCESS;
+    }
     if (!File->Handle)
         return NextDrive(File);
-    if (IsRoot && !File->Position)
-        return MountEntry(File, L"mnt", 2);
+    if (IsRoot && File->Position < RTL_NUMBER_OF(Mounts))
+        return MountEntry(File, Mounts[File->Position], File->Position + 2);
 Next:
     if (!File->BasicEntries)
     {
@@ -1586,11 +1837,18 @@ Next:
             File->Entry->FileId.QuadPart = Basic->FileIndex ? Basic->FileIndex : File->Position + 1;
         }
     }
-    if (IsRoot && NT_SUCCESS(Status) && File->Entry->FileNameLength == 3 * sizeof(WCHAR) &&
-        !wcsncmp(File->Entry->FileName, L"mnt", 3))
+    if (IsRoot && NT_SUCCESS(Status))
     {
-        Restart = FALSE;
-        goto Next;
+        for (ULONG i = 0; i < RTL_NUMBER_OF(Mounts); ++i)
+        {
+            ULONG Length = wcslen(Mounts[i]);
+            if (File->Entry->FileNameLength == Length * sizeof(WCHAR) &&
+                !wcsncmp(File->Entry->FileName, Mounts[i], Length))
+            {
+                Restart = FALSE;
+                goto Next;
+            }
+        }
     }
     File->Pending = NT_SUCCESS(Status);
     return Status;
@@ -1606,7 +1864,7 @@ Seek(ULONG Fd, LONGLONG Offset, ULONG Whence, PLONGLONG Result)
 
     if (!File)
         return -9;
-    if (File->Type >= LxSocket)
+    if (File->Type >= LxSocket && File->Type <= LxPtySlave)
     {
         Value = File->Type == LxMemfd ? LxMemSeek(File, Offset, Whence, Result) : -29;
         LxRelease(File);
@@ -1624,6 +1882,8 @@ Seek(ULONG Fd, LONGLONG Offset, ULONG Whence, PLONGLONG Result)
         Base.QuadPart = 0;
         if (File->Type == LxRegular)
             Status = QueryPosition(File, Whence, &Base);
+        else if (File->Type == LxVirtualFile)
+            Base.QuadPart = Whence == 1 ? File->Position : 0;
         else if (File->Type == LxDirectory && Whence == 1)
             Base.QuadPart = File->Position;
         else if (File->Type != LxDirectory)
@@ -1655,6 +1915,8 @@ Seek(ULONG Fd, LONGLONG Offset, ULONG Whence, PLONGLONG Result)
             }
             else if (File->Type == LxRegular)
                 Status = SetPosition(File, &Base);
+            else if (File->Type == LxVirtualFile)
+                File->Position = Base.QuadPart;
             Value = !NT_SUCCESS(Status) ? Error(Status)
                     : Result            ? FileCopyOut(Result, &Base, sizeof(Base))
                                         : (LONG_PTR)Base.QuadPart;
@@ -1721,7 +1983,9 @@ GetDents(ULONG Fd, PUCHAR Buffer, ULONG Size, BOOLEAN Wide)
         }
         /* FAT uses zero for its root. Linux directory readers skip inode zero. */
         Inode = Entry->FileId.QuadPart ? Entry->FileId.QuadPart : 1;
-        Type = Entry->FileAttributes & FILE_ATTRIBUTE_DIRECTORY ? 4 : 8;
+        Type = !File->Handle && LxVirtualFs(File->Path) ? Entry->FileIndex :
+               Entry->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ? 10 :
+               Entry->FileAttributes & FILE_ATTRIBUTE_DIRECTORY ? 4 : 8;
         if (Wide)
         {
             ((PULONGLONG)Record)[0] = Inode;
@@ -1883,7 +2147,12 @@ ReadTerminalByte(BOOLEAN Wait, PCHAR Bytes)
             if (!NT_SUCCESS(Status))
                 return Error(Status);
         }
-        Status = NtWaitForSingleObject(KeyThread, FALSE, Wait ? NULL : &Zero);
+        do
+        {
+            Status = NtWaitForSingleObject(KeyThread, TRUE, Wait ? NULL : &Zero);
+            if ((Status == STATUS_ALERTED || Status == STATUS_USER_APC) && LxInterrupted())
+                return -4;
+        } while (Status == STATUS_ALERTED || Status == STATUS_USER_APC);
         if (Status == STATUS_TIMEOUT)
             return -11;
         if (!NT_SUCCESS(Status))
@@ -2060,7 +2329,13 @@ Transfer(LX_FILE *File, PVOID Buffer, ULONG Count, BOOLEAN Write, PLARGE_INTEGER
         Status = Finish(File->Handle, Status, &Io);
         return NT_SUCCESS(Status) ? (LONG)Io.Information : Error(Status);
     }
-    if (File->Type == LxNull || File->Type == LxZero)
+    if (LX_PTY(File))
+        return LxPtyTransfer(File, Buffer, Count, Write);
+    if (File->Type == LxVirtualFile)
+        return Write ? -9 : LxVirtualRead(File, Buffer, Count, Offset);
+    if (File->Type == LxFull && Write)
+        return -28;
+    if (File->Type == LxNull || File->Type == LxZero || File->Type == LxFull)
     {
         if (Write)
             return Count;
@@ -2077,11 +2352,23 @@ Transfer(LX_FILE *File, PVOID Buffer, ULONG Count, BOOLEAN Write, PLARGE_INTEGER
         End.QuadPart = -1;
         Offset = &End;
     }
-    if (Write)
-        Status = NtWriteFile(File->Handle, NULL, NULL, NULL, &Io, Buffer, Count, Offset, NULL);
-    else
-        Status = NtReadFile(File->Handle, NULL, NULL, NULL, &Io, Buffer, Count, Offset, NULL);
-    Status = Finish(File->Handle, Status, &Io);
+    for (;;)
+    {
+        if (File->Type == LxPipe && LxInterrupted())
+            return -4;
+        if (Write)
+            Status = NtWriteFile(File->Handle, NULL, NULL, NULL, &Io, Buffer, Count, Offset, NULL);
+        else
+            Status = NtReadFile(File->Handle, NULL, NULL, NULL, &Io, Buffer, Count, Offset, NULL);
+        Status = Finish(File->Handle, Status, &Io);
+        if (Status == STATUS_ALERTED || Status == STATUS_USER_APC || Status == STATUS_CANCELLED)
+        {
+            if (LxInterrupted())
+                return -4;
+            continue;
+        }
+        break;
+    }
     if (!Write && (Status == STATUS_PIPE_BROKEN || Status == STATUS_PIPE_CLOSING || Status == STATUS_PIPE_DISCONNECTED))
         return 0;
     if (!NT_SUCCESS(Status))
@@ -2178,18 +2465,19 @@ ReadWrite(ULONG Fd, PVOID Buffer, SIZE_T Size, BOOLEAN Write, BOOLEAN Vector, BO
         Result = -9;
     else if (File->Type == LxDirectory)
         Result = -21;
-    else if (Positioned && (File->Type == LxPipe || File->Type == LxTerminal))
+    else if (Positioned && (File->Type == LxPipe || File->Type == LxTerminal || LX_PTY(File)))
         Result = -29;
     else if ((Positioned && Offset < 0) || (Vector && Size > 1024))
         Result = -22;
     if (Result)
         goto Done;
-    if (File->Type >= LxSocket)
+    if (File->Type >= LxSocket && File->Type <= LxEpoll)
     {
         Result = LxIpcIo(File, Vector ? Buffer : &Io, Vector ? Size : 1, Write, Positioned, Offset);
         goto Done;
     }
-    LX_LOCK(File->Lock);
+    if (!LX_PTY(File))
+        LX_LOCK(File->Lock);
     if (Vector && Size > 1 && (File->Type == LxPipe || File->Type == LxTerminal))
     {
         Result = StreamVector(File, Buffer, Size, Write);
@@ -2228,7 +2516,10 @@ ReadWrite(ULONG Fd, PVOID Buffer, SIZE_T Size, BOOLEAN Write, BOOLEAN Vector, BO
     if (Positioned && File->Type == LxRegular)
         SetPosition(File, &Save);
 Unlock:
-    LX_UNLOCK(File->Lock);
+    if (!LX_PTY(File))
+        LX_UNLOCK(File->Lock);
+    if (File->Type == LxPipe && Write && Result == -32 && !Total)
+        LxBrokenPipe();
     if (File->Type == LxPipe && (Total || Result > 0))
     {
         InterlockedIncrement((PLONG)&File->Sequence);
@@ -2299,6 +2590,8 @@ Ioctl(ULONG Fd, ULONG Code, PVOID Data)
         Result = !FileCopyIn(&Value, Data, sizeof(Value))
                      ? -14
                      : SetFlags(File, Value ? File->Flags | LX_O_NONBLOCK : File->Flags & ~LX_O_NONBLOCK);
+    else if (LX_PTY(File))
+        Result = LxPtyControl(File, Code, Data);
     else if (Code == 0x541b)
     {
         if (File->Type == LxSocket)
@@ -2393,6 +2686,8 @@ LxReadyEvents(LONG Fd, SHORT Events, LX_WAIT_SET *Set, ULONGLONG Id, PULONG Sequ
         *Sequence = File->Sequence;
     if (File->Flags & LX_O_PATH)
         Result = LX_POLLNVAL;
+    else if (LX_PTY(File))
+        Result = LxPtyEvents(File, Sequence);
     else if (File->Type == LxSocket)
         Result = LxSocketEvents(File, &Available, Sequence);
     else if (File->Type == LxTimer || File->Type == LxEvent)
@@ -2607,7 +2902,7 @@ MaskedWait(ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, ULONG_PTR E, ULON
             Result = Poll((LX_POLLFD *)A, B, Timeout);
     }
     if (Mask[0])
-        LxSignalMask(2, &Old, NULL, sizeof(Old));
+        LxRestoreWaitMask(Old, Result);
     return Result;
 }
 
@@ -2874,6 +3169,142 @@ FileControl(LONG Fd, PCSTR User, BOOLEAN Flush, LONGLONG Length)
     return Error(Status);
 }
 
+#define LX_REPARSE_HEADER FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer)
+
+static LONG
+SymbolicLink(PCSTR Target, LONG Dir, PCSTR User)
+{
+    PWSTR Path, Text, Substitute;
+    PREPARSE_DATA_BUFFER Data;
+    UNICODE_STRING Name = {0};
+    ULONG PrintBytes, SubBytes, Size;
+    NTSTATUS Status;
+    LONG Result;
+    HANDLE Handle;
+    IO_STATUS_BLOCK Io;
+
+    Result = ReadPath(Target, &Text);
+    if (Result)
+        return Result;
+    Result = Resolve(Dir, User, &Path);
+    if (Result)
+    {
+        Free(Text);
+        return Result;
+    }
+    if (!*Text)
+    {
+        Result = -2;
+        goto Done;
+    }
+    if (*Text == L'/')
+    {
+        Result = LxResolvePath(LX_AT_FDCWD, Target, &Name);
+        if (Result)
+            goto Done;
+    }
+    Substitute = Name.Buffer ? Name.Buffer : Text;
+    PrintBytes = wcslen(Text) * sizeof(WCHAR);
+    SubBytes = wcslen(Substitute) * sizeof(WCHAR);
+    Size = LX_REPARSE_HEADER + PrintBytes + SubBytes + 2 * sizeof(WCHAR);
+    if (Size > MAXIMUM_REPARSE_DATA_BUFFER_SIZE)
+    {
+        Result = -36;
+        goto Done;
+    }
+    Data = Allocate(Size);
+    if (!Data)
+    {
+        Result = -12;
+        goto Done;
+    }
+    Data->ReparseTag = IO_REPARSE_TAG_SYMLINK;
+    Data->ReparseDataLength = Size - 8;
+    Data->SymbolicLinkReparseBuffer.SubstituteNameLength = SubBytes;
+    Data->SymbolicLinkReparseBuffer.PrintNameOffset = SubBytes + sizeof(WCHAR);
+    Data->SymbolicLinkReparseBuffer.PrintNameLength = PrintBytes;
+    Data->SymbolicLinkReparseBuffer.Flags = Name.Buffer ? 0 : 1;
+    RtlCopyMemory(Data->SymbolicLinkReparseBuffer.PathBuffer, Substitute, SubBytes);
+    for (ULONG i = 0; i < SubBytes / sizeof(WCHAR); ++i)
+        if (Data->SymbolicLinkReparseBuffer.PathBuffer[i] == '/')
+            Data->SymbolicLinkReparseBuffer.PathBuffer[i] = '\\';
+    RtlCopyMemory((PUCHAR)Data + LX_REPARSE_HEADER + SubBytes + sizeof(WCHAR), Text, PrintBytes);
+    Status = OpenNative(&Handle, Path, FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE, FILE_CREATE,
+                        FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE, FILE_ATTRIBUTE_NORMAL);
+    if (NT_SUCCESS(Status))
+    {
+        Status = NtFsControlFile(Handle, NULL, NULL, NULL, &Io, FSCTL_SET_REPARSE_POINT, Data, Size, NULL, 0);
+        Status = Finish(Handle, Status, &Io);
+        if (!NT_SUCCESS(Status))
+        {
+            FILE_DISPOSITION_INFORMATION Delete = {TRUE};
+            NtSetInformationFile(Handle, &Io, &Delete, sizeof(Delete), FileDispositionInformation);
+        }
+        NtClose(Handle);
+    }
+    Free(Data);
+    Result = Status == STATUS_INVALID_DEVICE_REQUEST || Status == STATUS_NOT_IMPLEMENTED ||
+             Status == STATUS_MEDIA_WRITE_PROTECTED || Status == STATUS_INVALID_PARAMETER ? -95 : Error(Status);
+Done:
+    RtlFreeUnicodeString(&Name);
+    Free(Text);
+    Free(Path);
+    return Result;
+}
+
+static LONG
+ReparseTarget(HANDLE Handle, PWSTR *Target)
+{
+    PREPARSE_DATA_BUFFER Data;
+    IO_STATUS_BLOCK Io;
+    NTSTATUS Status;
+    ULONG Offset, Length;
+    PWSTR Text;
+    LONG Result = -22;
+
+    Data = Allocate(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+    if (!Data)
+        return -12;
+    Status = NtFsControlFile(Handle, NULL, NULL, NULL, &Io, FSCTL_GET_REPARSE_POINT, NULL, 0,
+                             Data, MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+    Status = Finish(Handle, Status, &Io);
+    if (NT_SUCCESS(Status) && Io.Information >= LX_REPARSE_HEADER && Data->ReparseTag == IO_REPARSE_TAG_SYMLINK)
+    {
+        Offset = Data->SymbolicLinkReparseBuffer.PrintNameOffset;
+        Length = Data->SymbolicLinkReparseBuffer.PrintNameLength;
+        if (!Length)
+        {
+            Offset = Data->SymbolicLinkReparseBuffer.SubstituteNameOffset;
+            Length = Data->SymbolicLinkReparseBuffer.SubstituteNameLength;
+        }
+        if (!((Offset | Length) & 1) && LX_REPARSE_HEADER + Offset + Length <= Io.Information)
+        {
+            Text = Allocate(Length + sizeof(WCHAR));
+            if (!Text)
+                Result = -12;
+            else
+            {
+                RtlCopyMemory(Text, (PUCHAR)Data + LX_REPARSE_HEADER + Offset, Length);
+                if (!wcsncmp(Text, L"\\??\\", 4) || (Text[0] && Text[1] == ':'))
+                {
+                    *Target = FromDos(Text + (Text[0] == '\\' ? 4 : 0));
+                    Free(Text);
+                }
+                else
+                {
+                    for (PWSTR p = Text; *p; ++p)
+                        if (*p == '\\')
+                            *p = '/';
+                    *Target = Text;
+                }
+                Result = *Target ? 0 : -12;
+            }
+        }
+    }
+    Free(Data);
+    return Result;
+}
+
 static LONG
 ReadLink(LONG Dir, PCSTR User, PCHAR Buffer, SIZE_T Size)
 {
@@ -2887,7 +3318,20 @@ ReadLink(LONG Dir, PCSTR User, PCHAR Buffer, SIZE_T Size)
     if (Result)
         return Result;
     Fd = SpecialFd(Path);
-    if (!wcscmp(Path, L"/proc/self/exe"))
+    if (!wcscmp(Path, L"/proc/self") || !wcscmp(Path, L"/dev/fd") || (Fd >= 0 && !wcsncmp(Path, L"/dev/std", 8)))
+    {
+        Target = Allocate(64 * sizeof(WCHAR));
+        if (Target)
+        {
+            if (!wcscmp(Path, L"/proc/self"))
+                _snwprintf(Target, 64, L"%lu", LxGetPid());
+            else if (Fd >= 0)
+                _snwprintf(Target, 64, L"/proc/self/fd/%ld", Fd);
+            else
+                wcscpy(Target, L"/proc/self/fd");
+        }
+    }
+    else if (!wcscmp(Path, L"/proc/self/exe"))
         Target = LxImagePath();
     else if (!wcscmp(Path, L"/proc/self/cwd"))
         Target = CurrentPath();
@@ -2910,9 +3354,14 @@ ReadLink(LONG Dir, PCSTR User, PCHAR Buffer, SIZE_T Size)
     }
     else
     {
-        Result = AccessPath(Dir, User, 0, LX_AT_NOFOLLOW);
-        if (!Result)
-            Result = -22;
+        HANDLE Handle;
+        NTSTATUS Status = OpenNative(&Handle, Path, FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0);
+        Result = Error(Status);
+        if (NT_SUCCESS(Status))
+        {
+            Result = ReparseTarget(Handle, &Target);
+            NtClose(Handle);
+        }
     }
     Free(Path);
     if (Result)
@@ -3017,6 +3466,12 @@ StatFs(LONG Fd, PCSTR User, PVOID Buffer, BOOLEAN Wide)
         Result = Resolve(LX_AT_FDCWD, User, &Path);
         if (Result)
             return Result;
+        Stat.Type = LxVirtualFs(Path);
+        if (Stat.Type)
+        {
+            Free(Path);
+            goto Virtual;
+        }
         Status = OpenNative(&Handle, Path, FILE_READ_ATTRIBUTES, FILE_OPEN, 0, 0);
         Free(Path);
         if (!NT_SUCCESS(Status))
@@ -3027,6 +3482,12 @@ StatFs(LONG Fd, PCSTR User, PVOID Buffer, BOOLEAN Wide)
         File = LxLookup(Fd);
         if (!File)
             return -9;
+        Stat.Type = LxVirtualFs(File->Path);
+        if (Stat.Type)
+        {
+            LxRelease(File);
+            goto Virtual;
+        }
         Handle = File->Handle;
     }
     Status = NtQueryVolumeInformationFile(Handle, &Io, &Size, sizeof(Size), FileFsSizeInformation);
@@ -3056,6 +3517,12 @@ StatFs(LONG Fd, PCSTR User, PVOID Buffer, BOOLEAN Wide)
     Stat.Available = Stat.FreeBlocks = Size.AvailableAllocationUnits.QuadPart;
     Stat.NameLength = Attr->MaximumComponentNameLength;
     Stat.Flags = 0x20 | !!(Attr->FileSystemAttributes & FILE_READ_ONLY_VOLUME);
+    goto Store;
+Virtual:
+    Stat.FragmentSize = Stat.BlockSize = PAGE_SIZE;
+    Stat.NameLength = 255;
+Store:
+    (void)0;
 #ifndef _WIN64
     if (!Wide)
     {
@@ -3177,6 +3644,12 @@ Metadata(HANDLE Handle, LX_TYPE Type, LX_STATX *Info)
         Info->Links = 2;
         return 0;
     }
+    if (Type == LxVirtualFile)
+    {
+        Info->Mode = LX_S_IFREG | 0444;
+        Info->Inode = 3;
+        return 0;
+    }
     Owner(Handle, Info);
     if (Type == LxPipe)
     {
@@ -3186,8 +3659,9 @@ Metadata(HANDLE Handle, LX_TYPE Type, LX_STATX *Info)
     if (Type != LxRegular && Type != LxDirectory)
     {
         Info->Mode = LX_S_IFCHR | 0666;
-        Info->RdevMajor = Type == LxTerminal ? 5 : 1;
-        Info->RdevMinor = Type == LxNull ? 3 : Type == LxZero ? 5 : Type == LxRandom ? 8 : Type == LxUrandom ? 9 : 0;
+        Info->RdevMajor = Type == LxPtySlave ? 136 : Type == LxTerminal || Type == LxPtyMaster ? 5 : 1;
+        Info->RdevMinor = Type == LxNull ? 3 : Type == LxZero ? 5 : Type == LxFull ? 7 : Type == LxRandom ? 8 :
+                          Type == LxUrandom ? 9 : Type == LxPtyMaster ? 2 : 0;
         return 0;
     }
     Status = NtQueryInformationFile(Handle, &Io, &Standard, sizeof(Standard), FileStandardInformation);
@@ -3204,6 +3678,18 @@ Metadata(HANDLE Handle, LX_TYPE Type, LX_STATX *Info)
     if (Basic.FileAttributes & FILE_ATTRIBUTE_READONLY)
         Info->Mode &= ~0222;
     Info->Size = Standard.Directory ? 0 : Standard.EndOfFile.QuadPart;
+    if (Basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+    {
+        PWSTR Target;
+        if (!ReparseTarget(Handle, &Target))
+        {
+            ULONG Bytes;
+            Info->Mode = 0120777;
+            if (NT_SUCCESS(RtlUnicodeToUTF8N(NULL, 0, &Bytes, Target, wcslen(Target) * sizeof(WCHAR))))
+                Info->Size = Bytes;
+            Free(Target);
+        }
+    }
     Info->Blocks = Standard.Directory ? 0 : (Standard.AllocationSize.QuadPart + 511) >> 9;
     Timestamp(Basic.LastAccessTime, &Info->Access);
     Timestamp(Basic.LastWriteTime, &Info->Write);
@@ -3293,7 +3779,7 @@ StatAt(LONG Dir, PCSTR User, PVOID Buffer, ULONG Flags, ULONG Format)
             File = LxLookup(Dir);
             if (!File)
                 return -9;
-            if (File->Type >= LxSocket)
+            if (File->Type >= LxSocket && File->Type <= LxEpoll)
             {
                 Info.Mask = 0x7ff;
                 Info.Inode = File->Id;
@@ -3314,13 +3800,40 @@ StatAt(LONG Dir, PCSTR User, PVOID Buffer, ULONG Flags, ULONG Format)
                 Result = 0;
             }
             else
+            {
                 Result = Metadata(File->Handle, File->Type, &Info);
+                if (File->Type == LxPtySlave)
+                    Info.RdevMinor = File->Socket;
+            }
             LxRelease(File);
             return Result ? Result : StoreStat(&Info, Buffer, Format);
         }
         User = ".";
     }
     Result = Resolve(Dir, User, &Path);
+    if (Result)
+        return Result;
+    if ((Flags & LX_AT_NOFOLLOW) && VirtualLink(Path))
+    {
+        CHAR Target[LX_PATH_MAX];
+        Result = ReadLink(Dir, User, Target, sizeof(Target));
+        Free(Path);
+        if (Result < 0)
+            return Result;
+        Info.Mask = 0x7ff;
+        Info.Mode = 0120777;
+        Info.Size = Result;
+        Info.Links = 1;
+        Info.BlockSize = PAGE_SIZE;
+        return StoreStat(&Info, Buffer, Format);
+    }
+    if (SpecialFd(Path) >= 0)
+    {
+        LONG Fd = SpecialFd(Path);
+        Free(Path);
+        return StatAt(Fd, NULL, Buffer, LX_AT_EMPTY_PATH, Format);
+    }
+    Result = FollowVirtual(&Path);
     if (Result)
         return Result;
     Type = DevicePath(Path);
@@ -3333,9 +3846,13 @@ StatAt(LONG Dir, PCSTR User, PVOID Buffer, ULONG Flags, ULONG Format)
         if (!NT_SUCCESS(Status))
             Result = Error(Status);
     }
-    Free(Path);
     if (!Result)
+    {
         Result = Metadata(Handle, Type, &Info);
+        if (Type == LxPtySlave)
+            Info.RdevMinor = !wcscmp(Path, L"/dev/tty") ? LxTerminalId() - 1 : _wtoi(Path + 9);
+    }
+    Free(Path);
     if (Handle)
         NtClose(Handle);
     return Result ? Result : StoreStat(&Info, Buffer, Format);
@@ -3346,6 +3863,111 @@ StatAt(LONG Dir, PCSTR User, PVOID Buffer, ULONG Flags, ULONG Format)
 #else
 #define LX_OFFSET(Low, High) ((LONGLONG)(((ULONGLONG)(High) << 32) | (Low)))
 #endif
+
+static NTSTATUS
+ChangeOwner(HANDLE Handle, ULONG Uid, ULONG Gid)
+{
+    SECURITY_DESCRIPTOR Descriptor;
+    SECURITY_INFORMATION Fields = 0;
+    HANDLE Token;
+    NTSTATUS Status;
+    UCHAR User[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    UCHAR Group[sizeof(TOKEN_PRIMARY_GROUP) + SECURITY_MAX_SID_SIZE];
+    ULONG Size;
+    SID System = {SID_REVISION, 1, {SECURITY_NT_AUTHORITY}, {SECURITY_LOCAL_SYSTEM_RID}};
+    PSID Sid;
+
+    Status = NtOpenProcessToken(NtCurrentProcess(), TOKEN_QUERY, &Token);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    RtlCreateSecurityDescriptor(&Descriptor, SECURITY_DESCRIPTOR_REVISION);
+    if (Uid != MAXULONG)
+    {
+        Status = NtQueryInformationToken(Token, TokenUser, User, sizeof(User), &Size);
+        if (NT_SUCCESS(Status))
+        {
+            Sid = Uid ? ((PTOKEN_USER)User)->User.Sid : &System;
+            Status = Uid && Uid != LxUserId ? STATUS_PRIVILEGE_NOT_HELD :
+                     RtlSetOwnerSecurityDescriptor(&Descriptor, Sid, FALSE);
+            Fields |= OWNER_SECURITY_INFORMATION;
+        }
+    }
+    if (NT_SUCCESS(Status) && Gid != MAXULONG)
+    {
+        Status = NtQueryInformationToken(Token, TokenPrimaryGroup, Group, sizeof(Group), &Size);
+        if (NT_SUCCESS(Status))
+        {
+            Sid = Gid ? ((PTOKEN_PRIMARY_GROUP)Group)->PrimaryGroup : &System;
+            Status = Gid && Gid != LxGroupId ? STATUS_PRIVILEGE_NOT_HELD :
+                     RtlSetGroupSecurityDescriptor(&Descriptor, Sid, FALSE);
+            Fields |= GROUP_SECURITY_INFORMATION;
+        }
+    }
+    NtClose(Token);
+    if (NT_SUCCESS(Status) && Fields)
+    {
+        UCHAR Buffer[sizeof(SECURITY_DESCRIPTOR_RELATIVE) + 2 * SECURITY_MAX_SID_SIZE];
+        Size = sizeof(Buffer);
+        Status = RtlAbsoluteToSelfRelativeSD(&Descriptor, (PSECURITY_DESCRIPTOR)Buffer, &Size);
+        if (NT_SUCCESS(Status))
+            Status = NtSetSecurityObject(Handle, Fields, (PSECURITY_DESCRIPTOR)Buffer);
+    }
+    return Status;
+}
+
+static LONG
+ChangeAttributes(LONG Dir, PCSTR User, ULONG Flags, BOOLEAN OwnerChange, ULONG Mode, ULONG Gid)
+{
+    LX_FILE *File;
+    HANDLE Handle;
+    PWSTR Path;
+    LONG Result;
+    NTSTATUS Status;
+    FILE_BASIC_INFORMATION Basic;
+    IO_STATUS_BLOCK Io;
+    CHAR First;
+
+    if (Flags & ~(LX_AT_NOFOLLOW | LX_AT_EMPTY_PATH))
+        return -22;
+    if ((Flags & LX_AT_EMPTY_PATH) && (!User || (FileCopyIn(&First, User, 1) && !First)))
+    {
+        File = LxLookup(Dir);
+        if (!File)
+            return -9;
+        Path = FilePath(File);
+        LxRelease(File);
+        if (!Path)
+            return -12;
+    }
+    else
+    {
+        Result = Resolve(Dir, User, &Path);
+        if (Result)
+            return Result;
+    }
+    Status = OpenNative(&Handle, Path, OwnerChange ? WRITE_OWNER : FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                        FILE_OPEN, Flags & LX_AT_NOFOLLOW ? FILE_OPEN_REPARSE_POINT : 0, 0);
+    Free(Path);
+    if (!NT_SUCCESS(Status))
+        return Error(Status);
+    if (OwnerChange)
+        Status = ChangeOwner(Handle, Mode, Gid);
+    else
+    {
+        Status = NtQueryInformationFile(Handle, &Io, &Basic, sizeof(Basic), FileBasicInformation);
+        if (NT_SUCCESS(Status))
+        {
+            Basic.FileAttributes &= ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NORMAL);
+            if (!(Mode & 0222))
+                Basic.FileAttributes |= FILE_ATTRIBUTE_READONLY;
+            if (!Basic.FileAttributes)
+                Basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+            Status = NtSetInformationFile(Handle, &Io, &Basic, sizeof(Basic), FileBasicInformation);
+        }
+    }
+    NtClose(Handle);
+    return Error(Status);
+}
 
 LONG_PTR
 LxFileSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, ULONG_PTR E, ULONG_PTR F)
@@ -3407,6 +4029,18 @@ LxFileSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR 
             return Rename(A, (PCSTR)B, C, (PCSTR)D, 0, FALSE);
         case LX_NR(303, 265, 37, 1289):
             return Rename(A, (PCSTR)B, C, (PCSTR)D, E, TRUE);
+        case LX_NR(304, 266, 36, 1290):
+            return SymbolicLink((PCSTR)A, B, (PCSTR)C);
+        case LX_NR(94, 91, 52, 1099):
+            return ChangeAttributes(A, NULL, LX_AT_EMPTY_PATH, FALSE, B, 0);
+        case LX_NR(306, 268, 53, 1292):
+            return ChangeAttributes(A, (PCSTR)B, 0, FALSE, C, 0);
+        case LX_NR(452, 452, 452, 1476):
+            return ChangeAttributes(A, (PCSTR)B, D, FALSE, C, 0);
+        case LX_NR(207, 93, 55, 1100):
+            return ChangeAttributes(A, NULL, LX_AT_EMPTY_PATH, TRUE, B, C);
+        case LX_NR(298, 260, 54, 1284):
+            return ChangeAttributes(A, (PCSTR)B, E, TRUE, C, D);
         case LX_NR(305, 267, 78, 1291):
             return ReadLink(A, (PCSTR)B, (PCHAR)C, D);
         case LX_NR(307, 269, 48, 1293):
@@ -3432,6 +4066,23 @@ LxFileSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR 
         case LX_NR(320, 280, 88, 1306):
             return SetTimes(A, (PCSTR)B, (PVOID)C, D, 1000000000, sizeof(A) == 8);
 #ifndef _M_ARM64
+        case LX_LEGACY_NR(83, 88, 1091):
+            return SymbolicLink((PCSTR)A, LX_AT_FDCWD, (PCSTR)B);
+        case LX_LEGACY_NR(15, 90, 1038):
+            return ChangeAttributes(LX_AT_FDCWD, (PCSTR)A, 0, FALSE, B, 0);
+        case LX_LEGACY_NR(212, 92, 1039):
+            return ChangeAttributes(LX_AT_FDCWD, (PCSTR)A, 0, TRUE, B, C);
+        case LX_LEGACY_NR(198, 94, 1124):
+            return ChangeAttributes(LX_AT_FDCWD, (PCSTR)A, LX_AT_NOFOLLOW, TRUE, B, C);
+#ifdef _M_IX86
+        case 16:
+        case 95:
+        case 182:
+            return ChangeAttributes(Number == 95 ? A : LX_AT_FDCWD, Number == 95 ? NULL : (PCSTR)A,
+                                    Number == 95 ? LX_AT_EMPTY_PATH : Number == 16 ? LX_AT_NOFOLLOW : 0,
+                                    TRUE, (USHORT)B == 65535 ? MAXULONG : (USHORT)B,
+                                    (USHORT)C == 65535 ? MAXULONG : (USHORT)C);
+#endif
         case LX_LEGACY_NR(5, 2, 1028):
             return Open(LX_AT_FDCWD, (PCSTR)A, B, C);
         case LX_LEGACY_NR(106, 4, 1210):
@@ -3508,4 +4159,46 @@ LxFileSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR 
         default:
             return LxIpcSystemCall(Number, A, B, C, D, E, F);
     }
+}
+
+LONG
+LxExecPath(LONG Dir, PCSTR User, ULONG Flags, PCHAR Buffer, ULONG Size)
+{
+    LX_FILE *File;
+    PWSTR Path;
+    LONG Result;
+    CHAR First;
+    LX_STATX Stat;
+
+    if (!FileCopyIn(&First, User, 1))
+        return -14;
+    if (!First && (Flags & LX_AT_EMPTY_PATH))
+    {
+        File = LxLookup(Dir);
+        if (!File)
+            return -9;
+        Path = FilePath(File);
+        LxRelease(File);
+        if (!Path)
+            return -12;
+    }
+    else
+    {
+        if (Flags & LX_AT_NOFOLLOW)
+        {
+            Result = StatAt(Dir, User, &Stat, LX_AT_NOFOLLOW, 2);
+            if (Result)
+                return Result;
+            if ((Stat.Mode & 0170000) == 0120000)
+                return -40;
+        }
+        Result = Resolve(Dir, User, &Path);
+        if (Result)
+            return Result;
+        Result = FollowVirtual(&Path);
+        if (Result)
+            return Result;
+    }
+    Result = GetPath(Path, Buffer, Size, TRUE);
+    return Result < 0 ? Result : 0;
 }

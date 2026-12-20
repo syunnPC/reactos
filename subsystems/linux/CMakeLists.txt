@@ -10,6 +10,10 @@ add_library(lxabi MODULE
     abi.c
     file.c
     ipc.c
+    pty.c
+    vfs.c
+    signals.c
+    frame.c
     socket.c
     poll.c
     futex.c

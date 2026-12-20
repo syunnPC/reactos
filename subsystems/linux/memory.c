@@ -31,6 +31,7 @@ typedef struct _LX_VIEW
 
 static LX_VIEW *Views;
 static RTL_SRWLOCK ViewLock, MemoryLock;
+static BOOLEAN LockFuture;
 
 VOID
 LxLockMemory(VOID)
@@ -45,6 +46,7 @@ LxUnlockMemory(BOOLEAN Child)
     {
         RtlInitializeSRWLock(&MemoryLock);
         RtlInitializeSRWLock(&ViewLock);
+        LockFuture = FALSE;
     }
     else
         RtlReleaseSRWLockExclusive(&MemoryLock);
@@ -324,6 +326,166 @@ BreakMemory(ULONG_PTR End)
     return End;
 }
 
+typedef struct _LX_PRIVATE
+{
+    struct _LX_PRIVATE *Next;
+    PUCHAR Base;
+    SIZE_T Length;
+} LX_PRIVATE;
+
+static LX_PRIVATE *PrivateViews;
+
+static LX_PRIVATE **
+PrivateAt(PVOID Address)
+{
+    LX_PRIVATE **Link;
+    for (Link = &PrivateViews; *Link; Link = &(*Link)->Next)
+        if ((ULONG_PTR)Address - (ULONG_PTR)(*Link)->Base < (*Link)->Length)
+            break;
+    return Link;
+}
+
+static ULONG
+PrivateProtection(ULONG Prot)
+{
+    if (Prot & 2)
+        return Prot & 4 ? PAGE_EXECUTE_WRITECOPY : PAGE_WRITECOPY;
+    return Protection[Prot];
+}
+
+static NTSTATUS
+PrivateSection(PVOID *Address, SIZE_T Length, ULONG Prot, HANDLE File, ULONGLONG Offset, BOOLEAN Fixed)
+{
+    LARGE_INTEGER Start;
+    IO_STATUS_BLOCK Io;
+    FILE_STANDARD_INFORMATION Info;
+    SIZE_T Bytes;
+    HANDLE Section;
+    NTSTATUS Status;
+    PVOID Base = *Address;
+    LX_PRIVATE *View;
+    ULONG Access = PrivateProtection(Prot);
+
+    if ((Offset & (MM_ALLOCATION_GRANULARITY - 1)) ||
+        ((ULONG_PTR)Base & (MM_ALLOCATION_GRANULARITY - 1)) || !Prot)
+        return STATUS_NOT_SUPPORTED;
+    Status = NtQueryInformationFile(File, &Io, &Info, sizeof(Info), FileStandardInformation);
+    if (!NT_SUCCESS(Status) || Info.EndOfFile.QuadPart <= Offset + Length - PAGE_SIZE)
+        return STATUS_NOT_SUPPORTED;
+    Bytes = min(Length, (ULONGLONG)Info.EndOfFile.QuadPart - Offset);
+    View = RtlAllocateHeap(RtlGetProcessHeap(), 0, sizeof(*View));
+    if (!View)
+        return STATUS_NO_MEMORY;
+    Start.QuadPart = Offset;
+    Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, NULL, NULL, Access, SEC_COMMIT, File);
+    if (NT_SUCCESS(Status))
+    {
+        do
+        {
+            SIZE_T Size = Bytes;
+            Status = NtMapViewOfSection(Section, NtCurrentProcess(), &Base, 0, 0, &Start, &Size,
+                                        ViewShare, 0, Access);
+            if (NT_SUCCESS(Status) || !Base || Fixed)
+                break;
+            Base = NULL;
+        } while (TRUE);
+        NtClose(Section);
+    }
+    if (!NT_SUCCESS(Status))
+    {
+        RtlFreeHeap(RtlGetProcessHeap(), 0, View);
+        return Status;
+    }
+    View->Next = PrivateViews;
+    View->Base = *Address = Base;
+    View->Length = Length;
+    PrivateViews = View;
+    return STATUS_SUCCESS;
+}
+
+/* NT unmaps a section as a unit. Preserve private changes and per-region
+ * protections before splitting its address range into private VADs. */
+static NTSTATUS
+DetachSection(LX_PRIVATE **Link, BOOLEAN Discard)
+{
+    LX_PRIVATE *View = *Link;
+    PUCHAR Snapshot = NULL, Base = View->Base;
+    SIZE_T Size = View->Length, Offset;
+    ULONG Old;
+    NTSTATUS Status;
+    PULONG Protections = NULL;
+    MEMORY_BASIC_INFORMATION Info;
+
+    if (!Discard)
+    {
+        Protections = RtlAllocateHeap(RtlGetProcessHeap(), 0, (Size / PAGE_SIZE) * sizeof(ULONG));
+        if (!Protections)
+            return STATUS_NO_MEMORY;
+        Status = NtAllocateVirtualMemory(NtCurrentProcess(), (PVOID *)&Snapshot, 0, &Size,
+                                         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!NT_SUCCESS(Status))
+            goto Done;
+        for (Offset = 0; Offset < View->Length; Offset += Size)
+        {
+            PVOID Part = Base + Offset;
+            Status = NtQueryVirtualMemory(NtCurrentProcess(), Part, MemoryBasicInformation, &Info, sizeof(Info), NULL);
+            if (!NT_SUCCESS(Status))
+                goto Done;
+            Size = min(View->Length - Offset, Info.RegionSize);
+            for (SIZE_T i = 0; i < Size; i += PAGE_SIZE)
+                Protections[(Offset + i) / PAGE_SIZE] = Info.Protect;
+            if (Info.Protect == PAGE_NOACCESS)
+            {
+                Status = NtProtectVirtualMemory(NtCurrentProcess(), &Part, &Size, PAGE_READONLY, &Old);
+                if (!NT_SUCCESS(Status))
+                    goto Done;
+            }
+            RtlCopyMemory(Snapshot + Offset, Part, Size);
+            if (Info.Protect == PAGE_NOACCESS)
+                NtProtectVirtualMemory(NtCurrentProcess(), &Part, &Size, PAGE_NOACCESS, &Old);
+        }
+    }
+    Status = NtUnmapViewOfSection(NtCurrentProcess(), Base);
+    if (!NT_SUCCESS(Status))
+        goto Done;
+    *Link = View->Next;
+    Size = View->Length;
+    RtlFreeHeap(RtlGetProcessHeap(), 0, View);
+    if (!Discard)
+    {
+        SIZE_T Length = Size;
+        Status = NtAllocateVirtualMemory(NtCurrentProcess(), (PVOID *)&Base, 0, &Size,
+                                         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!NT_SUCCESS(Status))
+            goto Done;
+        RtlCopyMemory(Base, Snapshot, Length);
+        for (Offset = 0; Offset < Length; Offset += Size)
+        {
+            PVOID Part = Base + Offset;
+            ULONG Access = Protections[Offset / PAGE_SIZE];
+            Size = PAGE_SIZE;
+            while (Offset + Size < Length && Access == Protections[(Offset + Size) / PAGE_SIZE])
+                Size += PAGE_SIZE;
+            if (Access == PAGE_WRITECOPY)
+                Access = PAGE_READWRITE;
+            if (Access == PAGE_EXECUTE_WRITECOPY)
+                Access = PAGE_EXECUTE_READWRITE;
+            Status = NtProtectVirtualMemory(NtCurrentProcess(), &Part, &Size, Access, &Old);
+            if (!NT_SUCCESS(Status))
+                break;
+        }
+    }
+Done:
+    if (Snapshot)
+    {
+        Size = 0;
+        NtFreeVirtualMemory(NtCurrentProcess(), (PVOID *)&Snapshot, &Size, MEM_RELEASE);
+    }
+    if (Protections)
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Protections);
+    return Status;
+}
+
 static LONG_PTR
 ProtectMemory(PVOID Address, SIZE_T Length, ULONG Prot)
 {
@@ -355,7 +517,8 @@ ProtectMemory(PVOID Address, SIZE_T Length, ULONG Prot)
             return -12;
         Size = Info.RegionSize - ((ULONG_PTR)Address - (ULONG_PTR)Info.BaseAddress);
         Size = min(Length, ROUND_TO_PAGES(Size));
-        Status = NtProtectVirtualMemory(NtCurrentProcess(), &Address, &Size, Protection[Prot], &Old);
+        Status = NtProtectVirtualMemory(NtCurrentProcess(), &Address, &Size,
+                                        *PrivateAt(Address) ? PrivateProtection(Prot) : Protection[Prot], &Old);
         if (!NT_SUCCESS(Status))
             return LxError(Status);
         Address = (PUCHAR)Address + Size;
@@ -385,6 +548,21 @@ UnmapMemory(PVOID Address, SIZE_T Length)
         if (Info.State != MEM_FREE)
         {
             SIZE_T ViewSize = Length;
+            LX_PRIVATE **Link = PrivateAt(Address);
+            if (*Link)
+            {
+                BOOLEAN Whole = Address == (*Link)->Base && Length >= (*Link)->Length;
+                Size = (*Link)->Length;
+                Status = DetachSection(Link, Whole);
+                if (!NT_SUCCESS(Status))
+                    return LxError(Status);
+                if (Whole)
+                {
+                    Address = (PUCHAR)Address + Size;
+                    Length -= Size;
+                }
+                continue;
+            }
             Status = UnmapShared(Address, &ViewSize);
             if (Status == STATUS_NOT_FOUND)
             {
@@ -476,10 +654,22 @@ MapMemory(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGL
             Status = STATUS_OBJECT_NAME_COLLISION;
         goto Done;
     }
+    if (File && !Id && NT_SUCCESS(PrivateSection(&Base, Length, Prot, File, Offset, Fixed)))
+    {
+        Status = STATUS_SUCCESS;
+        goto Done;
+    }
     Size = Length;
     if (Fixed)
     {
         MEMORY_BASIC_INFORMATION Info;
+        LX_PRIVATE **Link = PrivateAt(Base);
+        if (*Link && !(Flags & LX_MAP_FIXED_NOREPLACE))
+        {
+            Status = DetachSection(Link, FALSE);
+            if (!NT_SUCCESS(Status))
+                goto Done;
+        }
         Status = NtQueryVirtualMemory(NtCurrentProcess(), Base, MemoryBasicInformation, &Info, sizeof(Info), NULL);
         if (!NT_SUCCESS(Status))
             goto Done;
@@ -490,7 +680,7 @@ MapMemory(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGL
                 Status = STATUS_OBJECT_NAME_COLLISION;
                 goto Done;
             }
-            if (Info.Type != MEM_PRIVATE || Length > Info.RegionSize)
+            if (Info.Type != MEM_PRIVATE)
             {
                 Status = STATUS_CONFLICTING_ADDRESSES;
                 goto Done;
@@ -508,8 +698,14 @@ MapMemory(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGL
         }
         if ((ULONG_PTR)Base & (MM_ALLOCATION_GRANULARITY - 1))
         {
-            Status = STATUS_CONFLICTING_ADDRESSES;
-            goto Done;
+            SIZE_T Prefix = (ULONG_PTR)Base & (MM_ALLOCATION_GRANULARITY - 1);
+            PVOID Reserve = (PUCHAR)Base - Prefix;
+            SIZE_T Total = Length + Prefix;
+            Status = NtAllocateVirtualMemory(NtCurrentProcess(), &Reserve, 0, &Total,
+                                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (NT_SUCCESS(Status))
+                Status = NtFreeVirtualMemory(NtCurrentProcess(), &Reserve, &Prefix, MEM_RELEASE);
+            goto Populate;
         }
     }
     else if ((ULONG_PTR)Base & (MM_ALLOCATION_GRANULARITY - 1))
@@ -598,6 +794,197 @@ LxMap(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGLONG 
 
     LxLockMemory();
     Result = MapMemory(Address, Length, Prot, Flags, Fd, Offset);
+    if (LockFuture && (ULONG_PTR)Result < (ULONG_PTR)-4095)
+    {
+        PVOID Base = (PVOID)Result;
+        NtLockVirtualMemory(NtCurrentProcess(), &Base, &Length, MAP_PROCESS);
+    }
+    LxUnlockMemory(FALSE);
+    return Result;
+}
+
+static LONG_PTR
+Remap(PUCHAR Base, SIZE_T Old, SIZE_T New, ULONG Flags, PUCHAR Target)
+{
+    MEMORY_BASIC_INFORMATION Info;
+    SIZE_T Copy, Size;
+    ULONG Access, Previous;
+    LONG_PTR Result;
+    NTSTATUS Status;
+    PVOID End;
+
+    if (!Old || !New || (Flags & ~3) || (Flags == 2) || ((ULONG_PTR)Base & (PAGE_SIZE - 1)) ||
+        Old > MAXULONG_PTR - PAGE_SIZE || New > MAXULONG_PTR - PAGE_SIZE)
+        return -22;
+    Old = ROUND_TO_PAGES(Old);
+    New = ROUND_TO_PAGES(New);
+    if ((ULONG_PTR)Base > MAXULONG_PTR - Old)
+        return -22;
+    if ((Flags & 2) && (((ULONG_PTR)Target & (PAGE_SIZE - 1)) || (ULONG_PTR)Target > MAXULONG_PTR - New ||
+                        (Base < Target + New && Target < Base + Old)))
+        return -22;
+    Copy = min(Old, New);
+    if (!NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), Base, MemoryBasicInformation, &Info, sizeof(Info), NULL)) ||
+        Info.State != MEM_COMMIT || Old > Info.RegionSize)
+        return -14;
+    if (Info.Type != MEM_PRIVATE && !*PrivateAt(Base))
+        return -95;
+    Access = Info.Protect;
+    if (Access == PAGE_WRITECOPY)
+        Access = PAGE_READWRITE;
+    if (Access == PAGE_EXECUTE_WRITECOPY)
+        Access = PAGE_EXECUTE_READWRITE;
+    if (!(Flags & 2))
+    {
+        if (New <= Old)
+        {
+            Result = Old == New ? 0 : UnmapMemory(Base + New, Old - New);
+            return Result ? Result : (LONG_PTR)Base;
+        }
+        End = Base + Old;
+        Size = New - Old;
+        if (!((ULONG_PTR)End & (MM_ALLOCATION_GRANULARITY - 1)) &&
+            NT_SUCCESS(NtAllocateVirtualMemory(NtCurrentProcess(), &End, 0, &Size,
+                                               MEM_RESERVE | MEM_COMMIT, Access)))
+            return (LONG_PTR)Base;
+        if (!(Flags & 1))
+            return -12;
+        Target = NULL;
+    }
+    if (!LxAccessible(Base, Copy, FALSE))
+        return -14;
+    Result = MapMemory(Target, New, 3, LX_MAP_ANONYMOUS | LX_MAP_PRIVATE | ((Flags & 2) ? LX_MAP_FIXED : 0), -1, 0);
+    if ((ULONG_PTR)Result >= (ULONG_PTR)-4095)
+        return Result;
+    Target = (PUCHAR)Result;
+    RtlCopyMemory(Target, Base, Copy);
+    Size = New;
+    Status = NtProtectVirtualMemory(NtCurrentProcess(), (PVOID *)&Target, &Size, Access, &Previous);
+    Result = NT_SUCCESS(Status) ? UnmapMemory(Base, Old) : LxError(Status);
+    if (Result)
+        UnmapMemory(Target, New);
+    return Result ? Result : (LONG_PTR)Target;
+}
+
+static LONG
+LockRange(PVOID Base, SIZE_T Length, BOOLEAN Lock)
+{
+    NTSTATUS Status;
+    if (!Length)
+        return 0;
+    Status = Lock ? NtLockVirtualMemory(NtCurrentProcess(), &Base, &Length, MAP_PROCESS) :
+                    NtUnlockVirtualMemory(NtCurrentProcess(), &Base, &Length, MAP_PROCESS);
+    return !Lock && Status == STATUS_NOT_LOCKED ? 0 : LxError(Status);
+}
+
+static LONG
+LockAll(ULONG Flags)
+{
+    MEMORY_BASIC_INFORMATION Info;
+    ULONG_PTR Base = 0;
+    LONG Result;
+    if (Flags & ~7 || (Flags && !(Flags & 3)))
+        return -22;
+    LockFuture = !!(Flags & 2);
+    if (Flags && !(Flags & 1))
+        return 0;
+    while (NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), (PVOID)Base, MemoryBasicInformation, &Info,
+                                           sizeof(Info), NULL)))
+    {
+        if (Info.State == MEM_COMMIT && !(Info.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        {
+            Result = LockRange(Info.BaseAddress, Info.RegionSize, !!Flags);
+            if (Result && Flags)
+                return Result;
+        }
+        if ((ULONG_PTR)Info.BaseAddress + Info.RegionSize <= Base)
+            break;
+        Base = (ULONG_PTR)Info.BaseAddress + Info.RegionSize;
+    }
+    return 0;
+}
+
+static LONG
+Advise(PUCHAR Base, SIZE_T Length, ULONG Advice, PUCHAR Vector)
+{
+    MEMORY_BASIC_INFORMATION Info;
+    ULONG Old, Ignore;
+    SIZE_T Size;
+    NTSTATUS Status;
+    if (((ULONG_PTR)Base & (PAGE_SIZE - 1)) || Length > MAXULONG_PTR - PAGE_SIZE)
+        return -22;
+    Length = ROUND_TO_PAGES(Length);
+    if ((ULONG_PTR)Base > MAXULONG_PTR - Length)
+        return -12;
+    if (!Vector && Advice > 4 && Advice != 8)
+        return -22;
+    if (Vector && !LxAccessible(Vector, Length / PAGE_SIZE, TRUE))
+        return -14;
+    while (Length)
+    {
+        PVOID Part = Base;
+        Status = NtQueryVirtualMemory(NtCurrentProcess(), Base, MemoryBasicInformation, &Info, sizeof(Info), NULL);
+        if (!NT_SUCCESS(Status) || Info.State != MEM_COMMIT)
+            return -12;
+        Size = min(Length, Info.RegionSize);
+        if (Vector)
+        {
+            struct { PVOID Address; ULONG_PTR Flags; } Page;
+            for (SIZE_T i = 0; i < Size; i += PAGE_SIZE)
+            {
+                Page.Address = Base + i;
+                Status = NtQueryVirtualMemory(NtCurrentProcess(), NULL, MemoryWorkingSetExList, &Page, sizeof(Page), NULL);
+                if (!NT_SUCCESS(Status))
+                    return -38;
+                *Vector++ = Page.Flags & 1;
+            }
+        }
+        else if (Advice == 4 && Info.Type == MEM_PRIVATE)
+        {
+            Status = NtProtectVirtualMemory(NtCurrentProcess(), &Part, &Size, PAGE_READWRITE, &Old);
+            if (!NT_SUCCESS(Status))
+                return LxError(Status);
+            RtlZeroMemory(Base, Size);
+            Status = NtProtectVirtualMemory(NtCurrentProcess(), &Part, &Size, Old, &Ignore);
+            if (!NT_SUCCESS(Status))
+                return LxError(Status);
+        }
+        Length -= Size;
+        Base += Size;
+    }
+    return 0;
+}
+
+LONG_PTR
+LxMemoryCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, ULONG_PTR E)
+{
+    LONG_PTR Result;
+
+    LxLockMemory();
+    switch (Number)
+    {
+        case LX_NR(163, 25, 216, 1156):
+            Result = Remap((PUCHAR)A, B, C, D, (PUCHAR)E);
+            break;
+        case LX_NR(219, 28, 233, 1209):
+            Result = Advise((PUCHAR)A, B, C, NULL);
+            break;
+        case LX_NR(218, 27, 232, 1208):
+            Result = C || !B ? Advise((PUCHAR)A, B, 0, (PUCHAR)C) : -14;
+            break;
+        case LX_NR(150, 149, 228, 1153):
+        case LX_NR(151, 150, 229, 1158):
+            Result = LockRange((PVOID)A, B, Number == LX_NR(150, 149, 228, 1153));
+            break;
+        case LX_NR(152, 151, 230, 1154):
+            Result = A ? LockAll(A) : -22;
+            break;
+        case LX_NR(153, 152, 231, 1159):
+            Result = LockAll(0);
+            break;
+        default:
+            Result = -38;
+    }
     LxUnlockMemory(FALSE);
     return Result;
 }

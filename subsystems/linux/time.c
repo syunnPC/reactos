@@ -137,7 +137,7 @@ LxTime(LONG_PTR *Result)
 LONG_PTR
 LxSleep(ULONG Id, ULONG Flags, PVOID Request, PVOID Remain, BOOLEAN Wide)
 {
-    LARGE_INTEGER Now, Delay;
+    LARGE_INTEGER Now, Delay, End;
     LX_TIME64 Value;
     NTSTATUS Status;
     LONG_PTR Error;
@@ -172,7 +172,21 @@ LxSleep(ULONG Id, ULONG Flags, PVOID Request, PVOID Remain, BOOLEAN Wide)
             return 0;
         Delay.QuadPart -= Now.QuadPart;
     }
-    Delay.QuadPart = -Delay.QuadPart;
-    Status = NtDelayExecution(FALSE, &Delay);
-    return LxError(Status);
+    End.QuadPart = min(Delay.QuadPart, MAXLONGLONG - Now.QuadPart) + Now.QuadPart;
+    for (;;)
+    {
+        Delay.QuadPart = Now.QuadPart - End.QuadPart;
+        Status = LxInterrupted() ? STATUS_ALERTED : NtDelayExecution(TRUE, &Delay);
+        if (Status != STATUS_ALERTED && Status != STATUS_USER_APC)
+            return LxError(Status);
+        Error = ReadClock(Id, &Now);
+        if (Error || Now.QuadPart >= End.QuadPart)
+            return Error;
+        if (LxInterrupted())
+        {
+            if (!Flags && Remain && StoreTime(Remain, Wide, End.QuadPart - Now.QuadPart, 1))
+                return -14;
+            return -4;
+        }
+    }
 }

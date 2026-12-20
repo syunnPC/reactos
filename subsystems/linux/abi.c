@@ -7,6 +7,7 @@
 #define _NTSYSTEM_
 #include <stdio.h>
 #include "lx.h"
+#include "signals.h"
 #include <ndk/kefuncs.h>
 #include <reactos/unix.h>
 #include <pseh/pseh2.h>
@@ -44,7 +45,7 @@ typedef struct _LX_THREAD
 #endif
     PULONG ClearTid, SetTid;
     LX_ROBUST_HEAD *Robust;
-    ULONGLONG Mask;
+    LX_SIGNAL_THREAD Signals;
 #ifdef _M_AMD64
     PVOID FsBase;
 #elif defined(_M_IX86)
@@ -68,6 +69,13 @@ static LX_THREAD *
 CurrentThread(VOID)
 {
     return NtCurrentTeb()->SubProcessTag;
+}
+
+LX_SIGNAL_THREAD *
+LxCurrentSignals(VOID)
+{
+    LX_THREAD *Thread = CurrentThread();
+    return Thread ? &Thread->Signals : NULL;
 }
 
 LONG_PTR
@@ -138,6 +146,7 @@ InitializeThread(LX_THREAD *Thread)
 
     NtCurrentTeb()->SubProcessTag = Thread;
     Thread->Tid = HandleToUlong(NtCurrentTeb()->ClientId.UniqueThread);
+    LxRegisterThread(&Thread->Signals);
     Status = NtSetInformationThread(NtCurrentThread(), ThreadElfDispatcher, &Entry, sizeof(Entry));
     if (!NT_SUCCESS(Status))
         return Status;
@@ -166,12 +175,18 @@ LxAfterForkThread(PVOID Original, PULONG ClearTid)
         Thread = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*Thread));
     if (!Thread)
         return STATUS_NO_MEMORY;
+    if (!Original)
+        RtlCopyMemory(Thread->Signals.Name, LxName, sizeof(LxName));
+    else
+        RtlCopyMemory(LxName, Thread->Signals.Name, sizeof(LxName));
+    Thread->Signals.Leader = TRUE;
     RtlInitializeSRWLock(&ThreadLock);
     Threads = Thread;
     Thread->Next = NULL;
     Thread->Worker = FALSE;
     Thread->Robust = NULL;
     Thread->ClearTid = ClearTid;
+    RtlCopyMemory(&Thread->Signals.Mask, NtCurrentTeb()->UserReserved, sizeof(Thread->Signals.Mask));
     return InitializeThread(Thread);
 }
 
@@ -255,6 +270,7 @@ LxFinishThread(ULONG Code, BOOLEAN Group)
     }
 #endif
     CleanupThread(Thread);
+    LxRemoveThread(&Thread->Signals, Group);
     RtlAcquireSRWLockExclusive(&ThreadLock);
     for (Link = &Threads; *Link != Thread; Link = &(*Link)->Next)
         ;
@@ -325,7 +341,6 @@ StartThread(PVOID Argument)
 #endif
     if (!NT_SUCCESS(Status))
         return LxFinishThread(1, FALSE);
-    RtlCopyMemory(NtCurrentTeb()->UserReserved, &Thread->Mask, sizeof(Thread->Mask));
     if (Thread->SetTid)
         LxCopyOut(Thread->SetTid, &Thread->Tid, sizeof(Thread->Tid));
 #if defined(_M_AMD64) || defined(_M_IX86)
@@ -372,7 +387,8 @@ LxCloneThread(ULONG Flags, ULONG_PTR Stack, PULONG ParentTid, PULONG ChildTid, U
     if (!Thread)
         return -12;
     Thread->Worker = TRUE;
-    RtlCopyMemory(&Thread->Mask, NtCurrentTeb()->UserReserved, sizeof(Thread->Mask));
+    Thread->Signals.Mask = CurrentThread()->Signals.Mask;
+    RtlCopyMemory(Thread->Signals.Name, CurrentThread()->Signals.Name, sizeof(LxName));
     if (Flags & LX_CLONE_CHILD_CLEARTID)
         Thread->ClearTid = ChildTid;
     if (Flags & LX_CLONE_CHILD_SETTID)
@@ -496,6 +512,9 @@ LxInitialize(ULONG Uid, ULONG Gid, PULONG_PTR Argv0, PCHAR *ExecName)
     if (!NT_SUCCESS(Status))
         return Status;
     Status = LxInitializeProcess();
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = LxStartSignals(FALSE);
     if (!NT_SUCCESS(Status))
         return Status;
     return LxAfterForkThread(NULL, NULL);
@@ -766,6 +785,18 @@ SystemCall(PULONG_PTR Frame)
             return Status == STATUS_NO_YIELD_PERFORMED ? 0 : LxError(Status);
         case LX_NR(122, 63, 160, 1130):
             return Uname((PCHAR)A);
+        case LX_NR(386, 334, 293, 1357):
+            return -38;
+        case LX_NR(375, 324, 283, 1344):
+            if (B)
+                return -22;
+            if (!A)
+                return 1 | 8 | 16;
+            if (A != 1 && A != 8 && A != 16)
+                return -22;
+            if (A != 16)
+                NtFlushProcessWriteBuffers();
+            return 0;
         case LX_NR(355, 318, 278, 1339):
             return RandomBytes((PVOID)A, B, (ULONG)C);
         case LX_NR(192, 9, 222, 1151):
@@ -839,7 +870,18 @@ SystemCall(PULONG_PTR Frame)
             return LxSleep(1, 0, (PVOID)A, (PVOID)B, sizeof(A) == 8);
         case LX_NR(267, 230, 115, 1256):
             return LxSleep((ULONG)A, (ULONG)B, (PVOID)C, (PVOID)D, sizeof(A) == 8);
+        case LX_NR(163, 25, 216, 1156):
+        case LX_NR(219, 28, 233, 1209):
+        case LX_NR(218, 27, 232, 1208):
+        case LX_NR(150, 149, 228, 1153):
+        case LX_NR(151, 150, 229, 1158):
+        case LX_NR(152, 151, 230, 1154):
+        case LX_NR(153, 152, 231, 1159):
+            return LxMemoryCall(Number, A, B, C, D, E);
         default:
+            Result = LxSignalCall(Number, A, B, C, D, Frame);
+            if (Result != -38)
+                return Result;
             Result = LxProcessSystemCall(Number, A, B, C, D, E, F, Frame);
             if (Result != -38)
                 return Result;
@@ -852,6 +894,7 @@ LxDispatch(PULONG_PTR Args)
 {
     LONG_PTR Result;
 
+    LxCurrentSignals()->Busy = 1;
     _SEH2_TRY
     {
         Result = SystemCall(Args);
@@ -864,6 +907,7 @@ LxDispatch(PULONG_PTR Args)
         Result = -14;
     }
     _SEH2_END;
+    LxDispatchSignals(Args, Result);
     Args[0] = LxTakeChildStack();
     return Result;
 }
@@ -942,7 +986,7 @@ LxIa64Invoke(PCONTEXT Context)
         Thread->StoreBase = Args[2];
         Thread->StoreTop = Args[0];
     }
-    if (Context->IntT6 == 1128 || Context->IntT6 == 1213)
+    if (Context->IntT6 == 1128 || Context->IntT6 == 1213 || Context->IntT6 == 1459)
         PrepareBackingStore(Thread->StoreBase, Thread->StoreTop);
     if (Args[0])
     {
@@ -960,7 +1004,7 @@ LxIa64Dispatch(PCONTEXT Context)
 
     /* An ELF data section used as a clone2 stack can become read-only
      * during fork. Run the clone on a private NT register backing store. */
-    if (Thread->StoreBase && (Context->IntT6 == 1128 || Context->IntT6 == 1213))
+    if (Thread->StoreBase && (Context->IntT6 == 1128 || Context->IntT6 == 1213 || Context->IntT6 == 1459))
     {
         if (!Thread->CloneStore)
         {
