@@ -1,0 +1,548 @@
+/*
+ * PROJECT:     ReactOS Linux Environment Subsystem
+ * LICENSE:     GPL-2.0-or-later
+ * PURPOSE:     Linux memory files, event counters and interval timers
+ */
+
+#define _NTSYSTEM_
+#include <stdio.h>
+#include "lx.h"
+#include "fileabi.h"
+#include "file.h"
+#include <ndk/kefuncs.h>
+
+#define LX_SECOND 10000000LL
+#define LX_EPOCH 116444736000000000LL
+#define LX_SEAL_SEAL 1
+#define LX_SEAL_SHRINK 2
+#define LX_SEAL_GROW 4
+#define LX_SEAL_WRITE 8
+#define LX_SEAL_FUTURE_WRITE 16
+
+NTSTATUS
+LxAttachState(LX_FILE *File, HANDLE Section)
+{
+    SIZE_T Bytes = 0;
+
+    File->Shared = Section;
+    return NtMapViewOfSection(
+        Section, NtCurrentProcess(), (PVOID *)&File->State, 0, 0, NULL, &Bytes, ViewShare, 0, PAGE_READWRITE);
+}
+
+/* The control page belongs to the open file description. Its handles and
+ * the data object are always transferred together, including across exec. */
+LONG
+LxNewIpcFile(LX_TYPE Type, ULONG Flags, ULONG Extra, LX_FILE **Result)
+{
+    HANDLE Section;
+    OBJECT_ATTRIBUTES Attributes;
+    LARGE_INTEGER Size;
+    LX_FILE *File;
+    NTSTATUS Status;
+
+    File = LxNewFile(NULL, LX_O_RDWR | Flags, Type, NULL);
+    if (!File)
+        return -12;
+    InitializeObjectAttributes(&Attributes, NULL, OBJ_INHERIT, NULL, NULL);
+    Size.QuadPart = sizeof(LX_STATE) + Extra;
+    Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, &Attributes, &Size, PAGE_READWRITE, SEC_COMMIT, NULL);
+    if (NT_SUCCESS(Status))
+        Status = LxAttachState(File, Section);
+    if (NT_SUCCESS(Status))
+    {
+        File->State->Flags = File->Flags;
+        switch (Type)
+        {
+            case LxMemfd:
+                /* Pagefile sections cannot be extended by MmExtendSection.
+                 * Only touched pages need backing storage. */
+                Size.QuadPart = LX_MEM_LIMIT;
+                Status = NtCreateSection(
+                    &File->Handle, SECTION_ALL_ACCESS, &Attributes, &Size, PAGE_READWRITE, SEC_COMMIT, NULL);
+                break;
+            case LxTimer:
+                Status = NtCreateTimer(&File->Handle, TIMER_ALL_ACCESS, &Attributes, NotificationTimer);
+                break;
+            case LxEvent:
+            case LxSocket:
+                Status = NtCreateEvent(&File->Handle, EVENT_ALL_ACCESS, &Attributes, NotificationEvent, FALSE);
+                break;
+            default:
+                break;
+        }
+    }
+    if (!NT_SUCCESS(Status))
+    {
+        LxRelease(File);
+        return LxError(Status);
+    }
+    *Result = File;
+    return 0;
+}
+
+static LONG
+MemCreate(PCSTR Name, ULONG Flags)
+{
+    LX_FILE *File;
+    CHAR Byte;
+    LONG Result;
+    ULONG i;
+
+    if (Flags & ~3)
+        return -22;
+    for (i = 0; i <= 249; ++i)
+    {
+        if (!FileCopyIn(&Byte, Name + i, 1))
+            return -14;
+        if (!Byte)
+            break;
+    }
+    if (i > 249)
+        return -22;
+    Result = LxNewIpcFile(LxMemfd, 0, 0, &File);
+    if (Result)
+        return Result;
+    File->State->Seals = Flags & 2 ? 0 : LX_SEAL_SEAL;
+    return LxInstall(File, 0, FALSE, Flags & 1);
+}
+
+/* A shared mapping may outlive every descriptor. Keep one handle per
+ * writable view so fork, munmap and process exit update the count in NT. */
+static NTSTATUS
+MemWriters(ULONGLONG Id, PHANDLE Writer, BOOLEAN Create)
+{
+    WCHAR Buffer[64];
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+
+    _snwprintf(Buffer, RTL_NUMBER_OF(Buffer), L"\\RPC Control\\LxMem-%08lx%08lx", (ULONG)(Id >> 32), (ULONG)Id);
+    RtlInitUnicodeString(&Name, Buffer);
+    InitializeObjectAttributes(&Attributes, &Name, Create ? OBJ_OPENIF | OBJ_INHERIT : 0, NULL, NULL);
+    if (Create)
+        return NtCreateEvent(Writer, SYNCHRONIZE, &Attributes, NotificationEvent, FALSE);
+    return NtOpenEvent(Writer, SYNCHRONIZE, &Attributes);
+}
+
+NTSTATUS
+LxMemMapping(LX_FILE *File, PHANDLE Writer, BOOLEAN Writable)
+{
+    if (!Writer)
+        return STATUS_SUCCESS;
+    if (File->State->Seals & (LX_SEAL_WRITE | LX_SEAL_FUTURE_WRITE))
+        return Writable ? STATUS_PRIVILEGE_NOT_HELD : STATUS_SUCCESS;
+    return MemWriters(File->Id, Writer, TRUE);
+}
+
+LONG
+LxSeals(LX_FILE *File, ULONG Command, ULONG Value)
+{
+    LONG Result = 0;
+    HANDLE Writer;
+
+    if (File->Type != LxMemfd)
+        return -22;
+    LxIpcLock();
+    if (Command == 1034)
+        Result = File->State->Seals;
+    else if (Value & ~31)
+        Result = -22;
+    else if (File->State->Seals & LX_SEAL_SEAL)
+        Result = -1;
+    else if ((Value & LX_SEAL_WRITE) && NT_SUCCESS(MemWriters(File->Id, &Writer, FALSE)))
+    {
+        NtClose(Writer);
+        Result = -16;
+    }
+    else
+        File->State->Seals |= Value;
+    LxIpcUnlock();
+    return Result;
+}
+
+static LONG
+MemCopy(LX_FILE *File, PVOID Buffer, ULONG Length, BOOLEAN Write, LONGLONG Offset)
+{
+    PVOID View = NULL;
+    SIZE_T Prefix = Offset & (MM_ALLOCATION_GRANULARITY - 1);
+    SIZE_T Bytes = Length + Prefix;
+    LARGE_INTEGER Start;
+    NTSTATUS Status;
+    LONG Result = 0;
+
+    if (!Length)
+        return 0;
+    Start.QuadPart = Offset - Prefix;
+    Status =
+        NtMapViewOfSection(File->Handle, NtCurrentProcess(), &View, 0, 0, &Start, &Bytes, ViewUnmap, 0, PAGE_READWRITE);
+    if (!NT_SUCCESS(Status))
+        return LxError(Status);
+    if (!Buffer && Write)
+        RtlZeroMemory((PUCHAR)View + Prefix, Length);
+    else if (Write)
+        Result = FileCopyIn((PUCHAR)View + Prefix, Buffer, Length) ? 0 : -14;
+    else
+        Result = FileCopyOut(Buffer, (PUCHAR)View + Prefix, Length);
+    NtUnmapViewOfSection(NtCurrentProcess(), View);
+    return Result;
+}
+
+LONG
+LxMemTruncate(LX_FILE *File, LONGLONG Size)
+{
+    LX_STATE *State = File->State;
+    LONG Result = 0;
+
+    LxIpcLock();
+    if (Size < 0)
+        Result = -22;
+    else if (Size > LX_MEM_LIMIT)
+        Result = -27;
+    else if (
+        (Size < State->Size && (State->Seals & LX_SEAL_SHRINK)) ||
+        (Size > State->Size && (State->Seals & LX_SEAL_GROW)))
+        Result = -1;
+    else if (Size < State->Size)
+        Result = MemCopy(File, NULL, State->Size - Size, TRUE, Size);
+    if (!Result)
+        State->Size = Size;
+    LxIpcUnlock();
+    return Result;
+}
+
+LONG_PTR
+LxMemSeek(LX_FILE *File, LONGLONG Offset, ULONG Whence, PLONGLONG Result)
+{
+    LONGLONG Base;
+    LONG_PTR Value;
+
+    LxIpcLock();
+    Base = Whence == 2 ? File->State->Size : Whence == 1 ? File->State->Offset : 0;
+    if (Whence > 2 || Offset < -Base || Offset > MAXLONGLONG - Base)
+        Value = -22;
+    else if (!Result && Base + Offset > MAXLONG_PTR)
+        Value = -75;
+    else
+    {
+        File->State->Offset = Base + Offset;
+        Value = Result ? FileCopyOut(Result, &File->State->Offset, sizeof(*Result)) : (LONG_PTR)(Base + Offset);
+    }
+    LxIpcUnlock();
+    return Value;
+}
+
+static LONG
+MemIo(LX_FILE *File, LX_IOVEC *Vector, ULONG Count, BOOLEAN Write, BOOLEAN Positioned, LONGLONG Offset)
+{
+    LX_STATE *State = File->State;
+    LONG Total = 0, Result = 0;
+    ULONG Length, i;
+    LX_IOVEC Io;
+    LONGLONG Limit;
+
+    LxIpcLock();
+    if (!Positioned)
+        Offset = State->Offset;
+    if (Write && (State->Flags & LX_O_APPEND))
+        Offset = State->Size;
+    Limit = Write ? LX_MEM_LIMIT : State->Size;
+    for (i = 0; i < Count; ++i)
+    {
+        if (!FileCopyIn(&Io, Vector + i, sizeof(Io)))
+        {
+            Result = -14;
+            break;
+        }
+        if (!Io.Length)
+            continue;
+        if (Offset >= Limit)
+        {
+            Result = Write ? -27 : 0;
+            break;
+        }
+        Length = min(Io.Length, (SIZE_T)(Limit - Offset));
+        if (Write && ((State->Seals & (LX_SEAL_WRITE | LX_SEAL_FUTURE_WRITE)) ||
+                      ((State->Seals & LX_SEAL_GROW) && Offset + Length > State->Size)))
+        {
+            Result = -1;
+            break;
+        }
+        Result = Io.Base ? MemCopy(File, Io.Base, Length, Write, Offset) : -14;
+        if (Result)
+            break;
+        Offset += Length;
+        Total += Length;
+        if (Write)
+            State->Size = max(State->Size, Offset);
+    }
+    if (!Positioned && Total)
+        State->Offset = Offset;
+    LxIpcUnlock();
+    return Total ? Total : Result;
+}
+
+static LONG
+CounterCreate(LX_TYPE Type, ULONG Initial, ULONG Flags)
+{
+    LX_FILE *File;
+    LONG Result;
+
+    if (Flags & ~(LX_FD_FLAGS | (Type == LxEvent ? 1 : 0)))
+        return -22;
+    if (Type == LxTimer && Initial != 0 && Initial != 1 && Initial != 7)
+        return -22;
+    Result = LxNewIpcFile(Type, Flags & LX_O_NONBLOCK, 0, &File);
+    if (Result)
+        return Result;
+    if (Type == LxEvent)
+    {
+        File->State->Counter = Initial;
+        File->State->Semaphore = Flags & 1;
+        if (Initial)
+            NtSetEvent(File->Handle, NULL);
+    }
+    else
+        File->State->Clock = Initial;
+    return LxInstall(File, 0, FALSE, !!(Flags & LX_O_CLOEXEC));
+}
+
+static LONGLONG
+TimerNow(LX_STATE *State)
+{
+    LARGE_INTEGER Now;
+    if (State->Clock)
+        return LxMonotonicTime();
+    NtQuerySystemTime(&Now);
+    return Now.QuadPart - LX_EPOCH;
+}
+
+/* Use the original deadline to count missed ticks without rounding a
+ * sub-millisecond period to the native timer's millisecond period. */
+static NTSTATUS
+ArmTimer(LX_FILE *File)
+{
+    LX_STATE *State = File->State;
+    LARGE_INTEGER Due;
+    if (!State->Due)
+    {
+        /* Cancelling a signalled notification timer leaves it signalled.
+         * Setting it first clears the signal for the next blocking read. */
+        Due.QuadPart = MAXLONGLONG;
+        NtSetTimer(File->Handle, &Due, NULL, NULL, FALSE, 0, NULL);
+        return NtCancelTimer(File->Handle, NULL);
+    }
+    if (State->Clock)
+    {
+        Due.QuadPart = TimerNow(State) - State->Due;
+        Due.QuadPart = min(-1, Due.QuadPart);
+    }
+    else
+        Due.QuadPart = State->Due + LX_EPOCH;
+    return NtSetTimer(File->Handle, &Due, NULL, NULL, FALSE, 0, NULL);
+}
+
+static LONG
+TimerControl(ULONG Fd, ULONG Flags, PUCHAR Set, PVOID Get, BOOLEAN Wide)
+{
+    LX_FILE *File = LxLookup(Fd);
+    LX_STATE *State;
+    LONGLONG Initial = 0, Period = 0, Values[4], Remaining, Now;
+    LONG Result = 0;
+
+    if (!File)
+        return -9;
+    if (File->Type != LxTimer || (Flags & ~1))
+    {
+        Result = -22;
+        goto Done;
+    }
+    if (Set)
+    {
+        Result = LxReadTimeout(Set, Wide, TRUE, &Period);
+        if (!Result)
+            Result = LxReadTimeout(Set + (Wide ? 16 : 8), Wide, TRUE, &Initial);
+        if (Result)
+            goto Done;
+    }
+    LxIpcLock();
+    State = File->State;
+    Now = TimerNow(State);
+    if (Get)
+    {
+        Remaining = State->Due - Now;
+        if (State->Due && Remaining <= 0 && State->Interval)
+            Remaining = State->Interval + Remaining % State->Interval;
+        Remaining = max(Remaining, 0);
+        Values[0] = State->Interval / LX_SECOND;
+        Values[1] = State->Interval % LX_SECOND * 100;
+        Values[2] = Remaining / LX_SECOND;
+        Values[3] = Remaining % LX_SECOND * 100;
+        if (Wide)
+            Result = FileCopyOut(Get, Values, sizeof(Values));
+        else
+        {
+            LONG Small[] = {Values[0], Values[1], Values[2], Values[3]};
+            Result = FileCopyOut(Get, Small, sizeof(Small));
+        }
+    }
+    if (Set && !Result)
+    {
+        if (Initial && !(Flags & 1))
+            Initial = min(Initial, MAXLONGLONG - Now) + Now;
+        State->Due = min(Initial, MAXLONGLONG - LX_EPOCH);
+        State->Interval = Period;
+        State->Sequence++;
+        Result = LxError(ArmTimer(File));
+        LxNotify();
+    }
+    LxIpcUnlock();
+Done:
+    LxRelease(File);
+    return Result;
+}
+
+LONG
+LxIpcEvents(LX_FILE *File, PULONG Sequence)
+{
+    LX_STATE *State = File->State;
+    LONG Events = 0;
+
+    LxIpcLock();
+    if (File->Type == LxEvent)
+    {
+        if (State->Counter)
+            Events |= LX_POLLIN | LX_POLLRDNORM;
+        if (State->Counter < (~0ULL) - 1)
+            Events |= LX_POLLOUT | LX_POLLWRNORM;
+    }
+    else if (File->Type == LxTimer && State->Due && TimerNow(State) >= State->Due)
+        Events = LX_POLLIN | LX_POLLRDNORM;
+    if (Sequence)
+        *Sequence = State->Sequence;
+    LxIpcUnlock();
+    return Events;
+}
+
+static LONG
+CounterIo(LX_FILE *File, LX_IOVEC *Vector, ULONG Count, BOOLEAN Write)
+{
+    LX_STATE *State = File->State;
+    ULONGLONG Value = 0;
+    LX_IOVEC Io;
+    LONG Result;
+    HANDLE Wait;
+    LONGLONG Now;
+
+    if (!Count)
+        return 0;
+    if (!FileCopyIn(&Io, Vector, sizeof(Io)))
+        return -14;
+    if (Io.Length < sizeof(Value) || (Write && (Io.Length != sizeof(Value) || File->Type == LxTimer)))
+        return -22;
+    if (Write && !FileCopyIn(&Value, Io.Base, sizeof(Value)))
+        return -14;
+    if (Value == (~0ULL))
+        return -22;
+    for (;;)
+    {
+        Result = -11;
+        LxIpcLock();
+        if (File->Type == LxTimer)
+        {
+            Now = TimerNow(State);
+            if (State->Due && State->Due <= Now)
+            {
+                Value = 1 + (State->Interval ? (Now - State->Due) / State->Interval : 0);
+                Result = FileCopyOut(Io.Base, &Value, sizeof(Value));
+                if (!Result)
+                {
+                    State->Due = State->Interval ? State->Due + State->Interval * Value : 0;
+                    ArmTimer(File);
+                }
+            }
+        }
+        else if (Write)
+        {
+            if (Value < (~0ULL) - State->Counter)
+            {
+                State->Counter += Value;
+                if (State->Counter)
+                    NtSetEvent(File->Handle, NULL);
+                Result = 0;
+            }
+        }
+        else if (State->Counter)
+        {
+            Value = State->Semaphore ? 1 : State->Counter;
+            Result = FileCopyOut(Io.Base, &Value, sizeof(Value));
+            if (!Result && !(State->Counter -= Value))
+                NtClearEvent(File->Handle);
+        }
+        if (!Result)
+        {
+            if (File->Type == LxTimer || Write || !State->Counter)
+                State->Sequence++;
+            LxNotify();
+            Result = sizeof(Value);
+        }
+        if (Result != -11 || (State->Flags & LX_O_NONBLOCK))
+        {
+            LxIpcUnlock();
+            return Result;
+        }
+        Wait = Write ? LxWatchChanges() : File->Handle;
+        LxIpcUnlock();
+        if (!Wait)
+            return -12;
+        Result = LxError(NtWaitForSingleObject(Wait, FALSE, NULL));
+        if (Write)
+            NtClose(Wait);
+        if (Result)
+            return Result;
+    }
+}
+
+LONG
+LxIpcIo(LX_FILE *File, LX_IOVEC *Vector, ULONG Count, BOOLEAN Write, BOOLEAN Positioned, LONGLONG Offset)
+{
+    if (File->Type == LxMemfd)
+        return MemIo(File, Vector, Count, Write, Positioned, Offset);
+    if (Positioned)
+        return -29;
+    if (File->Type == LxSocket)
+        return LxSocketIo(File, Vector, Count, Write);
+    if (File->Type == LxEpoll)
+        return -22;
+    return CounterIo(File, Vector, Count, Write);
+}
+
+LONG_PTR
+LxIpcSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, ULONG_PTR E, ULONG_PTR F)
+{
+    LONG_PTR Result;
+    switch (Number)
+    {
+        case LX_NR(356, 319, 279, 1340):
+            return MemCreate((PCSTR)A, B);
+#ifndef _M_ARM64
+        case LX_LEGACY_NR(323, 284, 1309):
+            return CounterCreate(LxEvent, A, 0);
+#endif
+        case LX_NR(328, 290, 19, 1314):
+            return CounterCreate(LxEvent, A, B);
+        case LX_NR(322, 283, 85, 1310):
+            return CounterCreate(LxTimer, A, B);
+#ifdef _M_IX86
+        case 411:
+            return C ? TimerControl(A, B, (PUCHAR)C, (PVOID)D, TRUE) : -14;
+        case 410:
+            return B ? TimerControl(A, 0, NULL, (PVOID)B, TRUE) : -14;
+#endif
+        case LX_NR(325, 286, 86, 1311):
+            return C ? TimerControl(A, B, (PUCHAR)C, (PVOID)D, sizeof(A) == 8) : -14;
+        case LX_NR(326, 287, 87, 1312):
+            return B ? TimerControl(A, 0, NULL, (PVOID)B, sizeof(A) == 8) : -14;
+        default:
+            Result = LxEpollCall(Number, A, B, C, D, E, F);
+            return Result == -38 ? LxSocketCall(Number, A, B, C, D, E, F) : Result;
+    }
+}

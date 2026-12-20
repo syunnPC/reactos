@@ -9,6 +9,7 @@
 #include <wchar.h>
 #include "lx.h"
 #include "fileabi.h"
+#include "file.h"
 #include <ndk/kefuncs.h>
 #include <reactos/unix.h>
 #include <reactos/libs/ntcon.h>
@@ -35,21 +36,9 @@ RtlUnicodeToUTF8N(PCHAR Destination, ULONG Capacity, PULONG Written, PCWSTR Sour
 #define LX_LOCK(Lock) RtlEnterCriticalSection(&(Lock))
 #define LX_UNLOCK(Lock) RtlLeaveCriticalSection(&(Lock))
 
-typedef enum
-{
-    LxRegular,
-    LxDirectory,
-    LxPipe,
-    LxTerminal,
-    LxNull,
-    LxZero,
-    LxRandom,
-    LxUrandom
-} LX_TYPE;
-
 /* FileIdFullDirectoryInformation extends the common directory record
  * after FileNameLength. Older filesystems only supply the common fields. */
-typedef struct
+struct _LX_DIRECTORY_ENTRY
 {
     ULONG NextEntryOffset, FileIndex;
     LARGE_INTEGER CreationTime, LastAccessTime, LastWriteTime, ChangeTime;
@@ -57,25 +46,9 @@ typedef struct
     ULONG FileAttributes, FileNameLength, EaSize;
     LARGE_INTEGER FileId;
     WCHAR FileName[1];
-} LX_DIRECTORY_ENTRY;
+};
 
 C_ASSERT(FIELD_OFFSET(LX_DIRECTORY_ENTRY, FileName) == 80);
-
-/* dup shares the open file description. Only FD_CLOEXEC belongs to a slot. */
-typedef struct
-{
-    HANDLE Handle;
-    LONG References;
-    ULONG First;
-    ULONG Flags;
-    LX_TYPE Type;
-    DEVICE_TYPE Device;
-    RTL_CRITICAL_SECTION Lock;
-    PWSTR Path;
-    LX_DIRECTORY_ENTRY *Entry;
-    ULONGLONG Position;
-    BOOLEAN Pending, BasicEntries;
-} LX_FILE;
 
 typedef struct
 {
@@ -108,16 +81,16 @@ Free(PVOID Buffer)
 }
 
 /* Keep faults in user buffers out of critical sections and cleanup paths. */
-static BOOLEAN
-CopyIn(PVOID Destination, const VOID *Source, SIZE_T Size)
+BOOLEAN
+FileCopyIn(PVOID Destination, const VOID *Source, SIZE_T Size)
 {
     if (!LxAccessible((PVOID)Source, Size, FALSE))
         return FALSE;
     return NT_SUCCESS(NtReadVirtualMemory(NtCurrentProcess(), (PVOID)Source, Destination, Size, NULL));
 }
 
-static LONG
-CopyOut(PVOID Destination, const VOID *Source, SIZE_T Size)
+LONG
+FileCopyOut(PVOID Destination, const VOID *Source, SIZE_T Size)
 {
     if (!LxAccessible(Destination, Size, TRUE))
         return -14;
@@ -177,8 +150,8 @@ Duplicate(HANDLE Source, PHANDLE Destination)
         NtCurrentProcess(), Source, NtCurrentProcess(), Destination, 0, OBJ_INHERIT, DUPLICATE_SAME_ACCESS);
 }
 
-static LX_FILE *
-NewFile(HANDLE Handle, ULONG Flags, LX_TYPE Type, PWSTR Path)
+LX_FILE *
+LxNewFile(HANDLE Handle, ULONG Flags, LX_TYPE Type, PWSTR Path)
 {
     LX_FILE *File = Allocate(sizeof(*File));
 
@@ -189,6 +162,11 @@ NewFile(HANDLE Handle, ULONG Flags, LX_TYPE Type, PWSTR Path)
         Free(File);
         return NULL;
     }
+    {
+        LUID Id;
+        NtAllocateLocallyUniqueId(&Id);
+        File->Id = ((ULONGLONG)(ULONG)Id.HighPart << 32) | Id.LowPart;
+    }
     File->References = 1;
     File->Handle = Handle;
     File->Flags = Flags & ~(LX_O_CREAT | LX_O_EXCL | LX_O_TRUNC | LX_O_CLOEXEC);
@@ -197,11 +175,17 @@ NewFile(HANDLE Handle, ULONG Flags, LX_TYPE Type, PWSTR Path)
     return File;
 }
 
-static VOID
-Release(LX_FILE *File)
+VOID
+LxRelease(LX_FILE *File)
 {
     if (File && !InterlockedDecrement(&File->References))
     {
+        if (File->Type == LxSocket)
+            LxCloseSocket(File);
+        if (File->State)
+            NtUnmapViewOfSection(NtCurrentProcess(), File->State);
+        if (File->Shared)
+            NtClose(File->Shared);
         if (File->Handle)
             NtClose(File->Handle);
         RtlDeleteCriticalSection(&File->Lock);
@@ -211,8 +195,8 @@ Release(LX_FILE *File)
     }
 }
 
-static LX_FILE *
-Lookup(ULONG Fd)
+LX_FILE *
+LxLookup(ULONG Fd)
 {
     LX_FILE *File;
 
@@ -225,26 +209,37 @@ Lookup(ULONG Fd)
 }
 
 NTSTATUS
-LxReferenceFile(LONG Fd, PHANDLE Handle)
+LxReferenceFile(LONG Fd, PHANDLE Handle, PULONGLONG Id, PULONGLONG Length, PHANDLE Writer, BOOLEAN Writable)
 {
-    LX_FILE *File = Lookup(Fd);
+    LX_FILE *File = LxLookup(Fd);
     NTSTATUS Status = STATUS_INVALID_HANDLE;
 
     if (File)
     {
-        if (File->Type == LxRegular && !(File->Flags & LX_O_PATH))
+        if (File->Type == LxMemfd)
+        {
+            LxIpcLock();
+            *Id = File->Id;
+            *Length = File->State->Size;
+            Status = LxMemMapping(File, Writer, Writable);
+            if (NT_SUCCESS(Status))
+                Status = NtDuplicateObject(
+                    NtCurrentProcess(), File->Handle, NtCurrentProcess(), Handle, 0, 0, DUPLICATE_SAME_ACCESS);
+            LxIpcUnlock();
+        }
+        else if (File->Type == LxRegular && !(File->Flags & LX_O_PATH))
             Status = NtDuplicateObject(
                 NtCurrentProcess(), File->Handle, NtCurrentProcess(), Handle, 0, 0, DUPLICATE_SAME_ACCESS);
         else
             Status = STATUS_INVALID_DEVICE_REQUEST;
-        Release(File);
+        LxRelease(File);
     }
     return Status;
 }
 
 /* Consume one reference, including on failure. */
-static LONG
-Install(LX_FILE *File, ULONG Fd, BOOLEAN Exact, BOOLEAN CloseOnExec)
+LONG
+LxInstall(LX_FILE *File, ULONG Fd, BOOLEAN Exact, BOOLEAN CloseOnExec)
 {
     LX_FD *Slots;
     LX_FILE *Previous = NULL;
@@ -279,12 +274,12 @@ Install(LX_FILE *File, ULONG Fd, BOOLEAN Exact, BOOLEAN CloseOnExec)
     Result = Fd;
 Done:
     LX_UNLOCK(TableLock);
-    Release(Result < 0 ? File : Previous);
+    LxRelease(Result < 0 ? File : Previous);
     return Result;
 }
 
-static LONG
-Close(ULONG Fd)
+LONG
+LxClose(ULONG Fd)
 {
     LX_FILE *File = NULL;
 
@@ -295,7 +290,7 @@ Close(ULONG Fd)
         Table[Fd].File = NULL;
     }
     LX_UNLOCK(TableLock);
-    Release(File);
+    LxRelease(File);
     return File ? 0 : -9;
 }
 
@@ -308,15 +303,15 @@ Dup(ULONG Fd, LONG NewFd, BOOLEAN Exact, ULONG Flags)
         return Exact ? -9 : -22;
     if (Flags & ~LX_O_CLOEXEC)
         return -22;
-    File = Lookup(Fd);
+    File = LxLookup(Fd);
     if (!File)
         return -9;
     if (Exact && Fd == NewFd)
     {
-        Release(File);
+        LxRelease(File);
         return Fd;
     }
-    return Install(File, NewFd, Exact, !!Flags);
+    return LxInstall(File, NewFd, Exact, !!Flags);
 }
 
 static DEVICE_TYPE
@@ -336,7 +331,9 @@ typedef struct
 {
     ULONG Fd, First, Flags;
     LX_TYPE Type;
-    HANDLE Handle;
+    HANDLE Handle, Shared;
+    ULONGLONG Id;
+    ULONG Socket;
     ULONGLONG Position;
     ULONG PathBytes, EntryBytes;
 } LX_SAVED_FILE;
@@ -459,6 +456,11 @@ LxExportFiles(PRTL_USER_PROCESS_INFORMATION Child)
             Status = PassHandle(Process, File->Handle, &Item->Handle);
             if (!NT_SUCCESS(Status))
                 goto Unmap;
+            Status = PassHandle(Process, File->Shared, &Item->Shared);
+            if (!NT_SUCCESS(Status))
+                goto Unmap;
+            Item->Id = File->Id;
+            Item->Socket = File->Socket;
             Item->Flags = File->Flags;
             Item->Type = File->Type;
             if (File->Path)
@@ -537,7 +539,7 @@ ImportTable(LX_SAVED_TABLE *Saved, SIZE_T Size)
                 RtlCopyMemory(Path, Data, Item->PathBytes);
                 Data += Item->PathBytes;
             }
-            File = NewFile(Item->Handle, Item->Flags, Item->Type, Path);
+            File = LxNewFile(Item->Handle, Item->Flags, Item->Type, Path);
             if (!File)
             {
                 Free(Path);
@@ -545,25 +547,32 @@ ImportTable(LX_SAVED_TABLE *Saved, SIZE_T Size)
             }
             if (File->Type == LxTerminal)
                 File->Device = DeviceType(File->Handle);
+            File->Id = Item->Id;
+            File->Socket = Item->Socket;
+            if (Item->Shared && !NT_SUCCESS(LxAttachState(File, Item->Shared)))
+            {
+                LxRelease(File);
+                return STATUS_NO_MEMORY;
+            }
             File->Position = Item->Position;
             if (Item->EntryBytes)
             {
                 if (Item->EntryBytes > End - Data || Item->EntryBytes > LX_ENTRY_SIZE ||
                     Item->EntryBytes < FIELD_OFFSET(LX_DIRECTORY_ENTRY, FileName))
                 {
-                    Release(File);
+                    LxRelease(File);
                     return STATUS_INVALID_PARAMETER;
                 }
                 File->Entry = Allocate(LX_ENTRY_SIZE);
                 if (!File->Entry)
                 {
-                    Release(File);
+                    LxRelease(File);
                     return STATUS_NO_MEMORY;
                 }
                 RtlCopyMemory(File->Entry, Data, Item->EntryBytes);
                 if (File->Entry->FileNameLength != Item->EntryBytes - FIELD_OFFSET(LX_DIRECTORY_ENTRY, FileName))
                 {
-                    Release(File);
+                    LxRelease(File);
                     return STATUS_INVALID_PARAMETER;
                 }
                 File->Pending = TRUE;
@@ -572,11 +581,11 @@ ImportTable(LX_SAVED_TABLE *Saved, SIZE_T Size)
         }
         else
         {
-            File = Lookup(Item->First);
+            File = LxLookup(Item->First);
             if (!File)
                 return STATUS_INVALID_PARAMETER;
         }
-        if (Install(File, Item->Fd, TRUE, FALSE) < 0)
+        if (LxInstall(File, Item->Fd, TRUE, FALSE) < 0)
             return STATUS_NO_MEMORY;
     }
     return STATUS_SUCCESS;
@@ -610,6 +619,26 @@ ResetLock(PRTL_CRITICAL_SECTION Lock)
 }
 
 VOID
+LxLockFiles(VOID)
+{
+    LxIpcLock();
+    LX_LOCK(TableLock);
+}
+
+VOID
+LxUnlockFiles(ULONG ChildPid)
+{
+    ULONG Fd;
+
+    if (ChildPid)
+        for (Fd = 0; Fd < Capacity; ++Fd)
+            if (Table[Fd].File && Table[Fd].File->Type == LxSocket)
+                LxForkSocket(Table[Fd].File, ChildPid);
+    LX_UNLOCK(TableLock);
+    LxIpcUnlock();
+}
+
+VOID
 LxAfterForkFiles(VOID)
 {
     ULONG Fd;
@@ -636,13 +665,15 @@ LxCloseFiles(VOID)
 {
     ULONG Fd;
 
+    LxIpcLock();
     LX_LOCK(TableLock);
     for (Fd = 0; Fd < Capacity; ++Fd)
-        Release(Table[Fd].File);
+        LxRelease(Table[Fd].File);
     Free(Table);
     Table = NULL;
     Capacity = 0;
     LX_UNLOCK(TableLock);
+    LxIpcUnlock();
 }
 
 NTSTATUS
@@ -658,6 +689,9 @@ LxInitializeFiles(VOID)
     ULONG Index;
     NTSTATUS Status;
 
+    Status = LxInitializeIpc();
+    if (!NT_SUCCESS(Status))
+        return Status;
     Status = RtlQueryUnixRoot(L"Linux", &UnixRoot);
     if (!NT_SUCCESS(Status))
         return Status;
@@ -714,14 +748,14 @@ LxInitializeFiles(VOID)
             if (!NT_SUCCESS(Status))
                 return Status;
         }
-        File = NewFile(Handle, Index ? LX_O_WRONLY : 0, Type, NULL);
+        File = LxNewFile(Handle, Index ? LX_O_WRONLY : 0, Type, NULL);
         if (!File)
         {
             NtClose(Handle);
             return STATUS_NO_MEMORY;
         }
         File->Device = Device;
-        if (Install(File, Index, TRUE, FALSE) < 0)
+        if (LxInstall(File, Index, TRUE, FALSE) < 0)
             return STATUS_NO_MEMORY;
     }
     return STATUS_SUCCESS;
@@ -742,7 +776,7 @@ ReadPath(PCSTR User, PWSTR *Path)
     {
         Count = PAGE_SIZE - ((ULONG_PTR)(User + Length) & (PAGE_SIZE - 1));
         Count = min(Count, LX_PATH_MAX - Length);
-        if (!CopyIn(Bytes + Length, User + Length, Count))
+        if (!FileCopyIn(Bytes + Length, User + Length, Count))
         {
             Free(Bytes);
             return -14;
@@ -981,15 +1015,15 @@ Resolve(LONG Dir, PCSTR User, PWSTR *Result)
             Base = CurrentPath();
         else
         {
-            File = Lookup(Dir);
+            File = LxLookup(Dir);
             if (!File || File->Type != LxDirectory)
             {
                 Free(Input);
-                Release(File);
+                LxRelease(File);
                 return File ? -20 : -9;
             }
             Base = FilePath(File);
-            Release(File);
+            LxRelease(File);
         }
         if (!Base)
         {
@@ -1279,7 +1313,7 @@ Open(LONG Dir, PCSTR User, ULONG Flags, ULONG Mode)
     if (!(Flags & LX_O_PATH))
         Flags |= LX_O_LARGEFILE;
 #endif
-    File = NewFile(Handle, Flags, Type, Path);
+    File = LxNewFile(Handle, Flags, Type, Path);
     if (!File)
     {
         Free(Path);
@@ -1289,7 +1323,7 @@ Open(LONG Dir, PCSTR User, ULONG Flags, ULONG Mode)
     }
     if (Type == LxTerminal)
         File->Device = DeviceType(Handle);
-    return Install(File, 0, FALSE, !!(Flags & LX_O_CLOEXEC));
+    return LxInstall(File, 0, FALSE, !!(Flags & LX_O_CLOEXEC));
 }
 
 static LONG
@@ -1309,6 +1343,8 @@ SetFlags(LX_FILE *File, ULONG Flags)
             return Error(Status);
     }
     File->Flags = (File->Flags & ~Mask) | (Flags & Mask);
+    if (File->State)
+        File->State->Flags = File->Flags;
     return 0;
 }
 
@@ -1350,7 +1386,7 @@ Pipe(PLONG Pair, ULONG Flags)
     }
     for (Index = 0; Index < 2; ++Index)
     {
-        File = NewFile(Handles[Index], Flags | Index, LxPipe, NULL);
+        File = LxNewFile(Handles[Index], Flags | Index, LxPipe, NULL);
         if (!File)
         {
             NtClose(Handles[Index]);
@@ -1360,23 +1396,23 @@ Pipe(PLONG Pair, ULONG Flags)
         {
             Fds[Index] = (Flags & LX_O_NONBLOCK) ? SetFlags(File, Flags) : 0;
             if (Fds[Index] < 0)
-                Release(File);
+                LxRelease(File);
             else
-                Fds[Index] = Install(File, 0, FALSE, !!(Flags & LX_O_CLOEXEC));
+                Fds[Index] = LxInstall(File, 0, FALSE, !!(Flags & LX_O_CLOEXEC));
         }
         if (Fds[Index] < 0)
         {
             if (Index)
-                Close(Fds[0]);
+                LxClose(Fds[0]);
             else
                 NtClose(Handles[1]);
             return Fds[Index];
         }
     }
-    if (CopyOut(Pair, Fds, sizeof(Fds)))
+    if (FileCopyOut(Pair, Fds, sizeof(Fds)))
     {
-        Close(Fds[0]);
-        Close(Fds[1]);
+        LxClose(Fds[0]);
+        LxClose(Fds[1]);
         return -14;
     }
     return 0;
@@ -1402,16 +1438,20 @@ Fcntl(ULONG Fd, ULONG Command, ULONG Value)
         LX_UNLOCK(TableLock);
         return Result;
     }
-    File = Lookup(Fd);
+    File = LxLookup(Fd);
     if (!File)
         return -9;
     switch (Command)
     {
         case 3:
-            Result = File->Flags;
+            Result = File->State ? File->State->Flags : File->Flags;
             break;
         case 4:
             Result = SetFlags(File, Value);
+            break;
+        case 1033:
+        case 1034:
+            Result = LxSeals(File, Command, Value);
             break;
         case 1032:
         {
@@ -1428,7 +1468,7 @@ Fcntl(ULONG Fd, ULONG Command, ULONG Value)
         default:
             Result = -22;
     }
-    Release(File);
+    LxRelease(File);
     return Result;
 }
 
@@ -1559,13 +1599,19 @@ Next:
 static LONG_PTR
 Seek(ULONG Fd, LONGLONG Offset, ULONG Whence, PLONGLONG Result)
 {
-    LX_FILE *File = Lookup(Fd);
+    LX_FILE *File = LxLookup(Fd);
     LARGE_INTEGER Base;
     NTSTATUS Status = STATUS_SUCCESS;
     LONG_PTR Value;
 
     if (!File)
         return -9;
+    if (File->Type >= LxSocket)
+    {
+        Value = File->Type == LxMemfd ? LxMemSeek(File, Offset, Whence, Result) : -29;
+        LxRelease(File);
+        return Value;
+    }
     LX_LOCK(File->Lock);
     if (File->Flags & LX_O_PATH)
         Value = -9;
@@ -1610,19 +1656,19 @@ Seek(ULONG Fd, LONGLONG Offset, ULONG Whence, PLONGLONG Result)
             else if (File->Type == LxRegular)
                 Status = SetPosition(File, &Base);
             Value = !NT_SUCCESS(Status) ? Error(Status)
-                    : Result            ? CopyOut(Result, &Base, sizeof(Base))
+                    : Result            ? FileCopyOut(Result, &Base, sizeof(Base))
                                         : (LONG_PTR)Base.QuadPart;
         }
     }
     LX_UNLOCK(File->Lock);
-    Release(File);
+    LxRelease(File);
     return Value;
 }
 
 static LONG_PTR
 GetDents(ULONG Fd, PUCHAR Buffer, ULONG Size, BOOLEAN Wide)
 {
-    LX_FILE *File = Lookup(Fd);
+    LX_FILE *File = LxLookup(Fd);
     LX_DIRECTORY_ENTRY *Entry;
     PUCHAR Record;
     ULONG Used = 0, Length, NameOffset, Alignment, Type;
@@ -1635,7 +1681,7 @@ GetDents(ULONG Fd, PUCHAR Buffer, ULONG Size, BOOLEAN Wide)
     if (File->Type != LxDirectory || (File->Flags & LX_O_PATH))
     {
         ErrorCode = File->Flags & LX_O_PATH ? -9 : -20;
-        Release(File);
+        LxRelease(File);
         return ErrorCode;
     }
     NameOffset = Wide ? 19 : 2 * sizeof(ULONG_PTR) + 2;
@@ -1643,7 +1689,7 @@ GetDents(ULONG Fd, PUCHAR Buffer, ULONG Size, BOOLEAN Wide)
     Record = Allocate(32 + 3 * LX_PATH_MAX);
     if (!Record)
     {
-        Release(File);
+        LxRelease(File);
         return -12;
     }
     LX_LOCK(File->Lock);
@@ -1690,7 +1736,7 @@ GetDents(ULONG Fd, PUCHAR Buffer, ULONG Size, BOOLEAN Wide)
             *(PUSHORT)(Record + 2 * sizeof(ULONG_PTR)) = Length;
             Record[Length - 1] = Type;
         }
-        ErrorCode = CopyOut(Buffer + Used, Record, Length);
+        ErrorCode = FileCopyOut(Buffer + Used, Record, Length);
         if (ErrorCode)
             break;
         Used += Length;
@@ -1698,7 +1744,7 @@ GetDents(ULONG Fd, PUCHAR Buffer, ULONG Size, BOOLEAN Wide)
         ++File->Position;
     }
     LX_UNLOCK(File->Lock);
-    Release(File);
+    LxRelease(File);
     Free(Record);
     return Used ? (LONG_PTR)Used : ErrorCode;
 }
@@ -1724,7 +1770,7 @@ WriteTerminal(HANDLE Handle, DEVICE_TYPE Device, PCSTR Buffer, ULONG Size)
     while (Used < Size)
     {
         Count = min(Size - Used, sizeof(Bytes) / 2);
-        if (!CopyIn(Bytes, Buffer + Used, Count))
+        if (!FileCopyIn(Bytes, Buffer + Used, Count))
             return Used ? (LONG)Used : -14;
         if (Device == FILE_DEVICE_SCREEN && Count < Size - Used)
         {
@@ -1862,8 +1908,8 @@ ReadTerminalByte(BOOLEAN Wait, PCHAR Bytes)
     return Length;
 }
 
-static LONGLONG
-MonotonicTime(VOID)
+LONGLONG
+LxMonotonicTime(VOID)
 {
     LARGE_INTEGER Time;
 
@@ -1901,7 +1947,7 @@ FillInput(BOOLEAN Wait, ULONG Size)
         {
             if (Count == -11 && Wait && Timeout)
             {
-                Now.QuadPart = MonotonicTime();
+                Now.QuadPart = LxMonotonicTime();
                 if (!End)
                     End = Now.QuadPart + Termios.Chars[5] * 1000000;
                 if (Now.QuadPart < End)
@@ -1968,7 +2014,7 @@ ReadTerminal(PVOID Buffer, ULONG Size, BOOLEAN Wait)
     if (!Result)
     {
         Count = min(Size, ReadyBytes);
-        if (Count && CopyOut(Buffer, InputLine, Count))
+        if (Count && FileCopyOut(Buffer, InputLine, Count))
             Result = -14;
         else
         {
@@ -2021,7 +2067,7 @@ Transfer(LX_FILE *File, PVOID Buffer, ULONG Count, BOOLEAN Write, PLARGE_INTEGER
         if (File->Type == LxNull)
             return 0;
         for (Done = 0; Done < Count; Done += sizeof(Zeros))
-            if (CopyOut((PUCHAR)Buffer + Done, Zeros, min(Count - Done, sizeof(Zeros))))
+            if (FileCopyOut((PUCHAR)Buffer + Done, Zeros, min(Count - Done, sizeof(Zeros))))
                 return Done ? (LONG)Done : -14;
         return Count;
     }
@@ -2058,7 +2104,7 @@ StreamVector(LX_FILE *File, LX_IOVEC *User, ULONG Count, BOOLEAN Write)
     Vector = Allocate(Count * sizeof(*Vector));
     if (!Vector)
         return -12;
-    if (!CopyIn(Vector, User, Count * sizeof(*Vector)))
+    if (!FileCopyIn(Vector, User, Count * sizeof(*Vector)))
     {
         Free(Vector);
         return -14;
@@ -2088,7 +2134,7 @@ StreamVector(LX_FILE *File, LX_IOVEC *User, ULONG Count, BOOLEAN Write)
     {
         for (Index = 0; Index < Count; ++Index)
         {
-            if (Vector[Index].Length && !CopyIn(Data + Done, Vector[Index].Base, Vector[Index].Length))
+            if (Vector[Index].Length && !FileCopyIn(Data + Done, Vector[Index].Base, Vector[Index].Length))
             {
                 Result = -14;
                 goto Done;
@@ -2102,7 +2148,7 @@ StreamVector(LX_FILE *File, LX_IOVEC *User, ULONG Count, BOOLEAN Write)
         for (Index = 0; Index < Count && Done < (ULONG)Result; ++Index)
         {
             ULONG Size = min(Vector[Index].Length, Result - Done);
-            if (Size && CopyOut(Vector[Index].Base, Data + Done, Size))
+            if (Size && FileCopyOut(Vector[Index].Base, Data + Done, Size))
             {
                 Result = Done ? (LONG)Done : -14;
                 break;
@@ -2119,7 +2165,7 @@ Done:
 static LONG
 ReadWrite(ULONG Fd, PVOID Buffer, SIZE_T Size, BOOLEAN Write, BOOLEAN Vector, BOOLEAN Positioned, LONGLONG Offset)
 {
-    LX_FILE *File = Lookup(Fd);
+    LX_FILE *File = LxLookup(Fd);
     LX_IOVEC Io = {Buffer, Size};
     LARGE_INTEGER Save, Position;
     NTSTATUS Status;
@@ -2138,6 +2184,11 @@ ReadWrite(ULONG Fd, PVOID Buffer, SIZE_T Size, BOOLEAN Write, BOOLEAN Vector, BO
         Result = -22;
     if (Result)
         goto Done;
+    if (File->Type >= LxSocket)
+    {
+        Result = LxIpcIo(File, Vector ? Buffer : &Io, Vector ? Size : 1, Write, Positioned, Offset);
+        goto Done;
+    }
     LX_LOCK(File->Lock);
     if (Vector && Size > 1 && (File->Type == LxPipe || File->Type == LxTerminal))
     {
@@ -2155,7 +2206,7 @@ ReadWrite(ULONG Fd, PVOID Buffer, SIZE_T Size, BOOLEAN Write, BOOLEAN Vector, BO
     }
     for (Index = 0; Index < (Vector ? Size : 1); ++Index)
     {
-        if (Vector && !CopyIn(&Io, (LX_IOVEC *)Buffer + Index, sizeof(Io)))
+        if (Vector && !FileCopyIn(&Io, (LX_IOVEC *)Buffer + Index, sizeof(Io)))
         {
             Result = -14;
             break;
@@ -2178,8 +2229,13 @@ ReadWrite(ULONG Fd, PVOID Buffer, SIZE_T Size, BOOLEAN Write, BOOLEAN Vector, BO
         SetPosition(File, &Save);
 Unlock:
     LX_UNLOCK(File->Lock);
+    if (File->Type == LxPipe && (Total || Result > 0))
+    {
+        InterlockedIncrement((PLONG)&File->Sequence);
+        LxNotify();
+    }
 Done:
-    Release(File);
+    LxRelease(File);
     return Total ? Total : Result;
 }
 
@@ -2229,7 +2285,7 @@ InputStatus(PULONG Available)
 static LONG
 Ioctl(ULONG Fd, ULONG Code, PVOID Data)
 {
-    LX_FILE *File = Lookup(Fd);
+    LX_FILE *File = LxLookup(Fd);
     LONG Result = -25;
     ULONG Value = 0;
     CONSOLE_SCREEN_BUFFER_INFO Info;
@@ -2240,12 +2296,14 @@ Ioctl(ULONG Fd, ULONG Code, PVOID Data)
     if (Code == 0x5450 || Code == 0x5451)
         Result = Fcntl(Fd, 2, Code == 0x5451);
     else if (Code == 0x5421)
-        Result = !CopyIn(&Value, Data, sizeof(Value))
+        Result = !FileCopyIn(&Value, Data, sizeof(Value))
                      ? -14
                      : SetFlags(File, Value ? File->Flags | LX_O_NONBLOCK : File->Flags & ~LX_O_NONBLOCK);
     else if (Code == 0x541b)
     {
-        if (File->Type == LxPipe)
+        if (File->Type == LxSocket)
+            LxSocketEvents(File, &Value, NULL);
+        else if (File->Type == LxPipe)
             PipeStatus(File, &Value);
         else if (File->Type == LxTerminal)
             InputStatus(&Value);
@@ -2255,19 +2313,19 @@ Ioctl(ULONG Fd, ULONG Code, PVOID Data)
             if (NT_SUCCESS(QueryPosition(File, 1, &Position)) && NT_SUCCESS(QueryPosition(File, 2, &End)))
                 Value = End.QuadPart - Position.QuadPart;
         }
-        Result = CopyOut(Data, &Value, sizeof(Value));
+        Result = FileCopyOut(Data, &Value, sizeof(Value));
     }
     else if (File->Type == LxTerminal)
     {
         switch (Code)
         {
             case 0x5401: /* TCGETS */
-                Result = CopyOut(Data, &Termios, sizeof(Termios));
+                Result = FileCopyOut(Data, &Termios, sizeof(Termios));
                 break;
             case 0x5402: /* TCSETS */
             case 0x5403: /* TCSETSW */
             case 0x5404: /* TCSETSF */
-                if (!CopyIn(&Settings, Data, sizeof(Settings)))
+                if (!FileCopyIn(&Settings, Data, sizeof(Settings)))
                 {
                     Result = -14;
                     break;
@@ -2290,19 +2348,19 @@ Ioctl(ULONG Fd, ULONG Code, PVOID Data)
                     Window.Rows = Info.dwSize.Y;
                     Window.Columns = Info.dwSize.X;
                 }
-                Result = CopyOut(Data, &Window, sizeof(Window));
+                Result = FileCopyOut(Data, &Window, sizeof(Window));
                 break;
             case 0x5414: /* TIOCSWINSZ */
-                Result = CopyIn(&Window, Data, sizeof(Window)) ? 0 : -14;
+                Result = FileCopyIn(&Window, Data, sizeof(Window)) ? 0 : -14;
                 break;
         }
     }
-    Release(File);
+    LxRelease(File);
     return Result;
 }
 
-static SHORT
-ReadyEvents(LONG Fd, SHORT Events)
+SHORT
+LxReadyEvents(LONG Fd, SHORT Events, LX_WAIT_SET *Set, ULONGLONG Id, PULONG Sequence)
 {
     LX_FILE *File;
     ULONG Available;
@@ -2310,27 +2368,59 @@ ReadyEvents(LONG Fd, SHORT Events)
 
     if (Fd < 0)
         return 0;
-    File = Lookup(Fd);
+    File = LxLookup(Fd);
+    if (Id && (!File || File->Id != Id))
+    {
+        ULONG Index;
+
+        /* An epoll interest survives closing the registered descriptor
+         * while a duplicate still refers to the same open file. */
+        LxRelease(File);
+        File = NULL;
+        LX_LOCK(TableLock);
+        for (Index = 0; Index < Capacity; ++Index)
+            if (Table[Index].File && Table[Index].File->Id == Id)
+            {
+                File = Table[Index].File;
+                InterlockedIncrement(&File->References);
+                break;
+            }
+        LX_UNLOCK(TableLock);
+    }
     if (!File)
         return LX_POLLNVAL;
+    if (Sequence)
+        *Sequence = File->Sequence;
     if (File->Flags & LX_O_PATH)
         Result = LX_POLLNVAL;
+    else if (File->Type == LxSocket)
+        Result = LxSocketEvents(File, &Available, Sequence);
+    else if (File->Type == LxTimer || File->Type == LxEvent)
+    {
+        Result = LxIpcEvents(File, Sequence);
+        if (!(Result & LX_POLLIN) && (Events & (LX_POLLIN | LX_POLLRDNORM)))
+            LxAddWait(Set, File->Handle);
+    }
     else if (File->Type == LxPipe)
+    {
+        Set->Rescan = TRUE;
         Result = PipeStatus(File, &Available);
+    }
     else if (File->Type == LxTerminal)
     {
+        Set->Rescan = TRUE;
         Result = LX_POLLOUT | LX_POLLWRNORM;
         if ((Events & (LX_POLLIN | LX_POLLRDNORM)) && !(File->Flags & LX_O_WRONLY))
             Result |= InputStatus(&Available);
     }
     else
         Result = LX_POLLIN | LX_POLLOUT | LX_POLLRDNORM | LX_POLLWRNORM;
-    Release(File);
+    LxRelease(File);
     return Result & (Events | LX_POLLERR | LX_POLLHUP | LX_POLLNVAL);
 }
 
-static LONG
-ReadTimeout(PVOID Buffer, BOOLEAN Wide, BOOLEAN Nano, PLONGLONG Timeout)
+LONG
+LxReadTimeout(PVOID Buffer, BOOLEAN Wide, BOOLEAN Nano, PLONGLONG Timeout)
 {
     LONGLONG Values[2];
     LONG Small[2];
@@ -2342,12 +2432,12 @@ ReadTimeout(PVOID Buffer, BOOLEAN Wide, BOOLEAN Nano, PLONGLONG Timeout)
     }
     if (Wide)
     {
-        if (!CopyIn(Values, Buffer, sizeof(Values)))
+        if (!FileCopyIn(Values, Buffer, sizeof(Values)))
             return -14;
     }
     else
     {
-        if (!CopyIn(Small, Buffer, sizeof(Small)))
+        if (!FileCopyIn(Small, Buffer, sizeof(Small)))
             return -14;
         Values[0] = Small[0];
         Values[1] = Small[1];
@@ -2368,12 +2458,12 @@ SelectFiles(LONG Count, PUCHAR ReadSet, PUCHAR WriteSet, PUCHAR ExceptSet, PVOID
     LONG Result;
     ULONG Fd, Index, Size;
     LONGLONG Start, Timeout, Remaining;
-    LARGE_INTEGER Delay;
+    LX_WAIT_SET Set;
     PUCHAR Input, Output;
 
     if (Count < 0)
         return -22;
-    Result = ReadTimeout(Time, Wide, Nano, &Timeout);
+    Result = LxReadTimeout(Time, Wide, Nano, &Timeout);
     if (Result)
         return Result;
     Size = (((ULONG)Count + 8 * sizeof(ULONG_PTR) - 1) / (8 * sizeof(ULONG_PTR))) * sizeof(ULONG_PTR);
@@ -2383,15 +2473,16 @@ SelectFiles(LONG Count, PUCHAR ReadSet, PUCHAR WriteSet, PUCHAR ExceptSet, PVOID
     Output = Input + 3 * Size;
     for (Index = 0; Index < 3; ++Index)
     {
-        if (Sets[Index] && !CopyIn(Input + Index * Size, Sets[Index], Size))
+        if (Sets[Index] && !FileCopyIn(Input + Index * Size, Sets[Index], Size))
         {
             Free(Input);
             return -14;
         }
     }
-    Start = MonotonicTime();
+    Start = LxMonotonicTime();
     for (;;)
     {
+        LxBeginWait(&Set, Timeout != 0);
         for (Fd = 0; Fd < (ULONG)Count; ++Fd)
         {
             UCHAR Bit = 1 << (Fd & 7);
@@ -2403,9 +2494,10 @@ SelectFiles(LONG Count, PUCHAR ReadSet, PUCHAR WriteSet, PUCHAR ExceptSet, PVOID
                     Events |= Masks[Index];
             if (!Events)
                 continue;
-            Events = ReadyEvents(Fd, Events);
+            Events = LxReadyEvents(Fd, Events, &Set, 0, NULL);
             if (Events & LX_POLLNVAL)
             {
+                LxWaitSet(&Set, 0);
                 Free(Input);
                 return -9;
             }
@@ -2418,18 +2510,20 @@ SelectFiles(LONG Count, PUCHAR ReadSet, PUCHAR WriteSet, PUCHAR ExceptSet, PVOID
                 }
             }
         }
-        Remaining = Timeout < 0 ? MAXLONGLONG : Timeout - (MonotonicTime() - Start);
+        Remaining = Timeout < 0 ? MAXLONGLONG : Timeout - (LxMonotonicTime() - Start);
         if (Result || Remaining <= 0)
+        {
+            LxWaitSet(&Set, 0);
             break;
-        Delay.QuadPart = -min(Remaining, 100000);
-        if (NtDelayExecution(TRUE, &Delay) != STATUS_SUCCESS)
+        }
+        if (LxWaitSet(&Set, Remaining))
         {
             Result = -4;
             break;
         }
     }
     for (Index = 0; Index < 3 && Result >= 0; ++Index)
-        if (Sets[Index] && CopyOut(Sets[Index], Output + Index * Size, Size))
+        if (Sets[Index] && FileCopyOut(Sets[Index], Output + Index * Size, Size))
             Result = -14;
     Free(Input);
     if (Time)
@@ -2439,56 +2533,82 @@ SelectFiles(LONG Count, PUCHAR ReadSet, PUCHAR WriteSet, PUCHAR ExceptSet, PVOID
         Values[0] = Remaining / 10000000;
         Values[1] = (Remaining % 10000000) * 100 / (Nano ? 1 : 1000);
         if (Wide)
-            CopyOut(Time, Values, sizeof(Values));
+            FileCopyOut(Time, Values, sizeof(Values));
         else
         {
             LONG Small[] = {(LONG)Values[0], (LONG)Values[1]};
-            CopyOut(Time, Small, sizeof(Small));
+            FileCopyOut(Time, Small, sizeof(Small));
         }
     }
     return Result;
 }
 
-/* Named pipe state changes do not signal the file object. */
 static LONG
 Poll(LX_POLLFD *User, ULONG Count, LONGLONG Timeout)
 {
     LX_POLLFD Item;
-    LARGE_INTEGER Now, Delay;
-    LONGLONG End;
+    LX_WAIT_SET Set;
+    LONGLONG Start = LxMonotonicTime(), Remaining;
     ULONG Index;
-    LONG Result = 0;
+    LONG Result = 0, Status;
 
-    Now.QuadPart = MonotonicTime();
-    End = Timeout < 0 || Timeout >= MAXLONGLONG - Now.QuadPart ? MAXLONGLONG : Now.QuadPart + Timeout;
     for (;;)
     {
+        LxBeginWait(&Set, Timeout != 0);
         for (Index = 0; Index < Count; ++Index)
         {
-            if (!CopyIn(&Item, User + Index, sizeof(Item)))
-                return -14;
-            Item.Returned = ReadyEvents(Item.Fd, Item.Events);
-            if (CopyOut(&User[Index].Returned, &Item.Returned, sizeof(Item.Returned)))
-                return -14;
+            if (!FileCopyIn(&Item, User + Index, sizeof(Item)))
+            {
+                Result = -14;
+                break;
+            }
+            Item.Returned = LxReadyEvents(Item.Fd, Item.Events, &Set, 0, NULL);
+            if (FileCopyOut(&User[Index].Returned, &Item.Returned, sizeof(Item.Returned)))
+            {
+                Result = -14;
+                break;
+            }
             if (Item.Returned)
                 ++Result;
         }
-        Now.QuadPart = MonotonicTime();
-        if (Result || Now.QuadPart >= End)
-            return Result;
-        Delay.QuadPart = -min(End - Now.QuadPart, 100000);
-        if (NtDelayExecution(TRUE, &Delay) != STATUS_SUCCESS)
-            return -4;
+        Remaining = Timeout < 0 ? MAXLONGLONG : Timeout - (LxMonotonicTime() - Start);
+        Status = LxWaitSet(&Set, Result ? 0 : Remaining);
+        if (Result || Remaining <= 0 || Status)
+            return Result ? Result : Status;
     }
 }
 
 static LONG
-Ppoll(LX_POLLFD *User, ULONG Count, PVOID Args, BOOLEAN Time64)
+MaskedWait(ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, ULONG_PTR E, ULONG_PTR F, BOOLEAN Select, BOOLEAN Wide)
 {
+    ULONG_PTR Mask[2] = {D, E};
+    ULONGLONG Old;
     LONGLONG Timeout;
-    LONG Result = ReadTimeout(Args, Time64, TRUE, &Timeout);
+    LONG Result;
 
-    return Result ? Result : Poll(User, Count, Timeout);
+    if (Select)
+    {
+        Mask[0] = 0;
+        if (F && !FileCopyIn(Mask, (PVOID)F, sizeof(Mask)))
+            return -14;
+    }
+    if (Mask[0])
+    {
+        Result = LxSignalMask(2, (PVOID)Mask[0], &Old, Mask[1]);
+        if (Result)
+            return Result;
+    }
+    if (Select)
+        Result = SelectFiles(A, (PUCHAR)B, (PUCHAR)C, (PUCHAR)D, (PVOID)E, Wide, TRUE);
+    else
+    {
+        Result = LxReadTimeout((PVOID)C, Wide, TRUE, &Timeout);
+        if (!Result)
+            Result = Poll((LX_POLLFD *)A, B, Timeout);
+    }
+    if (Mask[0])
+        LxSignalMask(2, &Old, NULL, sizeof(Old));
+    return Result;
 }
 
 static LONG
@@ -2517,7 +2637,7 @@ GetPath(PWSTR Path, PCHAR Buffer, SIZE_T Size, BOOLEAN Terminate)
     else
     {
         Length = min(Size, Length);
-        Result = CopyOut(Buffer, Bytes, Length);
+        Result = FileCopyOut(Buffer, Bytes, Length);
         if (!Result)
             Result = Length;
     }
@@ -2542,16 +2662,16 @@ ChangeDirectory(LONG Dir, PCSTR User)
     }
     else
     {
-        File = Lookup(Dir);
+        File = LxLookup(Dir);
         if (!File)
             return -9;
         if (File->Type != LxDirectory)
         {
-            Release(File);
+            LxRelease(File);
             return -20;
         }
         Path = FilePath(File);
-        Release(File);
+        LxRelease(File);
         if (!Path)
             return -12;
     }
@@ -2722,12 +2842,18 @@ FileControl(LONG Fd, PCSTR User, BOOLEAN Flush, LONGLONG Length)
     }
     else
     {
-        File = Lookup(Fd);
+        File = LxLookup(Fd);
         if (!File)
             return -9;
+        if (File->Type == LxMemfd)
+        {
+            Result = Flush ? 0 : LxMemTruncate(File, Length);
+            LxRelease(File);
+            return Result;
+        }
         if (File->Type != LxRegular || (File->Flags & LX_O_PATH) || (!Flush && !(File->Flags & LX_O_ACCMODE)))
         {
-            Release(File);
+            LxRelease(File);
             return -22;
         }
         Handle = File->Handle;
@@ -2742,7 +2868,7 @@ FileControl(LONG Fd, PCSTR User, BOOLEAN Flush, LONGLONG Length)
         Status = NtSetInformationFile(Handle, &Io, &End, sizeof(End), FileEndOfFileInformation);
     }
     if (File)
-        Release(File);
+        LxRelease(File);
     else
         NtClose(Handle);
     return Error(Status);
@@ -2767,7 +2893,7 @@ ReadLink(LONG Dir, PCSTR User, PCHAR Buffer, SIZE_T Size)
         Target = CurrentPath();
     else if (Fd >= 0)
     {
-        File = Lookup(Fd);
+        File = LxLookup(Fd);
         if (!File)
             Result = -2;
         else
@@ -2779,7 +2905,7 @@ ReadLink(LONG Dir, PCSTR User, PCHAR Buffer, SIZE_T Size)
                 if (Target)
                     wcscpy(Target, L"/dev/tty");
             }
-            Release(File);
+            LxRelease(File);
         }
     }
     else
@@ -2843,6 +2969,7 @@ CloseRange(ULONG First, ULONG Last, ULONG Flags)
 
     if (First > Last || Flags & ~6)
         return -22;
+    LxIpcLock();
     LX_LOCK(TableLock);
     for (Fd = First; Fd < Capacity && Fd <= Last; ++Fd)
     {
@@ -2850,11 +2977,12 @@ CloseRange(ULONG First, ULONG Last, ULONG Flags)
             Table[Fd].CloseOnExec = TRUE;
         else
         {
-            Release(Table[Fd].File);
+            LxRelease(Table[Fd].File);
             Table[Fd].File = NULL;
         }
     }
     LX_UNLOCK(TableLock);
+    LxIpcUnlock();
     return 0;
 }
 
@@ -2896,7 +3024,7 @@ StatFs(LONG Fd, PCSTR User, PVOID Buffer, BOOLEAN Wide)
     }
     else
     {
-        File = Lookup(Fd);
+        File = LxLookup(Fd);
         if (!File)
             return -9;
         Handle = File->Handle;
@@ -2908,7 +3036,7 @@ StatFs(LONG Fd, PCSTR User, PVOID Buffer, BOOLEAN Wide)
     if (NT_SUCCESS(Status))
         Stat.Id = VolumeId(Handle);
     if (File)
-        Release(File);
+        LxRelease(File);
     else
         NtClose(Handle);
     if (!NT_SUCCESS(Status))
@@ -2942,10 +3070,10 @@ StatFs(LONG Fd, PCSTR User, PVOID Buffer, BOOLEAN Wide)
         Small.NameLength = Stat.NameLength;
         Small.FragmentSize = Stat.FragmentSize;
         Small.Flags = Stat.Flags;
-        return CopyOut(Buffer, &Small, sizeof(Small));
+        return FileCopyOut(Buffer, &Small, sizeof(Small));
     }
 #endif
-    return CopyOut(Buffer, &Stat, sizeof(Stat));
+    return FileCopyOut(Buffer, &Stat, sizeof(Stat));
 }
 
 static LONG
@@ -2959,12 +3087,12 @@ UnixFileTime(PVOID Values, ULONG Index, ULONG Scale, BOOLEAN Wide, PLARGE_INTEGE
     {
         if (Wide)
         {
-            if (!CopyIn(Pair, (PLONGLONG)Values + Count * Index, Count * sizeof(LONGLONG)))
+            if (!FileCopyIn(Pair, (PLONGLONG)Values + Count * Index, Count * sizeof(LONGLONG)))
                 return -14;
         }
         else
         {
-            if (!CopyIn(Small, (PLONG)Values + Count * Index, Count * sizeof(LONG)))
+            if (!FileCopyIn(Small, (PLONG)Values + Count * Index, Count * sizeof(LONG)))
                 return -14;
             Pair[0] = Small[0];
             Pair[1] = Small[1];
@@ -3008,20 +3136,20 @@ SetTimes(LONG Dir, PCSTR User, PVOID Values, ULONG Flags, ULONG Scale, BOOLEAN W
     }
     else
     {
-        File = Lookup(Dir);
+        File = LxLookup(Dir);
         if (!File)
             return -9;
         Path = FilePath(File);
         if (!Path)
         {
-            Release(File);
+            LxRelease(File);
             return -95;
         }
     }
     Status = OpenNative(
         &Handle, Path, FILE_WRITE_ATTRIBUTES, FILE_OPEN, Flags & LX_AT_NOFOLLOW ? FILE_OPEN_REPARSE_POINT : 0, 0);
     Free(Path);
-    Release(File);
+    LxRelease(File);
     if (NT_SUCCESS(Status))
     {
         Status = NtSetInformationFile(Handle, &Io, &Basic, sizeof(Basic), FileBasicInformation);
@@ -3094,7 +3222,7 @@ StoreStat(LX_STATX *Info, PVOID Buffer, ULONG Format)
     LX_STAT Stat = {0};
 
     if (Format == 2)
-        return CopyOut(Buffer, Info, sizeof(*Info));
+        return FileCopyOut(Buffer, Info, sizeof(*Info));
 #ifndef _WIN64
     if (!Format)
     {
@@ -3117,7 +3245,7 @@ StoreStat(LX_STATX *Info, PVOID Buffer, ULONG Format)
         Small.WriteNs = Info->Write.Nanoseconds;
         Small.Change = Info->Change.Seconds;
         Small.ChangeNs = Info->Change.Nanoseconds;
-        return CopyOut(Buffer, &Small, sizeof(Small));
+        return FileCopyOut(Buffer, &Small, sizeof(Small));
     }
     Stat.OldInode = Info->Inode;
     Stat.Access = Info->Access.Seconds;
@@ -3141,7 +3269,7 @@ StoreStat(LX_STATX *Info, PVOID Buffer, ULONG Format)
     Stat.Size = Info->Size;
     Stat.BlockSize = Info->BlockSize;
     Stat.Blocks = Info->Blocks;
-    return CopyOut(Buffer, &Stat, sizeof(Stat));
+    return FileCopyOut(Buffer, &Stat, sizeof(Stat));
 }
 
 static LONG
@@ -3158,15 +3286,36 @@ StatAt(LONG Dir, PCSTR User, PVOID Buffer, ULONG Flags, ULONG Format)
 
     if (Flags & ~(LX_AT_EMPTY_PATH | LX_AT_NOFOLLOW | 0x800 | 0x6000))
         return -22;
-    if ((Flags & LX_AT_EMPTY_PATH) && (!User || (CopyIn(&First, User, 1) && !First)))
+    if ((Flags & LX_AT_EMPTY_PATH) && (!User || (FileCopyIn(&First, User, 1) && !First)))
     {
         if (Dir != LX_AT_FDCWD)
         {
-            File = Lookup(Dir);
+            File = LxLookup(Dir);
             if (!File)
                 return -9;
-            Result = Metadata(File->Handle, File->Type, &Info);
-            Release(File);
+            if (File->Type >= LxSocket)
+            {
+                Info.Mask = 0x7ff;
+                Info.Inode = File->Id;
+                Info.BlockSize = PAGE_SIZE;
+                Info.Uid = LxUserId;
+                Info.Gid = LxGroupId;
+                Info.Mode = 0600;
+                if (File->Type == LxSocket)
+                    Info.Mode |= 0140000;
+                if (File->Type == LxMemfd)
+                {
+                    Info.Mode |= LX_S_IFREG | 0177;
+                    LxIpcLock();
+                    Info.Size = File->State->Size;
+                    LxIpcUnlock();
+                    Info.Blocks = (Info.Size + 511) / 512;
+                }
+                Result = 0;
+            }
+            else
+                Result = Metadata(File->Handle, File->Type, &Info);
+            LxRelease(File);
             return Result ? Result : StoreStat(&Info, Buffer, Format);
         }
         User = ".";
@@ -3208,7 +3357,7 @@ LxFileSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR 
         case LX_NR(4, 1, 64, 1027):
             return ReadWrite(A, (PVOID)B, C, TRUE, FALSE, FALSE, 0);
         case LX_NR(6, 3, 57, 1029):
-            return Close(A);
+            return LxClose(A);
         case LX_NR(108, 5, 80, 1212):
             return StatAt(A, NULL, (PVOID)B, LX_AT_EMPTY_PATH, 0);
         case LX_NR(19, 8, 62, 1040):
@@ -3224,7 +3373,7 @@ LxFileSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR 
         case LX_NR(146, 20, 66, 1147):
             return ReadWrite(A, (PVOID)B, C, TRUE, TRUE, FALSE, 0);
         case LX_NR(308, 270, 72, 1294):
-            return SelectFiles(A, (PUCHAR)B, (PUCHAR)C, (PUCHAR)D, (PVOID)E, sizeof(A) == 8, TRUE);
+            return MaskedWait(A, B, C, D, E, F, TRUE, sizeof(A) == 8);
         case LX_NR(41, 32, 23, 1057):
             return Dup(A, 0, FALSE, 0);
         case LX_NR(55, 72, 25, 1066):
@@ -3263,7 +3412,7 @@ LxFileSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR 
         case LX_NR(307, 269, 48, 1293):
             return AccessPath(A, (PCSTR)B, C, 0);
         case LX_NR(309, 271, 73, 1295):
-            return Ppoll((LX_POLLFD *)A, B, (PVOID)C, sizeof(A) == 8);
+            return MaskedWait(A, B, C, D, E, F, FALSE, sizeof(A) == 8);
         case LX_NR(330, 292, 24, 1316):
             return (LONG)A == (LONG)B ? -22 : Dup(A, B, TRUE, C);
         case LX_NR(331, 293, 59, 1317):
@@ -3352,11 +3501,11 @@ LxFileSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR 
         case 412:
             return SetTimes(A, (PCSTR)B, (PVOID)C, D, 1000000000, TRUE);
         case 413:
-            return SelectFiles(A, (PUCHAR)B, (PUCHAR)C, (PUCHAR)D, (PVOID)E, TRUE, TRUE);
+            return MaskedWait(A, B, C, D, E, F, TRUE, TRUE);
         case 414:
-            return Ppoll((LX_POLLFD *)A, B, (PVOID)C, TRUE);
+            return MaskedWait(A, B, C, D, E, F, FALSE, TRUE);
 #endif
         default:
-            return -38;
+            return LxIpcSystemCall(Number, A, B, C, D, E, F);
     }
 }

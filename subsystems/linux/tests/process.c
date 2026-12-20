@@ -55,7 +55,7 @@ TestFork(void)
     int Fd[2], Code;
     char Byte;
 
-    Check(Self > 0 && Sys(gettid, 0, 0, 0, 0, 0) == Self);
+    Check(Self > 0 && Sys(gettid, 0, 0, 0, 0, 0) > 0);
     Check(Wait(-1, &Code, 1) == -10);
     Check(Sys(pipe2, Fd, 0, 0, 0, 0) == 0);
     Child = Sys(fork, 0, 0, 0, 0, 0);

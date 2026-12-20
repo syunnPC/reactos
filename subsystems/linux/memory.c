@@ -25,10 +25,30 @@ typedef struct _LX_VIEW
     PVOID Base;
     SIZE_T Length;
     LX_FUTEX_KEY Key;
+    HANDLE Writer;
+    BOOLEAN Sealed;
 } LX_VIEW;
 
 static LX_VIEW *Views;
-static RTL_SRWLOCK ViewLock;
+static RTL_SRWLOCK ViewLock, MemoryLock;
+
+VOID
+LxLockMemory(VOID)
+{
+    RtlAcquireSRWLockExclusive(&MemoryLock);
+}
+
+VOID
+LxUnlockMemory(BOOLEAN Child)
+{
+    if (Child)
+    {
+        RtlInitializeSRWLock(&MemoryLock);
+        RtlInitializeSRWLock(&ViewLock);
+    }
+    else
+        RtlReleaseSRWLockExclusive(&MemoryLock);
+}
 
 VOID
 LxFutexKey(PULONG Address, BOOLEAN Private, LX_FUTEX_KEY *Key)
@@ -92,7 +112,16 @@ ViewKey(HANDLE File, ULONGLONG Offset, LX_FUTEX_KEY *Key)
 }
 
 static NTSTATUS
-MapShared(PVOID *Address, SIZE_T Length, ULONG Prot, BOOLEAN Fixed, HANDLE File, ULONGLONG Offset)
+MapShared(
+    PVOID *Address,
+    SIZE_T Length,
+    ULONG Prot,
+    BOOLEAN Fixed,
+    HANDLE File,
+    ULONGLONG Offset,
+    ULONGLONG Id,
+    ULONGLONG LengthOnDisk,
+    HANDLE Writer)
 {
     PVOID Base = *Address;
     LX_VIEW *View;
@@ -120,7 +149,12 @@ MapShared(PVOID *Address, SIZE_T Length, ULONG Prot, BOOLEAN Fixed, HANDLE File,
     Bytes = Length + Prefix;
     Start.QuadPart = Offset - Prefix;
     Size.QuadPart = Bytes;
-    if (File)
+    if (Id)
+    {
+        if (LengthOnDisk <= Offset + Length - PAGE_SIZE)
+            return STATUS_INVALID_PARAMETER;
+    }
+    else if (File)
     {
         Status = NtQueryInformationFile(File, &Io, &Info, sizeof(Info), FileStandardInformation);
         if (!NT_SUCCESS(Status))
@@ -133,14 +167,25 @@ MapShared(PVOID *Address, SIZE_T Length, ULONG Prot, BOOLEAN Fixed, HANDLE File,
     View = RtlAllocateHeap(RtlGetProcessHeap(), 0, sizeof(*View));
     if (!View)
         return STATUS_NO_MEMORY;
-    Status = ViewKey(File, Offset, &View->Key);
-    if (!NT_SUCCESS(Status))
-        goto Failure;
+    if (Id)
+    {
+        View->Key.Type = LxAnonymousKey;
+        View->Key.Object = Id;
+        View->Key.Volume = 0;
+        View->Key.Offset = Offset;
+        Section = File;
+    }
+    else
+    {
+        Status = ViewKey(File, Offset, &View->Key);
+        if (!NT_SUCCESS(Status))
+            goto Failure;
 
-    Access = File ? Protection[Prot ? Prot : 1] : (Prot & 4 ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
-    Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, NULL, File ? NULL : &Size, Access, SEC_COMMIT, File);
-    if (!NT_SUCCESS(Status))
-        goto Failure;
+        Access = File ? Protection[Prot ? Prot : 1] : (Prot & 4 ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
+        Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, NULL, File ? NULL : &Size, Access, SEC_COMMIT, File);
+        if (!NT_SUCCESS(Status))
+            goto Failure;
+    }
 
     /* NT view offsets are allocation-granularity aligned. Hide the preceding pages. */
     do
@@ -153,7 +198,8 @@ MapShared(PVOID *Address, SIZE_T Length, ULONG Prot, BOOLEAN Fixed, HANDLE File,
             break;
         Base = NULL;
     } while (TRUE);
-    NtClose(Section);
+    if (!Id)
+        NtClose(Section);
     if (!NT_SUCCESS(Status))
         goto Failure;
     if (Prefix || !Prot)
@@ -169,6 +215,8 @@ MapShared(PVOID *Address, SIZE_T Length, ULONG Prot, BOOLEAN Fixed, HANDLE File,
 
     View->Base = *Address = (PUCHAR)Base + Prefix;
     View->Length = Length;
+    View->Writer = Writer;
+    View->Sealed = Id && !Writer;
     RtlAcquireSRWLockExclusive(&ViewLock);
     View->Next = Views;
     Views = View;
@@ -201,6 +249,8 @@ UnmapShared(PVOID Address, SIZE_T *Size)
         {
             *Size = View->Length;
             *Link = View->Next;
+            if (View->Writer)
+                NtClose(View->Writer);
             RtlFreeHeap(RtlGetProcessHeap(), 0, View);
         }
         RtlReleaseSRWLockExclusive(&ViewLock);
@@ -210,8 +260,8 @@ UnmapShared(PVOID Address, SIZE_T *Size)
     return STATUS_NOT_FOUND;
 }
 
-LONG_PTR
-LxBreak(ULONG_PTR End)
+static LONG_PTR
+BreakMemory(ULONG_PTR End)
 {
     PVOID Base;
     SIZE_T Size;
@@ -274,8 +324,8 @@ LxBreak(ULONG_PTR End)
     return End;
 }
 
-LONG_PTR
-LxProtect(PVOID Address, SIZE_T Length, ULONG Prot)
+static LONG_PTR
+ProtectMemory(PVOID Address, SIZE_T Length, ULONG Prot)
 {
     ULONG Old;
     NTSTATUS Status;
@@ -287,6 +337,14 @@ LxProtect(PVOID Address, SIZE_T Length, ULONG Prot)
 
     /* PT_GNU_RELRO may cover parts of multiple NT section views. */
     Length = ROUND_TO_PAGES(Length);
+    if (Prot & 2)
+    {
+        LX_VIEW *View;
+        for (View = Views; View; View = View->Next)
+            if (View->Sealed && (PUCHAR)Address < (PUCHAR)View->Base + View->Length &&
+                (PUCHAR)Address + Length > (PUCHAR)View->Base)
+                return -13;
+    }
     while (Length)
     {
         MEMORY_BASIC_INFORMATION Info;
@@ -306,8 +364,8 @@ LxProtect(PVOID Address, SIZE_T Length, ULONG Prot)
     return 0;
 }
 
-LONG_PTR
-LxUnmap(PVOID Address, SIZE_T Length)
+static LONG_PTR
+UnmapMemory(PVOID Address, SIZE_T Length)
 {
     MEMORY_BASIC_INFORMATION Info;
     SIZE_T Size;
@@ -380,10 +438,11 @@ ReadMapping(HANDLE File, PUCHAR Address, SIZE_T Length, LONGLONG Offset)
     return NT_SUCCESS(Status) ? Restore : Status;
 }
 
-LONG_PTR
-LxMap(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGLONG Offset)
+static LONG_PTR
+MapMemory(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGLONG Offset)
 {
-    HANDLE File = NULL;
+    HANDLE File = NULL, Writer = NULL;
+    ULONGLONG Id = 0, LengthOnDisk = 0;
     PVOID Base = Address;
     SIZE_T Size;
     BOOLEAN Fixed = !!(Flags & (LX_MAP_FIXED | LX_MAP_FIXED_NOREPLACE));
@@ -405,14 +464,14 @@ LxMap(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGLONG 
     {
         if (Offset > MAXLONGLONG || Length > MAXLONGLONG - Offset)
             return -75;
-        Status = LxReferenceFile(Fd, &File);
+        Status = LxReferenceFile(Fd, &File, &Id, &LengthOnDisk, (Flags & LX_MAP_SHARED) ? &Writer : NULL, !!(Prot & 2));
         if (!NT_SUCCESS(Status))
-            return LxError(Status);
+            goto Done;
     }
 
     if ((Flags & 0xf) == LX_MAP_SHARED)
     {
-        Status = MapShared(&Base, Length, Prot, Fixed, File, Offset);
+        Status = MapShared(&Base, Length, Prot, Fixed, File, Offset, Id, LengthOnDisk, Writer);
         if ((Flags & LX_MAP_FIXED_NOREPLACE) && Status == STATUS_CONFLICTING_ADDRESSES)
             Status = STATUS_OBJECT_NAME_COLLISION;
         goto Done;
@@ -436,7 +495,7 @@ LxMap(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGLONG 
                 Status = STATUS_CONFLICTING_ADDRESSES;
                 goto Done;
             }
-            Result = LxProtect(Base, Length, 3);
+            Result = ProtectMemory(Base, Length, 3);
             if (Result)
             {
                 if (File)
@@ -466,7 +525,22 @@ LxMap(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGLONG 
 Populate:
     if (NT_SUCCESS(Status))
     {
-        if (File)
+        if (Id && Offset < LengthOnDisk)
+        {
+            PVOID Source = NULL;
+            SIZE_T Prefix = Offset & (MM_ALLOCATION_GRANULARITY - 1);
+            SIZE_T Bytes = (SIZE_T)min(LengthOnDisk - Offset, Length), ViewSize = Prefix + Bytes;
+            LARGE_INTEGER Start;
+            Start.QuadPart = Offset - Prefix;
+            Status = NtMapViewOfSection(
+                File, NtCurrentProcess(), &Source, 0, 0, &Start, &ViewSize, ViewUnmap, 0, PAGE_READONLY);
+            if (NT_SUCCESS(Status))
+            {
+                RtlCopyMemory(Base, (PUCHAR)Source + Prefix, Bytes);
+                NtUnmapViewOfSection(NtCurrentProcess(), Source);
+            }
+        }
+        else if (File && !Id)
             Status = ReadMapping(File, Base, Length, Offset);
         if (NT_SUCCESS(Status) && Protection[Prot] != PAGE_READWRITE)
         {
@@ -474,10 +548,56 @@ Populate:
             Status = NtProtectVirtualMemory(NtCurrentProcess(), &Base, &Size, Protection[Prot], &Old);
         }
         if (!NT_SUCCESS(Status))
-            LxUnmap(Base, Length);
+            UnmapMemory(Base, Length);
     }
 Done:
+    if (Writer && !NT_SUCCESS(Status))
+        NtClose(Writer);
     if (File)
         NtClose(File);
     return NT_SUCCESS(Status) ? (LONG_PTR)Base : LxError(Status);
+}
+
+LONG_PTR
+LxProtect(PVOID Address, SIZE_T Length, ULONG Prot)
+{
+    LONG_PTR Result;
+
+    LxLockMemory();
+    Result = ProtectMemory(Address, Length, Prot);
+    LxUnlockMemory(FALSE);
+    return Result;
+}
+
+LONG_PTR
+LxUnmap(PVOID Address, SIZE_T Length)
+{
+    LONG_PTR Result;
+
+    LxLockMemory();
+    Result = UnmapMemory(Address, Length);
+    LxUnlockMemory(FALSE);
+    return Result;
+}
+
+LONG_PTR
+LxBreak(ULONG_PTR End)
+{
+    LONG_PTR Result;
+
+    LxLockMemory();
+    Result = BreakMemory(End);
+    LxUnlockMemory(FALSE);
+    return Result;
+}
+
+LONG_PTR
+LxMap(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGLONG Offset)
+{
+    LONG_PTR Result;
+
+    LxLockMemory();
+    Result = MapMemory(Address, Length, Prot, Flags, Fd, Offset);
+    LxUnlockMemory(FALSE);
+    return Result;
 }

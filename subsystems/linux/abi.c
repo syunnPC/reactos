@@ -4,6 +4,7 @@
  * PURPOSE:     Linux system calls on native NT
  */
 
+#define _NTSYSTEM_
 #include <stdio.h>
 #include "lx.h"
 #include <ndk/kefuncs.h>
@@ -20,13 +21,54 @@ extern VOID __cdecl
 LxEntry(VOID);
 #endif
 
-static ULONG UserId, GroupId;
-static PULONG ClearTid;
-#ifdef _M_AMD64
-static PVOID FsBase;
-#elif defined(_M_IX86)
-static ELF_TLS_DESCRIPTOR Tls[ELF_TLS_COUNT];
+ULONG LxUserId, LxGroupId;
+
+typedef struct
+{
+    ULONG_PTR Next;
+    LONG_PTR Offset;
+    ULONG_PTR Pending;
+} LX_ROBUST_HEAD;
+
+typedef struct _LX_THREAD
+{
+    struct _LX_THREAD *Next;
+    ULONG Tid;
+    BOOLEAN Worker;
+#ifdef _M_IA64
+    PCONTEXT NativeContext;
+    ULONG_PTR StoreBase, StoreTop;
+    PVOID CloneStore;
+    volatile BOOLEAN Exiting;
+    ULONG ExitCode;
 #endif
+    PULONG ClearTid, SetTid;
+    LX_ROBUST_HEAD *Robust;
+    ULONGLONG Mask;
+#ifdef _M_AMD64
+    PVOID FsBase;
+#elif defined(_M_IX86)
+    ELF_TLS_DESCRIPTOR Tls[ELF_TLS_COUNT];
+#endif
+#if defined(_M_AMD64) || defined(_M_IX86)
+    ULONG_PTR Frame[15];
+    UCHAR Float[512 + 15];
+#else
+    CONTEXT Context;
+#ifdef _M_ARM64
+    ULONG_PTR TlsBase;
+#endif
+#endif
+} LX_THREAD;
+
+static LX_THREAD *Threads;
+static RTL_SRWLOCK ThreadLock;
+
+static LX_THREAD *
+CurrentThread(VOID)
+{
+    return NtCurrentTeb()->SubProcessTag;
+}
 
 LONG_PTR
 LxError(NTSTATUS Status)
@@ -85,8 +127,8 @@ LxError(NTSTATUS Status)
     }
 }
 
-NTSTATUS
-LxInitializeThread(PULONG ChildClearTid)
+static NTSTATUS
+InitializeThread(LX_THREAD *Thread)
 {
     PVOID Entry = LxEntry;
     NTSTATUS Status;
@@ -94,24 +136,315 @@ LxInitializeThread(PULONG ChildClearTid)
     ULONG i;
 #endif
 
-    ClearTid = ChildClearTid;
+    NtCurrentTeb()->SubProcessTag = Thread;
+    Thread->Tid = HandleToUlong(NtCurrentTeb()->ClientId.UniqueThread);
     Status = NtSetInformationThread(NtCurrentThread(), ThreadElfDispatcher, &Entry, sizeof(Entry));
     if (!NT_SUCCESS(Status))
         return Status;
 #ifdef _M_AMD64
-    if (FsBase)
-        Status = NtSetInformationThread(NtCurrentThread(), ThreadElfTls, &FsBase, sizeof(FsBase));
+    if (Thread->FsBase)
+        Status = NtSetInformationThread(NtCurrentThread(), ThreadElfTls, &Thread->FsBase, sizeof(Thread->FsBase));
 #elif defined(_M_IX86)
     for (i = 0; i < ELF_TLS_COUNT; ++i)
     {
-        if (!(Tls[i].Flags & 1))
+        if (!(Thread->Tls[i].Flags & 1))
             continue;
-        Status = NtSetInformationThread(NtCurrentThread(), ThreadElfTls, &Tls[i], sizeof(Tls[i]));
+        Status = NtSetInformationThread(NtCurrentThread(), ThreadElfTls, &Thread->Tls[i], sizeof(Thread->Tls[i]));
         if (!NT_SUCCESS(Status))
             return Status;
     }
 #endif
     return Status;
+}
+
+NTSTATUS
+LxAfterForkThread(PVOID Original, PULONG ClearTid)
+{
+    LX_THREAD *Thread = Original;
+
+    if (!Thread)
+        Thread = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*Thread));
+    if (!Thread)
+        return STATUS_NO_MEMORY;
+    RtlInitializeSRWLock(&ThreadLock);
+    Threads = Thread;
+    Thread->Next = NULL;
+    Thread->Worker = FALSE;
+    Thread->Robust = NULL;
+    Thread->ClearTid = ClearTid;
+    return InitializeThread(Thread);
+}
+
+static LONG
+GetRobustList(ULONG Tid, PVOID *Head, PSIZE_T Length)
+{
+    LX_THREAD *Thread;
+    LX_ROBUST_HEAD *List = NULL;
+    SIZE_T Size = sizeof(*List);
+
+    if (!Tid)
+        Tid = CurrentThread()->Tid;
+    RtlAcquireSRWLockShared(&ThreadLock);
+    for (Thread = Threads; Thread; Thread = Thread->Next)
+        if (Thread->Tid == Tid)
+        {
+            List = Thread->Robust;
+            break;
+        }
+    RtlReleaseSRWLockShared(&ThreadLock);
+    if (!Thread)
+        return -3;
+    return LxCopyOut(Head, &List, sizeof(List)) || LxCopyOut(Length, &Size, sizeof(Size)) ? -14 : 0;
+}
+
+static VOID
+OwnerDied(ULONG_PTR Node, LONG_PTR Offset, ULONG Tid)
+{
+    PLONG Word = (PLONG)((Node & ~(ULONG_PTR)1) + Offset);
+    LONG Old, New;
+
+    if (!Node || ((ULONG_PTR)Word & 3) || !LxAccessible(Word, sizeof(*Word), TRUE))
+        return;
+    do
+    {
+        Old = *(volatile LONG *)Word;
+        if ((Old & 0x3fffffff) != Tid)
+            return;
+        New = (Old & 0x80000000) | 0x40000000;
+    } while (InterlockedCompareExchange(Word, New, Old) != Old);
+    if (Old < 0)
+        LxFutex((PULONG)Word, 1, 1, 0, NULL, 0, FALSE);
+}
+
+static VOID
+CleanupThread(LX_THREAD *Thread)
+{
+    LX_ROBUST_HEAD Head;
+    ULONG_PTR Node, Next;
+    ULONG Count, Zero = 0;
+
+    if (Thread->Robust && !LxCopyIn(&Head, Thread->Robust, sizeof(Head)))
+    {
+        Node = Head.Next;
+        for (Count = 0; Count < 2048 && Node != (ULONG_PTR)Thread->Robust; ++Count)
+        {
+            if (LxCopyIn(&Next, (PVOID)(Node & ~(ULONG_PTR)1), sizeof(Next)))
+                break;
+            if (Node != Head.Pending)
+                OwnerDied(Node, Head.Offset, Thread->Tid);
+            Node = Next;
+        }
+        OwnerDied(Head.Pending, Head.Offset, Thread->Tid);
+    }
+    if (Thread->ClearTid && !LxCopyOut(Thread->ClearTid, &Zero, sizeof(Zero)))
+        LxFutex(Thread->ClearTid, 1, 1, 0, NULL, 0, FALSE);
+}
+
+/* A joiner may release the entire user stack as soon as ClearTid becomes
+ * zero. Finish on the original NT stack, including the futex wake itself. */
+LONG_PTR __cdecl
+LxFinishThread(ULONG Code, BOOLEAN Group)
+{
+    LX_THREAD **Link, *Thread = CurrentThread();
+
+#ifdef _M_IA64
+    if (Thread->CloneStore)
+    {
+        SIZE_T Size = 0;
+        NtFreeVirtualMemory(NtCurrentProcess(), &Thread->CloneStore, &Size, MEM_RELEASE);
+    }
+#endif
+    CleanupThread(Thread);
+    RtlAcquireSRWLockExclusive(&ThreadLock);
+    for (Link = &Threads; *Link != Thread; Link = &(*Link)->Next)
+        ;
+    *Link = Thread->Next;
+    Group = Group || !Threads;
+    RtlReleaseSRWLockExclusive(&ThreadLock);
+    if (Group)
+    {
+        LxCloseFiles();
+        return LxError(NtTerminateProcess(NtCurrentProcess(), Code));
+    }
+    NtCurrentTeb()->FreeStackOnTermination = Thread->Worker;
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Thread);
+    return LxError(NtTerminateThread(NtCurrentThread(), Code));
+}
+
+#if defined(_M_AMD64) || defined(_M_IX86)
+extern VOID __cdecl
+LxResumeThread(PULONG_PTR Frame, PVOID Float);
+#elif defined(_M_IA64)
+static VOID
+PrepareBackingStore(ULONG_PTR Base, ULONG_PTR Top)
+{
+    /* RSE spill faults cannot resolve copy-on-write pages while the kernel
+     * is flushing a user register stack. Break COW on the new stack first. */
+    while (Base < Top)
+    {
+        InterlockedCompareExchange((PLONG)Base, 0, 0);
+        Base = ALIGN_DOWN_BY(Base, PAGE_SIZE) + PAGE_SIZE;
+    }
+}
+static VOID
+LxIa64MoveFrame(PCONTEXT Context, ULONG_PTR Base);
+#endif
+
+static LONG_PTR
+ExitThreadGroup(ULONG Code, BOOLEAN Group)
+{
+    LX_THREAD *Thread = CurrentThread();
+
+    if (Thread->Worker && !Group)
+    {
+#ifdef _M_IA64
+        Thread->ExitCode = Code;
+        Thread->Exiting = TRUE;
+        NtContinue(Thread->NativeContext, FALSE);
+#else
+        extern VOID __cdecl LxLeaveThread(PVOID Stack, ULONG Code);
+        LxLeaveThread(NtCurrentTeb()->NtTib.StackBase, Code);
+#endif
+    }
+    return LxFinishThread(Code, Group);
+}
+
+static NTSTATUS NTAPI
+StartThread(PVOID Argument)
+{
+    LX_THREAD *Thread = Argument;
+    NTSTATUS Status = InitializeThread(Thread);
+#ifdef _M_IA64
+    CONTEXT Native;
+
+    /* Capture both native stacks before switching to the ELF register stack. */
+    Thread->NativeContext = &Native;
+    RtlCaptureContext(&Native);
+    if (Thread->Exiting)
+        return LxFinishThread(Thread->ExitCode, FALSE);
+#endif
+    if (!NT_SUCCESS(Status))
+        return LxFinishThread(1, FALSE);
+    RtlCopyMemory(NtCurrentTeb()->UserReserved, &Thread->Mask, sizeof(Thread->Mask));
+    if (Thread->SetTid)
+        LxCopyOut(Thread->SetTid, &Thread->Tid, sizeof(Thread->Tid));
+#if defined(_M_AMD64) || defined(_M_IX86)
+    LxResumeThread(Thread->Frame, ALIGN_UP_POINTER_BY(Thread->Float, 16));
+#else
+#ifdef _M_ARM64
+    __asm__ volatile("msr tpidr_el0, %0" : : "r"(Thread->TlsBase));
+#endif
+    Status = NtContinue(&Thread->Context, FALSE);
+#endif
+    return ExitThreadGroup(1, FALSE);
+}
+
+LONG_PTR
+LxCloneThread(ULONG Flags, ULONG_PTR Stack, PULONG ParentTid, PULONG ChildTid, ULONG_PTR Tls, PULONG_PTR Frame)
+{
+    LX_THREAD *Thread;
+    CLIENT_ID Client;
+    PS_ATTRIBUTE_LIST List = {0};
+    HANDLE Handle;
+    NTSTATUS Status;
+    ULONG Tid;
+#ifdef _M_IX86
+    ELF_TLS_DESCRIPTOR Desc;
+#endif
+
+    if (!Stack || !(Flags & LX_CLONE_VM) || !(Flags & LX_CLONE_SIGHAND) ||
+        (Flags & ~(LX_CLONE_THREAD | LX_CLONE_VM | LX_CLONE_SIGHAND | LX_CLONE_FS | LX_CLONE_FILES | LX_CLONE_SYSVSEM |
+                   LX_CLONE_SETTLS | LX_CLONE_PARENT_SETTID | LX_CLONE_CHILD_SETTID | LX_CLONE_CHILD_CLEARTID |
+                   LX_CLONE_DETACHED)))
+        return -22;
+    if ((Flags & LX_CLONE_PARENT_SETTID) && !LxAccessible(ParentTid, sizeof(ULONG), TRUE))
+        return -14;
+#ifdef _M_IX86
+    if (Flags & LX_CLONE_SETTLS)
+    {
+        if (LxCopyIn(&Desc, (PVOID)Tls, sizeof(Desc)))
+            return -14;
+        if (Desc.Index - ELF_TLS_FIRST >= ELF_TLS_COUNT || (Desc.Flags & ~0x5aUL) != 1)
+            return -22;
+    }
+#endif
+    Thread = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*Thread));
+    if (!Thread)
+        return -12;
+    Thread->Worker = TRUE;
+    RtlCopyMemory(&Thread->Mask, NtCurrentTeb()->UserReserved, sizeof(Thread->Mask));
+    if (Flags & LX_CLONE_CHILD_CLEARTID)
+        Thread->ClearTid = ChildTid;
+    if (Flags & LX_CLONE_CHILD_SETTID)
+        Thread->SetTid = ChildTid;
+#if defined(_M_AMD64) || defined(_M_IX86)
+#ifdef _M_AMD64
+    Thread->FsBase = Flags & LX_CLONE_SETTLS ? (PVOID)Tls : CurrentThread()->FsBase;
+    RtlCopyMemory(Thread->Frame, Frame, 15 * sizeof(*Frame));
+#else
+    RtlCopyMemory(Thread->Tls, CurrentThread()->Tls, sizeof(Thread->Tls));
+    if (Flags & LX_CLONE_SETTLS)
+        Thread->Tls[Desc.Index - ELF_TLS_FIRST] = Desc;
+    RtlCopyMemory(Thread->Frame, Frame, 10 * sizeof(*Frame));
+#endif
+    Thread->Frame[0] = Stack;
+    RtlCopyMemory(ALIGN_UP_POINTER_BY(Thread->Float, 16), (PUCHAR)ALIGN_DOWN_POINTER_BY(Frame, 16) - 512, 512);
+#else
+    Thread->Context = *(PCONTEXT)Frame[8];
+#ifdef _M_ARM64
+    if (!(Flags & LX_CLONE_SETTLS))
+        __asm__ volatile("mrs %0, tpidr_el0" : "=r"(Tls));
+    Thread->TlsBase = Tls;
+    Thread->Context.Sp = Stack;
+    Thread->Context.X0 = 0;
+#else
+    Thread->Context.IntSp = Stack;
+    Thread->Context.IntT3 = Thread->Context.IntV0 = 0;
+    Thread->Context.IntNats &= ~((1ULL << 8) | (1ULL << 10));
+    if (Flags & LX_CLONE_SETTLS)
+    {
+        Thread->Context.IntTeb = Tls;
+        Thread->Context.IntNats &= ~(1ULL << 13);
+    }
+    Thread->StoreBase = Frame[2];
+    Thread->StoreTop = Stack;
+    PrepareBackingStore(Frame[2], Stack);
+    LxIa64MoveFrame(&Thread->Context, Frame[2]);
+#endif
+#endif
+    List.TotalLength = sizeof(List);
+    List.Attributes[0].Attribute = PS_ATTRIBUTE_CLIENT_ID;
+    List.Attributes[0].Size = sizeof(Client);
+    List.Attributes[0].ValuePtr = &Client;
+    Status = NtCreateThreadEx(
+        &Handle, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(), StartThread, Thread,
+        THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH | THREAD_CREATE_FLAGS_CREATE_SUSPENDED, 0, 0, 0, &List);
+    if (!NT_SUCCESS(Status))
+    {
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Thread);
+        return LxError(Status);
+    }
+    Tid = Thread->Tid = HandleToUlong(Client.UniqueThread);
+    if (Flags & LX_CLONE_PARENT_SETTID)
+        LxCopyOut(ParentTid, &Tid, sizeof(Tid));
+    RtlAcquireSRWLockExclusive(&ThreadLock);
+    Thread->Next = Threads;
+    Threads = Thread;
+    RtlReleaseSRWLockExclusive(&ThreadLock);
+    Status = NtResumeThread(Handle, NULL);
+    if (!NT_SUCCESS(Status))
+    {
+        LX_THREAD **Link;
+        RtlAcquireSRWLockExclusive(&ThreadLock);
+        for (Link = &Threads; *Link != Thread; Link = &(*Link)->Next)
+            ;
+        *Link = Thread->Next;
+        RtlReleaseSRWLockExclusive(&ThreadLock);
+        NtTerminateThread(Handle, Status);
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Thread);
+    }
+    NtClose(Handle);
+    return NT_SUCCESS(Status) ? (LONG_PTR)Tid : LxError(Status);
 }
 
 /* Linux code may allocate a frame without probing each intervening page.
@@ -154,8 +487,8 @@ LxInitialize(ULONG Uid, ULONG Gid, PULONG_PTR Argv0, PCHAR *ExecName)
     if (!NT_SUCCESS(Status))
         return Status;
 
-    UserId = Uid;
-    GroupId = Gid;
+    LxUserId = Uid;
+    LxGroupId = Gid;
     Status = LxInitializeFiles();
     if (!NT_SUCCESS(Status))
         return Status;
@@ -165,7 +498,7 @@ LxInitialize(ULONG Uid, ULONG Gid, PULONG_PTR Argv0, PCHAR *ExecName)
     Status = LxInitializeProcess();
     if (!NT_SUCCESS(Status))
         return Status;
-    return LxInitializeThread(NULL);
+    return LxAfterForkThread(NULL, NULL);
 }
 
 #ifdef _M_AMD64
@@ -179,10 +512,10 @@ ArchControl(ULONG Code, PVOID Address)
         case 0x1002: /* ARCH_SET_FS */
             Status = NtSetInformationThread(NtCurrentThread(), ThreadElfTls, &Address, sizeof(Address));
             if (NT_SUCCESS(Status))
-                FsBase = Address;
+                CurrentThread()->FsBase = Address;
             return LxError(Status);
         case 0x1003: /* ARCH_GET_FS */
-            return LxCopyOut(Address, &FsBase, sizeof(FsBase));
+            return LxCopyOut(Address, &CurrentThread()->FsBase, sizeof(CurrentThread()->FsBase));
         default:
             return -22;
     }
@@ -201,7 +534,7 @@ ThreadArea(ELF_TLS_DESCRIPTOR *Buffer, BOOLEAN Set)
     if (Set && Desc.Index == MAXULONG)
     {
         for (Index = 0; Index < ELF_TLS_COUNT; ++Index)
-            if (!(Tls[Index].Flags & 1))
+            if (!(CurrentThread()->Tls[Index].Flags & 1))
                 break;
         if (Index == ELF_TLS_COUNT)
             return -3;
@@ -213,7 +546,7 @@ ThreadArea(ELF_TLS_DESCRIPTOR *Buffer, BOOLEAN Set)
         return -22;
     if (!Set)
     {
-        Desc = Tls[Index];
+        Desc = CurrentThread()->Tls[Index];
         Desc.Index = Index + ELF_TLS_FIRST;
         if (!(Desc.Flags & 1))
             Desc.Flags = 0x28;
@@ -221,7 +554,7 @@ ThreadArea(ELF_TLS_DESCRIPTOR *Buffer, BOOLEAN Set)
     }
     Status = NtSetInformationThread(NtCurrentThread(), ThreadElfTls, &Desc, sizeof(Desc));
     if (NT_SUCCESS(Status))
-        Tls[Index] = Desc;
+        CurrentThread()->Tls[Index] = Desc;
     return LxError(Status);
 }
 #endif
@@ -393,19 +726,18 @@ SystemCall(PULONG_PTR Frame)
     LONG_PTR Result;
     switch (Number)
     {
-        case LX_NR(1, 60, 93, 1025): /* exit */
+        case LX_NR(1, 60, 93, 1025):    /* exit */
         case LX_NR(252, 231, 94, 1236): /* exit_group */
-            if (ClearTid)
-            {
-                ULONG Zero = 0;
-                if (!LxCopyOut(ClearTid, &Zero, sizeof(Zero)))
-                    LxFutex(ClearTid, 1, 1, 0, NULL, 0, FALSE);
-            }
-            if (Number == LX_NR(1, 60, 93, 1025))
-                Status = NtTerminateThread(NtCurrentThread(), A & 255);
-            else
-                Status = NtTerminateProcess(NtCurrentProcess(), A & 255);
-            return LxError(Status);
+            return ExitThreadGroup(A & 255, Number == LX_NR(252, 231, 94, 1236));
+        case LX_NR(311, 273, 99, 1298):
+            if (B != sizeof(LX_ROBUST_HEAD))
+                return -22;
+            RtlAcquireSRWLockExclusive(&ThreadLock);
+            CurrentThread()->Robust = (LX_ROBUST_HEAD *)A;
+            RtlReleaseSRWLockExclusive(&ThreadLock);
+            return 0;
+        case LX_NR(312, 274, 100, 1299):
+            return GetRobustList(A, (PVOID *)B, (PSIZE_T)C);
         case LX_NR(240, 202, 98, 1230):
             return LxFutex((PULONG)A, (ULONG)B, (ULONG)C, D, (PULONG)E, (ULONG)F, sizeof(A) == 8);
         case LX_NR(20, 39, 172, 1041):
@@ -413,22 +745,22 @@ SystemCall(PULONG_PTR Frame)
         case LX_NR(242, 204, 123, 1232): /* sched_getaffinity */
             return GetAffinity(A, B, (PULONG_PTR)C);
         case LX_NR(258, 218, 96, 1233): /* set_tid_address */
-            ClearTid = (PULONG)A;
+            CurrentThread()->ClearTid = (PULONG)A;
             /* fall through */
         case LX_NR(224, 186, 178, 1105):
-            return LxGetPid();
+            return CurrentThread()->Tid;
         case LX_NR(199, 102, 174, 1046):
         case LX_NR(201, 107, 175, 1047):
-            return UserId;
+            return LxUserId;
         case LX_NR(200, 104, 176, 1062):
         case LX_NR(202, 108, 177, 1063):
-            return GroupId;
+            return LxGroupId;
         case LX_NR(205, 115, 158, 1077):
             return GetGroups((LONG)A, (PVOID)B, FALSE);
         case LX_NR(209, 118, 148, 1073):
-            return GetIds(UserId, (PVOID)A, (PVOID)B, (PVOID)C, FALSE);
+            return GetIds(LxUserId, (PVOID)A, (PVOID)B, (PVOID)C, FALSE);
         case LX_NR(211, 120, 150, 1075):
-            return GetIds(GroupId, (PVOID)A, (PVOID)B, (PVOID)C, FALSE);
+            return GetIds(LxGroupId, (PVOID)A, (PVOID)B, (PVOID)C, FALSE);
         case LX_NR(158, 24, 124, 1164):
             Status = NtYieldExecution();
             return Status == STATUS_NO_YIELD_PERFORMED ? 0 : LxError(Status);
@@ -466,16 +798,16 @@ SystemCall(PULONG_PTR Frame)
 #elif defined(_M_IX86)
         case 24:
         case 49:
-            return UserId > MAXUSHORT ? RTL_UNIX_UNMAPPED_ID : UserId;
+            return LxUserId > MAXUSHORT ? RTL_UNIX_UNMAPPED_ID : LxUserId;
         case 47:
         case 50:
-            return GroupId > MAXUSHORT ? RTL_UNIX_UNMAPPED_ID : GroupId;
+            return LxGroupId > MAXUSHORT ? RTL_UNIX_UNMAPPED_ID : LxGroupId;
         case 80:
             return GetGroups(A, (PVOID)B, TRUE);
         case 165:
-            return GetIds(UserId, (PVOID)A, (PVOID)B, (PVOID)C, TRUE);
+            return GetIds(LxUserId, (PVOID)A, (PVOID)B, (PVOID)C, TRUE);
         case 171:
-            return GetIds(GroupId, (PVOID)A, (PVOID)B, (PVOID)C, TRUE);
+            return GetIds(LxGroupId, (PVOID)A, (PVOID)B, (PVOID)C, TRUE);
         case 243:
         case 244:
             return ThreadArea((ELF_TLS_DESCRIPTOR *)A, Number == 243);
@@ -540,8 +872,8 @@ LxDispatch(PULONG_PTR Args)
 static VOID
 LxEntry(PCONTEXT Context)
 {
-    ULONG_PTR Args[] = {Context->X8, Context->X0, Context->X1, Context->X2,
-                        Context->X3, Context->X4, Context->X5, Context->X18};
+    ULONG_PTR Args[] = {Context->X8, Context->X0, Context->X1,  Context->X2,       Context->X3,
+                        Context->X4, Context->X5, Context->X18, (ULONG_PTR)Context};
     NTSTATUS Status;
 
     Context->X0 = LxDispatch(Args);
@@ -582,9 +914,13 @@ LxIa64MoveFrame(PCONTEXT Context, ULONG_PTR Base)
     Context->RsBSP = Context->RsBSPSTORE = Base;
 }
 
+extern VOID
+LxIa64SwitchStore(PCONTEXT Context, PVOID Store);
+
 VOID
-LxIa64Dispatch(PCONTEXT Context)
+LxIa64Invoke(PCONTEXT Context)
 {
+    LX_THREAD *Thread = CurrentThread();
     ULONG_PTR Args[9] = {Context->IntT6};
     ULONG Locals = (Context->StIFS >> 7) & 0x7f;
     ULONG Outputs = (Context->StIFS & 0x7f) - Locals;
@@ -603,10 +939,45 @@ LxIa64Dispatch(PCONTEXT Context)
     Context->IntNats &= ~((1ULL << 8) | (1ULL << 10));
     if (Args[0])
     {
+        Thread->StoreBase = Args[2];
+        Thread->StoreTop = Args[0];
+    }
+    if (Context->IntT6 == 1128 || Context->IntT6 == 1213)
+        PrepareBackingStore(Thread->StoreBase, Thread->StoreTop);
+    if (Args[0])
+    {
         Context->IntSp = Args[0];
         LxIa64MoveFrame(Context, Args[2]);
     }
     Status = NtContinue(Context, FALSE);
     NtTerminateProcess(NtCurrentProcess(), Status);
+}
+
+VOID
+LxIa64Dispatch(PCONTEXT Context)
+{
+    LX_THREAD *Thread = CurrentThread();
+
+    /* An ELF data section used as a clone2 stack can become read-only
+     * during fork. Run the clone on a private NT register backing store. */
+    if (Thread->StoreBase && (Context->IntT6 == 1128 || Context->IntT6 == 1213))
+    {
+        if (!Thread->CloneStore)
+        {
+            SIZE_T Size = 64 * 1024;
+            NTSTATUS Status = NtAllocateVirtualMemory(
+                NtCurrentProcess(), &Thread->CloneStore, 0, &Size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!NT_SUCCESS(Status))
+            {
+                Context->IntT3 = -1;
+                Context->IntV0 = -LxError(Status);
+                NtContinue(Context, FALSE);
+                NtTerminateProcess(NtCurrentProcess(), Status);
+            }
+        }
+        PrepareBackingStore((ULONG_PTR)Thread->CloneStore, (ULONG_PTR)Thread->CloneStore + 64 * 1024);
+        LxIa64SwitchStore(Context, Thread->CloneStore);
+    }
+    LxIa64Invoke(Context);
 }
 #endif

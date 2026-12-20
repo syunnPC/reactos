@@ -1,0 +1,138 @@
+/*
+ * PROJECT:     ReactOS Linux Environment Subsystem
+ * LICENSE:     GPL-2.0-or-later
+ * PURPOSE:     Shared interfaces for Linux file descriptions and wait sets
+ */
+
+#pragma once
+
+typedef enum
+{
+    LxRegular,
+    LxDirectory,
+    LxPipe,
+    LxTerminal,
+    LxNull,
+    LxZero,
+    LxRandom,
+    LxUrandom,
+    LxSocket,
+    LxEvent,
+    LxTimer,
+    LxMemfd,
+    LxEpoll
+} LX_TYPE;
+
+typedef struct _LX_DIRECTORY_ENTRY LX_DIRECTORY_ENTRY;
+typedef struct _LX_STATE
+{
+    ULONG Flags, Sequence;
+    ULONG Seals, Clock;
+    ULONGLONG Counter;
+    LONGLONG Due, Interval;
+    LONGLONG Size, Offset;
+    BOOLEAN Semaphore;
+} LX_STATE;
+
+/* dup shares the open file description. Only FD_CLOEXEC belongs to a slot. */
+typedef struct
+{
+    HANDLE Handle;
+    HANDLE Shared;
+    LX_STATE *State;
+    ULONGLONG Id;
+    ULONG Socket;
+    ULONG Sequence;
+    LONG References;
+    ULONG First;
+    ULONG Flags;
+    LX_TYPE Type;
+    DEVICE_TYPE Device;
+    RTL_CRITICAL_SECTION Lock;
+    PWSTR Path;
+    LX_DIRECTORY_ENTRY *Entry;
+    ULONGLONG Position;
+    BOOLEAN Pending, BasicEntries;
+} LX_FILE;
+
+LX_FILE *
+LxNewFile(HANDLE Handle, ULONG Flags, LX_TYPE Type, PWSTR Path);
+
+LX_FILE *
+LxLookup(ULONG Fd);
+
+VOID
+LxRelease(LX_FILE *File);
+
+LONG
+LxInstall(LX_FILE *File, ULONG Fd, BOOLEAN Exact, BOOLEAN CloseOnExec);
+
+LONG
+LxClose(ULONG Fd);
+
+LONGLONG
+LxMonotonicTime(VOID);
+
+BOOLEAN
+FileCopyIn(PVOID Destination, const VOID *Source, SIZE_T Size);
+
+LONG
+FileCopyOut(PVOID Destination, const VOID *Source, SIZE_T Size);
+
+LONG
+LxReadTimeout(PVOID Buffer, BOOLEAN Wide, BOOLEAN Nano, PLONGLONG Timeout);
+
+#define LX_FD_FLAGS (LX_O_NONBLOCK | LX_O_CLOEXEC)
+#define LX_POLLRDHUP 0x2000
+#define LX_MEM_LIMIT (256UL * 1024 * 1024)
+
+typedef struct
+{
+    HANDLE Handles[MAXIMUM_WAIT_OBJECTS];
+    ULONG Count;
+    BOOLEAN Rescan;
+} LX_WAIT_SET;
+
+NTSTATUS LxInitializeIpc(VOID);
+VOID LxIpcLock(VOID);
+VOID LxIpcUnlock(VOID);
+VOID LxNotify(VOID);
+HANDLE LxWatchChanges(VOID);
+NTSTATUS
+LxAttachState(LX_FILE *File, HANDLE Section);
+LONG
+LxNewIpcFile(LX_TYPE Type, ULONG Flags, ULONG Extra, LX_FILE **Result);
+LONG
+LxIpcIo(LX_FILE *File, LX_IOVEC *Vector, ULONG Count, BOOLEAN Write, BOOLEAN Positioned, LONGLONG Offset);
+NTSTATUS
+LxMemMapping(LX_FILE *File, PHANDLE Writer, BOOLEAN Writable);
+LONG
+LxSeals(LX_FILE *File, ULONG Command, ULONG Value);
+LONG
+LxMemTruncate(LX_FILE *File, LONGLONG Size);
+LONG_PTR
+LxMemSeek(LX_FILE *File, LONGLONG Offset, ULONG Whence, PLONGLONG Result);
+LONG
+LxIpcEvents(LX_FILE *File, PULONG Sequence);
+LONG
+LxSocketEvents(LX_FILE *File, PULONG Available, PULONG Sequence);
+VOID
+LxForkSocket(LX_FILE *File, ULONG Pid);
+VOID
+LxCloseSocket(LX_FILE *File);
+LONG
+LxSocketIo(LX_FILE *File, LX_IOVEC *Vector, ULONG Count, BOOLEAN Write);
+LONG_PTR
+LxIpcSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, ULONG_PTR E, ULONG_PTR F);
+LONG_PTR
+LxSocketCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, ULONG_PTR E, ULONG_PTR F);
+LONG_PTR
+LxEpollCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, ULONG_PTR E, ULONG_PTR F);
+SHORT
+LxReadyEvents(LONG Fd, SHORT Events, LX_WAIT_SET *Set, ULONGLONG Id, PULONG Sequence);
+VOID
+LxAddWait(LX_WAIT_SET *Set, HANDLE Handle);
+LONG
+LxWaitSet(LX_WAIT_SET *Set, LONGLONG Remaining);
+VOID
+LxBeginWait(LX_WAIT_SET *Set, BOOLEAN Wait);

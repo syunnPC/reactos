@@ -42,9 +42,41 @@ LxIa64Register(ULONG_PTR Base, ULONG Index)
 #define LX_X86_NR(i386, amd64) i386
 #endif
 
+#define LX_CLONE_VM             0x00000100
+#define LX_CLONE_FS             0x00000200
+#define LX_CLONE_FILES          0x00000400
+#define LX_CLONE_SIGHAND        0x00000800
+#define LX_CLONE_THREAD         0x00010000
+#define LX_CLONE_SYSVSEM        0x00040000
+#define LX_CLONE_SETTLS         0x00080000
+#define LX_CLONE_PARENT_SETTID  0x00100000
+#define LX_CLONE_CHILD_CLEARTID 0x00200000
+#define LX_CLONE_DETACHED       0x00400000
+#define LX_CLONE_CHILD_SETTID   0x01000000
+
+LONG_PTR
+LxCloneThread(ULONG Flags, ULONG_PTR Stack, PULONG ParentTid, PULONG ChildTid, ULONG_PTR Tls, PULONG_PTR Frame);
+
 NTSTATUS
-LxInitializeThread(
-    PULONG ChildClearTid);
+LxAfterForkThread(PVOID Original, PULONG ClearTid);
+
+LONG
+LxSignalMask(ULONG How, PVOID Set, PVOID Previous, SIZE_T Size);
+
+VOID
+LxLockMemory(VOID);
+
+VOID
+LxUnlockMemory(BOOLEAN Child);
+
+VOID
+LxLockFiles(VOID);
+
+VOID
+LxUnlockFiles(ULONG ChildPid);
+
+extern ULONG LxUserId, LxGroupId;
+
 
 NTSTATUS
 LxInitializeProcess(VOID);
@@ -93,7 +125,11 @@ LxInitializePaths(
 NTSTATUS
 LxReferenceFile(
     LONG Fd,
-    PHANDLE Handle);
+    PHANDLE Handle,
+    PULONGLONG Id,
+    PULONGLONG Length,
+    PHANDLE Writer,
+    BOOLEAN Writable);
 
 LONG_PTR
 LxFileSystemCall(

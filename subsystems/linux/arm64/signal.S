@@ -22,3 +22,11 @@ LxCallHandler:
     ldp x29, x30, [sp], #32
     ret
 .seh_endproc
+
+.global LxLeaveThread
+LxLeaveThread:
+    mov sp, x0
+    mov w0, w1
+    mov w1, wzr
+    bl LxFinishThread
+    brk #0

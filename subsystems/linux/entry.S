@@ -11,9 +11,24 @@
 
 .code
 #ifdef _M_AMD64
+EXTERN LxFinishThread:PROC
+PUBLIC LxLeaveThread
+LxLeaveThread:
+    mov rsp, rcx
+    mov ecx, edx
+    xor edx, edx
+    sub rsp, 32
+    call LxFinishThread
+    int 3
+
 EXTERN LxDispatch:PROC
 PUBLIC LxEntry
 LxEntry:
+    push r15
+    push r14
+    push r13
+    push r12
+    push rbx
     push rcx
     pushfq
     cld
@@ -32,6 +47,18 @@ LxEntry:
     fxsave [rsp + 32]
     call LxDispatch
     fxrstor [rsp + 32]
+    jmp RestoreFrame
+PUBLIC LxResumeThread
+LxResumeThread:
+    mov rbp, rcx
+    fxrstor [rdx]
+    xor eax, eax
+RestoreFrame:
+    mov rbx, [rbp + 80]
+    mov r12, [rbp + 88]
+    mov r13, [rbp + 96]
+    mov r14, [rbp + 104]
+    mov r15, [rbp + 112]
     mov rcx, [rbp]
     lea rsp, [rbp + 8]
     pop rdi
@@ -49,8 +76,19 @@ LxEntry:
     jmp rcx
 ResumeCaller:
     mov rcx, [rsp]
-    ret 128
+    ret 168
 #else
+EXTERN _LxFinishThread:PROC
+PUBLIC _LxLeaveThread
+_LxLeaveThread:
+    mov edx, [esp + 8]
+    mov esp, [esp + 4]
+    sub esp, 8
+    push 0
+    push edx
+    call _LxFinishThread
+    int 3
+
 EXTERN _LxDispatch:PROC
 PUBLIC _LxEntry
 _LxEntry:
@@ -83,6 +121,18 @@ Dispatch:
     cmp byte ptr ds:[PROCESSOR_FEATURE_FXSR], 0
     je RestoreLegacy
     fxrstor [esp]
+    jmp RestoreRegisters
+PUBLIC _LxResumeThread
+_LxResumeThread:
+    mov ebp, [esp + 4]
+    mov edx, [esp + 8]
+    xor eax, eax
+    cmp byte ptr ds:[PROCESSOR_FEATURE_FXSR], 0
+    je ResumeLegacy
+    fxrstor [edx]
+    jmp RestoreRegisters
+ResumeLegacy:
+    frstor [edx]
     jmp RestoreRegisters
 RestoreLegacy:
     frstor [esp]

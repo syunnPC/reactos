@@ -21,12 +21,7 @@
 #define LX_SA_RESETHAND 0x80000000
 
 #define LX_CSIGNAL             0x000000ff
-#define LX_CLONE_VM            0x00000100
 #define LX_CLONE_VFORK         0x00004000
-#define LX_CLONE_SETTLS        0x00080000
-#define LX_CLONE_PARENT_SETTID 0x00100000
-#define LX_CLONE_CHILD_CLEARTID 0x00200000
-#define LX_CLONE_CHILD_SETTID  0x01000000
 
 #define LX_WNOHANG    1
 #define LX_WUNTRACED  2
@@ -73,6 +68,7 @@ typedef struct
 #include <poppack.h>
 
 static ULONG Pid, Parent, Group;
+static RTL_SRWLOCK ProcessLock;
 static UNIX_CHILD *Children;
 static HANDLE VforkEvent;
 static LX_ACTION ChildAction;
@@ -96,8 +92,8 @@ SetMask(ULONGLONG Mask)
     RtlCopyMemory(NtCurrentTeb()->UserReserved, &Mask, sizeof(Mask));
 }
 
-static LONG
-SignalMask(ULONG How, PVOID Set, PVOID Previous, SIZE_T Size)
+LONG
+LxSignalMask(ULONG How, PVOID Set, PVOID Previous, SIZE_T Size)
 {
     ULONGLONG Old = GetMask(), Mask;
 
@@ -157,7 +153,9 @@ DeliverChildSignal(ULONGLONG Mask, PULONG_PTR Frame)
     if (!(Action.Flags & LX_SA_NODEFER))
         Mask |= LX_CHILD_MASK;
     SetMask(Mask | Action.Mask);
+    RtlReleaseSRWLockExclusive(&ProcessLock);
     LxCallHandler(Action.Handler, LX_SIGCHLD, Frame[7]);
+    RtlAcquireSRWLockExclusive(&ProcessLock);
     SetMask(Old);
 }
 
@@ -166,6 +164,46 @@ ReleaseChild(UNIX_CHILD *Child)
 {
     NtClose(Child->Handle);
     RtlFreeHeap(RtlGetProcessHeap(), 0, Child);
+}
+
+/* No child record may be retained across a blocking wait. A competing
+ * waiter can reap it or exec can replace the table while we sleep. */
+static NTSTATUS
+WaitChild(LONG Id, ULONG Flags, UNIX_CHILD **Result)
+{
+    HANDLE Handles[MAXIMUM_WAIT_OBJECTS];
+    UNIX_CHILD *Child;
+    ULONG Count;
+    LARGE_INTEGER Delay;
+    NTSTATUS Status;
+
+    for (;;)
+    {
+        Status = UnixWaitChild(&Children, Id, Flags | UNIX_WAIT_NONBLOCK, Result);
+        if (Status != STATUS_TIMEOUT || (Flags & UNIX_WAIT_NONBLOCK))
+            return Status;
+        Count = 0;
+        for (Child = Children; Child && Count < RTL_NUMBER_OF(Handles); Child = Child->Next)
+        {
+            if ((Id != -1 && Id != Child->Id) || ((Flags & UNIX_WAIT_NOTIFY) && Child->Notified) ||
+                (!(Flags & UNIX_WAIT_ALL) && !!(Flags & UNIX_WAIT_CLONE) != Child->Clone))
+                continue;
+            Status = NtDuplicateObject(NtCurrentProcess(), Child->Handle, NtCurrentProcess(),
+                                       &Handles[Count], SYNCHRONIZE, 0, 0);
+            if (!NT_SUCCESS(Status))
+                break;
+            Count++;
+        }
+        RtlReleaseSRWLockExclusive(&ProcessLock);
+        Delay.QuadPart = -1000000;
+        if (NT_SUCCESS(Status) && Count)
+            Status = NtWaitForMultipleObjects(Count, Handles, WaitAny, FALSE, &Delay);
+        while (Count)
+            NtClose(Handles[--Count]);
+        RtlAcquireSRWLockExclusive(&ProcessLock);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
 }
 
 static LONG
@@ -183,7 +221,7 @@ Suspend(PVOID Set, SIZE_T Size, PULONG_PTR Frame)
         return -95;
 
     /* SIGCHLD interrupts sigsuspend without consuming the wait status. */
-    Status = UnixWaitChild(&Children, -1, UNIX_WAIT_NOTIFY, &Child);
+    Status = WaitChild(-1, UNIX_WAIT_NOTIFY, &Child);
     if (!NT_SUCCESS(Status))
         return Status == STATUS_NOT_FOUND ? -10 : LxError(Status);
     if (ChildAction.Flags & LX_SA_NOCLDWAIT)
@@ -260,6 +298,7 @@ Clone(ULONG Flags, ULONG_PTR Stack, PULONG ParentTid, PULONG ChildTid)
     UNIX_CHILD *Child;
     HANDLE Event = NULL;
     ULONGLONG Mask = GetMask();
+    PVOID Original = NtCurrentTeb()->SubProcessTag;
     NTSTATUS Status;
 
     if (Flags & ~(LX_CSIGNAL | LX_CLONE_VM | LX_CLONE_VFORK | LX_CLONE_PARENT_SETTID | LX_CLONE_CHILD_CLEARTID |
@@ -283,9 +322,16 @@ Clone(ULONG Flags, ULONG_PTR Stack, PULONG ParentTid, PULONG ChildTid)
             return LxError(Status);
         }
     }
+    LxLockMemory();
+    LxLockFiles();
     Status = RtlCloneUserProcess(RTL_CLONE_PROCESS_FLAGS_INHERIT_HANDLES, NULL, NULL, NULL, &Info);
+    LxUnlockMemory(Status == STATUS_PROCESS_CLONED);
+    if (Status != STATUS_PROCESS_CLONED)
+        LxUnlockFiles(NT_SUCCESS(Status) ? HandleToUlong(Info.ClientId.UniqueProcess) : 0);
     if (Status == STATUS_PROCESS_CLONED)
     {
+        RtlInitializeSRWLock(&ProcessLock);
+        RtlAcquireSRWLockExclusive(&ProcessLock);
         if (VforkEvent)
             NtClose(VforkEvent);
         VforkEvent = Event;
@@ -295,7 +341,7 @@ Clone(ULONG Flags, ULONG_PTR Stack, PULONG ParentTid, PULONG ChildTid)
         UnixDiscardChildren(&Children);
         RtlFreeHeap(RtlGetProcessHeap(), 0, Child);
         LxAfterForkFiles();
-        Status = LxInitializeThread(Flags & LX_CLONE_CHILD_CLEARTID ? ChildTid : NULL);
+        Status = LxAfterForkThread(Original, Flags & LX_CLONE_CHILD_CLEARTID ? ChildTid : NULL);
         if (!NT_SUCCESS(Status))
             NtTerminateProcess(NtCurrentProcess(), Status);
         if (Flags & LX_CLONE_CHILD_SETTID)
@@ -398,7 +444,7 @@ Wait(LONG Id, PLONG Code, ULONG Options, LX_RUSAGE *Usage, PULONG_PTR Frame)
 
     for (;;)
     {
-        Status = UnixWaitChild(&Children, Id, Flags, &Child);
+        Status = WaitChild(Id, Flags, &Child);
         if (Status == STATUS_TIMEOUT)
             return 0;
         if (Status == STATUS_NOT_FOUND)
@@ -594,8 +640,8 @@ Exec(PCSTR Path, char *const Args[], char *const Env[])
     UnixRelayExit(Info.ProcessHandle);
 }
 
-LONG_PTR
-LxProcessSystemCall(
+static LONG_PTR
+ProcessCall(
     ULONG Number,
     ULONG_PTR A,
     ULONG_PTR B,
@@ -610,7 +656,7 @@ LxProcessSystemCall(
         case LX_NR(174, 13, 134, 1177):
             return SignalAction((ULONG)A, (LX_ACTION *)B, (LX_ACTION *)C, D);
         case LX_NR(175, 14, 135, 1179):
-            return SignalMask((ULONG)A, (PVOID)B, (PVOID)C, D);
+            return LxSignalMask((ULONG)A, (PVOID)B, (PVOID)C, D);
         case LX_NR(179, 130, 133, 1182):
             return Suspend((PVOID)A, B, Frame);
 #if defined(_M_IX86) || defined(_M_AMD64)
@@ -625,6 +671,8 @@ LxProcessSystemCall(
             ULONG_PTR Tls = D;
             LONG_PTR Result;
 
+            if (A & LX_CLONE_THREAD)
+                return LxCloneThread(A, B, (PULONG)C, (PULONG)E, D, Frame);
             if (!(A & LX_CLONE_SETTLS))
                 __asm__ volatile("mrs %0, tpidr_el0" : "=r"(Tls));
             Result = Clone((ULONG)A & ~LX_CLONE_SETTLS, B, (PULONG)C, (PULONG)E);
@@ -649,6 +697,8 @@ LxProcessSystemCall(
                     if (C < End - B + STACK_SCRATCH_AREA || C > MAXULONG_PTR - B)
                         return -22;
                     Stack = B + C - STACK_SCRATCH_AREA;
+                    if (!LxAccessible((PVOID)B, C, TRUE))
+                        return -14;
                 }
                 if (!LxAccessible((PVOID)B, End - B, TRUE))
                     return -14;
@@ -659,6 +709,8 @@ LxProcessSystemCall(
                 D = E;
                 E = F;
             }
+            if (A & LX_CLONE_THREAD)
+                return LxCloneThread(A, Stack, (PULONG)C, (PULONG)D, E, Frame);
             Result = Clone((ULONG)A & ~LX_CLONE_SETTLS, Stack, (PULONG)C, (PULONG)D);
             if (!Result && (A & LX_CLONE_SETTLS))
             {
@@ -668,8 +720,12 @@ LxProcessSystemCall(
             return Result;
         }
 #elif defined(_M_AMD64)
+            if (A & LX_CLONE_THREAD)
+                return LxCloneThread(A, B, (PULONG)C, (PULONG)D, E, Frame);
             return Clone((ULONG)A, B, (PULONG)C, (PULONG)D);
 #else
+            if (A & LX_CLONE_THREAD)
+                return LxCloneThread(A, B, (PULONG)C, (PULONG)E, D, Frame);
             return Clone((ULONG)A, B, (PULONG)C, (PULONG)E);
 #endif
 #ifdef _M_IX86
@@ -691,4 +747,16 @@ LxProcessSystemCall(
         default:
             return -38;
     }
+}
+
+LONG_PTR
+LxProcessSystemCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, ULONG_PTR E, ULONG_PTR F,
+                    PULONG_PTR Frame)
+{
+    LONG_PTR Result;
+
+    RtlAcquireSRWLockExclusive(&ProcessLock);
+    Result = ProcessCall(Number, A, B, C, D, E, F, Frame);
+    RtlReleaseSRWLockExclusive(&ProcessLock);
+    return Result;
 }

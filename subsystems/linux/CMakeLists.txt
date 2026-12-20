@@ -9,6 +9,9 @@ endif()
 add_library(lxabi MODULE
     abi.c
     file.c
+    ipc.c
+    socket.c
+    poll.c
     futex.c
     memory.c
     process.c
