@@ -364,6 +364,8 @@ BochsSetCurrentMode(
     Ret = BochsWriteDispIAndCheck(DeviceExtension, VBE_DISPI_INDEX_XRES, AvailableModeInfo->XResolution) &&
           BochsWriteDispIAndCheck(DeviceExtension, VBE_DISPI_INDEX_YRES, AvailableModeInfo->YResolution) &&
           BochsWriteDispIAndCheck(DeviceExtension, VBE_DISPI_INDEX_BPP, 32);
+    /* Firmware may leave a larger virtual stride programmed across mode sets. */
+    BochsWriteDispI(DeviceExtension, VBE_DISPI_INDEX_VIRT_WIDTH, AvailableModeInfo->XResolution);
     /* Always enable screen, even if display settings change failed */
     BochsWriteDispI(DeviceExtension, VBE_DISPI_INDEX_ENABLE, VBE_DISPI_LFB_ENABLED | VBE_DISPI_ENABLED);
     if (!Ret)

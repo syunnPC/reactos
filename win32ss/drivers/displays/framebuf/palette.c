@@ -118,6 +118,9 @@ IntSetPalette(
 
    ClutSize = sizeof(VIDEO_CLUT) + (cColors * sizeof(ULONG));
    pClut = EngAllocMem(0, ClutSize, ALLOC_TAG);
+   if (!pClut)
+      return FALSE;
+
    pClut->FirstEntry = iStart;
    pClut->NumEntries = cColors;
    memcpy(&pClut->LookupTable[0].RgbLong, ppalent, sizeof(ULONG) * cColors);
@@ -177,7 +180,7 @@ DrvSetPalette(
    PPALETTEENTRY PaletteEntries;
    BOOL bRet;
 
-   if (cColors == 0)
+   if (!((PPDEV)dhpdev)->PaletteEntries || !cColors || iStart >= 256 || cColors > 256 - iStart)
        return FALSE;
 
    PaletteEntries = EngAllocMem(0, cColors * sizeof(ULONG), ALLOC_TAG);
@@ -194,6 +197,9 @@ DrvSetPalette(
    }
 
    bRet = IntSetPalette(dhpdev, PaletteEntries, iStart, cColors);
+   if (bRet)
+      RtlCopyMemory(((PPDEV)dhpdev)->PaletteEntries + iStart, PaletteEntries,
+                    cColors * sizeof(PALETTEENTRY));
    EngFreeMem(PaletteEntries);
    return bRet;
 }

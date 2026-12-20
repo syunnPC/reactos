@@ -14,6 +14,13 @@ extern XCLIPOBJ gxcoTrivial;
 };
 */
 
+static LONG
+PatternOffset(LONG Position, LONG Origin, LONG Size)
+{
+    LONG Offset = (LONG)(((LONGLONG)Position - Origin) % Size);
+    return Offset < 0 ? Offset + Size : Offset;
+}
+
 static
 void
 CalculateCoordinates(
@@ -75,8 +82,8 @@ CalculateCoordinates(
     if (pptlPat)
     {
         /* Calculate start point and bitpointer for pattern */
-        pbltdata->siPat.ptOrig.x = (pptlPat->x + cx) % psizlPat->cx;
-        pbltdata->siPat.ptOrig.y = (pptlPat->y + cy) % psizlPat->cy;
+        pbltdata->siPat.ptOrig.x = PatternOffset(pbltdata->siDst.ptOrig.x, pptlPat->x, psizlPat->cx);
+        pbltdata->siPat.ptOrig.y = PatternOffset(pbltdata->siDst.ptOrig.y, pptlPat->y, psizlPat->cy);
         pbltdata->siPat.pjBase = pbltdata->siPat.pvScan0;
 
         /* Check for bottom-up case */
@@ -89,7 +96,7 @@ CalculateCoordinates(
         /* Check for right-to-left case */
         if (pbltdata->siDst.iFormat == 0)
         {
-            pbltdata->siPat.pjBase += (psizlPat->cx - 1) * pbltdata->siMsk.jBpp / 8;
+            pbltdata->siPat.pjBase += (psizlPat->cx - 1) * pbltdata->siPat.jBpp / 8;
             pbltdata->siPat.ptOrig.x = psizlPat->cx - 1 - pbltdata->siPat.ptOrig.x;
         }
     }
@@ -118,6 +125,7 @@ EngBitBlt(
     RECT_ENUM rcenum;
     PSIZEL psizlPat;
     SURFOBJ *psoPattern;
+    POINTL DefaultOrigin = {0, 0};
 
 //static int count = 0;
 //if (++count >= 1230) __debugbreak();
@@ -220,11 +228,11 @@ EngBitBlt(
         {
             /* Get the realized pattern bitmap */
             psoPattern = BRUSHOBJ_psoPattern(pbo);
-            if (!psoPattern)
-            {
-                __debugbreak();
+            if (!psoPattern || psoPattern->sizlBitmap.cx <= 0 || psoPattern->sizlBitmap.cy <= 0)
                 return FALSE;
-            }
+
+            if (!pptlBrush)
+                pptlBrush = &DefaultOrigin;
 
             /* Set the pattern format info */
             bltdata.siPat.iFormat = psoPattern->iBitmapFormat;
@@ -396,7 +404,7 @@ IntEngBitBlt(
 {
     BOOL bResult;
     RECTL rcClipped;
-    POINTL ptOffset, ptSrc, ptMask, ptBrush;
+    POINTL ptOffset, ptSrc, ptMask;
     SIZEL sizTrg;
     PFN_DrvBitBlt pfnBitBlt;
 
@@ -489,14 +497,6 @@ IntEngBitBlt(
     ptMask.x += ptOffset.x;
     ptMask.y += ptOffset.y;
 
-    /* Check if we have a brush origin */
-    if (pptlBrush)
-    {
-        /* calculate the new brush origin */
-        ptBrush.x = pptlBrush->x + ptOffset.x;
-        ptBrush.y = pptlBrush->y + ptOffset.y;
-    }
-
     /* Recalculate the target rect */
     rcClipped.left = prclTrg->left + ptOffset.x;
     rcClipped.top = prclTrg->top + ptOffset.y;
@@ -535,7 +535,7 @@ IntEngBitBlt(
                         psoSrc ? &ptSrc : NULL,
                         psoMask ? &ptMask : NULL,
                         pbo,
-                        pptlBrush ? &ptBrush : NULL,
+                        pptlBrush,
                         rop4);
 
     // FIXME: cleanup temp surface!
@@ -649,7 +649,7 @@ EngCopyBits(
     {
         pfnCopyBits = GDIDEVFUNCS(psoTrg).CopyBits;
     }
-    if (SURFOBJ_flags(psoSrc) & HOOK_COPYBITS)
+    else if (SURFOBJ_flags(psoSrc) & HOOK_COPYBITS)
     {
         pfnCopyBits = GDIDEVFUNCS(psoSrc).CopyBits;
     }

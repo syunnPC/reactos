@@ -1174,6 +1174,9 @@ NtGdiExtFloodFill(
     POINTL     Pt;
     ULONG      ConvColor;
     PREGION    prgn;
+    INTENG_ENTER_LEAVE EnterLeave;
+    SURFOBJ *pso;
+    POINTL Translate;
 
     dc = DC_LockDc(hDC);
     if (!dc)
@@ -1195,8 +1198,10 @@ NtGdiExtFloodFill(
     Pt.x = XStart;
     Pt.y = YStart;
     IntLPtoDP(dc, (LPPOINT)&Pt, 1);
+    Pt.x += dc->ptlDCOrig.x;
+    Pt.y += dc->ptlDCOrig.y;
 
-    DC_vPrepareDCsForBlit(dc, &DestRect, NULL, NULL);
+    DC_vPrepareDCsForBlit(dc, NULL, NULL, NULL);
 
     psurf = dc->dclevel.pSurface;
 
@@ -1224,12 +1229,20 @@ NtGdiExtFloodFill(
 
     EXLATEOBJ_vInitialize(&exlo, &gpalRGB, psurf->ppal, 0, 0xffffff, 0);
 
-    /* Only solid fills supported for now
-     * How to support pattern brushes and non standard surfaces (not offering dib functions):
-     * Version a (most likely slow): call DrvPatBlt for every pixel
-     * Version b: create a flood mask and let MaskBlt blit a masked brush */
     ConvColor = XLATEOBJ_iXlate(&exlo.xlo, Color);
-    Ret = DIB_XXBPP_FloodFillSolid(&psurf->SurfObj, &dc->eboFill.BrushObject, &DestRect, &Pt, ConvColor, FillType);
+    Ret = FALSE;
+    if (RECTL_bClipRectBySize(&DestRect, &DestRect, &psurf->SurfObj.sizlBitmap) &&
+        RECTL_bPointInRect(&DestRect, Pt.x, Pt.y) &&
+        IntEngEnter(&EnterLeave, &psurf->SurfObj, &DestRect, FALSE, &Translate, &pso))
+    {
+        RECTL_vOffsetRect(&DestRect, Translate.x, Translate.y);
+        Pt.x += Translate.x;
+        Pt.y += Translate.y;
+        Ret = DIB_XXBPP_FloodFillSolid(pso, &dc->eboFill.BrushObject, &DestRect,
+                                       &Pt, ConvColor, FillType);
+        if (!IntEngLeave(&EnterLeave))
+            Ret = FALSE;
+    }
 
     DC_vFinishBlit(dc, NULL);
 

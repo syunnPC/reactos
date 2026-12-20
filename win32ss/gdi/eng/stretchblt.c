@@ -793,6 +793,21 @@ IntEngStretchBlt(SURFOBJ *psoDest,
         //psurfSource = CONTAINING_RECORD(psoSource, SURFACE, SurfObj);
     }
 
+    /* Restore mirroring for both the driver and engine paths. */
+    if (bLeftToRight)
+    {
+        lTmp = OutputRect.left;
+        OutputRect.left = OutputRect.right;
+        OutputRect.right = lTmp;
+    }
+
+    if (bTopToBottom)
+    {
+        lTmp = OutputRect.top;
+        OutputRect.top = OutputRect.bottom;
+        OutputRect.bottom = lTmp;
+    }
+
     /* Call the driver's DrvStretchBlt if available */
     if (psurfDest->flags & HOOK_STRETCHBLTROP)
     {
@@ -815,21 +830,6 @@ IntEngStretchBlt(SURFOBJ *psoDest,
 
     if (! ret)
     {
-        /* set OutputRect to follow flip */
-        if (bLeftToRight)
-        {
-            lTmp = OutputRect.left;
-            OutputRect.left = OutputRect.right;
-            OutputRect.right = lTmp;
-        }
-
-        if (bTopToBottom)
-        {
-            lTmp = OutputRect.top;
-            OutputRect.top = OutputRect.bottom;
-            OutputRect.bottom = lTmp;
-        }
-
         DPRINT("Calling EngStretchBltROP: InputRect: (%d,%d)-(%d,%d) and OutputRect: (%d,%d)-(%d,%d)\n",
                InputRect.left, InputRect.top, InputRect.right, InputRect.bottom,
                OutputRect.left, OutputRect.top, OutputRect.right, OutputRect.bottom);

@@ -60,7 +60,7 @@ BltMask(SURFOBJ* psoDest,
     BYTE fjMaskBit0, fjMaskBit;
     /* Pattern brushes */
     SURFOBJ *psoPattern;
-    ULONG PatternWidth = 0, PatternHeight = 0;
+    LONG PatternWidth = 0, PatternHeight = 0;
     LONG PatternX0 = 0, PatternX = 0, PatternY = 0;
     LONG SrcX = 0, SrcY = 0;
     PFN_DIB_PutPixel fnDest_PutPixel = NULL;
@@ -84,6 +84,8 @@ BltMask(SURFOBJ* psoDest,
         {
             PatternWidth = psoPattern->sizlBitmap.cx;
             PatternHeight = psoPattern->sizlBitmap.cy;
+            if (PatternWidth <= 0 || PatternHeight <= 0)
+                return FALSE;
             fnPattern_GetPixel = DibFunctionsForBitmapFormat[psoPattern->iBitmapFormat].DIB_GetPixel;
         }
     }
@@ -116,12 +118,12 @@ BltMask(SURFOBJ* psoDest,
 
     if (psoPattern)
     {
-        PatternY = (prclDest->top - pptlBrush->y) % PatternHeight;
+        PatternY = (LONG)(((LONGLONG)prclDest->top - pptlBrush->y) % PatternHeight);
         if (PatternY < 0)
         {
             PatternY += PatternHeight;
         }
-        PatternX0 = (prclDest->left - pptlBrush->x) % PatternWidth;
+        PatternX0 = (LONG)(((LONGLONG)prclDest->left - pptlBrush->x) % PatternWidth);
         if (PatternX0 < 0)
         {
             PatternX0 += PatternWidth;
@@ -248,7 +250,18 @@ CallDibBitBlt(SURFOBJ* OutputObj,
         psoPattern = BRUSHOBJ_psoPattern(pbo);
         if (psoPattern)
         {
+            if (psoPattern->sizlBitmap.cx <= 0 || psoPattern->sizlBitmap.cy <= 0)
+                return FALSE;
             BltInfo.PatternSurface = psoPattern;
+
+            /* DIB routines subtract the origin before taking a signed remainder.
+             * Choose an equivalent tile origin at or before the surface origin. */
+            BltInfo.BrushOrigin.x %= psoPattern->sizlBitmap.cx;
+            BltInfo.BrushOrigin.y %= psoPattern->sizlBitmap.cy;
+            if (BltInfo.BrushOrigin.x > 0)
+                BltInfo.BrushOrigin.x -= psoPattern->sizlBitmap.cx;
+            if (BltInfo.BrushOrigin.y > 0)
+                BltInfo.BrushOrigin.y -= psoPattern->sizlBitmap.cy;
         }
         else
         {

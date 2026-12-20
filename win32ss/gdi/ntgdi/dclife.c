@@ -493,8 +493,12 @@ DC_vUpdateDC(PDC pdc)
     pdc->flGraphicsCaps = ppdev->devinfo.flGraphicsCaps;
     pdc->flGraphicsCaps2 = ppdev->devinfo.flGraphicsCaps2;
 
-    /* Mark EBRUSHOBJs as dirty */
-    pdc->pdcattr->ulDirty_ |= DIRTY_DEFAULT ;
+    /* Brush realizations reference the previous surface and its palette. */
+    pdc->pdcattr->ulDirty_ |= DIRTY_DEFAULT;
+    DC_vUpdateFillBrush(pdc);
+    DC_vUpdateLineBrush(pdc);
+    DC_vUpdateTextBrush(pdc);
+    DC_vUpdateBackgroundBrush(pdc);
 }
 
 /* Prepare a blit for up to 2 DCs */

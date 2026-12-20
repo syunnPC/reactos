@@ -600,6 +600,8 @@ PDEVOBJ_Create(
         return NULL;
     }
 
+    SURFACE_ShareUnlockSurface(pSurface);
+
     /* Enable DirectDraw */
     if (!PDEVOBJ_bEnableDirectDraw(ppdev))
     {
@@ -670,6 +672,8 @@ PDEVOBJ_bDynamicModeChange(
     ppdev->pSurface->SurfObj.hdev = (HDEV)ppdev;
     ppdev2->pSurface->SurfObj.hdev = (HDEV)ppdev2;
 
+    SwitchPointer(&ppdev->ppalSurf, &ppdev2->ppalSurf);
+
     /* Exchange devinfo */
     temp.devinfo = ppdev->devinfo;
     ppdev->devinfo = ppdev2->devinfo;
@@ -706,7 +710,6 @@ PDEVOBJ_bSwitchMode(
     PDEVMODEW pdm)
 {
     PPDEVOBJ ppdevTmp;
-    PSURFACE pSurface;
     BOOL retval = FALSE;
 
     /* Lock the PDEV */
@@ -729,7 +732,7 @@ PDEVOBJ_bSwitchMode(
         goto leave;
     }
 
-    /* 2. Create new PDEV */
+    /* 2. Create a new PDEV and its surface */
     ppdevTmp = PDEVOBJ_Create(ppdev->pGraphicsDevice, pdm, 0, LDEV_DEVICE_DISPLAY);
     if (!ppdevTmp)
     {
@@ -737,20 +740,11 @@ PDEVOBJ_bSwitchMode(
         goto leave2;
     }
 
-    /* 3. Create a new surface */
-    pSurface = PDEVOBJ_pSurface(ppdevTmp);
-    if (!pSurface)
-    {
-        DPRINT1("PDEVOBJ_pSurface failed\n");
-        PDEVOBJ_vRelease(ppdevTmp);
-        goto leave2;
-    }
-
-    /* 4. Temporarily suspend DirectDraw for mode change */
+    /* 3. Temporarily suspend DirectDraw for mode change */
     PDEVOBJ_vSuspendDirectDraw(ppdev);
     PDEVOBJ_vSuspendDirectDraw(ppdevTmp);
 
-    /* 5. Switch the PDEVs */
+    /* 4. Switch the PDEVs */
     if (!PDEVOBJ_bDynamicModeChange(ppdev, ppdevTmp))
     {
         DPRINT1("PDEVOBJ_bDynamicModeChange() failed\n");
@@ -758,7 +752,7 @@ PDEVOBJ_bSwitchMode(
         goto leave2;
     }
 
-    /* 6. Resume DirectDraw */
+    /* 5. Resume DirectDraw */
     PDEVOBJ_vResumeDirectDraw(ppdev);
     PDEVOBJ_vResumeDirectDraw(ppdevTmp);
 

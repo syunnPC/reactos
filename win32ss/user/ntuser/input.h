@@ -42,7 +42,7 @@ extern PATTACHINFO gpai;
 typedef struct _MOUSE_DEVICE_INFO
 {
     MOUSE_ATTRIBUTES Attributes;
-    MOUSE_INPUT_DATA Data;
+    MOUSE_INPUT_DATA Data[64];
 } MOUSE_DEVICE_INFO, *PMOUSE_DEVICE_INFO;
 
 typedef struct _KEYBOARD_DEVICE_INFO
@@ -106,7 +106,7 @@ extern BOOL gbEnableHexNumpad;
 
 /* Mouse */
 WORD FASTCALL UserGetMouseButtonsState(VOID);
-VOID NTAPI UserProcessMouseInput(PINPUT_DEVICE_INFO pDeviceInfo, PMOUSE_INPUT_DATA pMouseInputData);
+VOID NTAPI UserProcessMouseInput(PINPUT_DEVICE_INFO pDeviceInfo, ULONG Count);
 BOOL NTAPI UserSendMouseInput(MOUSEINPUT *pMouseInput, BOOL bInjected);
 
 /* Raw input */

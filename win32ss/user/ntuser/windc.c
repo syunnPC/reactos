@@ -841,9 +841,16 @@ DceResetActiveDCEs(PWND Window)
          else
          {
             if (!pDCE->hwndCurrent)
-               CurrentWindow = NULL;
-            else
-               CurrentWindow = UserGetWindowObject(pDCE->hwndCurrent);
+            {
+               /* Screen DCs use the desktop rectangle but have no window handle. */
+               if (UserIsDesktopWindow(Window))
+               {
+                  DceUpdateVisRgn(pDCE, NULL, pDCE->DCXFlags);
+                  IntGdiSetHookFlags(pDCE->hDC, DCHF_VALIDATEVISRGN);
+               }
+               continue;
+            }
+            CurrentWindow = UserGetWindowObject(pDCE->hwndCurrent);
             if (NULL == CurrentWindow)
             {
                continue;
@@ -872,6 +879,7 @@ DceResetActiveDCEs(PWND Window)
                dc->ptlDCOrig.y = CurrentWindow->rcClient.top;
             }
 
+            DC_vSetBrushOrigin(dc, dc->dclevel.ptlBrushOrigin.x, dc->dclevel.ptlBrushOrigin.y);
             if (NULL != dc->dclevel.prgnClip)
             {
                REGION_bOffsetRgn(dc->dclevel.prgnClip, DeltaX, DeltaY);

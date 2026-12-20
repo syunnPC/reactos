@@ -338,11 +338,15 @@ i8042MouDpcRoutine(
 
 	Irql = KeAcquireInterruptSpinLock(PortDeviceExtension->HighestDIRQLInterrupt);
 	DeviceExtension->MouseInBuffer -= MouseTransferred;
-	if (DeviceExtension->MouseInBuffer)
+	/* The ISR may already be assembling the next packet after the queued records. */
+	MouseInBufferCopy = DeviceExtension->MouseInBuffer;
+	if (DeviceExtension->MouseState != MouseIdle)
+		MouseInBufferCopy++;
+	if (MouseTransferred && MouseInBufferCopy)
 		RtlMoveMemory(
 			DeviceExtension->MouseBuffer,
 			DeviceExtension->MouseBuffer + MouseTransferred,
-			DeviceExtension->MouseInBuffer * sizeof(MOUSE_INPUT_DATA));
+			MouseInBufferCopy * sizeof(MOUSE_INPUT_DATA));
 	KeReleaseInterruptSpinLock(PortDeviceExtension->HighestDIRQLInterrupt, Irql);
 }
 

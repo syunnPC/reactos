@@ -240,7 +240,7 @@ StartReadInputDevice(
     }
     else if (DeviceInfo->DeviceType == RIM_TYPEMOUSE)
     {
-        Buffer = &DeviceInfo->Mouse.Data,
+        Buffer = DeviceInfo->Mouse.Data;
         BufferSize = sizeof(DeviceInfo->Mouse.Data);
     }
     else
@@ -285,15 +285,16 @@ RITReadApc(
         }
         else if (DeviceInfo->DeviceType == RIM_TYPEMOUSE)
         {
-            TRACE("MouseEvent\n");
+            ULONG_PTR Bytes = IoStatusBlock->Information;
 
-            /* Set LastInputTick */
-            IntLastInputTick(TRUE);
-
-            /* Process data */
-            UserEnterExclusive();
-            UserProcessMouseInput(DeviceInfo, &DeviceInfo->Mouse.Data);
-            UserLeave();
+            if (Bytes && Bytes <= sizeof(DeviceInfo->Mouse.Data) &&
+                Bytes % sizeof(MOUSE_INPUT_DATA) == 0)
+            {
+                IntLastInputTick(TRUE);
+                UserEnterExclusive();
+                UserProcessMouseInput(DeviceInfo, (ULONG)(Bytes / sizeof(MOUSE_INPUT_DATA)));
+                UserLeave();
+            }
         }
     }
 

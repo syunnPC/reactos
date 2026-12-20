@@ -678,8 +678,8 @@ co_MsqInsertMouseMessage(MSG* Msg, DWORD flags, ULONG_PTR dwExtraInfo, BOOL Hook
                                            MessageQueue->CursorObject->hbmAlpha : MessageQueue->CursorObject->hbmColor,
                                        MessageQueue->CursorObject->xHotspot,
                                        MessageQueue->CursorObject->yHotspot,
-                                       gpsi->ptCursor.x,
-                                       gpsi->ptCursor.y,
+                                       Msg->pt.x,
+                                       Msg->pt.y,
                                        MessageQueue->CursorObject->hbmAlpha ? SPS_ALPHA : 0);
 
                } else

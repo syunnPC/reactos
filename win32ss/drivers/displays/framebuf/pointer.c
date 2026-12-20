@@ -22,13 +22,24 @@
 
 #ifndef EXPERIMENTAL_MOUSE_CURSOR_SUPPORT
 
+static VOID
+IntUpdatePointer(PPDEV ppdev, const RECTL *NewRect, RECTL *prcl)
+{
+   IntFlushRect(ppdev, &ppdev->PointerRect, NULL);
+   IntFlushRect(ppdev, NewRect, NULL);
+   ppdev->PointerRect = *NewRect;
+   if (prcl)
+      *prcl = *NewRect;
+}
+
+
 /*
  * DrvSetPointerShape
  *
  * Sets the new pointer shape.
  *
  * Status
- *    @unimplemented
+ *    @implemented
  */
 
 ULONG APIENTRY
@@ -44,8 +55,18 @@ DrvSetPointerShape(
    IN RECTL *prcl,
    IN FLONG fl)
 {
-/*   return SPS_DECLINE;*/
-   return EngSetPointerShape(pso, psoMask, psoColor, pxlo, xHot, yHot, x, y, prcl, fl);
+   PPDEV ppdev = (PPDEV)pso->dhpdev;
+   RECTL Rect = {-1, -1, -1, -1};
+   ULONG Result;
+
+   if (!ppdev->pShadowSurf)
+      return EngSetPointerShape(pso, psoMask, psoColor, pxlo, xHot, yHot, x, y, prcl, fl);
+
+   Result = EngSetPointerShape(ppdev->pShadowSurf, psoMask, psoColor, pxlo,
+                               xHot, yHot, x, y, &Rect, fl);
+   if (Result == SPS_ACCEPT_NOEXCLUDE)
+      IntUpdatePointer(ppdev, &Rect, prcl);
+   return Result;
 }
 
 /*
@@ -55,7 +76,7 @@ DrvSetPointerShape(
  * with the display of the pointer.
  *
  * Status
- *    @unimplemented
+ *    @implemented
  */
 
 VOID APIENTRY
@@ -65,7 +86,17 @@ DrvMovePointer(
    IN LONG y,
    IN RECTL *prcl)
 {
-   EngMovePointer(pso, x, y, prcl);
+   PPDEV ppdev = (PPDEV)pso->dhpdev;
+   RECTL Rect;
+
+   if (!ppdev->pShadowSurf)
+   {
+      EngMovePointer(pso, x, y, prcl);
+      return;
+   }
+
+   EngMovePointer(ppdev->pShadowSurf, x, y, &Rect);
+   IntUpdatePointer(ppdev, &Rect, prcl);
 }
 
 #else

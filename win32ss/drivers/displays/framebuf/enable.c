@@ -30,6 +30,14 @@ static DRVFN DrvFunctionTable[] =
    {INDEX_DrvAssertMode, (PFN)DrvAssertMode},
    {INDEX_DrvGetModes, (PFN)DrvGetModes},
    {INDEX_DrvSetPalette, (PFN)DrvSetPalette},
+   {INDEX_DrvBitBlt, (PFN)DrvBitBlt},
+   {INDEX_DrvCopyBits, (PFN)DrvCopyBits},
+   {INDEX_DrvLineTo, (PFN)DrvLineTo},
+   {INDEX_DrvPaint, (PFN)DrvPaint},
+   {INDEX_DrvStretchBltROP, (PFN)DrvStretchBltROP},
+   {INDEX_DrvAlphaBlend, (PFN)DrvAlphaBlend},
+   {INDEX_DrvTransparentBlt, (PFN)DrvTransparentBlt},
+   {INDEX_DrvGradientFill, (PFN)DrvGradientFill},
    {INDEX_DrvSetPointerShape, (PFN)DrvSetPointerShape},
    {INDEX_DrvMovePointer, (PFN)DrvMovePointer},
    {INDEX_DrvEnableDirectDraw, (PFN)DrvEnableDirectDraw},
@@ -144,7 +152,7 @@ DrvEnablePDEV(
 
    if (!IntInitDefaultPalette(ppdev, &DevInfo))
    {
-      EngFreeMem(ppdev);
+      DrvDisablePDEV((DHPDEV)ppdev);
       return NULL;
    }
 
@@ -169,7 +177,11 @@ DrvCompletePDEV(
    IN DHPDEV dhpdev,
    IN HDEV hdev)
 {
-   ((PPDEV)dhpdev)->hDevEng = hdev;
+   PPDEV ppdev = (PPDEV)dhpdev;
+
+   ppdev->hDevEng = hdev;
+   if (ppdev->pShadowSurf)
+      ppdev->pShadowSurf->hdev = hdev;
 }
 
 /*
@@ -186,14 +198,19 @@ VOID APIENTRY
 DrvDisablePDEV(
    IN DHPDEV dhpdev)
 {
-   if (((PPDEV)dhpdev)->DefaultPalette)
+   PPDEV ppdev = (PPDEV)dhpdev;
+
+   if (ppdev->hSurfEng)
+      DrvDisableSurface(dhpdev);
+
+   if (ppdev->DefaultPalette)
    {
-      EngDeletePalette(((PPDEV)dhpdev)->DefaultPalette);
+      EngDeletePalette(ppdev->DefaultPalette);
    }
 
-   if (((PPDEV)dhpdev)->PaletteEntries != NULL)
+   if (ppdev->PaletteEntries != NULL)
    {
-      EngFreeMem(((PPDEV)dhpdev)->PaletteEntries);
+      EngFreeMem(ppdev->PaletteEntries);
    }
 
    EngFreeMem(dhpdev);

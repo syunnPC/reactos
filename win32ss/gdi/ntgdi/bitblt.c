@@ -520,7 +520,7 @@ NtGdiMaskBlt(
                           &SourcePoint,
                           &MaskPoint,
                           &DCDest->eboFill.BrushObject,
-                          &DCDest->dclevel.pbrFill->ptOrigin,
+                          &DCDest->ptlFillOrigin,
                           rop4);
 
     if (UsesSource)
@@ -849,7 +849,6 @@ IntPatBlt(
 {
     RECTL DestRect;
     SURFACE *psurf;
-    POINTL BrushOrigin;
     BOOL ret;
     PBRUSH pbrush;
 
@@ -896,17 +895,11 @@ IntPatBlt(
        IntUpdateBoundsRect(pdc, &DestRect);
     }
 
-#ifdef _USE_DIBLIB_
-    BrushOrigin.x = pbrush->ptOrigin.x + pdc->ptlDCOrig.x + XLeft;
-    BrushOrigin.y = pbrush->ptOrigin.y + pdc->ptlDCOrig.y + YLeft;
-#else
-    BrushOrigin.x = pbrush->ptOrigin.x + pdc->ptlDCOrig.x;
-    BrushOrigin.y = pbrush->ptOrigin.y + pdc->ptlDCOrig.y;
-#endif
-
     DC_vPrepareDCsForBlit(pdc, &DestRect, NULL, NULL);
 
     psurf = pdc->dclevel.pSurface;
+    if (pebo->psurfTrg != psurf)
+        EBRUSHOBJ_vUpdateFromDC(pebo, pbrush, pdc);
 
     ret = IntEngBitBlt(&psurf->SurfObj,
                        NULL,
@@ -917,7 +910,7 @@ IntPatBlt(
                        NULL,
                        NULL,
                        &pebo->BrushObject,
-                       &BrushOrigin,
+                       &pdc->ptlFillOrigin,
                        WIN32_ROP3_TO_ENG_ROP4(dwRop3));
 
     DC_vFinishBlit(pdc, NULL);

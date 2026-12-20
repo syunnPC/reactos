@@ -39,17 +39,32 @@ DBG_DEFAULT_CHANNEL(UserDefwnd);
 
 
 VOID FASTCALL
-UserDrawWindowFrame(HDC hdc,
-                    RECTL *rect,
-		    ULONG width,
-		    ULONG height)
+UserDrawWindowFrame(HDC hdc, RECTL *rect, LONG width, LONG height)
 {
-   HBRUSH hbrush = NtGdiSelectBrush( hdc, gpsi->hbrGray );
-   NtGdiPatBlt( hdc, rect->left, rect->top, rect->right - rect->left - width, height, PATINVERT );
-   NtGdiPatBlt( hdc, rect->left, rect->top + height, width, rect->bottom - rect->top - height, PATINVERT );
-   NtGdiPatBlt( hdc, rect->left + width, rect->bottom, rect->right - rect->left - width, -(LONG)height, PATINVERT );
-   NtGdiPatBlt( hdc, rect->right, rect->top, -(LONG)width, rect->bottom - rect->top - height, PATINVERT );
-   NtGdiSelectBrush( hdc, hbrush );
+   LONG cx = rect->right - rect->left;
+   LONG cy = rect->bottom - rect->top;
+   HBRUSH hbrush;
+
+   if (cx <= 0 || cy <= 0)
+      return;
+
+   hbrush = NtGdiSelectBrush(hdc, gpsi->hbrGray);
+   if (!hbrush)
+      return;
+
+   /* Each pixel, including the corners, must be inverted exactly once. */
+   if (cx <= 2 * width || cy <= 2 * height)
+   {
+      NtGdiPatBlt(hdc, rect->left, rect->top, cx, cy, PATINVERT);
+   }
+   else
+   {
+      NtGdiPatBlt(hdc, rect->left, rect->top, cx, height, PATINVERT);
+      NtGdiPatBlt(hdc, rect->left, rect->bottom - height, cx, height, PATINVERT);
+      NtGdiPatBlt(hdc, rect->left, rect->top + height, width, cy - 2 * height, PATINVERT);
+      NtGdiPatBlt(hdc, rect->right - width, rect->top + height, width, cy - 2 * height, PATINVERT);
+   }
+   NtGdiSelectBrush(hdc, hbrush);
 }
 
 VOID FASTCALL
@@ -260,7 +275,7 @@ DefWndDoSizeMove(PWND pwnd, WORD wParam)
 {
    MSG msg;
    RECT sizingRect, mouseRect, origRect, unmodRect, snapPreviewRect;
-   PRECT pFrameRect = &sizingRect;
+   PRECT pFrameRect = NULL;
    HDC hdc;
    LONG hittest = (LONG)(wParam & 0x0f);
    PCURICON_OBJECT DragCursor = NULL, OldCursor = NULL;
@@ -485,8 +500,6 @@ DefWndDoSizeMove(PWND pwnd, WORD wParam)
               OldCursor = UserSetCursor(DragCursor, FALSE);
               UserShowCursor(TRUE);
           }
-          else if (!DragFullWindows)
-             UserDrawMovingFrame(hdc, &sizingRect, thickframe);
       }
 
       if (msg.message == WM_KEYDOWN)
@@ -497,10 +510,10 @@ DefWndDoSizeMove(PWND pwnd, WORD wParam)
       {
           RECT newRect = unmodRect;
 
-          if (!iconic && !DragFullWindows)
+          if (pFrameRect)
           {
               UserDrawMovingFrame(hdc, pFrameRect, thickframe);
-              pFrameRect = &sizingRect;
+              pFrameRect = NULL;
           }
           if (hittest == HTCAPTION)
           {
@@ -590,10 +603,14 @@ DefWndDoSizeMove(PWND pwnd, WORD wParam)
               else
                   co_IntSendMessage( UserHMGetHandle(pwnd), WM_MOVING, 0, (LPARAM)&newRect );
 
+              sizingRect = newRect;
               if (!iconic)
               {
                  if (!DragFullWindows)
-                     UserDrawMovingFrame( hdc, &newRect, thickframe );
+                 {
+                     pFrameRect = &sizingRect;
+                     UserDrawMovingFrame(hdc, pFrameRect, thickframe);
+                 }
                  else
                  {  // Moving the whole window now!
                     HRGN hrgnNew;
@@ -637,7 +654,6 @@ DefWndDoSizeMove(PWND pwnd, WORD wParam)
                     if (hrgnNew) GreDeleteObject(hrgnNew);
                  }
               }
-              sizingRect = newRect;
         }
       }
    }
@@ -660,11 +676,9 @@ DefWndDoSizeMove(PWND pwnd, WORD wParam)
        */
       if (OldCursor) UserDereferenceObject(OldCursor);
    }
-   else
+   else if (pFrameRect)
    {
-      UINT eraseFinalFrame = moved && !DragFullWindows;
-      if (eraseFinalFrame)
-         UserDrawMovingFrame(hdc, pFrameRect, thickframe); // Undo the XOR drawing
+      UserDrawMovingFrame(hdc, pFrameRect, thickframe);
    }
 
    UserReleaseDC(NULL, hdc, FALSE);

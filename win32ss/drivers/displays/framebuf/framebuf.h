@@ -35,6 +35,9 @@ typedef struct _PDEV
    HANDLE hDriver;
    HDEV hDevEng;
    HSURF hSurfEng;
+   HSURF hShadowSurf;
+   SURFOBJ *pShadowSurf;
+   RECTL PointerRect;
    ULONG ModeIndex;
    ULONG ScreenWidth;
    ULONG ScreenHeight;
@@ -70,6 +73,9 @@ typedef struct _PDEV
 #define DEVICE_NAME	L"framebuf"
 #define ALLOC_TAG	'FUBF'
 
+
+VOID
+IntFlushRect(PPDEV ppdev, const RECTL *prcl, const CLIPOBJ *pco);
 
 BOOL APIENTRY
 DrvEnableDirectDraw(

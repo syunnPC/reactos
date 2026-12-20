@@ -203,11 +203,9 @@ UserRefreshDisplay(IN PPDEVOBJ ppdev)
     /* Update the system metrics */
     InitMetrics();
 
-    /* Set new size of the monitor */
-    // UserUpdateMonitorSize((HDEV)ppdev);
-
-    //co_IntShowDesktop(pdesk, ppdev->gdiinfo.ulHorzRes, ppdev->gdiinfo.ulVertRes);
-    UserRedrawDesktop();
+    /* Reasserting the same mode leaves desktop and work area geometry unchanged. */
+    if (UserGetDesktopWindow())
+        UserRedrawDesktop();
 
     PDEVOBJ_vRelease(ppdev);
 }
@@ -832,6 +830,9 @@ UserChangeDisplaySettings(
         ULONG_PTR ulResult;
         PVOID pvOldCursor;
         TEXTMETRICW tmw;
+        PWND Desktop;
+        PMONITOR Monitor;
+        RECTL WorkArea;
 
         /* Remove mouse pointer */
         pvOldCursor = UserSetCursor(NULL, TRUE);
@@ -867,8 +868,21 @@ UserChangeDisplaySettings(
             /* Update the system metrics */
             InitMetrics();
 
-            /* Set new size of the monitor */
-            UserUpdateMonitorSize((HDEV)ppdev);
+            /* Preserve any space reserved along the edges of the primary monitor. */
+            Monitor = UserGetPrimaryMonitor();
+            if (Monitor && Monitor->hDev == (HDEV)ppdev)
+            {
+                WorkArea = Monitor->rcWork;
+                WorkArea.right += (LONG)ppdev->gdiinfo.ulHorzRes - Monitor->rcMonitor.right;
+                WorkArea.bottom += (LONG)ppdev->gdiinfo.ulVertRes - Monitor->rcMonitor.bottom;
+                UserUpdateMonitorSize((HDEV)ppdev);
+                if (!RECTL_bIsEmptyRect(&WorkArea))
+                    Monitor->rcWork = WorkArea;
+            }
+            else
+            {
+                UserUpdateMonitorSize((HDEV)ppdev);
+            }
 
             /* Update the SERVERINFO */
             gpsi->dmLogPixels = ppdev->gdiinfo.ulLogPixelsY;
@@ -898,8 +912,23 @@ UserChangeDisplaySettings(
         /* Remove all cursor clipping */
         UserClipCursor(NULL);
 
-        //pdesk = IntGetActiveDesktop();
-        //IntHideDesktop(pdesk);
+        /* The broadcast can time out. Establish the new bounds before notifying clients. */
+        Desktop = UserGetDesktopWindow();
+        if (Desktop && ulResult && ppdev == gpmdev->ppdevGlobal)
+        {
+            USER_REFERENCE_ENTRY Ref;
+            LONG Width = ppdev->gdiinfo.ulHorzRes;
+            LONG Height = ppdev->gdiinfo.ulVertRes;
+
+            if (Desktop->rcClient.right != Width || Desktop->rcClient.bottom != Height)
+            {
+                UserRefObjectCo(Desktop, &Ref);
+                co_WinPosSetWindowPos(Desktop, NULL, 0, 0, Width, Height,
+                                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW);
+                UserDerefObjectCo(Desktop);
+            }
+            UserSetCursorPos(gpsi->ptCursor.x, gpsi->ptCursor.y, 0, 0, FALSE);
+        }
 
         /* Send WM_DISPLAYCHANGE to all toplevel windows */
         co_IntSendMessageTimeout( HWND_BROADCAST,
@@ -921,9 +950,8 @@ UserChangeDisplaySettings(
             UserSendNotifyMessage(HWND_BROADCAST, WM_SYSCOLORCHANGE, 0, 0);
         }
 
-        //co_IntShowDesktop(pdesk, ppdev->gdiinfo.ulHorzRes, ppdev->gdiinfo.ulVertRes);
-
-        UserRedrawDesktop();
+        if (UserGetDesktopWindow())
+            UserRedrawDesktop();
     }
 
 leave:

@@ -16,8 +16,11 @@ PDC defaultDCstate = NULL;
 BOOL FASTCALL
 IntCreatePrimarySurface(VOID)
 {
-    /* Create surface */
-    PDEVOBJ_pSurface(gpmdev->ppdevGlobal);
+    PSURFACE pSurface = PDEVOBJ_pSurface(gpmdev->ppdevGlobal);
+    if (!pSurface)
+        return FALSE;
+
+    SURFACE_ShareUnlockSurface(pSurface);
 
     DPRINT("IntCreatePrimarySurface, ppdevGlobal=%p, ppdevGlobal->pSurface = %p\n",
         gpmdev->ppdevGlobal, gpmdev->ppdevGlobal->pSurface);

@@ -95,13 +95,15 @@ UserRawInputMouseProcess(PINPUT_DEVICE_INFO pDeviceInfo, PMOUSE_INPUT_DATA mid)
         UserFreeRawInput(pti->MessageQueue, hRawInput);
 }
 
-/*
- * UserProcessMouseInput
- *
- * Process raw mouse input data
- */
-VOID NTAPI
-UserProcessMouseInput(PINPUT_DEVICE_INFO pDeviceInfo, PMOUSE_INPUT_DATA mid)
+static LONG
+MouseAddDelta(LONG Value, LONG Delta)
+{
+    LONGLONG Sum = (LONGLONG)Value + Delta;
+    return (LONG)max(LONG_MIN, min(LONG_MAX, Sum));
+}
+
+static VOID
+UserProcessMousePacket(PMOUSE_INPUT_DATA mid)
 {
     MOUSEINPUT mi;
 
@@ -113,11 +115,8 @@ UserProcessMouseInput(PINPUT_DEVICE_INFO pDeviceInfo, PMOUSE_INPUT_DATA mid)
     mi.time = 0;
     mi.dwExtraInfo = mid->ExtraInformation;
 
-    if (RawInputEnabled == TRUE)
-        UserRawInputMouseProcess(pDeviceInfo, mid);
-
-    /* Mouse position */
-    if (mi.dx != 0 || mi.dy != 0)
+    /* Absolute reports can also move the pointer to (0, 0). */
+    if (mi.dx != 0 || mi.dy != 0 || (mid->Flags & MOUSE_MOVE_ABSOLUTE))
         mi.dwFlags |= MOUSEEVENTF_MOVE;
 
     /* Flags for absolute move */
@@ -196,6 +195,48 @@ UserProcessMouseInput(PINPUT_DEVICE_INFO pDeviceInfo, PMOUSE_INPUT_DATA mid)
         UserSendMouseInput(&mi, FALSE);
 }
 
+VOID NTAPI
+UserProcessMouseInput(PINPUT_DEVICE_INFO pDeviceInfo, ULONG Count)
+{
+    PMOUSE_INPUT_DATA Data = pDeviceInfo->Mouse.Data;
+    ULONG i = 0;
+
+    while (i < Count)
+    {
+        MOUSE_INPUT_DATA Packet = Data[i++];
+
+        if (RawInputEnabled)
+            UserRawInputMouseProcess(pDeviceInfo, &Packet);
+
+        if (Packet.Flags == MOUSE_MOVE_RELATIVE && !Packet.ButtonFlags)
+        {
+            while (i < Count)
+            {
+                PMOUSE_INPUT_DATA Next = &Data[i];
+
+                /* Flush at direction changes so clipping at screen edges is preserved. */
+                if (Next->Flags != MOUSE_MOVE_RELATIVE || Next->ButtonFlags ||
+                    Next->UnitId != Packet.UnitId ||
+                    Next->ExtraInformation != Packet.ExtraInformation ||
+                    (Packet.LastX && Next->LastX && (Packet.LastX ^ Next->LastX) < 0) ||
+                    (Packet.LastY && Next->LastY && (Packet.LastY ^ Next->LastY) < 0))
+                {
+                    break;
+                }
+
+                if (RawInputEnabled)
+                    UserRawInputMouseProcess(pDeviceInfo, Next);
+
+                Packet.LastX = MouseAddDelta(Packet.LastX, Next->LastX);
+                Packet.LastY = MouseAddDelta(Packet.LastY, Next->LastY);
+                i++;
+            }
+        }
+
+        UserProcessMousePacket(&Packet);
+    }
+}
+
 /*
  * IntFixMouseInputButtons
  *
@@ -253,8 +294,8 @@ UserSendMouseInput(MOUSEINPUT *pmi, BOOL bInjected)
         if (!(pmi->dwFlags & MOUSEEVENTF_ABSOLUTE))
         {
             /* Relative move */
-            ptCursor.x += pmi->dx;
-            ptCursor.y += pmi->dy;
+            ptCursor.x = MouseAddDelta(ptCursor.x, pmi->dx);
+            ptCursor.y = MouseAddDelta(ptCursor.y, pmi->dy);
         }
         else if (pmi->dwFlags & MOUSEEVENTF_VIRTUALDESK)
         {
