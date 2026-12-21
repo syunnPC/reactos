@@ -7,6 +7,7 @@ include_directories(${VKD3D_INCLUDE_DIRS})
 spec2def(d2d1.dll d2d1.spec ADD_IMPORTLIB)
 
 list(APPEND SOURCE
+    software.c
     bitmap_render_target.c
 	bitmap.c
 	brush.c

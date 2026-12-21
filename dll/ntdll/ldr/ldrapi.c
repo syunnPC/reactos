@@ -10,6 +10,7 @@
 /* INCLUDES *****************************************************************/
 
 #include <ntdll.h>
+#include "ldrtls.h"
 
 #define NDEBUG
 #include <debug.h>
@@ -1433,6 +1434,8 @@ LdrUnloadDll(
             /* Call the entrypoint */
             _SEH2_TRY
             {
+                if (LdrEntry->TlsIndex)
+                    LdrpCallTlsInitializers(LdrEntry, DLL_PROCESS_DETACH);
                 LdrpCallInitRoutine(LdrEntry->EntryPoint,
                                     LdrEntry->DllBase,
                                     DLL_PROCESS_DETACH,
@@ -1448,6 +1451,8 @@ LdrUnloadDll(
             /* Release the context */
             RtlDeactivateActivationContextUnsafeFast(&ActCtx);
         }
+
+        LdrpReleaseModuleTls(CurrentEntry);
 
         /* Remove it from the list */
         RemoveEntryList(&CurrentEntry->InLoadOrderLinks);

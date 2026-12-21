@@ -14,6 +14,8 @@
 /* INCLUDES *******************************************************************/
 
 #include <k32.h>
+#include <appmodel.h>
+#include <ndk/sefuncs.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -595,14 +597,146 @@ SetSystemFileCacheSize(IN SIZE_T MinimumFileCacheSize,
     return FALSE;
 }
 
-/*
- * @unimplemented
- */
+/* Processes launched outside a package have no package or application identity. */
 LONG
 WINAPI
-GetCurrentPackageId(UINT32 *BufferLength,
-                    BYTE *Buffer)
+GetCurrentPackageId(UINT32 *BufferLength, BYTE *Buffer)
 {
-    STUB;
     return APPMODEL_ERROR_NO_PACKAGE;
+}
+
+LONG
+WINAPI
+GetCurrentPackageFullName(UINT32 *Length, WCHAR *Name)
+{
+    return APPMODEL_ERROR_NO_PACKAGE;
+}
+
+LONG
+WINAPI
+GetCurrentPackageFamilyName(UINT32 *Length, WCHAR *Name)
+{
+    return APPMODEL_ERROR_NO_PACKAGE;
+}
+
+LONG
+WINAPI
+GetCurrentPackagePath(UINT32 *Length, WCHAR *Path)
+{
+    return APPMODEL_ERROR_NO_PACKAGE;
+}
+
+LONG
+WINAPI
+GetCurrentApplicationUserModelId(UINT32 *Length, WCHAR *Id)
+{
+    return APPMODEL_ERROR_NO_APPLICATION;
+}
+
+BOOL WINAPI
+GetNumaProcessorNodeEx(PPROCESSOR_NUMBER Processor, PUSHORT Node)
+{
+    UCHAR Number;
+
+    if (!Node || !Processor || Processor->Group || Processor->Reserved)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *Node = 0xffff;
+    if (!GetNumaProcessorNode(Processor->Number, &Number))
+        return FALSE;
+    *Node = Number;
+    return TRUE;
+}
+
+BOOL WINAPI
+QueryUnbiasedInterruptTime(PULONGLONG Time)
+{
+    ULARGE_INTEGER Value;
+
+    if (!Time)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    /* NT 5.2 does not add a sleep-time bias to the interrupt clock. */
+    do
+    {
+        Value.HighPart = SharedUserData->InterruptTime.High1Time;
+        Value.LowPart = SharedUserData->InterruptTime.LowPart;
+    } while (Value.HighPart != (ULONG)SharedUserData->InterruptTime.High2Time);
+    *Time = Value.QuadPart;
+    return TRUE;
+}
+
+LONG WINAPI
+GetCurrentPackageInfo(UINT32 Flags, UINT32 *BufferLength, BYTE *Buffer, UINT32 *Count)
+{
+    if (!BufferLength || (*BufferLength && (!Buffer || !Count)))
+        return ERROR_INVALID_PARAMETER;
+    return APPMODEL_ERROR_NO_PACKAGE;
+}
+
+LONG WINAPI
+AppPolicyGetWindowingModel(HANDLE Token, AppPolicyWindowingModel *Policy)
+{
+    TOKEN_TYPE Type;
+    ULONG Length;
+    NTSTATUS Status;
+
+    if (!Policy)
+        return ERROR_INVALID_PARAMETER;
+
+    /* The current process token pseudo-handle is available without opening
+     * a handle. Other tokens require query access. */
+    if (Token != (HANDLE)(LONG_PTR)-4)
+    {
+        Status = NtQueryInformationToken(Token, TokenType, &Type, sizeof(Type), &Length);
+        if (!NT_SUCCESS(Status))
+            return RtlNtStatusToDosError(Status);
+    }
+
+    /* ReactOS currently creates unpackaged desktop processes. */
+    *Policy = AppPolicyWindowingModel_ClassicDesktop;
+    return ERROR_SUCCESS;
+}
+
+BOOL WINAPI
+IsWow64Process2(HANDLE Process, USHORT *ProcessMachine, USHORT *NativeMachine)
+{
+    SYSTEM_PROCESSOR_INFORMATION Info;
+    NTSTATUS Status;
+    BOOL Wow64;
+    USHORT Machine;
+
+    if (!ProcessMachine)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!IsWow64Process(Process, &Wow64))
+        return FALSE;
+    Status = RtlGetNativeSystemInformation(SystemProcessorInformation, &Info, sizeof(Info), NULL);
+    if (!NT_SUCCESS(Status))
+    {
+        BaseSetLastNTError(Status);
+        return FALSE;
+    }
+
+    switch (Info.ProcessorArchitecture)
+    {
+        case PROCESSOR_ARCHITECTURE_INTEL: Machine = IMAGE_FILE_MACHINE_I386; break;
+        case PROCESSOR_ARCHITECTURE_AMD64: Machine = IMAGE_FILE_MACHINE_AMD64; break;
+        case PROCESSOR_ARCHITECTURE_IA64: Machine = IMAGE_FILE_MACHINE_IA64; break;
+        case PROCESSOR_ARCHITECTURE_ARM: Machine = IMAGE_FILE_MACHINE_ARMNT; break;
+        case PROCESSOR_ARCHITECTURE_ARM64: Machine = IMAGE_FILE_MACHINE_ARM64; break;
+        default:
+            SetLastError(ERROR_NOT_SUPPORTED);
+            return FALSE;
+    }
+    *ProcessMachine = Wow64 ? IMAGE_FILE_MACHINE_I386 : IMAGE_FILE_MACHINE_UNKNOWN;
+    if (NativeMachine)
+        *NativeMachine = Machine;
+    return TRUE;
 }

@@ -199,6 +199,12 @@ static HRESULT STDMETHODCALLTYPE dxgi_device_CreateSurface(IWineDXGIDevice *ifac
     surface_desc.bind_flags = wined3d_bind_flags_from_dxgi_usage(usage);
     surface_desc.usage = 0;
     surface_desc.access = WINED3D_RESOURCE_ACCESS_GPU;
+    if (device->software)
+    {
+        surface_desc.bind_flags = 0;
+        surface_desc.access = WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R
+                | WINED3D_RESOURCE_ACCESS_MAP_W;
+    }
     surface_desc.width = desc->Width;
     surface_desc.height = desc->Height;
     surface_desc.depth = 1;
@@ -237,7 +243,7 @@ fail:
     wined3d_mutex_unlock();
     for (j = 0; j < i; ++j)
     {
-        IDXGISurface_Release(surface[i]);
+        IDXGISurface_Release(surface[j]);
     }
     IWineDXGIDeviceParent_Release(dxgi_device_parent);
     return hr;
@@ -432,6 +438,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_swapchain_factory_create_swapchain(IWineDX
     struct IDXGIOutput *containing_output;
     struct dxgi_factory *dxgi_factory;
     struct d3d11_swapchain *object;
+    BOOL composition = !window;
     HRESULT hr;
 
     TRACE("iface %p, factory %p, window %p, desc %p, fullscreen_desc %p, output %p, swapchain %p.\n",
@@ -443,6 +450,12 @@ static HRESULT STDMETHODCALLTYPE dxgi_swapchain_factory_create_swapchain(IWineDX
         return E_FAIL;
     }
 
+    if (composition)
+    {
+        if (!device->software)
+            return DXGI_ERROR_UNSUPPORTED;
+        window = dxgi_factory_get_device_window(dxgi_factory);
+    }
     if (FAILED(hr = dxgi_get_output_from_window(&dxgi_factory->IWineDXGIFactory_iface, window, &containing_output)))
     {
         WARN("Failed to get output from window %p, hr %#lx.\n", window, hr);
@@ -461,6 +474,15 @@ static HRESULT STDMETHODCALLTYPE dxgi_swapchain_factory_create_swapchain(IWineDX
         return E_OUTOFMEMORY;
     }
 
+    if (device->software)
+    {
+        wined3d_desc.backbuffer_bind_flags = 0;
+        wined3d_desc.flags |= WINED3D_SWAPCHAIN_LOCKABLE_BACKBUFFER;
+    }
+    object->composition = composition;
+    object->software = device->software;
+    object->usage = desc->BufferUsage;
+    object->alpha_mode = composition ? desc->AlphaMode : DXGI_ALPHA_MODE_IGNORE;
     if (FAILED(hr = d3d11_swapchain_init(object, device, &wined3d_desc)))
     {
         WARN("Failed to initialise swapchain, hr %#lx.\n", hr);
@@ -510,6 +532,22 @@ HRESULT dxgi_device_init(struct dxgi_device *device, struct dxgi_device_layer *l
         return E_FAIL;
     }
 
+    dxgi_factory = dxgi_adapter->factory;
+    device->software = dxgi_factory->software;
+    if (device->software)
+    {
+        static const D3D_FEATURE_LEVEL cpu_level = (D3D_FEATURE_LEVEL)WINED3D_FEATURE_LEVEL_5;
+        unsigned int i;
+
+        for (i = 0; i < level_count; ++i)
+            if (feature_levels[i] == D3D_FEATURE_LEVEL_9_1)
+                break;
+        if (i == level_count)
+            return DXGI_ERROR_UNSUPPORTED;
+        feature_levels = &cpu_level;
+        level_count = 1;
+    }
+
     device->IWineDXGIDevice_iface.lpVtbl = &dxgi_device_vtbl;
     device->IWineDXGISwapChainFactory_iface.lpVtbl = &dxgi_swapchain_factory_vtbl;
     device->refcount = 1;
@@ -540,7 +578,8 @@ HRESULT dxgi_device_init(struct dxgi_device *device, struct dxgi_device_layer *l
     IWineDXGIDeviceParent_Release(dxgi_device_parent);
 
     if (FAILED(hr = wined3d_device_create(dxgi_factory->wined3d,
-            dxgi_adapter->wined3d_adapter, WINED3D_DEVICE_TYPE_HAL, NULL, 0, 4,
+            dxgi_adapter->wined3d_adapter, device->software ? WINED3D_DEVICE_TYPE_SW : WINED3D_DEVICE_TYPE_HAL,
+            NULL, 0, 4,
             (const enum wined3d_feature_level *)feature_levels, level_count,
             wined3d_device_parent, &device->wined3d_device)))
     {

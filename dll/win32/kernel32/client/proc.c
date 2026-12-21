@@ -4653,3 +4653,27 @@ CreateProcessW(LPCWSTR lpApplicationName,
 }
 
 /* EOF */
+
+BOOL WINAPI
+GetProcessGroupAffinity(HANDLE Process, PUSHORT Count, PUSHORT Groups)
+{
+    DWORD_PTR ProcessMask, SystemMask;
+
+    if (!Count)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!GetProcessAffinityMask(Process, &ProcessMask, &SystemMask))
+        return FALSE;
+    /* ReactOS currently runs all processors in group zero. */
+    if (!*Count || !Groups)
+    {
+        *Count = 1;
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    *Count = 1;
+    Groups[0] = 0;
+    return TRUE;
+}

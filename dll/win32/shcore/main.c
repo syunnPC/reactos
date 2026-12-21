@@ -60,7 +60,12 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
     return TRUE;
 }
 
-#ifndef __REACTOS__
+#ifdef __REACTOS__
+BOOL WINAPI GetProcessDpiAwarenessInternal(HANDLE, DPI_AWARENESS *);
+BOOL WINAPI SetProcessDpiAwarenessInternal(DPI_AWARENESS);
+BOOL WINAPI GetDpiForMonitorInternal(HMONITOR, UINT, UINT *, UINT *);
+#endif
+
 HRESULT WINAPI GetProcessDpiAwareness(HANDLE process, PROCESS_DPI_AWARENESS *value)
 {
     if (GetProcessDpiAwarenessInternal( process, (DPI_AWARENESS *)value )) return S_OK;
@@ -78,21 +83,35 @@ HRESULT WINAPI GetDpiForMonitor(HMONITOR monitor, MONITOR_DPI_TYPE type, UINT *x
     if (GetDpiForMonitorInternal( monitor, type, x, y )) return S_OK;
     return HRESULT_FROM_WIN32( GetLastError() );
 }
-#endif /* __REACTOS__ */
 
 HRESULT WINAPI GetScaleFactorForMonitor(HMONITOR monitor, DEVICE_SCALE_FACTOR *scale)
 {
-    FIXME("(%p %p): stub\n", monitor, scale);
+    static const UINT factors[] = {100, 120, 125, 140, 150, 160, 175, 180, 200,
+                                  225, 250, 300, 350, 400, 450, 500};
+    UINT x, y, percent, i;
+    HRESULT hr;
 
+    if (!scale) return E_INVALIDARG;
     *scale = SCALE_100_PERCENT;
+    if (FAILED(hr = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &x, &y))) return hr;
+    percent = MulDiv(x, 100, 96);
+    for (i = 1; i < sizeof(factors) / sizeof(factors[0]); ++i)
+    {
+        if (2 * percent < factors[i - 1] + factors[i]) break;
+        *scale = factors[i];
+    }
     return S_OK;
 }
 
 DEVICE_SCALE_FACTOR WINAPI GetScaleFactorForDevice(DISPLAY_DEVICE_TYPE device_type)
 {
-    FIXME("%d\n", device_type);
+    DEVICE_SCALE_FACTOR scale;
+    POINT origin = {0, 0};
 
-    return SCALE_100_PERCENT;
+    if (device_type != DEVICE_PRIMARY && device_type != DEVICE_IMMERSIVE)
+        return DEVICE_SCALE_FACTOR_INVALID;
+    GetScaleFactorForMonitor(MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY), &scale);
+    return scale;
 }
 
 HRESULT WINAPI _IStream_Read(IStream *stream, void *dest, ULONG size)

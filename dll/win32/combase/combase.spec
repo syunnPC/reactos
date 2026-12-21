@@ -284,17 +284,17 @@
 @ stub ReleaseFuncDescs
 @ stdcall RoActivateInstance(ptr ptr)
 @ stub RoCaptureErrorContext
-@ stub RoClearError
+@ stdcall RoClearError()
 @ stub RoFailFastWithErrorContext
 @ stub RoFailFastWithErrorContextInternal
 @ stub RoFailFastWithErrorContextInternal2
-@ stub RoFreeParameterizedTypeExtra
+@ stdcall RoFreeParameterizedTypeExtra(ptr)
 @ stub RoGetActivatableClassRegistration
 @ stdcall RoGetActivationFactory(ptr ptr ptr)
 @ stdcall RoGetAgileReference(long ptr ptr ptr)
 @ stdcall RoGetApartmentIdentifier(ptr)
-@ stub RoGetErrorReportingFlags
-@ stub RoGetMatchingRestrictedErrorInfo
+@ stdcall RoGetErrorReportingFlags(ptr)
+@ stdcall RoGetMatchingRestrictedErrorInfo(long ptr)
 @ stdcall RoGetParameterizedTypeInstanceIID(long ptr ptr ptr ptr)
 @ stdcall RoGetServerActivatableClasses(ptr ptr ptr)
 @ stdcall RoInitialize(long)
@@ -303,17 +303,17 @@
 @ stdcall RoOriginateError(long ptr)
 @ stdcall RoOriginateErrorW(long long ptr)
 @ stdcall RoOriginateLanguageException(long ptr ptr)
-@ stub RoParameterizedTypeExtraGetTypeSignature
+@ stdcall RoParameterizedTypeExtraGetTypeSignature(ptr)
 @ stdcall RoRegisterActivationFactories(ptr ptr long ptr)
 @ stdcall RoRegisterForApartmentShutdown(ptr ptr ptr)
 @ stub RoReportCapabilityCheckFailure
 @ stub RoReportFailedDelegate
 @ stub RoReportUnhandledError
 @ stub RoResolveRestrictedErrorInfoReference
-@ stub RoRevokeActivationFactories
+@ stdcall RoRevokeActivationFactories(ptr)
 @ stdcall RoSetErrorReportingFlags(long)
-@ stub RoTransformError
-@ stub RoTransformErrorW
+@ stdcall RoTransformError(long long ptr)
+@ stdcall RoTransformErrorW(long long long ptr)
 @ stdcall RoUninitialize()
 @ stub RoUnregisterForApartmentShutdown
 @ stub SetCleanupFlag
@@ -345,7 +345,7 @@
 @ stdcall WindowsIsStringEmpty(ptr)
 @ stdcall WindowsPreallocateStringBuffer(long ptr ptr)
 @ stdcall WindowsPromoteStringBuffer(ptr ptr)
-@ stub WindowsReplaceString
+@ stdcall WindowsReplaceString(ptr ptr ptr ptr)
 @ stdcall WindowsStringHasEmbeddedNull(ptr ptr)
 @ stdcall WindowsSubstring(ptr long ptr)
 @ stdcall WindowsSubstringWithSpecifiedLength(ptr long long ptr)

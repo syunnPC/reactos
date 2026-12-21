@@ -10,6 +10,8 @@
 
 #include <advapi32.h>
 
+extern VOID AdvapiInitializeProviders(VOID);
+extern VOID AdvapiCleanupProviders(VOID);
 extern BOOL RegInitialize(VOID);
 extern BOOL RegCleanup(VOID);
 extern VOID UnloadNtMarta(VOID);
@@ -26,6 +28,7 @@ DllMain(
     {
         case DLL_PROCESS_ATTACH:
             DisableThreadLibraryCalls(hinstDll);
+            AdvapiInitializeProviders();
             RegInitialize();
             break;
 
@@ -34,6 +37,7 @@ DllMain(
             RegCleanup();
             UnloadNtMarta();
             CloseKsecDdHandle();
+            AdvapiCleanupProviders();
             break;
     }
 

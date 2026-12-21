@@ -240,12 +240,14 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSwapChain(IWineDXGIFactory *
             (IDXGISwapChain1 **)swapchain);
 }
 
+HRESULT WINAPI DXGID3D11CreateSoftwareAdapter(REFIID iid, void **out);
+
 static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSoftwareAdapter(IWineDXGIFactory *iface,
         HMODULE swrast, IDXGIAdapter **adapter)
 {
-    FIXME("iface %p, swrast %p, adapter %p stub!\n", iface, swrast, adapter);
-
-    return E_NOTIMPL;
+    if (!swrast)
+        return E_INVALIDARG;
+    return DXGID3D11CreateSoftwareAdapter(&IID_IDXGIAdapter, (void **)adapter);
 }
 
 static BOOL STDMETHODCALLTYPE dxgi_factory_IsCurrent(IWineDXGIFactory *iface)
@@ -381,10 +383,24 @@ static void STDMETHODCALLTYPE dxgi_factory_UnregisterOcclusionStatus(IWineDXGIFa
 static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSwapChainForComposition(IWineDXGIFactory *iface,
         IUnknown *device, const DXGI_SWAP_CHAIN_DESC1 *desc, IDXGIOutput *output, IDXGISwapChain1 **swapchain)
 {
-    FIXME("iface %p, device %p, desc %p, output %p, swapchain %p stub!\n",
-            iface, device, desc, output, swapchain);
+    IWineDXGISwapChainFactory *factory;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    if (!swapchain)
+        return DXGI_ERROR_INVALID_CALL;
+    *swapchain = NULL;
+    if (!device || !desc || !desc->Width || !desc->Height || desc->Stereo
+            || desc->Scaling != DXGI_SCALING_STRETCH || !dxgi_validate_swapchain_desc(desc)
+            || (desc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+            && desc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD))
+        return DXGI_ERROR_INVALID_CALL;
+
+    if (FAILED(hr = IUnknown_QueryInterface(device, &IID_IWineDXGISwapChainFactory, (void **)&factory)))
+        return hr;
+    hr = IWineDXGISwapChainFactory_create_swapchain(factory, (IDXGIFactory *)iface,
+            NULL, desc, NULL, output, swapchain);
+    IWineDXGISwapChainFactory_Release(factory);
+    return hr;
 }
 
 static UINT STDMETHODCALLTYPE dxgi_factory_GetCreationFlags(IWineDXGIFactory *iface)
@@ -439,9 +455,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_EnumAdapterByLuid(IWineDXGIFactory
 static HRESULT STDMETHODCALLTYPE dxgi_factory_EnumWarpAdapter(IWineDXGIFactory *iface,
         REFIID iid, void **adapter)
 {
-    FIXME("iface %p, iid %s, adapter %p stub!\n", iface, debugstr_guid(iid), adapter);
-
-    return E_NOTIMPL;
+    return DXGID3D11CreateSoftwareAdapter(iid, adapter);
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_factory_CheckFeatureSupport(IWineDXGIFactory *iface,
@@ -562,14 +576,20 @@ struct dxgi_factory *unsafe_impl_from_IDXGIFactory(IDXGIFactory *iface)
     return factory;
 }
 
-static HRESULT dxgi_factory_init(struct dxgi_factory *factory, BOOL extended)
+static HRESULT dxgi_factory_init(struct dxgi_factory *factory, BOOL extended, BOOL software)
 {
     factory->IWineDXGIFactory_iface.lpVtbl = &dxgi_factory_vtbl;
     factory->refcount = 1;
     wined3d_private_store_init(&factory->private_store);
 
     wined3d_mutex_lock();
-    factory->wined3d = wined3d_create(0);
+    factory->software = software;
+    factory->wined3d = wined3d_create(software ? WINED3D_NO3D : 0);
+    if (!factory->wined3d && !software)
+    {
+        factory->software = TRUE;
+        factory->wined3d = wined3d_create(WINED3D_NO3D);
+    }
     wined3d_mutex_unlock();
     if (!factory->wined3d)
     {
@@ -590,7 +610,7 @@ HRESULT dxgi_factory_create(REFIID riid, void **factory, BOOL extended)
     if (!(object = calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 
-    if (FAILED(hr = dxgi_factory_init(object, extended)))
+    if (FAILED(hr = dxgi_factory_init(object, extended, FALSE)))
     {
         WARN("Failed to initialize factory, hr %#lx.\n", hr);
         free(object);
@@ -623,4 +643,31 @@ HWND dxgi_factory_get_device_window(struct dxgi_factory *factory)
     wined3d_mutex_unlock();
 
     return factory->device_window;
+}
+
+
+HRESULT WINAPI DXGID3D11CreateSoftwareAdapter(REFIID iid, void **out)
+{
+    struct dxgi_factory *factory;
+    IDXGIAdapter1 *adapter;
+    HRESULT hr;
+
+    if (!out)
+        return E_POINTER;
+    *out = NULL;
+    if (!(factory = calloc(1, sizeof(*factory))))
+        return E_OUTOFMEMORY;
+    if (FAILED(hr = dxgi_factory_init(factory, TRUE, TRUE)))
+    {
+        free(factory);
+        return hr;
+    }
+    hr = dxgi_factory_EnumAdapters1(&factory->IWineDXGIFactory_iface, 0, &adapter);
+    IWineDXGIFactory_Release(&factory->IWineDXGIFactory_iface);
+    if (SUCCEEDED(hr))
+    {
+        hr = IDXGIAdapter1_QueryInterface(adapter, iid, out);
+        IDXGIAdapter1_Release(adapter);
+    }
+    return hr;
 }

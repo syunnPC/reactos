@@ -22,6 +22,8 @@
 #define WINOLEAUTAPI
 
 #include "oleauto.h"
+#include "roerrorapi.h"
+#include "winstring.h"
 
 #include "combase_private.h"
 
@@ -29,11 +31,33 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(ole);
 
+static LONG reporting_flags;
+
+static const GUID language_info_id =
+    {0x04a2dbf3,0xdf83,0x116c,{0x09,0x46,0x08,0x12,0xab,0xf6,0xe0,0x7d}};
+
+struct language_info
+{
+    const struct language_info_vtbl *lpVtbl;
+};
+
+struct language_info_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)(struct language_info *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(struct language_info *);
+    ULONG (WINAPI *Release)(struct language_info *);
+    HRESULT (WINAPI *GetLanguageException)(struct language_info *, IUnknown **);
+};
+
 struct error_info
 {
     IErrorInfo IErrorInfo_iface;
     ICreateErrorInfo ICreateErrorInfo_iface;
     ISupportErrorInfo ISupportErrorInfo_iface;
+    IRestrictedErrorInfo IRestrictedErrorInfo_iface;
+    struct language_info language;
+    IUnknown *exception;
+    HRESULT error;
     LONG refcount;
 
     GUID guid;
@@ -69,6 +93,14 @@ static HRESULT WINAPI errorinfo_QueryInterface(IErrorInfo *iface, REFIID riid, v
     if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IErrorInfo))
     {
         *obj = &error_info->IErrorInfo_iface;
+    }
+    else if (FAILED(error_info->error) && IsEqualIID(riid, &IID_IRestrictedErrorInfo))
+    {
+        *obj = &error_info->IRestrictedErrorInfo_iface;
+    }
+    else if (error_info->exception && IsEqualIID(riid, &language_info_id))
+    {
+        *obj = &error_info->language;
     }
     else if (IsEqualIID(riid, &IID_ICreateErrorInfo))
     {
@@ -108,6 +140,8 @@ static ULONG WINAPI errorinfo_Release(IErrorInfo *iface)
 
     if (!refcount)
     {
+        if (error_info->exception)
+            IUnknown_Release(error_info->exception);
         free(error_info->source);
         free(error_info->description);
         free(error_info->help_file);
@@ -323,7 +357,7 @@ HRESULT WINAPI CreateErrorInfo(ICreateErrorInfo **ret)
 
     if (!ret) return E_INVALIDARG;
 
-    if (!(error_info = malloc(sizeof(*error_info))))
+    if (!(error_info = calloc(1, sizeof(*error_info))))
         return E_OUTOFMEMORY;
 
     error_info->IErrorInfo_iface.lpVtbl = &errorinfo_vtbl;
@@ -392,4 +426,196 @@ HRESULT WINAPI SetErrorInfo(ULONG reserved, IErrorInfo *error_info)
         IErrorInfo_AddRef(error_info);
 
     return S_OK;
+}
+
+static struct error_info *impl_from_IRestrictedErrorInfo(IRestrictedErrorInfo *iface)
+{
+    return CONTAINING_RECORD(iface, struct error_info, IRestrictedErrorInfo_iface);
+}
+
+static HRESULT WINAPI restricted_QueryInterface(IRestrictedErrorInfo *iface, REFIID iid, void **out)
+{
+    return errorinfo_QueryInterface(&impl_from_IRestrictedErrorInfo(iface)->IErrorInfo_iface, iid, out);
+}
+
+static ULONG WINAPI restricted_AddRef(IRestrictedErrorInfo *iface)
+{
+    return errorinfo_AddRef(&impl_from_IRestrictedErrorInfo(iface)->IErrorInfo_iface);
+}
+
+static ULONG WINAPI restricted_Release(IRestrictedErrorInfo *iface)
+{
+    return errorinfo_Release(&impl_from_IRestrictedErrorInfo(iface)->IErrorInfo_iface);
+}
+
+static HRESULT WINAPI restricted_GetErrorDetails(IRestrictedErrorInfo *iface, BSTR *description,
+        HRESULT *code, BSTR *restricted, BSTR *sid)
+{
+    struct error_info *info = impl_from_IRestrictedErrorInfo(iface);
+
+    if (!description || !code || !restricted || !sid)
+        return E_POINTER;
+    *code = info->error;
+    *sid = NULL;
+    *restricted = NULL;
+    *description = SysAllocString(info->description);
+    return info->description && !*description ? E_OUTOFMEMORY : S_OK;
+}
+
+static HRESULT WINAPI restricted_GetReference(IRestrictedErrorInfo *iface, BSTR *reference)
+{
+    if (!reference)
+        return E_POINTER;
+    *reference = NULL;
+    return S_FALSE;
+}
+
+static const IRestrictedErrorInfoVtbl restricted_vtbl =
+{
+    restricted_QueryInterface,
+    restricted_AddRef,
+    restricted_Release,
+    restricted_GetErrorDetails,
+    restricted_GetReference,
+};
+
+static HRESULT WINAPI language_query(struct language_info *iface, REFIID iid, void **out)
+{
+    return errorinfo_QueryInterface(&CONTAINING_RECORD(iface, struct error_info, language)->IErrorInfo_iface, iid, out);
+}
+
+static ULONG WINAPI language_addref(struct language_info *iface)
+{
+    return errorinfo_AddRef(&CONTAINING_RECORD(iface, struct error_info, language)->IErrorInfo_iface);
+}
+
+static ULONG WINAPI language_release(struct language_info *iface)
+{
+    return errorinfo_Release(&CONTAINING_RECORD(iface, struct error_info, language)->IErrorInfo_iface);
+}
+
+static HRESULT WINAPI language_get_exception(struct language_info *iface, IUnknown **out)
+{
+    if (!out)
+        return E_POINTER;
+    *out = CONTAINING_RECORD(iface, struct error_info, language)->exception;
+    IUnknown_AddRef(*out);
+    return S_OK;
+}
+
+static const struct language_info_vtbl language_vtbl =
+{
+    language_query, language_addref, language_release, language_get_exception
+};
+
+static BOOL originate_error(HRESULT error, UINT max_len, const WCHAR *message, IUnknown *exception)
+{
+    struct error_info *info;
+    ICreateErrorInfo *builder;
+    HRESULT hr;
+    UINT len = 0;
+
+    if (SUCCEEDED(error) || (InterlockedCompareExchange(&reporting_flags, 0, 0) & RO_ERROR_REPORTING_SUPPRESSSETERRORINFO)
+            || FAILED(CreateErrorInfo(&builder)))
+        return FALSE;
+    info = impl_from_ICreateErrorInfo(builder);
+    info->IRestrictedErrorInfo_iface.lpVtbl = &restricted_vtbl;
+    info->error = error;
+    info->language.lpVtbl = &language_vtbl;
+    if ((info->exception = exception))
+        IUnknown_AddRef(exception);
+    if (message)
+    {
+        while (len < max_len && message[len])
+            ++len;
+        if (!(info->description = calloc((SIZE_T)len + 1, sizeof(WCHAR))))
+        {
+            ICreateErrorInfo_Release(builder);
+            return FALSE;
+        }
+        memcpy(info->description, message, len * sizeof(WCHAR));
+    }
+    hr = SetErrorInfo(0, &info->IErrorInfo_iface);
+    ICreateErrorInfo_Release(builder);
+    return SUCCEEDED(hr);
+}
+
+BOOL WINAPI RoOriginateErrorW(HRESULT error, UINT max_len, const WCHAR *message)
+{
+    return originate_error(error, max_len, message, NULL);
+}
+
+BOOL WINAPI RoOriginateLanguageException(HRESULT error, HSTRING message, IUnknown *exception)
+{
+    UINT32 len;
+    const WCHAR *text = WindowsGetStringRawBuffer(message, &len);
+    return originate_error(error, len, text, exception);
+}
+
+BOOL WINAPI RoOriginateError(HRESULT error, HSTRING message)
+{
+    UINT32 len;
+    const WCHAR *text = WindowsGetStringRawBuffer(message, &len);
+    return RoOriginateErrorW(error, len, text);
+}
+
+void WINAPI RoClearError(void)
+{
+    SetErrorInfo(0, NULL);
+}
+
+HRESULT WINAPI RoSetErrorReportingFlags(UINT32 flags)
+{
+    if ((flags & ~15u) || (flags & 3) == 3 || (flags & 12) == 12)
+        return E_INVALIDARG;
+    InterlockedExchange(&reporting_flags, flags);
+    return S_OK;
+}
+
+HRESULT WINAPI RoGetErrorReportingFlags(UINT32 *flags)
+{
+    if (!flags)
+        return E_POINTER;
+    *flags = InterlockedCompareExchange(&reporting_flags, 0, 0);
+    return S_OK;
+}
+
+HRESULT WINAPI RoGetMatchingRestrictedErrorInfo(HRESULT error, IRestrictedErrorInfo **out)
+{
+    IRestrictedErrorInfo *info;
+    BSTR description = NULL, restricted = NULL, sid = NULL;
+    HRESULT hr, code;
+
+    if (!out)
+        return E_POINTER;
+    *out = NULL;
+    if ((hr = GetRestrictedErrorInfo(&info)) != S_OK)
+        return hr;
+    hr = IRestrictedErrorInfo_GetErrorDetails(info, &description, &code, &restricted, &sid);
+    SysFreeString(description);
+    SysFreeString(restricted);
+    SysFreeString(sid);
+    if (SUCCEEDED(hr) && code == error)
+    {
+        *out = info;
+        return S_OK;
+    }
+    IRestrictedErrorInfo_Release(info);
+    return FAILED(hr) ? hr : S_FALSE;
+}
+
+BOOL WINAPI RoTransformErrorW(HRESULT old_error, HRESULT new_error, UINT len, const WCHAR *message)
+{
+    if (old_error == new_error || (SUCCEEDED(old_error) && SUCCEEDED(new_error)))
+        return FALSE;
+    if (SUCCEEDED(new_error))
+        return SUCCEEDED(SetErrorInfo(0, NULL));
+    return RoOriginateErrorW(new_error, len, message);
+}
+
+BOOL WINAPI RoTransformError(HRESULT old_error, HRESULT new_error, HSTRING message)
+{
+    UINT32 len;
+    const WCHAR *text = WindowsGetStringRawBuffer(message, &len);
+    return RoTransformErrorW(old_error, new_error, len, text);
 }

@@ -141,6 +141,8 @@ HRESULT WINAPI D3D11CoreCreateDevice(IDXGIFactory *factory, IDXGIAdapter *adapte
     return S_OK;
 }
 
+HRESULT WINAPI DXGID3D11CreateSoftwareAdapter(REFIID iid, void **out);
+
 static HRESULT d3d11_create_device(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver_type, HMODULE swrast, UINT flags,
         const D3D_FEATURE_LEVEL *feature_levels, UINT levels, UINT sdk_version, ID3D11Device **device_out,
         D3D_FEATURE_LEVEL *obtained_feature_level, ID3D11DeviceContext **immediate_context)
@@ -170,7 +172,17 @@ static HRESULT d3d11_create_device(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver
     if (immediate_context)
         *immediate_context = NULL;
 
-    if (adapter)
+    if (!adapter && (driver_type == D3D_DRIVER_TYPE_WARP || driver_type == D3D_DRIVER_TYPE_SOFTWARE))
+    {
+        if (FAILED(hr = DXGID3D11CreateSoftwareAdapter(&IID_IDXGIAdapter, (void **)&adapter)))
+            return hr;
+        if (FAILED(hr = IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory, (void **)&factory)))
+        {
+            IDXGIAdapter_Release(adapter);
+            return hr;
+        }
+    }
+    else if (adapter)
     {
         IDXGIAdapter_AddRef(adapter);
         hr = IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory, (void **)&factory);
@@ -191,8 +203,6 @@ static HRESULT d3d11_create_device(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver
 
         switch(driver_type)
         {
-            case D3D_DRIVER_TYPE_WARP:
-                FIXME("WARP driver not implemented, falling back to hardware.\n");
             case D3D_DRIVER_TYPE_HARDWARE:
             {
                 hr = IDXGIFactory_EnumAdapters(factory, 0, &adapter);
@@ -219,24 +229,6 @@ static HRESULT d3d11_create_device(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver
                 }
                 hr = IDXGIFactory_CreateSoftwareAdapter(factory, refrast, &adapter);
                 FreeLibrary(refrast);
-                if (FAILED(hr))
-                {
-                    WARN("Failed to create a software adapter, returning %#lx.\n", hr);
-                    IDXGIFactory_Release(factory);
-                    return hr;
-                }
-                break;
-            }
-
-            case D3D_DRIVER_TYPE_SOFTWARE:
-            {
-                if (!swrast)
-                {
-                    WARN("Software device requested, but NULL swrast passed, returning E_FAIL.\n");
-                    IDXGIFactory_Release(factory);
-                    return E_FAIL;
-                }
-                hr = IDXGIFactory_CreateSoftwareAdapter(factory, swrast, &adapter);
                 if (FAILED(hr))
                 {
                     WARN("Failed to create a software adapter, returning %#lx.\n", hr);

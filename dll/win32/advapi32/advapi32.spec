@@ -221,6 +221,7 @@
 @ stdcall EnumServicesStatusW(long long long ptr long ptr ptr ptr)
 @ stdcall -version=0x502 EnumerateTraceGuids(ptr long ptr) ntdll.EtwEnumerateTraceGuids
 @ stdcall -stub -version=0x600+ EnumerateTraceGuids(ptr long ptr) # EtwEnumerateTraceGuids
+@ stdcall -version=0x600+ EnumerateTraceGuidsEx(long ptr long ptr long ptr)
 @ stdcall EqualDomainSid(ptr ptr ptr)
 @ stdcall EqualPrefixSid(ptr ptr)
 @ stdcall EqualSid(ptr ptr)
@@ -727,3 +728,15 @@
 @ stdcall WriteEncryptedFileRaw(ptr ptr ptr)
 @ stdcall -version=0x600+ RegLoadMUIStringW(ptr wstr wstr long ptr long wstr) advapi32_vista.RegLoadMUIStringW
 @ stdcall -version=0x600+ RegLoadMUIStringA(ptr str str long ptr long str) advapi32_vista.RegLoadMUIStringA
+
+@ stdcall EnableTraceEx(ptr ptr int64 long long int64 int64 long ptr)
+@ stdcall EventRegister(ptr ptr ptr ptr)
+@ stdcall EventSetInformation(int64 long ptr long)
+@ stdcall EventUnregister(int64)
+@ stdcall EventEnabled(int64 ptr)
+@ stdcall EventProviderEnabled(int64 long int64)
+@ stdcall EventActivityIdControl(long ptr)
+@ stdcall EventWrite(int64 ptr long ptr)
+@ stdcall EventWriteTransfer(int64 ptr ptr ptr long ptr)
+@ stdcall EventWriteEx(int64 ptr int64 long ptr ptr long ptr)
+@ stdcall EventWriteString(int64 long int64 wstr)

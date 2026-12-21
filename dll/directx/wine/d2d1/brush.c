@@ -65,7 +65,8 @@ static ULONG STDMETHODCALLTYPE d2d_gradient_Release(ID2D1GradientStopCollection 
     if (!refcount)
     {
         free(gradient->stops);
-        ID3D11ShaderResourceView_Release(gradient->view);
+        if (gradient->view)
+            ID3D11ShaderResourceView_Release(gradient->view);
         ID2D1Factory_Release(gradient->factory);
         free(gradient);
     }
@@ -141,6 +142,13 @@ HRESULT d2d_gradient_create(ID2D1Factory *factory, ID3D11Device1 *device, const 
     HRESULT hr;
 
     *out = NULL;
+    if (!stop_count || !stops)
+        return E_INVALIDARG;
+    if (!device)
+    {
+        view = NULL;
+        goto create;
+    }
     if (!(data = calloc(stop_count, 2 * sizeof(*data))))
     {
         ERR("Failed to allocate data.\n");
@@ -187,9 +195,11 @@ HRESULT d2d_gradient_create(ID2D1Factory *factory, ID3D11Device1 *device, const 
         return hr;
     }
 
+create:
     if (!(gradient = calloc(1, sizeof(*gradient))))
     {
-        ID3D11ShaderResourceView_Release(view);
+        if (view)
+            ID3D11ShaderResourceView_Release(view);
         return E_OUTOFMEMORY;
     }
 
@@ -206,7 +216,9 @@ HRESULT d2d_gradient_create(ID2D1Factory *factory, ID3D11Device1 *device, const 
     gradient->stop_count = stop_count;
     if (!(gradient->stops = calloc(stop_count, sizeof(*stops))))
     {
-        ID3D11ShaderResourceView_Release(view);
+        if (view)
+            ID3D11ShaderResourceView_Release(view);
+        ID2D1Factory_Release(factory);
         free(gradient);
         return E_OUTOFMEMORY;
     }

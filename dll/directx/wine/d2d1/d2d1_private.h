@@ -197,6 +197,15 @@ struct d2d_device_context
         };
         HDC hdc;
     } target;
+    struct
+    {
+        BOOL enabled, drawing;
+        HWND hwnd;
+        HDC dc;
+        int x, y;
+        IDXGISurface *surface;
+        DXGI_MAPPED_RECT map;
+    } cpu;
     struct d2d_shape_resources shape_resources[D2D_SHAPE_TYPE_COUNT];
     ID3D11Buffer *vs_cb;
     ID3D11PixelShader *ps;
@@ -222,6 +231,15 @@ struct d2d_device_context
 
     struct d2d_indexed_objects vertex_buffers;
 };
+
+struct d2d_brush;
+HRESULT d2d_software_create(ID2D1Factory *factory, const D2D1_RENDER_TARGET_PROPERTIES *desc,
+        IDXGISurface *surface, HWND hwnd, const D2D1_SIZE_U *size, ID2D1RenderTarget **out);
+HRESULT d2d_software_resize(ID2D1RenderTarget *target, UINT width, UINT height, HDC dc, int x, int y);
+HRESULT d2d_software_present(struct d2d_device_context *context);
+void d2d_software_draw(struct d2d_device_context *context, ID2D1Geometry *geometry,
+        const struct d2d_brush *brush, float stroke, const D2D1_COLOR_F *clear,
+        const RECT *bounds, const BYTE *mask, unsigned int channels);
 
 HRESULT d2d_d3d_create_render_target(struct d2d_device *device, IDXGISurface *surface, IUnknown *outer_unknown,
         const struct d2d_device_context_ops *ops, const D2D1_RENDER_TARGET_PROPERTIES *desc,

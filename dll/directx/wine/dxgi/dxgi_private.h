@@ -116,6 +116,7 @@ struct dxgi_factory
     struct wined3d_private_store private_store;
     struct wined3d *wined3d;
     BOOL extended;
+    BOOL software;
     HWND device_window;
 };
 
@@ -133,6 +134,7 @@ struct dxgi_device
     struct wined3d_private_store private_store;
     struct wined3d_device *wined3d_device;
     struct wined3d_swapchain *implicit_swapchain;
+    BOOL software;
     IWineDXGIAdapter *adapter;
 };
 
@@ -183,6 +185,10 @@ struct d3d11_swapchain
     IDXGIOutput *target;
     LONG present_count;
     LONG in_set_fullscreen_state;
+    BOOL composition;
+    BOOL software;
+    DXGI_ALPHA_MODE alpha_mode;
+    DXGI_USAGE usage;
 };
 
 HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_device *device,

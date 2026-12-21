@@ -1007,6 +1007,13 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
         wined3d_desc.bind_flags = wined3d_bind_flags_from_d3d11(desc->BindFlags, desc->MiscFlags);
         wined3d_desc.access = wined3d_access_from_d3d11(desc->Usage,
                 desc->Usage == D3D11_USAGE_DEFAULT ? 0 : desc->CPUAccessFlags);
+        if (device->software)
+        {
+            /* The CPU blitter operates on system memory, without GPU bindings. */
+            wined3d_desc.bind_flags = 0;
+            wined3d_desc.access = WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R
+                    | WINED3D_RESOURCE_ACCESS_MAP_W;
+        }
         wined3d_desc.width = desc->Width;
         wined3d_desc.height = desc->Height;
         wined3d_desc.depth = 1;

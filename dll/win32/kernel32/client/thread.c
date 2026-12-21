@@ -931,10 +931,12 @@ SetThreadIdealProcessor(IN HANDLE hThread,
 {
     NTSTATUS Status;
 
+    ULONG_PTR Processor = dwIdealProcessor;
+
     Status = NtSetInformationThread(hThread,
                                     ThreadIdealProcessor,
-                                    &dwIdealProcessor,
-                                    sizeof(ULONG));
+                                    &Processor,
+                                    sizeof(Processor));
     if (!NT_SUCCESS(Status))
     {
         BaseSetLastNTError(Status);
@@ -1392,3 +1394,259 @@ TlsSetValue(IN DWORD Index,
 }
 
 /* EOF */
+
+BOOL WINAPI
+GetThreadIdealProcessorEx(HANDLE Thread, PPROCESSOR_NUMBER Processor)
+{
+    THREAD_BASIC_INFORMATION Info;
+    NTSTATUS Status;
+    HANDLE Process;
+    UCHAR Number;
+
+    if (!Processor)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    Status = NtQueryInformationThread(Thread, ThreadBasicInformation, &Info, sizeof(Info), NULL);
+    if (!NT_SUCCESS(Status))
+        goto failed;
+    if (!Info.TebBaseAddress)
+    {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+
+    Process = NtCurrentProcess();
+    if (Info.ClientId.UniqueProcess != NtCurrentTeb()->ClientId.UniqueProcess)
+    {
+        Process = OpenProcess(PROCESS_VM_READ, FALSE, HandleToUlong(Info.ClientId.UniqueProcess));
+        if (!Process)
+            return FALSE;
+    }
+    Status = NtReadVirtualMemory(Process, &((PTEB)Info.TebBaseAddress)->IdealProcessor,
+                                 &Number, sizeof(Number), NULL);
+    if (Process != NtCurrentProcess())
+        NtClose(Process);
+    if (!NT_SUCCESS(Status))
+        goto failed;
+    Processor->Group = Processor->Reserved = 0;
+    Processor->Number = Number;
+    return TRUE;
+
+failed:
+    BaseSetLastNTError(Status);
+    return FALSE;
+}
+
+BOOL WINAPI
+SetThreadIdealProcessorEx(HANDLE Thread, PPROCESSOR_NUMBER Processor, PPROCESSOR_NUMBER Previous)
+{
+    DWORD Number;
+    if (!Processor || Processor->Group || Processor->Reserved)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    Number = SetThreadIdealProcessor(Thread, Processor->Number);
+    if (Number == (DWORD)-1)
+        return FALSE;
+    if (Previous)
+    {
+        Previous->Group = Previous->Reserved = 0;
+        Previous->Number = Number;
+    }
+    return TRUE;
+}
+
+#if defined(_M_AMD64) || defined(_M_IX86)
+
+#ifdef _M_AMD64
+#define BASE_CONTEXT_ARCH CONTEXT_AMD64
+#define BASE_CONTEXT_ALIGNMENT 16
+#define BASE_XMM_FLAG CONTEXT_FLOATING_POINT
+#else
+#define BASE_CONTEXT_ARCH CONTEXT_i386
+#define BASE_CONTEXT_ALIGNMENT 4
+#define BASE_XMM_FLAG CONTEXT_EXTENDED_REGISTERS
+#endif
+
+/* The kernel saves the legacy x87 and SSE state, even on XSAVE-capable CPUs. */
+DWORD64 WINAPI
+GetEnabledXStateFeatures(VOID)
+{
+#ifdef _M_AMD64
+    return 3;
+#else
+    return IsProcessorFeaturePresent(PF_XMMI_INSTRUCTIONS_AVAILABLE) ? 3 : 1;
+#endif
+}
+
+BOOL WINAPI
+InitializeContext(PVOID Buffer, DWORD Flags, PCONTEXT *Context, PDWORD Length)
+{
+    ULONG Required = sizeof(CONTEXT) + BASE_CONTEXT_ALIGNMENT - 1;
+
+    if (!Length || !(Flags & BASE_CONTEXT_ARCH) || (Flags & ~CONTEXT_ALL))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!Buffer || *Length < Required)
+    {
+        *Length = Required;
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!Context)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *Context = (PCONTEXT)ALIGN_UP_BY((ULONG_PTR)Buffer, BASE_CONTEXT_ALIGNMENT);
+    (*Context)->ContextFlags = Flags;
+    return TRUE;
+}
+
+PVOID WINAPI
+LocateXStateFeature(PCONTEXT Context, DWORD Feature, PDWORD Length)
+{
+    PBYTE State;
+    if (!Context || Feature > 1 || !(GetEnabledXStateFeatures() & (1ULL << Feature)))
+        return NULL;
+#ifdef _M_AMD64
+    State = (PBYTE)&Context->FltSave;
+#else
+    State = Context->ExtendedRegisters;
+#endif
+    if (Length)
+        *Length = Feature ? 32 * sizeof(void *) : 160;
+    return State + (Feature ? 160 : 0);
+}
+
+BOOL WINAPI
+GetXStateFeaturesMask(PCONTEXT Context, PDWORD64 Mask)
+{
+    if (!Context || !Mask)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *Mask = 0;
+    if ((Context->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT)
+        *Mask |= 1;
+    if ((Context->ContextFlags & BASE_XMM_FLAG) == BASE_XMM_FLAG)
+        *Mask |= 2;
+    return TRUE;
+}
+
+BOOL WINAPI
+SetXStateFeaturesMask(PCONTEXT Context, DWORD64 Mask)
+{
+    if (!Context || (Mask & ~GetEnabledXStateFeatures()))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (Mask & 1) Context->ContextFlags |= CONTEXT_FLOATING_POINT;
+    if (Mask & 2) Context->ContextFlags |= BASE_XMM_FLAG;
+    return TRUE;
+}
+
+BOOL WINAPI
+CopyContext(PCONTEXT Destination, DWORD Flags, PCONTEXT Source)
+{
+    if (!Source || !Destination || !(Flags & BASE_CONTEXT_ARCH) ||
+        !(Source->ContextFlags & Destination->ContextFlags & BASE_CONTEXT_ARCH) ||
+        (Flags & ~CONTEXT_ALL))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    Flags &= Source->ContextFlags;
+#define COPY_RANGE(First, Last) \
+    RtlMoveMemory(&Destination->First, &Source->First, \
+                  FIELD_OFFSET(CONTEXT, Last) + sizeof(Source->Last) - FIELD_OFFSET(CONTEXT, First))
+    if ((Flags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS)
+    {
+        COPY_RANGE(Dr0, Dr7);
+#ifdef _M_AMD64
+        COPY_RANGE(DebugControl, LastExceptionFromRip);
+#endif
+    }
+#ifdef _M_AMD64
+    if ((Flags & CONTEXT_CONTROL) == CONTEXT_CONTROL)
+    {
+        Destination->Rsp = Source->Rsp;
+        Destination->Rip = Source->Rip;
+        Destination->SegCs = Source->SegCs;
+        Destination->SegSs = Source->SegSs;
+        Destination->EFlags = Source->EFlags;
+    }
+    if ((Flags & CONTEXT_INTEGER) == CONTEXT_INTEGER)
+    {
+        COPY_RANGE(Rax, Rbx);
+        COPY_RANGE(Rbp, R15);
+    }
+    if ((Flags & CONTEXT_SEGMENTS) == CONTEXT_SEGMENTS)
+        COPY_RANGE(SegDs, SegGs);
+    if ((Flags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT)
+    {
+        Destination->MxCsr = Source->MxCsr;
+        Destination->FltSave = Source->FltSave;
+    }
+#else
+    if ((Flags & CONTEXT_CONTROL) == CONTEXT_CONTROL)
+        COPY_RANGE(Ebp, SegSs);
+    if ((Flags & CONTEXT_INTEGER) == CONTEXT_INTEGER)
+        COPY_RANGE(Edi, Eax);
+    if ((Flags & CONTEXT_SEGMENTS) == CONTEXT_SEGMENTS)
+        COPY_RANGE(SegGs, SegDs);
+    if ((Flags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT)
+        Destination->FloatSave = Source->FloatSave;
+    if ((Flags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS)
+        COPY_RANGE(ExtendedRegisters, ExtendedRegisters);
+#endif
+#undef COPY_RANGE
+    Destination->ContextFlags |= Flags;
+    return TRUE;
+}
+#endif
+
+static DWORD
+BaseThreadErrorMode(ULONG Mode)
+{
+    return ((Mode & (RTL_SEM_FAILCRITICALERRORS | RTL_SEM_NOGPFAULTERRORBOX)) >> 4) |
+           ((Mode & 0x40) ? SEM_NOOPENFILEERRORBOX : 0);
+}
+
+DWORD WINAPI
+GetThreadErrorMode(VOID)
+{
+    return BaseThreadErrorMode(RtlGetThreadErrorMode());
+}
+
+BOOL WINAPI
+SetThreadErrorMode(DWORD Mode, PDWORD Previous)
+{
+    ULONG OldMode;
+    NTSTATUS Status;
+
+    if (Mode & ~(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    Status = RtlSetThreadErrorMode(((Mode & (SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX)) << 4) |
+                                   ((Mode & SEM_NOOPENFILEERRORBOX) ? 0x40 : 0), &OldMode);
+    if (!NT_SUCCESS(Status))
+    {
+        BaseSetLastNTError(Status);
+        return FALSE;
+    }
+    if (Previous)
+        *Previous = BaseThreadErrorMode(OldMode);
+    return TRUE;
+}

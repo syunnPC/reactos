@@ -220,6 +220,13 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_inner_QueryInterface(IUnknow
 
     TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
 
+    if (context->cpu.enabled && !IsEqualGUID(iid, &IID_ID2D1RenderTarget)
+            && !IsEqualGUID(iid, &IID_ID2D1Resource) && !IsEqualGUID(iid, &IID_IUnknown))
+    {
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+
     if (IsEqualGUID(iid, &IID_ID2D1DeviceContext6)
             || IsEqualGUID(iid, &IID_ID2D1DeviceContext5)
             || IsEqualGUID(iid, &IID_ID2D1DeviceContext4)
@@ -270,11 +277,26 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
         unsigned int i, j, k;
 
         d2d_clip_stack_cleanup(&context->clip_stack);
-        IDWriteRenderingParams_Release(context->default_text_rendering_params);
+        if (context->default_text_rendering_params)
+            IDWriteRenderingParams_Release(context->default_text_rendering_params);
         if (context->text_rendering_params)
             IDWriteRenderingParams_Release(context->text_rendering_params);
         if (context->bs)
             ID3D11BlendState_Release(context->bs);
+        if (context->cpu.enabled)
+        {
+            if (context->cpu.surface)
+            {
+                if (context->cpu.drawing)
+                    IDXGISurface_Unmap(context->cpu.surface);
+                IDXGISurface_Release(context->cpu.surface);
+            }
+            else
+                free(context->cpu.map.pBits);
+            ID2D1Factory_Release(context->factory);
+            free(context);
+            return 0;
+        }
         ID3D11RasterizerState_Release(context->rs);
         ID3D11Buffer_Release(context->vb);
         ID3D11Buffer_Release(context->ib);
@@ -364,6 +386,9 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_CreateBitmap(ID2D1DeviceCont
     struct d2d_bitmap *object;
     HRESULT hr;
 
+    if (context->cpu.enabled)
+        return D2DERR_UNSUPPORTED_OPERATION;
+
     TRACE("iface %p, size {%u, %u}, src_data %p, pitch %u, desc %p, bitmap %p.\n",
             iface, size.width, size.height, src_data, pitch, desc, bitmap);
 
@@ -388,6 +413,9 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_CreateBitmapFromWicBitmap(ID
     struct d2d_bitmap *object;
     HRESULT hr;
 
+    if (context->cpu.enabled)
+        return D2DERR_UNSUPPORTED_OPERATION;
+
     TRACE("iface %p, bitmap_source %p, desc %p, bitmap %p.\n",
             iface, bitmap_source, desc, bitmap);
 
@@ -411,6 +439,9 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_CreateSharedBitmap(ID2D1Devi
     D2D1_BITMAP_PROPERTIES1 bitmap_desc;
     struct d2d_bitmap *object;
     HRESULT hr;
+
+    if (context->cpu.enabled)
+        return D2DERR_UNSUPPORTED_OPERATION;
 
     TRACE("iface %p, iid %s, data %p, desc %p, bitmap %p.\n",
             iface, debugstr_guid(iid), data, desc, bitmap);
@@ -525,6 +556,9 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_CreateCompatibleRenderTarget
     struct d2d_device_context *render_target = impl_from_ID2D1DeviceContext(iface);
     struct d2d_bitmap_render_target *object;
     HRESULT hr;
+
+    if (render_target->cpu.enabled)
+        return D2DERR_UNSUPPORTED_OPERATION;
 
     TRACE("iface %p, size %p, pixel_size %p, format %p, options %#x, render_target %p.\n",
             iface, size, pixel_size, format, options, rt);
@@ -961,6 +995,12 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawGeometry(ID2D1DeviceContext
     TRACE("iface %p, geometry %p, brush %p, stroke_width %.8e, stroke_style %p.\n",
             iface, geometry, brush, stroke_width, stroke_style);
 
+    if (context->cpu.enabled)
+    {
+        d2d_software_draw(context, geometry, brush_impl, stroke_width, NULL, NULL, NULL, 0);
+        return;
+    }
+
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
     {
         d2d_command_list_draw_geometry(context->target.command_list, context, geometry, brush,
@@ -1094,6 +1134,12 @@ static void STDMETHODCALLTYPE d2d_device_context_FillGeometry(ID2D1DeviceContext
         return;
     }
 
+    if (context->cpu.enabled)
+    {
+        d2d_software_draw(context, geometry, brush_impl, 0, NULL, NULL, NULL, 0);
+        return;
+    }
+
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
         d2d_command_list_fill_geometry(context->target.command_list, context, geometry, brush, opacity_brush);
     else
@@ -1212,6 +1258,12 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawBitmap(ID2D1DeviceContext6 
         D2D1_BITMAP_INTERPOLATION_MODE interpolation_mode, const D2D1_RECT_F *src_rect)
 {
     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
+
+    if (context->cpu.enabled)
+    {
+        d2d_device_context_set_error(context, D2DERR_UNSUPPORTED_OPERATION);
+        return;
+    }
 
     TRACE("iface %p, bitmap %p, dst_rect %s, opacity %.8e, interpolation_mode %#x, src_rect %s.\n",
             iface, bitmap, debug_d2d_rect_f(dst_rect), opacity, interpolation_mode, debug_d2d_rect_f(src_rect));
@@ -1439,6 +1491,13 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
         goto done;
     }
 
+    if (context->cpu.enabled)
+    {
+        d2d_software_draw(context, NULL, unsafe_impl_from_ID2D1Brush(brush), 0, NULL,
+                &bounds, opacity_values, texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1 ? 3 : 1);
+        goto done;
+    }
+
     bitmap_desc.pixelFormat.format = DXGI_FORMAT_A8_UNORM;
     bitmap_desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
     bitmap_desc.dpiX = context->desc.dpiX;
@@ -1508,6 +1567,13 @@ static void d2d_device_context_draw_glyph_run(struct d2d_device_context *context
     {
         d2d_command_list_draw_glyph_run(context->target.command_list, context, baseline_origin, glyph_run,
                 glyph_run_desc, brush, measuring_mode);
+        return;
+    }
+
+    if (context->cpu.enabled)
+    {
+        d2d_device_context_draw_glyph_run_bitmap(context, baseline_origin, glyph_run, brush,
+                DWRITE_RENDERING_MODE_NATURAL, measuring_mode, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         return;
     }
 
@@ -1858,6 +1924,12 @@ static void STDMETHODCALLTYPE d2d_device_context_Clear(ID2D1DeviceContext6 *ifac
 
     TRACE("iface %p, colour %p.\n", iface, colour);
 
+    if (context->cpu.enabled)
+    {
+        d2d_software_draw(context, NULL, NULL, 0, colour, NULL, NULL, 0);
+        return;
+    }
+
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
     {
         d2d_command_list_clear(context->target.command_list, colour);
@@ -1929,6 +2001,23 @@ static void STDMETHODCALLTYPE d2d_device_context_BeginDraw(ID2D1DeviceContext6 *
 
     TRACE("iface %p.\n", iface);
 
+    if (context->cpu.enabled)
+    {
+        if (context->cpu.drawing)
+        {
+            d2d_device_context_set_error(context, D2DERR_WRONG_STATE);
+            return;
+        }
+        memset(&context->error, 0, sizeof(context->error));
+        if (context->cpu.surface)
+            context->error.code = IDXGISurface_Map(context->cpu.surface, &context->cpu.map,
+                    DXGI_MAP_READ | DXGI_MAP_WRITE);
+        else if (!context->cpu.hwnd && !context->cpu.dc)
+            context->error.code = D2DERR_WRONG_STATE;
+        context->cpu.drawing = SUCCEEDED(context->error.code);
+        return;
+    }
+
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
         d2d_command_list_begin_draw(context->target.command_list, context);
 
@@ -1953,6 +2042,12 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_EndDraw(ID2D1DeviceContext6 
         *tag1 = context->error.tag1;
     if (tag2)
         *tag2 = context->error.tag2;
+
+    if (context->cpu.enabled)
+    {
+        hr = d2d_software_present(context);
+        return FAILED(context->error.code) ? context->error.code : hr;
+    }
 
     if (context->ops && context->ops->device_context_present)
     {
@@ -4577,4 +4672,64 @@ BOOL d2d_device_get_indexed_object(struct d2d_indexed_objects *objects, const GU
 
     if (object) *object = NULL;
     return FALSE;
+}
+
+HRESULT d2d_software_create(ID2D1Factory *factory, const D2D1_RENDER_TARGET_PROPERTIES *desc,
+        IDXGISurface *surface, HWND hwnd, const D2D1_SIZE_U *size, ID2D1RenderTarget **out)
+{
+    struct d2d_device_context *context;
+    DXGI_SURFACE_DESC surface_desc;
+    DXGI_FORMAT format = desc->pixelFormat.format;
+    HRESULT hr;
+
+    *out = NULL;
+    if (surface)
+    {
+        if (FAILED(hr = IDXGISurface_GetDesc(surface, &surface_desc)))
+            return hr;
+        if (format != DXGI_FORMAT_UNKNOWN && format != surface_desc.Format)
+            return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+        format = surface_desc.Format;
+    }
+    else if (format == DXGI_FORMAT_UNKNOWN)
+        format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (format != DXGI_FORMAT_B8G8R8A8_UNORM && (!surface || format != DXGI_FORMAT_R8G8B8A8_UNORM))
+        return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    if ((desc->dpiX != 0 || desc->dpiY != 0) && (desc->dpiX <= 0 || desc->dpiY <= 0))
+        return E_INVALIDARG;
+    if (!(context = calloc(1, sizeof(*context))))
+        return E_OUTOFMEMORY;
+    if (!d2d_clip_stack_init(&context->clip_stack))
+    {
+        free(context);
+        return E_OUTOFMEMORY;
+    }
+    context->ID2D1DeviceContext6_iface.lpVtbl = &d2d_device_context_vtbl;
+    context->IDWriteTextRenderer_iface.lpVtbl = &d2d_text_renderer_vtbl;
+    context->IUnknown_iface.lpVtbl = &d2d_device_context_inner_unknown_vtbl;
+    context->refcount = 1;
+    context->outer_unknown = &context->IUnknown_iface;
+    ID2D1Factory_AddRef(context->factory = factory);
+    context->cpu.enabled = TRUE;
+    context->cpu.hwnd = hwnd;
+    context->desc = *desc;
+    context->desc.pixelFormat.format = format;
+    if (context->desc.pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN)
+        context->desc.pixelFormat.alphaMode = surface ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE;
+    context->drawing_state.transform = identity;
+    d2d_device_context_SetDpi(&context->ID2D1DeviceContext6_iface, desc->dpiX, desc->dpiY);
+    if (surface)
+    {
+        IDXGISurface_AddRef(context->cpu.surface = surface);
+        context->pixel_size.width = surface_desc.Width;
+        context->pixel_size.height = surface_desc.Height;
+    }
+    else if (size && FAILED(hr = d2d_software_resize((ID2D1RenderTarget *)&context->ID2D1DeviceContext6_iface,
+            size->width, size->height, NULL, 0, 0)))
+    {
+        IUnknown_Release(&context->IUnknown_iface);
+        return hr;
+    }
+    *out = (ID2D1RenderTarget *)&context->ID2D1DeviceContext6_iface;
+    return S_OK;
 }

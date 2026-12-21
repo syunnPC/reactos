@@ -1058,3 +1058,123 @@ GetLastError(VOID)
 }
 
 /* EOF */
+
+typedef struct _BASE_RUNTIME_MODULE
+{
+    LIST_ENTRY Entry;
+    PVOID Context;
+    WCHAR Name[1];
+} BASE_RUNTIME_MODULE;
+
+static LIST_ENTRY BaseRuntimeModules = { &BaseRuntimeModules, &BaseRuntimeModules };
+
+HRESULT WINAPI
+WerRegisterRuntimeExceptionModule(PCWSTR Name, PVOID Context)
+{
+    SIZE_T Size;
+    BASE_RUNTIME_MODULE *Module;
+
+    if (!Name || !*Name)
+        return E_INVALIDARG;
+    Size = (wcslen(Name) + 1) * sizeof(WCHAR);
+    Module = RtlAllocateHeap(RtlGetProcessHeap(), 0,
+                             FIELD_OFFSET(BASE_RUNTIME_MODULE, Name) + Size);
+    if (!Module)
+        return E_OUTOFMEMORY;
+    Module->Context = Context;
+    RtlCopyMemory(Module->Name, Name, Size);
+
+    RtlAcquirePebLock();
+    InsertTailList(&BaseRuntimeModules, &Module->Entry);
+    RtlReleasePebLock();
+    return S_OK;
+}
+
+HRESULT WINAPI
+WerUnregisterRuntimeExceptionModule(PCWSTR Name, PVOID Context)
+{
+    PLIST_ENTRY Entry;
+    BASE_RUNTIME_MODULE *Module;
+
+    if (!Name)
+        return E_INVALIDARG;
+    RtlAcquirePebLock();
+    for (Entry = BaseRuntimeModules.Flink; Entry != &BaseRuntimeModules; Entry = Entry->Flink)
+    {
+        Module = CONTAINING_RECORD(Entry, BASE_RUNTIME_MODULE, Entry);
+        if (Module->Context == Context && !_wcsicmp(Module->Name, Name))
+        {
+            RemoveEntryList(Entry);
+            RtlReleasePebLock();
+            RtlFreeHeap(RtlGetProcessHeap(), 0, Module);
+            return S_OK;
+        }
+    }
+    RtlReleasePebLock();
+    return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+}
+
+typedef struct _BASE_WER_BLOCK
+{
+    LIST_ENTRY Entry;
+    PVOID Address;
+    ULONG Size;
+} BASE_WER_BLOCK;
+
+static LIST_ENTRY BaseWerBlocks = { &BaseWerBlocks, &BaseWerBlocks };
+
+HRESULT WINAPI
+WerRegisterMemoryBlock(PVOID Address, ULONG Size)
+{
+    PLIST_ENTRY Entry;
+    BASE_WER_BLOCK *Block;
+
+    if (!Address || !Size || Size > 64 * 1024 || (ULONG_PTR)Address + Size < (ULONG_PTR)Address)
+        return E_INVALIDARG;
+
+    RtlAcquirePebLock();
+    for (Entry = BaseWerBlocks.Flink; Entry != &BaseWerBlocks; Entry = Entry->Flink)
+    {
+        Block = CONTAINING_RECORD(Entry, BASE_WER_BLOCK, Entry);
+        if (Block->Address == Address)
+        {
+            Block->Size = Size;
+            RtlReleasePebLock();
+            return S_OK;
+        }
+    }
+
+    Block = RtlAllocateHeap(RtlGetProcessHeap(), 0, sizeof(*Block));
+    if (Block)
+    {
+        Block->Address = Address;
+        Block->Size = Size;
+        InsertTailList(&BaseWerBlocks, &Block->Entry);
+    }
+    RtlReleasePebLock();
+    return Block ? S_OK : E_OUTOFMEMORY;
+}
+
+HRESULT WINAPI
+WerUnregisterMemoryBlock(PVOID Address)
+{
+    PLIST_ENTRY Entry;
+    BASE_WER_BLOCK *Block;
+
+    if (!Address)
+        return E_INVALIDARG;
+    RtlAcquirePebLock();
+    for (Entry = BaseWerBlocks.Flink; Entry != &BaseWerBlocks; Entry = Entry->Flink)
+    {
+        Block = CONTAINING_RECORD(Entry, BASE_WER_BLOCK, Entry);
+        if (Block->Address == Address)
+        {
+            RemoveEntryList(Entry);
+            RtlReleasePebLock();
+            RtlFreeHeap(RtlGetProcessHeap(), 0, Block);
+            return S_OK;
+        }
+    }
+    RtlReleasePebLock();
+    return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+}

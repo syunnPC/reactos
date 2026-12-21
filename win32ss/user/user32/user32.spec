@@ -3,7 +3,7 @@
 @ stdcall AddClipboardFormatListener(ptr)
 @ stdcall AdjustWindowRect(ptr long long)
 @ stdcall AdjustWindowRectEx(ptr long long long)
-@ stdcall -version=0xA00+ AdjustWindowRectExForDpi(ptr long long long long)
+@ stdcall AdjustWindowRectExForDpi(ptr long long long long) UserAdjustWindowRectForDpi
 @ stdcall AlignRects(ptr long long long)
 @ stdcall AllowForegroundActivation()
 @ stdcall AllowSetForegroundWindow(long)
@@ -297,10 +297,10 @@
 @ stdcall GetDlgItemTextA(long long ptr long)
 @ stdcall GetDlgItemTextW(long long ptr long)
 @ stdcall GetDoubleClickTime() NtUserGetDoubleClickTime
-@ stdcall -stub -version=0xA00+ GetDpiAwarenessContextForProcess(ptr)
-@ stdcall -version=0x601+ GetDpiForMonitorInternal(ptr long ptr ptr)
-@ stdcall -version=0xA00+ GetDpiForSystem()
-@ stdcall -version=0xA00+ GetDpiForWindow(ptr)
+@ stdcall GetDpiAwarenessContextForProcess(ptr)
+@ stdcall GetDpiForMonitorInternal(ptr long ptr ptr)
+@ stdcall GetDpiForSystem()
+@ stdcall GetDpiForWindow(ptr)
 @ stdcall GetFocus()
 @ stdcall GetForegroundWindow() NtUserGetForegroundWindow
 @ stdcall GetGUIThreadInfo(long ptr) NtUserGetGUIThreadInfo
@@ -365,7 +365,7 @@
 @ stdcall -version=0x602+ GetPointerType(long ptr)
 @ stdcall GetPriorityClipboardFormat(ptr long) NtUserGetPriorityClipboardFormat
 @ stdcall GetProcessDefaultLayout(ptr)
-@ stdcall -version=0xA00+ GetProcessDpiAwarenessInternal(long ptr)
+@ stdcall GetProcessDpiAwarenessInternal(long ptr)
 @ stdcall GetProcessWindowStation() NtUserGetProcessWindowStation
 @ stdcall GetProgmanWindow ()
 @ stdcall GetPropA(long str)
@@ -389,12 +389,12 @@
 @ stdcall GetSysColorBrush(long)
 @ stdcall GetSystemMenu(long long) ; NtUserGetSystemMenu
 @ stdcall GetSystemMetrics(long)
-@ stdcall -version=0xA00+ GetSystemMetricsForDpi(long long)
+@ stdcall GetSystemMetricsForDpi(long long) UserGetSystemMetricsForDpi
 @ stdcall GetTabbedTextExtentA(long str long long ptr)
 @ stdcall GetTabbedTextExtentW(long wstr long long ptr)
 @ stdcall GetTaskmanWindow ()
 @ stdcall GetThreadDesktop(long)
-@ stdcall -version=0xA00+ -stub GetThreadDpiHostingBehavior()
+@ stdcall GetThreadDpiHostingBehavior()
 @ stdcall GetTitleBarInfo(long ptr) NtUserGetTitleBarInfo
 @ stdcall GetTopWindow(long)
 @ stdcall -version=0x601+ GetTouchInputInfo(long long ptr long)
@@ -409,8 +409,8 @@
 @ stdcall GetWindowContextHelpId(long)
 @ stdcall GetWindowDC(long) NtUserGetWindowDC
 @ stdcall -version=0x601+ GetWindowDisplayAffinity(long ptr)
-@ stdcall -version=0xA00+ -stub GetWindowDpiAwarenessContext(ptr)
-@ stdcall -version=0xA00+ -stub GetWindowDpiHostingBehavior(ptr)
+@ stdcall GetWindowDpiAwarenessContext(ptr)
+@ stdcall GetWindowDpiHostingBehavior(ptr)
 @ stdcall GetWindowInfo(long ptr)
 @ stdcall GetWindowLongA(long long)
 @ stdcall -arch=x86_64,arm64,ia64 GetWindowLongPtrA(ptr long)
@@ -478,12 +478,12 @@
 @ stdcall -version=0x602+ IsMouseInPointerEnabled()
 @ stdcall -stub -version=0x602+ InjectTouchInput(long ptr)
 @ stdcall -stub IsProcess16Bit()
-@ stdcall -version=0x600+ IsProcessDPIAware()
+@ stdcall IsProcessDPIAware()
 @ stdcall IsRectEmpty(ptr)
 @ stdcall IsSETEnabled()
 @ stdcall IsServerSideWindow(long)
 @ stdcall -version=0x601+ IsTouchWindow(long ptr)
-@ stdcall -stub -version=0xA00+ IsValidDpiAwarenessContext(long)
+@ stdcall IsValidDpiAwarenessContext(long)
 @ stdcall IsWinEventHookInstalled(long)
 @ stdcall IsWindow(long)
 @ stdcall IsWindowEnabled(long)
@@ -522,8 +522,8 @@
 @ stdcall LockWindowStation(long) NtUserLockWindowStation
 @ stdcall LockWindowUpdate(long) NtUserLockWindowUpdate
 @ stdcall LockWorkStation() NtUserLockWorkStation
-@ stdcall -version=0x600+ LogicalToPhysicalPoint(long ptr)
-@ stdcall -stub -version=0x602+ LogicalToPhysicalPointForPerMonitorDPI(long ptr)
+@ stdcall LogicalToPhysicalPoint(long ptr)
+@ stdcall LogicalToPhysicalPointForPerMonitorDPI(long ptr)
 @ stdcall LookupIconIdFromDirectory(ptr long)
 @ stdcall LookupIconIdFromDirectoryEx(ptr long long long long)
 @ stdcall MBToWCSEx(long str long wstr long long)
@@ -663,7 +663,7 @@
 @ stdcall SetCursor(long) NtUserSetCursor
 @ stdcall SetCursorContents(ptr ptr) NtUserSetCursorContents
 @ stdcall SetCursorPos(long long)
-@ stdcall -version=0x602+ SetCoalescableTimer(ptr ptr long int64 long)
+@ stdcall -version=0x602+ SetCoalescableTimer(ptr ptr long ptr long)
 # SetDbgTag
 @ stdcall SetDebugErrorLevel(long)
 @ stdcall SetDeskWallpaper(ptr)
@@ -691,10 +691,10 @@
 @ stdcall SetMessageExtraInfo(long)
 @ stdcall SetMessageQueue(long)
 @ stdcall SetParent(long long) NtUserSetParent
-@ stdcall -version=0x600+ SetProcessDPIAware()
+@ stdcall SetProcessDPIAware()
 @ stdcall SetProcessDefaultLayout(long)
-@ stdcall -version=0xA00+ SetProcessDpiAwarenessContext(long)
-@ stdcall -version=0xA00+ SetProcessDpiAwarenessInternal(long)
+@ stdcall SetProcessDpiAwarenessContext(long)
+@ stdcall SetProcessDpiAwarenessInternal(long)
 @ stdcall SetProcessWindowStation(long) NtUserSetProcessWindowStation
 @ stdcall SetProgmanWindow (long)
 @ stdcall SetPropA(long str long)
@@ -714,8 +714,8 @@
 @ stdcall SetSystemTimer(long long long ptr) NtUserSetSystemTimer
 @ stdcall SetTaskmanWindow (long)
 @ stdcall SetThreadDesktop(long) NtUserSetThreadDesktop
-@ stdcall -stub  -version=0xA00+ SetThreadDpiAwarenessContext(ptr)
-@ stdcall -stub -version=0xA00+ SetThreadDpiHostingBehavior(ptr)
+@ stdcall SetThreadDpiAwarenessContext(ptr)
+@ stdcall SetThreadDpiHostingBehavior(ptr)
 @ stdcall SetTimer(long long long ptr) NtUserSetTimer
 @ stdcall SetUserObjectInformationA(long long ptr long) NtUserSetObjectInformation
 @ stdcall SetUserObjectInformationW(long long ptr long) NtUserSetObjectInformation
@@ -755,7 +755,7 @@
 @ stdcall SwitchDesktop(long) NtUserSwitchDesktop
 @ stdcall SwitchToThisWindow(long long)
 @ stdcall SystemParametersInfoA(long long ptr long)
-@ stdcall -stub -version=0xA00+ SystemParametersInfoForDpi(long long ptr long long)
+@ stdcall SystemParametersInfoForDpi(long long ptr long long)
 @ stdcall SystemParametersInfoW(long long ptr long)
 @ stdcall TabbedTextOutA(long long long str long long ptr long)
 @ stdcall TabbedTextOutW(long long long wstr long long ptr long)
@@ -826,3 +826,10 @@
 @ varargs wsprintfW(ptr wstr)
 @ stdcall wvsprintfA(ptr str ptr)
 @ stdcall wvsprintfW(ptr wstr ptr)
+@ stdcall AreDpiAwarenessContextsEqual(ptr ptr)
+@ stdcall GetAwarenessFromDpiAwarenessContext(ptr)
+@ stdcall GetThreadDpiAwarenessContext()
+@ stdcall PhysicalToLogicalPoint(ptr ptr) PhysicalToLogicalPointForPerMonitorDPI
+@ stdcall WindowFromPhysicalPoint(double) WindowFromPoint
+@ stdcall PhysicalToLogicalPointForPerMonitorDPI(ptr ptr)
+@ stdcall EnableNonClientDpiScaling(ptr)

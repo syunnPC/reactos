@@ -301,6 +301,57 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetDevice(IDXGISwapChain4 *ifac
 
 /* IDXGISwapChain1 methods */
 
+static HRESULT d3d11_swapchain_present_dib(HWND window, const DXGI_SURFACE_DESC *desc,
+        const DXGI_MAPPED_RECT *map)
+{
+    struct
+    {
+        BITMAPINFOHEADER header;
+        DWORD masks[3];
+    } info = {0};
+    RECT rect;
+    int lines;
+    HDC dc;
+
+    if (map->Pitch <= 0 || map->Pitch % 4 || map->Pitch / 4u < desc->Width)
+        return DXGI_ERROR_INVALID_CALL;
+    if (!GetClientRect(window, &rect))
+        return DXGI_ERROR_INVALID_CALL;
+    if (!rect.right || !rect.bottom)
+        return DXGI_STATUS_OCCLUDED;
+
+    info.header.biSize = sizeof(info.header);
+    info.header.biWidth = map->Pitch / 4;
+    info.header.biHeight = -(LONG)desc->Height;
+    info.header.biPlanes = 1;
+    info.header.biBitCount = 32;
+    switch (desc->Format)
+    {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            info.header.biCompression = BI_BITFIELDS;
+            info.masks[0] = 0xff;
+            info.masks[1] = 0xff00;
+            info.masks[2] = 0xff0000;
+            break;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+            info.header.biCompression = BI_RGB;
+            break;
+        default:
+            return DXGI_ERROR_UNSUPPORTED;
+    }
+
+    if (!(dc = GetDC(window)))
+        return E_FAIL;
+    lines = StretchDIBits(dc, 0, 0, rect.right, rect.bottom, 0, 0, desc->Width, desc->Height,
+            map->pBits, (BITMAPINFO *)&info, DIB_RGB_COLORS, SRCCOPY);
+    ReleaseDC(window, dc);
+    return lines && lines != GDI_ERROR ? S_OK : E_FAIL;
+}
+
 static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
         unsigned int sync_interval, unsigned int flags)
 {
@@ -323,7 +374,42 @@ static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
         return S_OK;
     }
 
-    if (SUCCEEDED(hr = wined3d_swapchain_present(swapchain->wined3d_swapchain, NULL, NULL, NULL, sync_interval, 0)))
+    if (swapchain->software)
+    {
+        static const GUID presented_surface = {0xdc333535, 0xaa8c, 0x47e6, {0xb5,0x6b,0xfc,0x72,0xa5,0xa6,0x54,0x5c}};
+        IDXGISwapChain4 *iface = &swapchain->IDXGISwapChain4_iface;
+        DXGI_MAPPED_RECT src, dst;
+        DXGI_SURFACE_DESC desc;
+        IDXGISurface *back, *front;
+        unsigned int y;
+
+        if (FAILED(hr = IDXGISwapChain4_GetBuffer(iface, 0, &IID_IDXGISurface, (void **)&back)))
+            return hr;
+        if (SUCCEEDED(hr = IDXGISurface_GetDesc(back, &desc))
+                && SUCCEEDED(hr = IDXGISurface_Map(back, &src, DXGI_MAP_READ)))
+        {
+            /* Publish an immutable snapshot to DirectComposition, or copy the
+             * mapped rows to the client DC before returning to the caller. */
+            if (!swapchain->composition)
+                hr = d3d11_swapchain_present_dib(d3d11_swapchain_get_hwnd(swapchain), &desc, &src);
+            else if (SUCCEEDED(hr = IWineDXGIDevice_CreateSurface(swapchain->device, &desc, 1, 0, NULL, &front)))
+            {
+                if (SUCCEEDED(hr = IDXGISurface_Map(front, &dst, DXGI_MAP_WRITE)))
+                {
+                    for (y = 0; y < desc.Height; ++y)
+                        memcpy(dst.pBits + y * dst.Pitch, src.pBits + y * src.Pitch, min(dst.Pitch, src.Pitch));
+                    IDXGISurface_Unmap(front);
+                    hr = IDXGISwapChain4_SetPrivateDataInterface(iface, &presented_surface, (IUnknown *)front);
+                }
+                IDXGISurface_Release(front);
+            }
+            IDXGISurface_Unmap(back);
+        }
+        IDXGISurface_Release(back);
+    }
+    else
+        hr = wined3d_swapchain_present(swapchain->wined3d_swapchain, NULL, NULL, NULL, sync_interval, 0);
+    if (SUCCEEDED(hr))
         InterlockedIncrement(&swapchain->present_count);
     return hr;
 }
@@ -500,7 +586,7 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetDesc(IDXGISwapChain4 *iface,
     desc->BufferDesc.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
     dxgi_sample_desc_from_wined3d(&desc->SampleDesc,
             wined3d_desc.multisample_type, wined3d_desc.multisample_quality);
-    desc->BufferUsage = dxgi_usage_from_wined3d_bind_flags(wined3d_desc.backbuffer_bind_flags);
+    desc->BufferUsage = swapchain->usage;
     desc->BufferCount = wined3d_desc.backbuffer_count;
     desc->OutputWindow = wined3d_desc.device_window;
     desc->Windowed = wined3d_desc.windowed;
@@ -626,19 +712,17 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetDesc1(IDXGISwapChain4 *iface
     wined3d_swapchain_get_desc(swapchain->wined3d_swapchain, &wined3d_desc);
     wined3d_mutex_unlock();
 
-    FIXME("Ignoring Stereo, Scaling and AlphaMode.\n");
-
     desc->Width = wined3d_desc.backbuffer_width;
     desc->Height = wined3d_desc.backbuffer_height;
     desc->Format = dxgi_format_from_wined3dformat(wined3d_desc.backbuffer_format);
     desc->Stereo = FALSE;
     dxgi_sample_desc_from_wined3d(&desc->SampleDesc,
             wined3d_desc.multisample_type, wined3d_desc.multisample_quality);
-    desc->BufferUsage = dxgi_usage_from_wined3d_bind_flags(wined3d_desc.backbuffer_bind_flags);
+    desc->BufferUsage = swapchain->usage;
     desc->BufferCount = wined3d_desc.backbuffer_count;
     desc->Scaling = DXGI_SCALING_STRETCH;
     desc->SwapEffect = dxgi_swap_effect_from_wined3d(wined3d_desc.swap_effect);
-    desc->AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    desc->AlphaMode = swapchain->alpha_mode;
     desc->Flags = dxgi_swapchain_flags_from_wined3d(wined3d_desc.flags);
 
     return S_OK;
@@ -685,6 +769,11 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetHwnd(IDXGISwapChain4 *iface,
         return DXGI_ERROR_INVALID_CALL;
     }
 
+    if (swapchain->composition)
+    {
+        *hwnd = NULL;
+        return DXGI_ERROR_INVALID_CALL;
+    }
     *hwnd = d3d11_swapchain_get_hwnd(swapchain);
     return S_OK;
 }

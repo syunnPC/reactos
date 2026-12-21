@@ -7618,7 +7618,8 @@ static HRESULT STDMETHODCALLTYPE dxgi_device_parent_register_swapchain_texture(I
     desc.SampleDesc.Count = wined3d_desc.multisample_type ? wined3d_desc.multisample_type : 1;
     desc.SampleDesc.Quality = wined3d_desc.multisample_quality;
     desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = d3d11_bind_flags_from_wined3d(wined3d_desc.bind_flags);
+    desc.BindFlags = device->software ? D3D11_BIND_RENDER_TARGET
+            : d3d11_bind_flags_from_wined3d(wined3d_desc.bind_flags);
     desc.CPUAccessFlags = 0;
     desc.MiscFlags = 0;
 
@@ -7671,6 +7672,9 @@ static void CDECL device_parent_wined3d_device_created(struct wined3d_device_par
 
     wined3d_state = wined3d_device_get_state(device->wined3d_device);
     feature_level = d3d_feature_level_from_wined3d(wined3d_state_get_feature_level(wined3d_state));
+
+    if ((device->software = (unsigned int)feature_level == WINED3D_FEATURE_LEVEL_5))
+        feature_level = D3D_FEATURE_LEVEL_9_1;
 
     if (!(state = calloc(1, sizeof(*state))))
     {

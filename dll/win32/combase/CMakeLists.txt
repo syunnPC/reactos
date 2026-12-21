@@ -14,6 +14,7 @@ list(APPEND SOURCE
     hglobalstream.c
     malloc.c
     marshal.c
+    parameterized.c
     roapi.c
     rpc.c
     string.c
@@ -32,7 +33,7 @@ if(MSVC)
     # Disable warning C4312: 'type cast': conversion from 'unsigned int' to 'void *' of greater size
     target_compile_options(combase PRIVATE /wd4090 /wd4312)
 endif()
-target_link_libraries(combase wine uuid pseh)
+target_link_libraries(combase wine uuid pseh cryptlib)
 add_importlibs(combase advapi32 ole32 oleaut32 user32 gdi32 rpcrt4 msvcrt kernel32_vista kernel32 ntdll)
 add_dependencies(combase combase_idlheader wineheaders rpcss)
 add_cd_file(TARGET combase DESTINATION reactos/system32 FOR all)

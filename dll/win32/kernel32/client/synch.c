@@ -74,6 +74,28 @@ InterlockedCompareExchange(IN OUT LONG volatile *Destination,
     return _InterlockedCompareExchange(Destination, Exchange, Comperand);
 }
 
+BOOL
+WINAPI
+WaitOnAddress(volatile VOID *Address,
+              PVOID CompareAddress,
+              SIZE_T AddressSize,
+              DWORD Milliseconds)
+{
+    LARGE_INTEGER Timeout;
+    NTSTATUS Status;
+
+    Status = RtlWaitOnAddress(Address, CompareAddress, AddressSize,
+                              BaseFormatTimeOut(&Timeout, Milliseconds));
+    if (Status == STATUS_SUCCESS)
+        return TRUE;
+
+    if (Status == STATUS_TIMEOUT)
+        SetLastError(ERROR_TIMEOUT);
+    else
+        BaseSetLastNTError(Status);
+    return FALSE;
+}
+
 /*
  * @implemented
  */
@@ -501,6 +523,63 @@ ReleaseSemaphore(IN HANDLE hSemaphore,
     /* If we got here, then we failed */
     BaseSetLastNTError(Status);
     return FALSE;
+}
+
+#ifndef CREATE_MUTEX_INITIAL_OWNER
+#define CREATE_MUTEX_INITIAL_OWNER 1
+#define CREATE_EVENT_MANUAL_RESET  1
+#define CREATE_EVENT_INITIAL_SET   2
+#endif
+
+HANDLE WINAPI
+CreateMutexExW(LPSECURITY_ATTRIBUTES Attributes, LPCWSTR Name, DWORD Flags, DWORD Access)
+{
+    if (Flags & ~CREATE_MUTEX_INITIAL_OWNER)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+
+    CreateNtObjectFromWin32Api(Mutex, Mutant, Access, Attributes, Name,
+                               (BOOLEAN)(Flags & CREATE_MUTEX_INITIAL_OWNER));
+}
+
+HANDLE WINAPI
+CreateMutexExA(LPSECURITY_ATTRIBUTES Attributes, LPCSTR Name, DWORD Flags, DWORD Access)
+{
+    ConvertAnsiToUnicodePrologue
+    if (!Name)
+        return CreateMutexExW(Attributes, NULL, Flags, Access);
+    ConvertAnsiToUnicodeBody(Name)
+    if (NT_SUCCESS(Status))
+        return CreateMutexExW(Attributes, UnicodeCache->Buffer, Flags, Access);
+    ConvertAnsiToUnicodeEpilogue
+}
+
+HANDLE WINAPI
+CreateEventExW(LPSECURITY_ATTRIBUTES Attributes, LPCWSTR Name, DWORD Flags, DWORD Access)
+{
+    if (Flags & ~(CREATE_EVENT_MANUAL_RESET | CREATE_EVENT_INITIAL_SET))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+
+    CreateNtObjectFromWin32Api(Event, Event, Access, Attributes, Name,
+                               (Flags & CREATE_EVENT_MANUAL_RESET) ? NotificationEvent : SynchronizationEvent,
+                               (BOOLEAN)((Flags & CREATE_EVENT_INITIAL_SET) != 0));
+}
+
+HANDLE WINAPI
+CreateEventExA(LPSECURITY_ATTRIBUTES Attributes, LPCSTR Name, DWORD Flags, DWORD Access)
+{
+    ConvertAnsiToUnicodePrologue
+    if (!Name)
+        return CreateEventExW(Attributes, NULL, Flags, Access);
+    ConvertAnsiToUnicodeBody(Name)
+    if (NT_SUCCESS(Status))
+        return CreateEventExW(Attributes, UnicodeCache->Buffer, Flags, Access);
+    ConvertAnsiToUnicodeEpilogue
 }
 
 /*

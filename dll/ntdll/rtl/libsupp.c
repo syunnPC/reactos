@@ -1111,7 +1111,18 @@ LdrpApplyFileNameRedirection(
     UNICODE_STRING ApisetName = {0};
     NTSTATUS Status = STATUS_SUCCESS;
 
+    static const UNICODE_STRING CrtPrefix = RTL_CONSTANT_STRING(L"api-ms-win-crt-");
+    static const UNICODE_STRING WinrtPrefix = RTL_CONSTANT_STRING(L"api-ms-win-core-winrt-");
+    static const UNICODE_STRING Ole32 = RTL_CONSTANT_STRING(L"ole32.dll");
+    static const UNICODE_STRING Combase = RTL_CONSTANT_STRING(L"combase.dll");
     DWORD ApisetVersion = LdrpApisetVersion();
+    BOOLEAN Winrt = RtlPrefixUnicodeString(&WinrtPrefix, OriginalName, TRUE);
+
+    /* Redistributable CRT and WinRT clients need these contracts even when
+     * the executable has no supportedOS manifest. Keep the table lookup so
+     * unknown contracts still go through normal DLL search. */
+    if (Winrt || RtlPrefixUnicodeString(&CrtPrefix, OriginalName, TRUE))
+        ApisetVersion = APISET_WIN8 | APISET_WIN81 | APISET_WIN10;
     if (ApisetVersion)
     {
         Status = ApiSetResolveToHost(ApisetVersion, OriginalName, RedirectedDll, &ApisetName);
@@ -1128,7 +1139,11 @@ LdrpApplyFileNameRedirection(
         static const UNICODE_STRING System32 = RTL_CONSTANT_STRING(L"\\System32\\");
         PUNICODE_STRING ResultPath = NULL;
 
-        /* This is an apiset we can use */
+        /* WinRT exports live in combase. Other contracts, including
+         * the ones hosted by wintypes, retain their original targets. */
+        if (Winrt && RtlEqualUnicodeString(&ApisetName, &Ole32, TRUE))
+            ApisetName = Combase;
+
         RtlInitUnicodeString(&NtSystemRoot, SharedUserData->NtSystemRoot);
 
         SIZE_T Needed = System32.Length + ApisetName.Length + NtSystemRoot.Length + sizeof(UNICODE_NULL);

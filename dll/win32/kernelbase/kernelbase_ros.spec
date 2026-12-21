@@ -49,7 +49,7 @@
 #@ stdcall AppPolicyGetProcessTerminationMethod(ptr ptr)
 #@ stdcall AppPolicyGetShowDeveloperDiagnostic(ptr ptr)
 #@ stdcall AppPolicyGetThreadInitializationType(ptr ptr)
-#@ stdcall AppPolicyGetWindowingModel(ptr ptr)
+@ stdcall AppPolicyGetWindowingModel(ptr ptr) kernel32.AppPolicyGetWindowingModel
 # #@ stub AppXFreeMemory
 # #@ stub AppXGetApplicationData
 # #@ stub AppXGetDevelopmentMode
@@ -183,8 +183,8 @@
 #@ stdcall CreateDirectoryW(wstr ptr)
 # #@ stub CreateEnclave
 #@ stdcall CreateEventA(ptr long long str)
-#@ stdcall CreateEventExA(ptr str long long)
-#@ stdcall CreateEventExW(ptr wstr long long)
+@ stdcall CreateEventExA(ptr str long long) kernel32.CreateEventExA
+@ stdcall CreateEventExW(ptr wstr long long) kernel32.CreateEventExW
 #@ stdcall CreateEventW(ptr long long wstr)
 #@ stdcall CreateFiber(long ptr ptr)
 #@ stdcall CreateFiberEx(long long long ptr ptr)
@@ -199,8 +199,8 @@
 #@ stdcall CreateIoCompletionPort(long long long long)
 #@ stdcall CreateMemoryResourceNotification(long)
 #@ stdcall CreateMutexA(ptr long str)
-#@ stdcall CreateMutexExA(ptr str long long)
-#@ stdcall CreateMutexExW(ptr wstr long long)
+@ stdcall CreateMutexExA(ptr str long long) kernel32.CreateMutexExA
+@ stdcall CreateMutexExW(ptr wstr long long) kernel32.CreateMutexExW
 #@ stdcall CreateMutexW(ptr long wstr)
 #@ stdcall CreateNamedPipeW(wstr long long long long long long ptr)
 #@ stdcall CreatePipe(ptr ptr ptr long)
@@ -478,7 +478,7 @@
 #@ stdcall GetCurrencyFormatEx(wstr long wstr ptr ptr long)
 #@ stdcall GetCurrencyFormatW(long long wstr ptr ptr long)
 #@ stdcall GetCurrentActCtx(ptr)
-# #@ stub GetCurrentApplicationUserModelId
+@ stdcall GetCurrentApplicationUserModelId(ptr ptr) kernel32.GetCurrentApplicationUserModelId
 #@ stdcall GetCurrentConsoleFont(long long ptr)
 #@ stdcall GetCurrentConsoleFontEx(long long ptr)
 #@ stdcall GetCurrentDirectoryA(long ptr)
@@ -486,11 +486,11 @@
 # #@ stub GetCurrentPackageApplicationContext
 # #@ stub GetCurrentPackageApplicationResourcesContext
 # #@ stub GetCurrentPackageContext
-#@ stdcall GetCurrentPackageFamilyName(ptr ptr)
-#@ stdcall GetCurrentPackageFullName(ptr ptr)
-#@ stdcall GetCurrentPackageId(ptr ptr)
-#@ stdcall GetCurrentPackageInfo(long ptr ptr ptr)
-#@ stdcall GetCurrentPackagePath(ptr ptr)
+@ stdcall GetCurrentPackageFamilyName(ptr ptr) kernel32.GetCurrentPackageFamilyName
+@ stdcall GetCurrentPackageFullName(ptr ptr) kernel32.GetCurrentPackageFullName
+@ stdcall GetCurrentPackageId(ptr ptr) kernel32.GetCurrentPackageId
+@ stdcall GetCurrentPackageInfo(long ptr ptr ptr) kernel32.GetCurrentPackageInfo
+@ stdcall GetCurrentPackagePath(ptr ptr) kernel32.GetCurrentPackagePath
 # #@ stub GetCurrentPackageResourcesContext
 # #@ stub GetCurrentPackageSecurityContext
 #@ stdcall -norelay GetCurrentProcess() kernelbase_GetCurrentProcess
@@ -652,7 +652,7 @@
 #@ stdcall GetProcAddress(long str)
 # #@ stub GetProcAddressForCaller
 # #@ stub GetProcessDefaultCpuSets
-#@ stdcall GetProcessGroupAffinity(long ptr ptr)
+@ stdcall GetProcessGroupAffinity(long ptr ptr) kernel32.GetProcessGroupAffinity
 #@ stdcall GetProcessHandleCount(long ptr)
 #@ stdcall -norelay GetProcessHeap() kernelbase_GetProcessHeap
 #@ stdcall -import GetProcessHeaps(long ptr) RtlGetProcessHeaps
@@ -745,7 +745,7 @@
 #@ stdcall GetTempPathW(long ptr)
 #@ stdcall GetThreadContext(long ptr)
 #@ stdcall GetThreadDescription(long ptr)
-#@ stdcall GetThreadErrorMode()
+@ stdcall GetThreadErrorMode() kernel32.GetThreadErrorMode
 #@ stdcall GetThreadGroupAffinity(long ptr)
 #@ stdcall GetThreadIOPendingFlag(long ptr)
 #@ stdcall GetThreadId(ptr)
@@ -920,7 +920,7 @@
 #@ stdcall IsValidSid(ptr)
 #@ stdcall IsWellKnownSid(ptr long)
 #@ stdcall IsWow64Process(ptr ptr)
-#@ stdcall IsWow64Process2(ptr ptr ptr)
+@ stdcall IsWow64Process2(ptr ptr ptr) kernel32.IsWow64Process2
 #@ stdcall K32EmptyWorkingSet(long) EmptyWorkingSet
 #@ stdcall K32EnumDeviceDrivers(ptr long ptr) EnumDeviceDrivers
 #@ stdcall K32EnumPageFilesA(ptr ptr) EnumPageFilesA
@@ -1252,7 +1252,7 @@
 # #@ stub QueryStateContainerItemInfo
 #@ stdcall QueryThreadCycleTime(long ptr)
 #@ stdcall QueryThreadpoolStackInformation(ptr ptr)
-#@ stdcall QueryUnbiasedInterruptTime(ptr) ntdll.RtlQueryUnbiasedInterruptTime
+@ stdcall QueryUnbiasedInterruptTime(ptr) kernel32.QueryUnbiasedInterruptTime
 #@ stdcall QueryUnbiasedInterruptTimePrecise(ptr)
 #@ stdcall QueryVirtualMemoryInformation(long ptr long ptr long ptr)
 #@ stdcall QueryWorkingSet(long ptr long)
@@ -1384,7 +1384,7 @@
 #@ stdcall ResizePseudoConsole(ptr long)
 #@ stdcall -import ResolveDelayLoadedAPI(ptr ptr ptr ptr ptr long) LdrResolveDelayLoadedAPI
 # #@ stub ResolveDelayLoadsFromDll
-#@ stdcall ResolveLocaleName(wstr ptr long)
+@ stdcall -version=0x600+ ResolveLocaleName(wstr ptr long) kernel32.ResolveLocaleName
 #@ stdcall RestoreLastError(long) ntdll.RtlRestoreLastWin32Error
 #@ stdcall ResumeThread(long)
 #@ stdcall RevertToSelf()
@@ -1522,7 +1522,7 @@
 #@ stdcall SetSystemTimeAdjustment(long long)
 #@ stdcall SetThreadContext(long ptr)
 #@ stdcall SetThreadDescription(ptr wstr)
-#@ stdcall SetThreadErrorMode(long ptr)
+@ stdcall SetThreadErrorMode(long ptr) kernel32.SetThreadErrorMode
 #@ stdcall SetThreadGroupAffinity(long ptr ptr)
 #@ stdcall SetThreadIdealProcessor(long long)
 #@ stdcall SetThreadIdealProcessorEx(long ptr ptr)
@@ -1743,18 +1743,18 @@
 #@ stdcall WaitForThreadpoolWorkCallbacks(ptr long) ntdll.TpWaitForWork
 # #@ stub WaitForUserPolicyForegroundProcessingInternal
 #@ stdcall WaitNamedPipeW(wstr long)
-#@ stdcall WaitOnAddress(ptr ptr long long)
+@ stdcall WaitOnAddress(ptr ptr long long) kernel32.WaitOnAddress
 #@ stdcall WakeAllConditionVariable(ptr) ntdll.RtlWakeAllConditionVariable
-#@ stdcall WakeByAddressAll(ptr) ntdll.RtlWakeAddressAll
-#@ stdcall WakeByAddressSingle(ptr) ntdll.RtlWakeAddressSingle
+@ stdcall WakeByAddressAll(ptr) ntdll.RtlWakeAddressAll
+@ stdcall WakeByAddressSingle(ptr) ntdll.RtlWakeAddressSingle
 #@ stdcall WakeConditionVariable(ptr) ntdll.RtlWakeConditionVariable
 #@ stdcall WerGetFlags(ptr ptr)
 #@ stdcall WerRegisterFile(wstr long long)
-#@ stdcall WerRegisterMemoryBlock(ptr long)
+@ stdcall WerRegisterMemoryBlock(ptr long) kernel32.WerRegisterMemoryBlock
 #@ stdcall WerRegisterRuntimeExceptionModule(wstr ptr)
 #@ stdcall WerSetFlags(long)
 #@ stdcall WerUnregisterFile(wstr)
-#@ stdcall WerUnregisterMemoryBlock(ptr)
+@ stdcall WerUnregisterMemoryBlock(ptr) kernel32.WerUnregisterMemoryBlock
 #@ stdcall WerUnregisterRuntimeExceptionModule(wstr ptr)
 # #@ stub WerpNotifyLoadStringResource
 # #@ stub WerpNotifyUseStringResource
@@ -1820,3 +1820,15 @@
 #@ stdcall lstrlenW(wstr) KERNELBASE_lstrlenW
 # #@ stub time
 # #@ stub wprintf
+
+@ stdcall GetNumaProcessorNodeEx(ptr ptr) kernel32.GetNumaProcessorNodeEx
+@ stdcall GetThreadIdealProcessorEx(ptr ptr) kernel32.GetThreadIdealProcessorEx
+@ stdcall SetThreadIdealProcessorEx(ptr ptr ptr) kernel32.SetThreadIdealProcessorEx
+@ stdcall WerRegisterRuntimeExceptionModule(wstr ptr) kernel32.WerRegisterRuntimeExceptionModule
+@ stdcall WerUnregisterRuntimeExceptionModule(wstr ptr) kernel32.WerUnregisterRuntimeExceptionModule
+@ stdcall -arch=i386,x86_64 CopyContext(ptr long ptr) kernel32.CopyContext
+@ stdcall -arch=i386,x86_64 -ret64 GetEnabledXStateFeatures() kernel32.GetEnabledXStateFeatures
+@ stdcall -arch=i386,x86_64 GetXStateFeaturesMask(ptr ptr) kernel32.GetXStateFeaturesMask
+@ stdcall -arch=i386,x86_64 InitializeContext(ptr long ptr ptr) kernel32.InitializeContext
+@ stdcall -arch=i386,x86_64 LocateXStateFeature(ptr long ptr) kernel32.LocateXStateFeature
+@ stdcall -arch=i386,x86_64 SetXStateFeaturesMask(ptr int64) kernel32.SetXStateFeaturesMask

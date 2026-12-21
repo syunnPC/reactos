@@ -436,8 +436,12 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateHwndRenderTarget(ID2D1Factory
 
     TRACE("iface %p, desc %p, hwnd_rt_desc %p, render_target %p.\n", iface, desc, hwnd_rt_desc, render_target);
 
-    if (FAILED(hr = d2d_factory_get_device(factory, &device)))
+    device = NULL;
+    if (desc->type != D2D1_RENDER_TARGET_TYPE_SOFTWARE && FAILED(hr = d2d_factory_get_device(factory, &device))
+            && desc->type == D2D1_RENDER_TARGET_TYPE_HARDWARE)
         return hr;
+
+retry:
 
     if (!(object = calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
@@ -446,6 +450,11 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateHwndRenderTarget(ID2D1Factory
     {
         WARN("Failed to initialise render target, hr %#lx.\n", hr);
         free(object);
+        if (device && desc->type == D2D1_RENDER_TARGET_TYPE_DEFAULT)
+        {
+            device = NULL;
+            goto retry;
+        }
         return hr;
     }
 
@@ -463,6 +472,16 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateDxgiSurfaceRenderTarget(ID2D1
     HRESULT hr;
 
     TRACE("iface %p, surface %p, desc %p, render_target %p.\n", iface, surface, desc, render_target);
+
+    if (desc->type != D2D1_RENDER_TARGET_TYPE_HARDWARE)
+    {
+        DXGI_MAPPED_RECT map;
+        if (SUCCEEDED(IDXGISurface_Map(surface, &map, DXGI_MAP_READ | DXGI_MAP_WRITE)))
+        {
+            IDXGISurface_Unmap(surface);
+            return d2d_software_create((ID2D1Factory *)iface, desc, surface, NULL, NULL, render_target);
+        }
+    }
 
     if (FAILED(hr = IDXGISurface_GetDevice(surface, &IID_IDXGIDevice, (void **)&dxgi_device)))
     {
@@ -494,8 +513,12 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateDCRenderTarget(ID2D1Factory7 
 
     TRACE("iface %p, desc %p, render_target %p.\n", iface, desc, render_target);
 
-    if (FAILED(hr = d2d_factory_get_device(factory, &device)))
+    device = NULL;
+    if (desc->type != D2D1_RENDER_TARGET_TYPE_SOFTWARE && FAILED(hr = d2d_factory_get_device(factory, &device))
+            && desc->type == D2D1_RENDER_TARGET_TYPE_HARDWARE)
         return hr;
+
+retry:
 
     if (!(object = calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
@@ -504,6 +527,11 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateDCRenderTarget(ID2D1Factory7 
     {
         WARN("Failed to initialise render target, hr %#lx.\n", hr);
         free(object);
+        if (device && desc->type == D2D1_RENDER_TARGET_TYPE_DEFAULT)
+        {
+            device = NULL;
+            goto retry;
+        }
         return hr;
     }
 

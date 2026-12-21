@@ -73,6 +73,11 @@ static HRESULT STDMETHODCALLTYPE d2d_dc_render_target_QueryInterface(ID2D1DCRend
         return S_OK;
     }
 
+    if (!render_target->d3d_device)
+    {
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
     return IUnknown_QueryInterface(render_target->dxgi_inner, iid, out);
 }
 
@@ -98,7 +103,8 @@ static ULONG STDMETHODCALLTYPE d2d_dc_render_target_Release(ID2D1DCRenderTarget 
         IUnknown_Release(render_target->dxgi_inner);
         if (render_target->dxgi_surface)
             IDXGISurface1_Release(render_target->dxgi_surface);
-        ID3D10Device1_Release(render_target->d3d_device);
+        if (render_target->d3d_device)
+            ID3D10Device1_Release(render_target->d3d_device);
         free(render_target);
     }
 
@@ -720,6 +726,14 @@ static HRESULT STDMETHODCALLTYPE d2d_dc_render_target_BindDC(ID2D1DCRenderTarget
     if (obj_type != OBJ_DC && obj_type != OBJ_ENHMETADC && obj_type != OBJ_MEMDC)
         return E_INVALIDARG;
 
+    if (!render_target->d3d_device)
+    {
+        if (!rect || IsRectEmpty(rect))
+            return E_INVALIDARG;
+        return d2d_software_resize(render_target->dxgi_target, rect->right - rect->left,
+                rect->bottom - rect->top, hdc, rect->left, rect->top);
+    }
+
     /* Switch dxgi target to new surface. */
     ID2D1RenderTarget_QueryInterface(render_target->dxgi_target, &IID_ID2D1DeviceContext, (void **)&context);
 
@@ -848,6 +862,18 @@ HRESULT d2d_dc_render_target_init(struct d2d_dc_render_target *render_target, ID
         default:
             FIXME("Unhandled format %#x, alpha mode %u.\n", desc->pixelFormat.format, desc->pixelFormat.alphaMode);
             return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    }
+
+    if (!d3d_device)
+    {
+        render_target->desc = *desc;
+        render_target->desc.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+        render_target->refcount = 1;
+        hr = d2d_software_create((ID2D1Factory *)factory, desc, NULL, NULL, NULL,
+                &render_target->dxgi_target);
+        if (SUCCEEDED(hr))
+            render_target->dxgi_inner = (IUnknown *)render_target->dxgi_target;
+        return hr;
     }
 
     if (FAILED(hr = ID3D10Device1_QueryInterface(d3d_device, &IID_IDXGIDevice, (void **)&dxgi_device)))

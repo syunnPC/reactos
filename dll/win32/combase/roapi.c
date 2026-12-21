@@ -39,6 +39,44 @@ struct activatable_class_data
     DWORD threading_model;
 };
 
+struct activation_entry
+{
+    HSTRING name;
+    PFNGETACTIVATIONFACTORY callback;
+};
+
+struct activation_group
+{
+    struct list entry;
+    UINT32 count;
+    struct activation_entry classes[1];
+};
+
+static struct list registered_classes = LIST_INIT(registered_classes);
+static CRITICAL_SECTION registration_lock;
+static CRITICAL_SECTION_DEBUG registration_debug =
+{
+    0, 0, &registration_lock,
+    { &registration_debug.ProcessLocksList, &registration_debug.ProcessLocksList },
+    0, 0, { (DWORD_PTR)(__FILE__ ": registered activation factories") }
+};
+static CRITICAL_SECTION registration_lock = { &registration_debug, -1, 0, 0, 0, 0 };
+
+static PFNGETACTIVATIONFACTORY find_activation_callback(HSTRING classid)
+{
+    struct activation_group *group;
+    UINT32 i;
+    INT32 order;
+
+    LIST_FOR_EACH_ENTRY(group, &registered_classes, struct activation_group, entry)
+    {
+        for (i = 0; i < group->count; ++i)
+            if (SUCCEEDED(WindowsCompareStringOrdinal(group->classes[i].name, classid, &order)) && !order)
+                return group->classes[i].callback;
+    }
+    return NULL;
+}
+
 static HRESULT get_library_for_classid(const WCHAR *classid, WCHAR **out)
 {
     ACTCTX_SECTION_KEYED_DATA data;
@@ -55,9 +93,21 @@ static HRESULT get_library_for_classid(const WCHAR *classid, WCHAR **out)
             ACTIVATION_CONTEXT_SECTION_WINRT_ACTIVATABLE_CLASSES, classid, &data))
     {
         struct activatable_class_data *activatable_class = (struct activatable_class_data *)data.lpData;
-        void *ptr = (BYTE *)data.lpSectionBase + activatable_class->module_offset;
-        *out = wcsdup(ptr);
-        return S_OK;
+        if (data.ulLength < sizeof(*activatable_class)
+                || activatable_class->module_offset > data.ulSectionTotalLength
+                || activatable_class->module_len > data.ulSectionTotalLength - activatable_class->module_offset
+                || activatable_class->module_len % sizeof(WCHAR))
+            hr = REGDB_E_READREGDB;
+        else if (!(*out = calloc(activatable_class->module_len / sizeof(WCHAR) + 1, sizeof(WCHAR))))
+            hr = E_OUTOFMEMORY;
+        else
+        {
+            memcpy(*out, (BYTE *)data.lpSectionBase + activatable_class->module_offset,
+                    activatable_class->module_len);
+            hr = S_OK;
+        }
+        ReleaseActCtx(data.hActCtx);
+        return hr;
     }
 
     /* load class registry key */
@@ -78,12 +128,12 @@ static HRESULT get_library_for_classid(const WCHAR *classid, WCHAR **out)
         hr = REGDB_E_READREGDB;
         goto done;
     }
-    if (type != REG_SZ && type != REG_EXPAND_SZ)
+    if ((type != REG_SZ && type != REG_EXPAND_SZ) || !size || size % sizeof(WCHAR))
     {
         hr = REGDB_E_READREGDB;
         goto done;
     }
-    if (!(buf = malloc(size)))
+    if (!(buf = calloc(size / sizeof(WCHAR) + 1, sizeof(WCHAR))))
     {
         hr = E_OUTOFMEMORY;
         goto done;
@@ -97,17 +147,24 @@ static HRESULT get_library_for_classid(const WCHAR *classid, WCHAR **out)
     {
         WCHAR *expanded;
         DWORD len = ExpandEnvironmentStringsW(buf, NULL, 0);
-        if (!(expanded = malloc(len * sizeof(WCHAR))))
+        if (!len || !(expanded = calloc(len, sizeof(WCHAR))))
         {
             hr = E_OUTOFMEMORY;
             goto done;
         }
-        ExpandEnvironmentStringsW(buf, expanded, len);
+        size = ExpandEnvironmentStringsW(buf, expanded, len);
+        if (!size || size > len)
+        {
+            free(expanded);
+            hr = REGDB_E_READREGDB;
+            goto done;
+        }
         free(buf);
         buf = expanded;
     }
 
     *out = buf;
+    RegCloseKey(hkey_class);
     return S_OK;
 
 done:
@@ -126,7 +183,7 @@ HRESULT WINAPI RoInitialize(RO_INIT_TYPE type)
     case RO_INIT_SINGLETHREADED:
         return CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     default:
-        FIXME("type %d\n", type);
+        return E_INVALIDARG;
     case RO_INIT_MULTITHREADED:
         return CoInitializeEx(NULL, COINIT_MULTITHREADED);
     }
@@ -151,13 +208,30 @@ HRESULT WINAPI DECLSPEC_HOTPATCH RoGetActivationFactory(HSTRING classid, REFIID 
     HMODULE module;
     HRESULT hr;
 
-    FIXME("(%s, %s, %p): semi-stub\n", debugstr_hstring(classid), debugstr_guid(iid), class_factory);
+    BOOL embedded_null;
 
-    if (!iid || !class_factory)
+    if (!class_factory)
+        return E_POINTER;
+    *class_factory = NULL;
+    if (!iid || WindowsIsStringEmpty(classid)
+            || FAILED(WindowsStringHasEmbeddedNull(classid, &embedded_null)) || embedded_null)
         return E_INVALIDARG;
 
     if (FAILED(hr = ensure_mta()))
         return hr;
+
+    EnterCriticalSection(&registration_lock);
+    pDllGetActivationFactory = find_activation_callback(classid);
+    LeaveCriticalSection(&registration_lock);
+    if (pDllGetActivationFactory)
+    {
+        hr = pDllGetActivationFactory(classid, &factory);
+        if (FAILED(hr))
+            return hr;
+        hr = IActivationFactory_QueryInterface(factory, iid, class_factory);
+        IActivationFactory_Release(factory);
+        return hr;
+    }
 
     hr = get_library_for_classid(WindowsGetStringRawBuffer(classid, NULL), &library);
     if (FAILED(hr))
@@ -201,19 +275,6 @@ done:
 }
 
 /***********************************************************************
- *      RoGetParameterizedTypeInstanceIID (combase.@)
- */
-HRESULT WINAPI RoGetParameterizedTypeInstanceIID(UINT32 name_element_count, const WCHAR **name_elements,
-                                                 const IRoMetaDataLocator *meta_data_locator, GUID *iid,
-                                                 ROPARAMIIDHANDLE *hiid)
-{
-    FIXME("stub: %d %p %p %p %p\n", name_element_count, name_elements, meta_data_locator, iid, hiid);
-    if (iid) *iid = GUID_NULL;
-    if (hiid) *hiid = INVALID_HANDLE_VALUE;
-    return E_NOTIMPL;
-}
-
-/***********************************************************************
  *      RoActivateInstance (combase.@)
  */
 HRESULT WINAPI RoActivateInstance(HSTRING classid, IInspectable **instance)
@@ -221,7 +282,9 @@ HRESULT WINAPI RoActivateInstance(HSTRING classid, IInspectable **instance)
     IActivationFactory *factory;
     HRESULT hr;
 
-    FIXME("(%p, %p): semi-stub\n", classid, instance);
+    if (!instance)
+        return E_POINTER;
+    *instance = NULL;
 
     hr = RoGetActivationFactory(classid, &IID_IActivationFactory, (void **)&factory);
     if (SUCCEEDED(hr))
@@ -466,9 +529,68 @@ HRESULT WINAPI RoGetServerActivatableClasses(HSTRING name, HSTRING **classes, DW
 HRESULT WINAPI RoRegisterActivationFactories(HSTRING *classes, PFNGETACTIVATIONFACTORY *callbacks,
                                              UINT32 count, RO_REGISTRATION_COOKIE *cookie)
 {
-    FIXME("(%p, %p, %d, %p): stub\n", classes, callbacks, count, cookie);
+    struct activation_group *group;
+    HRESULT hr = S_OK;
+    UINT32 i;
+    BOOL embedded;
 
-    return S_OK;
+    if (!cookie)
+        return E_POINTER;
+    *cookie = NULL;
+    if (!count || !classes || !callbacks ||
+        count > (UINT_MAX - sizeof(*group)) / sizeof(group->classes[0]))
+        return E_INVALIDARG;
+    if (!(group = calloc(1, sizeof(*group) + (count - 1) * sizeof(group->classes[0]))))
+        return E_OUTOFMEMORY;
+    EnterCriticalSection(&registration_lock);
+    list_add_tail(&registered_classes, &group->entry);
+    for (i = 0; i < count; ++i)
+    {
+        if (!callbacks[i] || WindowsIsStringEmpty(classes[i]) ||
+            FAILED(WindowsStringHasEmbeddedNull(classes[i], &embedded)) || embedded)
+        {
+            hr = E_INVALIDARG;
+            break;
+        }
+        if (find_activation_callback(classes[i]))
+        {
+            hr = CO_E_OBJISREG;
+            break;
+        }
+        if (FAILED(hr = WindowsDuplicateString(classes[i], &group->classes[i].name)))
+            break;
+        group->classes[i].callback = callbacks[i];
+        ++group->count;
+    }
+    if (FAILED(hr))
+    {
+        list_remove(&group->entry);
+        for (i = 0; i < group->count; ++i)
+            WindowsDeleteString(group->classes[i].name);
+        free(group);
+    }
+    else
+        *cookie = (RO_REGISTRATION_COOKIE)group;
+    LeaveCriticalSection(&registration_lock);
+    return hr;
+}
+
+void WINAPI RoRevokeActivationFactories(RO_REGISTRATION_COOKIE cookie)
+{
+    struct activation_group *group;
+    UINT32 i;
+    EnterCriticalSection(&registration_lock);
+    LIST_FOR_EACH_ENTRY(group, &registered_classes, struct activation_group, entry)
+    {
+        if ((RO_REGISTRATION_COOKIE)group != cookie)
+            continue;
+        list_remove(&group->entry);
+        for (i = 0; i < group->count; ++i)
+            WindowsDeleteString(group->classes[i].name);
+        free(group);
+        break;
+    }
+    LeaveCriticalSection(&registration_lock);
 }
 
 /***********************************************************************
@@ -476,8 +598,17 @@ HRESULT WINAPI RoRegisterActivationFactories(HSTRING *classes, PFNGETACTIVATIONF
  */
 HRESULT WINAPI GetRestrictedErrorInfo(IRestrictedErrorInfo **info)
 {
-    FIXME( "(%p)\n", info );
-    return E_NOTIMPL;
+    IErrorInfo *error;
+    HRESULT hr;
+
+    if (!info)
+        return E_POINTER;
+    *info = NULL;
+    if ((hr = GetErrorInfo(0, &error)) != S_OK)
+        return hr;
+    hr = IErrorInfo_QueryInterface(error, &IID_IRestrictedErrorInfo, (void **)info);
+    IErrorInfo_Release(error);
+    return hr;
 }
 
 /***********************************************************************
@@ -485,44 +616,16 @@ HRESULT WINAPI GetRestrictedErrorInfo(IRestrictedErrorInfo **info)
  */
 HRESULT WINAPI SetRestrictedErrorInfo(IRestrictedErrorInfo *info)
 {
-    FIXME( "(%p)\n", info );
-    return E_NOTIMPL;
-}
+    IErrorInfo *error;
+    HRESULT hr;
 
-/***********************************************************************
- *      RoOriginateLanguageException (combase.@)
- */
-BOOL WINAPI RoOriginateLanguageException(HRESULT error, HSTRING message, IUnknown *language_exception)
-{
-    FIXME("%#lx, %s, %p: stub\n", error, debugstr_hstring(message), language_exception);
-    return FALSE;
-}
-
-/***********************************************************************
- *      RoOriginateError (combase.@)
- */
-BOOL WINAPI RoOriginateError(HRESULT error, HSTRING message)
-{
-    FIXME("%#lx, %s: stub\n", error, debugstr_hstring(message));
-    return FALSE;
-}
-
-/***********************************************************************
- *      RoOriginateErrorW (combase.@)
- */
-BOOL WINAPI RoOriginateErrorW(HRESULT error, UINT max_len, const WCHAR *message)
-{
-    FIXME("%#lx, %u, %p: stub\n", error, max_len, message);
-    return FALSE;
-}
-
-/***********************************************************************
- *      RoSetErrorReportingFlags (combase.@)
- */
-HRESULT WINAPI RoSetErrorReportingFlags(UINT32 flags)
-{
-    FIXME("(%08x): stub\n", flags);
-    return S_OK;
+    if (!info)
+        return SetErrorInfo(0, NULL);
+    if (FAILED(hr = IRestrictedErrorInfo_QueryInterface(info, &IID_IErrorInfo, (void **)&error)))
+        return hr;
+    hr = SetErrorInfo(0, error);
+    IErrorInfo_Release(error);
+    return hr;
 }
 
 /***********************************************************************

@@ -59,6 +59,11 @@ static HRESULT STDMETHODCALLTYPE d2d_hwnd_render_target_QueryInterface(ID2D1Hwnd
         return S_OK;
     }
 
+    if (!render_target->swapchain)
+    {
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
     return IUnknown_QueryInterface(render_target->dxgi_inner, iid, out);
 }
 
@@ -82,7 +87,8 @@ static ULONG STDMETHODCALLTYPE d2d_hwnd_render_target_Release(ID2D1HwndRenderTar
     if (!refcount)
     {
         IUnknown_Release(render_target->dxgi_inner);
-        IDXGISwapChain_Release(render_target->swapchain);
+        if (render_target->swapchain)
+            IDXGISwapChain_Release(render_target->swapchain);
         free(render_target);
     }
 
@@ -686,6 +692,9 @@ static D2D1_WINDOW_STATE STDMETHODCALLTYPE d2d_hwnd_render_target_CheckWindowSta
 
     TRACE("iface %p.\n", iface);
 
+    if (!render_target->swapchain)
+        return IsIconic(render_target->hwnd) ? D2D1_WINDOW_STATE_OCCLUDED : D2D1_WINDOW_STATE_NONE;
+
     return IDXGISwapChain_Present(render_target->swapchain, render_target->sync_interval, DXGI_PRESENT_TEST) ==
             DXGI_STATUS_OCCLUDED ? D2D1_WINDOW_STATE_OCCLUDED : D2D1_WINDOW_STATE_NONE;
 }
@@ -699,6 +708,9 @@ static HRESULT STDMETHODCALLTYPE d2d_hwnd_render_target_Resize(ID2D1HwndRenderTa
     HRESULT hr;
 
     TRACE("iface %p, width %u, height %u.\n", iface, size->width, size->height);
+
+    if (!render_target->swapchain)
+        return d2d_software_resize(render_target->dxgi_target, size->width, size->height, NULL, 0, 0);
 
     ID2D1RenderTarget_QueryInterface(render_target->dxgi_target, &IID_ID2D1DeviceContext, (void **)&context);
     ID2D1DeviceContext_SetTarget(context, NULL);
@@ -829,6 +841,18 @@ HRESULT d2d_hwnd_render_target_init(struct d2d_hwnd_render_target *render_target
     render_target->ID2D1HwndRenderTarget_iface.lpVtbl = &d2d_hwnd_render_target_vtbl;
     render_target->hwnd = hwnd_rt_desc->hwnd;
     render_target->sync_interval = hwnd_rt_desc->presentOptions & D2D1_PRESENT_OPTIONS_IMMEDIATELY ? 0 : 1;
+
+    if (!d3d_device)
+    {
+        render_target->desc = *desc;
+        render_target->desc.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+        render_target->refcount = 1;
+        hr = d2d_software_create((ID2D1Factory *)factory, desc, NULL, render_target->hwnd, &hwnd_rt_desc->pixelSize,
+                &render_target->dxgi_target);
+        if (SUCCEEDED(hr))
+            render_target->dxgi_inner = (IUnknown *)render_target->dxgi_target;
+        return hr;
+    }
 
     if (FAILED(hr = ID3D10Device1_QueryInterface(d3d_device, &IID_IDXGIDevice, (void **)&dxgi_device)))
     {

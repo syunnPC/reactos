@@ -66,7 +66,9 @@ static inline struct hstring_private *impl_from_HSTRING_BUFFER(HSTRING_BUFFER bu
 static BOOL alloc_string(UINT32 len, HSTRING *out)
 {
     struct hstring_private *priv;
-    priv = malloc(offsetof(struct hstring_private, buffer[len+1]));
+    if (len > (SIZE_MAX - sizeof(*priv)) / sizeof(WCHAR))
+        return FALSE;
+    priv = malloc(sizeof(*priv) + (SIZE_T)len * sizeof(WCHAR));
     if (!priv)
         return FALSE;
 
@@ -479,4 +481,52 @@ HRESULT WINAPI WindowsTrimStringEnd(HSTRING str1, HSTRING str2, HSTRING *out)
     }
     return (len < priv1->header.length) ? WindowsCreateString(priv1->header.str, len, out) :
                                    WindowsDuplicateString(str1, out);
+}
+
+HRESULT WINAPI WindowsReplaceString(HSTRING haystack, HSTRING needle, HSTRING replacement, HSTRING *out)
+{
+    UINT32 length, match_length, replacement_length, i, pos, count = 0;
+    const WCHAR *src = WindowsGetStringRawBuffer(haystack, &length);
+    const WCHAR *match = WindowsGetStringRawBuffer(needle, &match_length);
+    const WCHAR *replace = WindowsGetStringRawBuffer(replacement, &replacement_length);
+    ULONGLONG size;
+    WCHAR *dest;
+
+    if (!out)
+        return E_POINTER;
+    *out = NULL;
+    if (!match_length)
+        return E_INVALIDARG;
+
+    for (i = 0; length - i >= match_length;)
+    {
+        if (memcmp(src + i, match, match_length * sizeof(WCHAR)))
+            ++i;
+        else
+        {
+            ++count;
+            i += match_length;
+        }
+    }
+    if (!count)
+        return WindowsDuplicateString(haystack, out);
+
+    size = length - count * match_length + (ULONGLONG)count * replacement_length;
+    if (!size)
+        return S_OK;
+    if (size > UINT_MAX || !alloc_string((UINT32)size, out))
+        return E_OUTOFMEMORY;
+    dest = impl_from_HSTRING(*out)->buffer;
+    for (i = pos = 0; i < length;)
+    {
+        if (length - i >= match_length && !memcmp(src + i, match, match_length * sizeof(WCHAR)))
+        {
+            memcpy(dest + pos, replace, replacement_length * sizeof(WCHAR));
+            pos += replacement_length;
+            i += match_length;
+        }
+        else
+            dest[pos++] = src[i++];
+    }
+    return S_OK;
 }

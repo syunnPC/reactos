@@ -1039,3 +1039,75 @@ BasepCheckWinSaferRestrictions(IN HANDLE UserToken,
     /* Return the status */
     return Status;
 }
+
+#if DLL_EXPORT_VERSION >= 0x600
+LCID WINAPI LocaleNameToLCID(LPCWSTR Name, DWORD Flags);
+INT WINAPI LCIDToLocaleName(LCID Locale, LPWSTR Name, INT Length, DWORD Flags);
+INT WINAPI CompareStringOrdinal(LPCWSTR First, INT FirstLength, LPCWSTR Second, INT SecondLength, BOOL IgnoreCase);
+
+INT WINAPI
+ResolveLocaleName(LPCWSTR Name, LPWSTR Result, INT Length)
+{
+    WCHAR Candidate[LOCALE_NAME_MAX_LENGTH], *Suffix;
+    LCID Locale;
+    SIZE_T Size;
+
+    if (!Name || Length < 0 || (Length && !Result) ||
+        (Size = wcslen(Name)) >= ARRAYSIZE(Candidate))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    RtlCopyMemory(Candidate, Name, (Size + 1) * sizeof(WCHAR));
+    for (;;)
+    {
+        Locale = LocaleNameToLCID(Candidate, 0);
+        if (Locale)
+            return LCIDToLocaleName(Locale, Result, Length, 0);
+        Suffix = wcsrchr(Candidate, L'-');
+        if (!Suffix)
+            break;
+        *Suffix = UNICODE_NULL;
+    }
+    if (Result && Length)
+        *Result = UNICODE_NULL;
+    return 1;
+}
+
+INT WINAPI
+FindStringOrdinal(DWORD Flags, LPCWSTR Source, INT SourceLength, LPCWSTR Value, INT ValueLength, BOOL IgnoreCase)
+{
+    INT Offset, Last, Step;
+
+    if (!Source || !Value || SourceLength < -1 || ValueLength < -1)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    if (Flags != FIND_STARTSWITH && Flags != FIND_ENDSWITH &&
+        Flags != FIND_FROMSTART && Flags != FIND_FROMEND)
+    {
+        SetLastError(ERROR_INVALID_FLAGS);
+        return -1;
+    }
+    if (SourceLength == -1)
+        SourceLength = wcslen(Source);
+    if (ValueLength == -1)
+        ValueLength = wcslen(Value);
+    SetLastError(ERROR_SUCCESS);
+    if (ValueLength > SourceLength)
+        return -1;
+
+    Last = SourceLength - ValueLength;
+    Step = (Flags == FIND_ENDSWITH || Flags == FIND_FROMEND) ? -1 : 1;
+    Offset = Step > 0 ? 0 : Last;
+    for (;;)
+    {
+        if (CompareStringOrdinal(Source + Offset, ValueLength, Value, ValueLength, IgnoreCase) == CSTR_EQUAL)
+            return Offset;
+        if (Flags == FIND_STARTSWITH || Flags == FIND_ENDSWITH || Offset == (Step > 0 ? Last : 0))
+            return -1;
+        Offset += Step;
+    }
+}
+#endif
