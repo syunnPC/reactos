@@ -65,6 +65,7 @@ typedef struct
 
 BOOL SecurityFor(SECURITY *Security, PSID Sid, DWORD Rights, DWORD Inherit);
 BOOL InitializeAccounts(VOID);
+HANDLE GetMonitorPort(VOID);
 DWORD ListAccounts(RESPONSE *Reply);
 DWORD ChangeAccount(REQUEST *Request, PSID Caller, BOOL Admin);
 DWORD Authenticate(PCWSTR Name, PCWSTR Password, ACCOUNT *Account);

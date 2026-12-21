@@ -96,6 +96,37 @@ StartDhcp(VOID)
 }
 
 static VOID
+StartTermSrv(VOID)
+{
+    WCHAR Path[MAX_PATH], Command[MAX_PATH + 32];
+    STARTUPINFOW Startup = {sizeof(Startup)};
+    PROCESS_INFORMATION Process;
+    HANDLE Port, Inherited = NULL;
+
+    if (NtCurrentPeb()->SessionId != 0)
+        return;
+    Port = GetMonitorPort();
+    if (!Port)
+        return;
+    ExpandEnvironmentStringsW(L"%SystemRoot%\\System32\\termsrv.exe", Path, ARRAYSIZE(Path));
+    if (GetFileAttributesW(Path) == INVALID_FILE_ATTRIBUTES)
+        return;
+    if (!DuplicateHandle(GetCurrentProcess(), Port, GetCurrentProcess(), &Inherited,
+                         0, TRUE, DUPLICATE_SAME_ACCESS))
+        return;
+    _snwprintf(Command, ARRAYSIZE(Command), L"\"%ls\" --srm-port %lx",
+               Path, (ULONG)(ULONG_PTR)Inherited);
+    Command[ARRAYSIZE(Command) - 1] = L'\0';
+    Startup.lpDesktop = L"WinSta0\\Winlogon";
+    if (CreateProcessW(Path, Command, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &Startup, &Process))
+    {
+        CloseHandle(Process.hThread);
+        CloseHandle(Process.hProcess);
+    }
+    CloseHandle(Inherited);
+}
+
+static VOID
 CheckSerial(VOID)
 {
     UNICODE_STRING Image = RTL_CONSTANT_STRING(L"\\SystemRoot\\System32\\ntsh.exe");
@@ -690,6 +721,7 @@ SessionMain(VOID)
     else
     {
         StartDhcp();
+        StartTermSrv();
         Code = RunDesktop(Dialog);
         UnregisterHotKey(Dialog, SAS_HOTKEY);
     }

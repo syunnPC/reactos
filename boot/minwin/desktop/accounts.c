@@ -67,6 +67,12 @@ ConnectMonitor(VOID)
            NT_SUCCESS(NtCompleteConnectPort(Client));
 }
 
+HANDLE
+GetMonitorPort(VOID)
+{
+    return Monitor;
+}
+
 static NTSTATUS
 LogonRequest(RM_API_NUMBER Operation, PLUID Logon)
 {
