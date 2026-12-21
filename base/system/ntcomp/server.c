@@ -47,7 +47,8 @@ QueueEvent(PCLIENT Client, ULONG Type, LONG X, LONG Y, ULONG Code, LONG Value)
         Client->Events[0].Type = NtSurfaceInputLost;
     }
     Client->Events[Tail] = Event;
-    ++Client->Count;
+    if (!Client->Count++ && Client->Signal)
+        NtSetEvent(Client->Signal, NULL);
 }
 
 static PCLIENT
@@ -386,13 +387,16 @@ Dispatch(PCLIENT Client, PSURFACE_MESSAGE Message)
             return WindowCommand(Client, Message);
         case SurfacePresent:
             return Present(Client, Client, &Message->Data.Damage, 1);
+        case SurfaceWatchEvents:
+            return SurfaceWatch(&Client->Signal, Client->Count, &Message->Data.Watch);
         case SurfacePollEvent:
         case SurfaceWaitEvent:
             if (Client->Count)
             {
                 Message->Data.Event = Client->Events[Client->Head];
                 Client->Head = (Client->Head + 1) % ARRAYSIZE(Client->Events);
-                --Client->Count;
+                if (!--Client->Count && Client->Signal)
+                    NtClearEvent(Client->Signal);
                 return STATUS_SUCCESS;
             }
             if (Message->Operation == SurfacePollEvent)
@@ -439,6 +443,8 @@ HandleMessage(PCLIENT Client, PSURFACE_MESSAGE Message)
         if (Client->Link.Flink)
             DestroyWindowState(Client);
         FreeMemory(Client->Damage);
+        if (Client->Signal)
+            NtClose(Client->Signal);
         NtClose(Client->Port);
         FreeMemory(Client);
     }

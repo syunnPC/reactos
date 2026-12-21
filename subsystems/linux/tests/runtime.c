@@ -84,6 +84,7 @@ static char Buffer[8192], Alt[262144], Stack[65536] __attribute__((aligned(16)))
 #include "seat.h"
 #include "hosted.h"
 #include "inet.h"
+#include "surface.h"
 #if defined(LX_TEST_DRM) || __has_include(<libdrm/drm.h>)
 #include "drm.h"
 #endif
@@ -508,6 +509,7 @@ Runtime(word *StackBase)
     if (Test == '4' || Test == 'g') TestInet(Test == 'g');
     if (Test == 'a') TestTmpfs();
     if (Test == 'h') TestHostedSeat();
+    if (Test == 'u') TestSurface();
     if (Test == 'c') TestConsole();
     if (Test == 'n') TestInotify();
     if (Test == 'd') TestInput();

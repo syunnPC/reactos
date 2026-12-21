@@ -477,3 +477,19 @@ NtSurfaceGetEvent(PNT_SURFACE Surface, BOOLEAN Wait, PNT_SURFACE_EVENT Event)
         *Event = Message.Data.Event;
     return Status;
 }
+
+NTSTATUS NTAPI
+NtSurfaceWatchEvents(PNT_SURFACE Surface, PHANDLE Signal)
+{
+    SURFACE_MESSAGE Message = {0};
+    WCHAR Buffer[64];
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    NTSTATUS Status = SurfaceCall(Surface->Port, &Message, SurfaceWatchEvents);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+    SurfaceWatchName(&Name, Buffer, Message.Data.Watch);
+    InitializeObjectAttributes(&Attributes, &Name, 0, NULL, NULL);
+    return NtOpenEvent(Signal, SYNCHRONIZE, &Attributes);
+}

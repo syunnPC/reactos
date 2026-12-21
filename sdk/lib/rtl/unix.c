@@ -76,9 +76,8 @@ RtlpQueryUnixValue(PCWSTR Subsystem, PCWSTR Suffix, PUNICODE_STRING Name, PKEY_V
     return Status;
 }
 
-NTSTATUS
-NTAPI
-RtlQueryUnixRoot(PCWSTR Subsystem, PUNICODE_STRING Root)
+static NTSTATUS
+RtlpConfiguredRoot(PCWSTR Subsystem, PUNICODE_STRING Root)
 {
     UNICODE_STRING Name = RTL_CONSTANT_STRING(L"Root");
     PKEY_VALUE_PARTIAL_INFORMATION Value;
@@ -105,6 +104,87 @@ RtlQueryUnixRoot(PCWSTR Subsystem, PUNICODE_STRING Root)
     else if (!RtlCreateUnicodeString(Root, Path))
         Status = STATUS_NO_MEMORY;
     RtlFreeHeap(RtlGetProcessHeap(), 0, Value);
+    return Status;
+}
+
+/* Resolve the same tree before PT_INTERP and again when lxabi mounts /. */
+static BOOLEAN
+RtlpLinuxTree(PCWSTR Root)
+{
+    static PCWSTR const Files[] = {L"bin\\sh", L"usr\\bin\\weston"};
+    WCHAR Buffer[MAX_PATH + 24];
+    FILE_BASIC_INFORMATION Info;
+    OBJECT_ATTRIBUTES Attributes;
+    UNICODE_STRING Name;
+    ULONG i;
+
+    if (RtlDetermineDosPathNameType_U(Root) != RtlPathTypeDriveAbsolute || wcslen(Root) >= MAX_PATH)
+        return FALSE;
+    for (i = 0; i < RTL_NUMBER_OF(Files); ++i)
+    {
+        wcscpy(Buffer, L"\\??\\");
+        wcscat(Buffer, Root);
+        if (Buffer[wcslen(Buffer) - 1] != L'\\')
+            wcscat(Buffer, L"\\");
+        wcscat(Buffer, Files[i]);
+        RtlInitUnicodeString(&Name, Buffer);
+        InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+        if (!NT_SUCCESS(ZwQueryAttributesFile(&Attributes, &Info)) || (Info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static NTSTATUS
+RtlpLinuxRoot(PUNICODE_STRING Root)
+{
+    UNICODE_STRING Variable = RTL_CONSTANT_STRING(L"LX_ROOTFS"), Value, Configured = {0};
+    WCHAR Buffer[MAX_PATH], Drive[] = L"?:\\";
+    NTSTATUS Status;
+
+    RtlInitEmptyUnicodeString(&Value, Buffer, sizeof(Buffer) - sizeof(WCHAR));
+    if (NT_SUCCESS(RtlQueryEnvironmentVariable_U(NULL, &Variable, &Value)))
+    {
+        Buffer[Value.Length / sizeof(WCHAR)] = 0;
+        if (RtlpLinuxTree(Buffer))
+            return RtlCreateUnicodeString(Root, Buffer) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+    }
+    Status = RtlpConfiguredRoot(L"Linux", &Configured);
+    if (!NT_SUCCESS(Status) || !RtlpLinuxTree(Configured.Buffer))
+    {
+        Drive[0] = SharedUserData->NtSystemRoot[0];
+        if (!RtlpLinuxTree(Drive))
+        {
+            for (Drive[0] = L'C'; Drive[0] <= L'Z'; ++Drive[0])
+                if (Drive[0] != SharedUserData->NtSystemRoot[0] && RtlpLinuxTree(Drive))
+                    break;
+        }
+        if (Drive[0] <= L'Z')
+        {
+            RtlFreeUnicodeString(&Configured);
+            return RtlCreateUnicodeString(Root, Drive) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+        }
+    }
+    /* A minimal Linux installation need not contain a graphical shell. */
+    if (NT_SUCCESS(Status))
+        *Root = Configured;
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+RtlQueryUnixRoot(PCWSTR Subsystem, PUNICODE_STRING Root)
+{
+    NTSTATUS Status;
+    ULONG Mode;
+
+    if (!Subsystem || _wcsicmp(Subsystem, L"Linux"))
+        return RtlpConfiguredRoot(Subsystem, Root);
+
+    Mode = RtlGetThreadErrorMode();
+    RtlSetThreadErrorMode(Mode | RTL_SEM_FAILCRITICALERRORS, NULL);
+    Status = RtlpLinuxRoot(Root);
+    RtlSetThreadErrorMode(Mode, NULL);
     return Status;
 }
 

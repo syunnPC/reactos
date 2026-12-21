@@ -32,9 +32,9 @@ path=/usr/bin/weston-flower
 [launcher]
 icon=/usr/share/weston/icon_window.png
 path=/usr/bin/weston-clickdot
-' > /tmp/weston.ini
+' > "$XDG_RUNTIME_DIR/weston.ini"
 
-weston --backend=drm --drm-device=card0 --renderer=pixman --socket=wayland-0 -c /tmp/weston.ini &
+weston --backend=drm --drm-device=card0 --renderer=pixman --socket=wayland-0 -c "$XDG_RUNTIME_DIR/weston.ini" &
 server=$!
 tries=0
 until [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] && wayland-info >/dev/null; do

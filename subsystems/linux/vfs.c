@@ -32,6 +32,7 @@ static const struct
     {L"/sys/bus", 4}, {L"/sys/dev", 4}, {L"/sys/dev/char", 4},
     {L"/sys/devices/ntinput", 4}, {L"/dev/input", 4},
     {L"/run/user", 4}, {L"/run", 4}, {L"/run/udev", 4}, {L"/run/udev/data", 4},
+    {L"/dev/ntsurface", 2},
     {L"/dev", 4}, {L"/dev/null", 2}, {L"/dev/zero", 2}, {L"/dev/full", 2},
     {L"/dev/random", 2}, {L"/dev/urandom", 2}, {L"/dev/tty", 2}, {L"/dev/ptmx", 2},
     {L"/dev/pts", 4}, {L"/dev/shm", 4}, {L"/dev/fd", 10}, {L"/dev/stdin", 10},
@@ -84,6 +85,8 @@ LxVirtualType(PCWSTR Path)
         return LxRegular;
     if (LxVtNumber(Path) >= 0)
         return LxTerminal;
+    if (!wcscmp(Path, L"/dev/ntsurface"))
+        return LxSurface;
     if (!wcscmp(Path, L"/dev/full"))
         return LxFull;
     if (!wcscmp(Path, L"/dev/ptmx"))

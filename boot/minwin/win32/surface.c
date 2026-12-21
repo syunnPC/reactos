@@ -18,7 +18,7 @@
 
 typedef struct _CLIENT
 {
-    HANDLE Port;
+    HANDLE Port, Signal;
     REMOTE_PORT_VIEW View;
     HANDLE ProcessId;
     struct _CLIENT *Next;
@@ -27,7 +27,7 @@ typedef struct _CLIENT
     WINDOW_STATE State;
     NT_SURFACE_LAYOUT Layout;
     FRAME Frame;
-    BOOL GuestCursor, Captured;
+    BOOL GuestCursor, Captured, Popup;
     NT_SURFACE_RECT *Damage;
     ULONG DamageCount, Capacity;
     NTSTATUS Result;
@@ -170,7 +170,8 @@ QueueEvent(PCLIENT Client, ULONG Type, LONG X, LONG Y, ULONG Code, LONG Value)
         Client->Events[0].Type = NtSurfaceInputLost;
     }
     Client->Events[Tail] = Event;
-    ++Client->Count;
+    if (!Client->Count++ && Client->Signal)
+        NtSetEvent(Client->Signal, NULL);
 }
 
 static LONG
@@ -204,6 +205,10 @@ SurfaceProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
             return 0;
         case WM_WINDOWPOSCHANGED:
             InvalidateOverlays(NULL, NULL);
+            break;
+        case WM_MOUSEACTIVATE:
+            if (Client->Popup)
+                return MA_NOACTIVATE;
             break;
         case WM_CLOSE:
             QueueEvent(Client, NtSurfaceCloseRequest, 0, 0, 0, 0);
@@ -359,8 +364,9 @@ CreateSurface(PCLIENT Client, PSURFACE_MESSAGE Message)
         return Status;
     Client->Frame.Image.Width = Client->Frame.Image.Pitch = Width;
     Client->Frame.Image.Height = Height;
-    Client->Window = CreateWindowW(
-        SurfaceClass, Title, Style, CW_USEDEFAULT, CW_USEDEFAULT,
+    Client->Popup = Owner != NULL;
+    Client->Window = CreateWindowExW(
+        Owner ? WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE : WS_EX_APPWINDOW, SurfaceClass, Title, Style, CW_USEDEFAULT, CW_USEDEFAULT,
         min(Width + Rect.right - Rect.left, (ULONG)(Work.right - Work.left)),
         min(Height + Rect.bottom - Rect.top, (ULONG)(Work.bottom - Work.top)), Owner ? Owner->Window : NULL, NULL,
         GetModuleHandleW(NULL), Client);
@@ -479,8 +485,8 @@ Present(PCLIENT Client, PCLIENT Source, const NT_SURFACE_RECT *Damage, ULONG Cou
     {
         HWND Foreground = GetForegroundWindow();
 
-        ShowWindow(Client->Window, SW_SHOW);
-        if (!Foreground || Foreground == Manager || Foreground == GetDesktopWindow())
+        ShowWindow(Client->Window, Client->Popup ? SW_SHOWNOACTIVATE : SW_SHOW);
+        if (!Client->Popup && (!Foreground || Foreground == Manager || Foreground == GetDesktopWindow()))
             SetForegroundWindow(Client->Window);
     }
     if (!Count)
@@ -627,6 +633,19 @@ Dispatch(PCLIENT Client, PSURFACE_MESSAGE Message)
         case SurfaceFullscreenOnOutput:
             return OutputCommand(Client->Window, &Client->State, Message);
         case SurfaceWindowAction:
+            if (Message->Data.Placement.State >= NtSurfaceBeginMove &&
+                Message->Data.Placement.State <= NtSurfaceSizeBottomRight)
+            {
+                ULONG Action = Message->Data.Placement.State;
+                WPARAM Command = Action == NtSurfaceBeginMove ? SC_MOVE | HTCAPTION
+                                                              : SC_SIZE | (Action - NtSurfaceSizeLeft + WMSZ_LEFT);
+                if (GetCapture() != Client->Window)
+                    return STATUS_INVALID_DEVICE_STATE;
+                ReleaseCapture();
+                /* Do not enter the modal move loop while the client is waiting on LPC. */
+                return PostMessageW(Client->Window, WM_SYSCOMMAND, Command, GetMessagePos())
+                           ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+            }
             if (Message->Data.Placement.State == NtSurfaceGuestCursor ||
                 Message->Data.Placement.State == NtSurfaceHostCursor)
             {
@@ -646,13 +665,16 @@ Dispatch(PCLIENT Client, PSURFACE_MESSAGE Message)
             return WindowCommand(Client->Window, &Client->State, Message);
         case SurfacePresent:
             return Present(Client, Client, &Message->Data.Damage, 1);
+        case SurfaceWatchEvents:
+            return SurfaceWatch(&Client->Signal, Client->Count, &Message->Data.Watch);
         case SurfacePollEvent:
         case SurfaceWaitEvent:
             if (Client->Count)
             {
                 Message->Data.Event = Client->Events[Client->Head];
                 Client->Head = (Client->Head + 1) % ARRAYSIZE(Client->Events);
-                --Client->Count;
+                if (!--Client->Count && Client->Signal)
+                    NtClearEvent(Client->Signal);
                 return STATUS_SUCCESS;
             }
             if (Message->Operation == SurfacePollEvent)
@@ -713,6 +735,8 @@ HandleMessage(PCLIENT Client, PSURFACE_MESSAGE Message)
             HeapFree(GetProcessHeap(), 0, Client->Damage);
         if (Client->Frame.Image.Pixels)
             HeapFree(GetProcessHeap(), 0, Client->Frame.Image.Pixels);
+        if (Client->Signal)
+            NtClose(Client->Signal);
         NtClose(Client->Port);
         HeapFree(GetProcessHeap(), 0, Client);
     }

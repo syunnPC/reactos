@@ -9,62 +9,7 @@
 #include <winbase.h>
 #include <wingdi.h>
 #include <winuser.h>
-#define NTOS_MODE_USER
-#include <ndk/lpctypes.h>
-#include <ndk/psfuncs.h>
-#include <ndk/rtlfuncs.h>
-#include <reactos/elf/reactos.h>
-#include <reactos/subsys/sm/smmsg.h>
-
-static NTSTATUS
-StartDesktop(HANDLE Input, HANDLE Output, PHANDLE Child)
-{
-    WCHAR Path[] = L"\\??\\C:\\bin\\sh";
-    UNICODE_STRING Image, Command = RTL_CONSTANT_STRING(L"/bin/sh /reactos/system32/lxdesktop.sh");
-    PRTL_USER_PROCESS_PARAMETERS Parameters;
-    RTL_USER_PROCESS_INFORMATION Process;
-    NTSTATUS Status;
-
-    Path[4] = SharedUserData->NtSystemRoot[0];
-    RtlInitUnicodeString(&Image, Path);
-    SetEnvironmentVariableW(L"LX_DRM_BACKEND", L"hosted");
-    Status = RtlCreateProcessParameters(&Parameters, &Image, NULL, NULL, &Command, NULL, NULL, NULL, NULL, NULL);
-    if (!NT_SUCCESS(Status))
-        return Status;
-    Parameters->StandardInput = Input;
-    Parameters->StandardOutput = Parameters->StandardError = Output;
-    Parameters->ConsoleHandle = INVALID_HANDLE_VALUE;
-    Parameters->WindowFlags |= STARTF_USESTDHANDLES;
-    Parameters->Flags |= RTL_USER_PROCESS_PARAMETERS_NX | RTL_USER_PROCESS_PARAMETERS_LINUX;
-    Process.Size = sizeof(Process);
-    Status = RtlCreateUserProcess(&Image, OBJ_CASE_INSENSITIVE, Parameters, NULL, NULL, NULL,
-                                  FALSE, NULL, NULL, &Process);
-    RtlDestroyProcessParameters(Parameters);
-    if (!NT_SUCCESS(Status))
-        return Status;
-    Status = SmResumeUserProcess(&Process);
-    if (NT_SUCCESS(Status))
-        *Child = Process.ProcessHandle;
-    else
-        CloseHandle(Process.ProcessHandle);
-    return Status;
-}
-
-static DWORD WINAPI
-ReadLog(PVOID Parameter)
-{
-    HANDLE Pipe = Parameter;
-    DWORD Length;
-    CHAR Text[480];
-
-    while (ReadFile(Pipe, Text, sizeof(Text) - 1, &Length, NULL) && Length)
-    {
-        Text[Length] = 0;
-        DbgPrint("lxdesktop: %s", Text);
-    }
-    CloseHandle(Pipe);
-    return 0;
-}
+#include "lxlaunch.h"
 
 static LRESULT CALLBACK
 EditorProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
@@ -113,62 +58,5 @@ CreateEditor(VOID)
 VOID WINAPI
 DesktopMain(VOID)
 {
-    HANDLE Input, Read, Write, Thread, Child = NULL;
-    HWND Editor = NULL;
-    DWORD ExitCode = 1;
-    NTSTATUS Status;
-    MSG Message;
-    WCHAR Weston[] = L"C:\\usr\\bin\\weston";
-    WCHAR Error[128];
-
-    Weston[0] = SharedUserData->NtSystemRoot[0];
-    if (GetFileAttributesW(Weston) == INVALID_FILE_ATTRIBUTES)
-    {
-        MessageBoxW(NULL, L"Weston is missing. Build the RAM disk with MINWIN_LINUX_ROOTFS.",
-                    L"Linux Desktop", MB_ICONERROR);
-        ExitProcess(1);
-    }
-    Input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (Input == INVALID_HANDLE_VALUE || !CreatePipe(&Read, &Write, NULL, 0))
-    {
-        MessageBoxW(NULL, L"Could not redirect the Linux standard streams.", L"Linux Desktop", MB_ICONERROR);
-        ExitProcess(1);
-    }
-    Thread = CreateThread(NULL, 0, ReadLog, Read, 0, NULL);
-    if (!Thread)
-    {
-        MessageBoxW(NULL, L"Could not start the Linux log reader.", L"Linux Desktop", MB_ICONERROR);
-        ExitProcess(1);
-    }
-    CloseHandle(Thread);
-    Status = StartDesktop(Input, Write, &Child);
-    CloseHandle(Write);
-    CloseHandle(Input);
-    if (!NT_SUCCESS(Status))
-    {
-        wsprintfW(Error, L"Could not start /bin/sh (0x%08lx).", Status);
-        MessageBoxW(NULL, Error, L"Linux Desktop", MB_ICONERROR);
-        ExitProcess(1);
-    }
-    if (wcsstr(GetCommandLineW(), L"--demo"))
-        Editor = CreateEditor();
-    while (MsgWaitForMultipleObjects(1, &Child, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
-    {
-        while (PeekMessageW(&Message, NULL, 0, 0, PM_REMOVE))
-        {
-            TranslateMessage(&Message);
-            DispatchMessageW(&Message);
-        }
-    }
-    GetExitCodeProcess(Child, &ExitCode);
-    CloseHandle(Child);
-    if (Editor && IsWindow(Editor))
-        DestroyWindow(Editor);
-    if (ExitCode)
-    {
-        wsprintfW(Error, L"Linux desktop exited with status %lu. Check the debug log.", ExitCode);
-        MessageBoxW(NULL, Error, L"Linux Desktop", MB_ICONERROR);
-    }
-    ExitProcess(ExitCode);
+    LaunchLinux(L"lxdesktop.sh", L"", wcsstr(GetCommandLineW(), L"--demo") ? CreateEditor : NULL);
 }

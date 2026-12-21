@@ -13,6 +13,7 @@
 #include "tmpfs.h"
 #include "input.h"
 #include "drm.h"
+#include "surface.h"
 #include <ndk/kefuncs.h>
 #include <ndk/cmfuncs.h>
 #include <reactos/unix.h>
@@ -228,6 +229,8 @@ LxRelease(LX_FILE *File)
             LxVtClose(File);
         if (File->Type == LxSocket)
             LxCloseSocket(File);
+        if (File->Type == LxSurface)
+            LxSurfaceClose(File);
         if (File->Type == LxDrmCard && File->State)
             LxDrmClose(File);
         if (File->Type == LxEvdev && File->State)
@@ -292,7 +295,9 @@ LxReferenceFile(
     }
     if (File)
     {
-        if (File->Type == LxMemfd)
+        if (File->Type == LxSurface)
+            Status = Writer && !*Offset ? LxSurfaceMap(File, Handle, Id, Length) : STATUS_INVALID_PARAMETER;
+        else if (File->Type == LxMemfd)
         {
             LxIpcLock();
             *Id = LX_TMP_FILE(File) ? LX_FILE_NODE(File)->Id : File->Id;
@@ -737,6 +742,8 @@ LxAfterForkFiles(VOID)
         if (File)
         {
             ResetLock(&File->Lock);
+            /* LPC connections belong to the process that created the window. */
+            File->Surface = NULL;
             File->References = 0;
         }
     }
@@ -2314,7 +2321,7 @@ Seek(ULONG Fd, LONGLONG Offset, ULONG Whence, PLONGLONG Result)
     LX_LOCK(File->Lock);
     if (File->Flags & LX_O_PATH)
         Value = -9;
-    else if (File->Type == LxPipe || File->Type == LxTerminal || File->Type == LxEvdev || File->Type == LxDrmCard)
+    else if (File->Type == LxPipe || File->Type == LxTerminal || File->Type == LxEvdev || File->Type == LxDrmCard || File->Type == LxSurface)
         Value = -29;
     else if (Whence > 2 || (File->Type == LxDirectory && Whence == 2))
         Value = -22;
@@ -2772,6 +2779,8 @@ Transfer(LX_FILE *File, PVOID Buffer, ULONG Count, BOOLEAN Write, PLARGE_INTEGER
     }
     if (LX_PTY(File))
         return LxPtyTransfer(File, Buffer, Count, Write);
+    if (File->Type == LxSurface)
+        return Write ? -22 : LxSurfaceRead(File, Buffer, Count);
     if (File->Type == LxDrmCard)
         return Write ? -22 : LxDrmRead(File, Buffer, Count);
     if (File->Type == LxEvdev)
@@ -2911,7 +2920,7 @@ ReadWrite(ULONG Fd, PVOID Buffer, SIZE_T Size, BOOLEAN Write, BOOLEAN Vector, BO
     else if (File->Type == LxDirectory)
         Result = -21;
     else if (Positioned && (File->Type == LxPipe || File->Type == LxTerminal || LX_PTY(File) ||
-                            File->Type == LxEvdev || File->Type == LxDrmCard))
+                            File->Type == LxEvdev || File->Type == LxDrmCard || File->Type == LxSurface))
         Result = -29;
     else if ((Positioned && Offset < 0) || (Vector && Size > 1024))
         Result = -22;
@@ -2957,7 +2966,7 @@ ReadWrite(ULONG Fd, PVOID Buffer, SIZE_T Size, BOOLEAN Write, BOOLEAN Vector, BO
             break;
         Total += Result;
         if (Result != Count || Total == LX_MAX_RW_COUNT ||
-            (Total && (File->Type == LxEvdev || File->Type == LxDrmCard)))
+            (Total && (File->Type == LxEvdev || File->Type == LxDrmCard || File->Type == LxSurface)))
             break;
     }
     if (Positioned && File->Type == LxRegular)
@@ -3057,6 +3066,8 @@ Ioctl(ULONG Fd, ULONG Code, PVOID Data)
             Result = 0;
         }
     }
+    else if (File->Type == LxSurface)
+        Result = LxSurfaceControl(File, Code, Data);
     else if (File->Type == LxDrmCard)
         Result = File->State ? LxDrmControl(File, Code, Data) : -9;
     else if (File->Type == LxEvdev)
@@ -3159,6 +3170,8 @@ LxReadyEvents(LONG Fd, SHORT Events, LX_WAIT_SET *Set, ULONGLONG Id, PULONG Sequ
         *Sequence = File->Sequence;
     if (File->Flags & LX_O_PATH)
         Result = LX_POLLNVAL;
+    else if (File->Type == LxSurface)
+        Result = LxSurfaceEvents(File, Set);
     else if (File->Type == LxDrmCard)
         Result = LxDrmEvents(File, Sequence);
     else if (File->Type == LxEvdev)
@@ -4296,6 +4309,14 @@ Metadata(HANDLE Handle, LX_TYPE Type, LX_STATX *Info)
         Info->Inode = 3;
         return 0;
     }
+    if (Type == LxSurface || Type == LxEvdev || Type == LxDrmCard)
+    {
+        Info->Uid = LxUserId;
+        Info->Gid = LxGroupId;
+        Info->Mode = LX_S_IFCHR | 0600;
+        Info->RdevMajor = Type == LxSurface ? 240 : Type == LxDrmCard ? 226 : 13;
+        return 0;
+    }
     Owner(Handle, Info);
     if (Type == LxPipe)
     {
@@ -4305,7 +4326,7 @@ Metadata(HANDLE Handle, LX_TYPE Type, LX_STATX *Info)
     if (Type != LxRegular && Type != LxDirectory)
     {
         Info->Mode = LX_S_IFCHR | 0666;
-        Info->RdevMajor = Type == LxDrmCard ? 226 : Type == LxPtySlave ? 136 :
+        Info->RdevMajor = Type == LxPtySlave ? 136 :
                           Type == LxTerminal || Type == LxPtyMaster ? 5 : 1;
         Info->RdevMinor = Type == LxNull ? 3 : Type == LxZero ? 5 : Type == LxFull ? 7 : Type == LxRandom ? 8 :
                           Type == LxUrandom ? 9 : Type == LxPtyMaster ? 2 : 0;

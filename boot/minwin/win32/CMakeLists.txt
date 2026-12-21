@@ -16,18 +16,17 @@ set_module_type(mwdisp win32cui UNICODE)
 add_importlibs(mwdisp user32 advapi32 msvcrt kernel32)
 add_dependencies(mwdisp psdk)
 
-add_executable(lxdesktop WIN32 EXCLUDE_FROM_ALL lxdesktop.c)
-set_module_type(lxdesktop win32gui UNICODE ENTRYPOINT DesktopMain 0)
-target_link_libraries(lxdesktop smlib)
-add_importlibs(lxdesktop user32 gdi32 kernel32 ntdll)
-add_dependencies(lxdesktop psdk)
-
-if(MINWIN_LINUX_ROOTFS)
-    list(APPEND files "reactos/system32/lxdesktop.sh=${CMAKE_CURRENT_SOURCE_DIR}/lxdesktop.sh")
-endif()
+foreach(launcher lxdesktop lxapp)
+    add_executable(${launcher} WIN32 EXCLUDE_FROM_ALL ${launcher}.c lxlaunch.c)
+    set_module_type(${launcher} win32gui UNICODE ENTRYPOINT DesktopMain 0)
+    target_link_libraries(${launcher} smlib)
+    add_importlibs(${launcher} user32 gdi32 kernel32 ntdll)
+    add_dependencies(${launcher} psdk)
+    list(APPEND files "reactos/system32/${launcher}.sh=${CMAKE_CURRENT_SOURCE_DIR}/${launcher}.sh")
+endforeach()
 
 set(windows
-    lxdesktop
+    lxdesktop lxapp
     win32k csrss csrsrv basesrv winsrv mwsess mwsurf mwdisp
     kernel32 kernel32_vista ntdll_vista advapi32 advapi32_vista
     msvcrt rpcrt4 ws2_32 user32 gdi32 imm32 lpk usp10 version

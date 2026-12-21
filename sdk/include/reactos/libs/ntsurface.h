@@ -41,7 +41,16 @@ extern "C"
         NtSurfaceFit, /* Center the image and preserve its aspect ratio. */
         NtSurfaceStretch,
         NtSurfaceGuestCursor, /* The client draws the pointer inside its image. */
-        NtSurfaceHostCursor
+        NtSurfaceHostCursor,
+        NtSurfaceBeginMove,
+        NtSurfaceSizeLeft,
+        NtSurfaceSizeRight,
+        NtSurfaceSizeTop,
+        NtSurfaceSizeTopLeft,
+        NtSurfaceSizeTopRight,
+        NtSurfaceSizeBottom,
+        NtSurfaceSizeBottomLeft,
+        NtSurfaceSizeBottomRight
     } NT_SURFACE_WINDOW_ACTION;
 
     typedef struct _NT_SURFACE_PLACEMENT
@@ -182,6 +191,10 @@ extern "C"
     /* Snapshot the current pixels for the session. NULL restores the desktop. */
     NTSTATUS NTAPI
     NtSurfaceSetWallpaper(PNT_SURFACE Surface);
+
+    /* Once per window. Close the returned wait handle when finished. */
+    NTSTATUS NTAPI
+    NtSurfaceWatchEvents(PNT_SURFACE Surface, PHANDLE Signal);
 
     NTSTATUS NTAPI
     NtSurfaceGetEvent(PNT_SURFACE Surface, BOOLEAN Wait, PNT_SURFACE_EVENT Event);

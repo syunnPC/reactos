@@ -33,7 +33,8 @@ typedef enum
     LxFull,
     LxVirtualFile,
     LxEvdev,
-    LxDrmCard
+    LxDrmCard,
+    LxSurface
 } LX_TYPE;
 
 typedef struct _LX_DIRECTORY_ENTRY LX_DIRECTORY_ENTRY;
@@ -64,6 +65,7 @@ typedef struct
     RTL_CRITICAL_SECTION Lock;
     PWSTR Path;
     struct _LX_DRM_OBJECT *Objects;
+    struct _LX_SURFACE *Surface;
     LX_DIRECTORY_ENTRY *Entry;
     ULONGLONG Position;
     BOOLEAN Pending, BasicEntries;

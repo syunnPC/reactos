@@ -19,7 +19,7 @@
 
 typedef struct _CLIENT
 {
-    HANDLE Port;
+    HANDLE Port, Signal;
     REMOTE_PORT_VIEW View;
     HANDLE ProcessId;
     NT_SURFACE_LAYOUT Layout;

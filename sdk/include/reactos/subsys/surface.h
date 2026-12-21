@@ -6,7 +6,10 @@
 
 #pragma once
 
+#include <ndk/exfuncs.h>
 #include <ndk/lpctypes.h>
+#include <ndk/sefuncs.h>
+#include <winbase.h>
 #include <ndk/psfuncs.h>
 #include <ndk/rtlfuncs.h>
 #include <reactos/libs/ntsurface.h>
@@ -36,7 +39,8 @@ typedef enum _SURFACE_OPERATION
     SurfaceGetOutput,
     SurfaceGetWindowOutput,
     SurfaceFullscreenOnOutput,
-    SurfaceSubmitNotify
+    SurfaceSubmitNotify,
+    SurfaceWatchEvents
 } SURFACE_OPERATION;
 
 typedef struct _SURFACE_MESSAGE
@@ -69,6 +73,7 @@ typedef struct _SURFACE_MESSAGE
         NT_SURFACE_OUTPUT Output;
         NT_SURFACE_RECT Damage;
         NT_SURFACE_EVENT Event;
+        LUID Watch;
     } Data;
 } SURFACE_MESSAGE, *PSURFACE_MESSAGE;
 
@@ -82,6 +87,31 @@ SurfacePortName(PUNICODE_STRING Name, PWSTR Buffer)
     else
         wcscpy(Buffer, L"\\BaseNamedObjects\\ReactOS.Surface");
     RtlInitUnicodeString(Name, Buffer);
+}
+
+static __inline VOID
+SurfaceWatchName(PUNICODE_STRING Name, PWSTR Buffer, LUID Id)
+{
+    _swprintf(Buffer, L"\\RPC Control\\NtSurface-%08lx%08lx", Id.HighPart, Id.LowPart);
+    RtlInitUnicodeString(Name, Buffer);
+}
+
+static __inline NTSTATUS
+SurfaceWatch(PHANDLE Signal, ULONG Count, PLUID Id)
+{
+    WCHAR Buffer[64];
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    NTSTATUS Status;
+
+    if (*Signal)
+        return STATUS_DEVICE_BUSY;
+    Status = NtAllocateLocallyUniqueId(Id);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    SurfaceWatchName(&Name, Buffer, *Id);
+    InitializeObjectAttributes(&Attributes, &Name, 0, NULL, NULL);
+    return NtCreateEvent(Signal, EVENT_MODIFY_STATE, &Attributes, NotificationEvent, Count != 0);
 }
 
 static __inline BOOLEAN
