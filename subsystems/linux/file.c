@@ -124,15 +124,15 @@ Free(PVOID Buffer)
 BOOLEAN
 FileCopyIn(PVOID Destination, const VOID *Source, SIZE_T Size)
 {
-    if (!LxAccessible((PVOID)Source, Size, FALSE))
-        return FALSE;
+    /* The native copy probes the requested bytes without walking the rest of the VAD. */
     return NT_SUCCESS(NtReadVirtualMemory(NtCurrentProcess(), (PVOID)Source, Destination, Size, NULL));
 }
 
 LONG
 FileCopyOut(PVOID Destination, const VOID *Source, SIZE_T Size)
 {
-    if (!LxAccessible(Destination, Size, TRUE))
+    /* Check cross-page outputs before writing any part of the result. */
+    if (Size > PAGE_SIZE - ((ULONG_PTR)Destination & (PAGE_SIZE - 1)) && !LxAccessible(Destination, Size, TRUE))
         return -14;
     return NT_SUCCESS(NtWriteVirtualMemory(NtCurrentProcess(), Destination, (PVOID)Source, Size, NULL)) ? 0 : -14;
 }
@@ -3222,7 +3222,9 @@ Transfer(LX_FILE *File, PVOID Buffer, ULONG Count, BOOLEAN Write, PLARGE_INTEGER
 
     if (!Count)
         return 0;
-    if (File->Type != LxNull && !LxAccessible(Buffer, Count, !Write))
+    /* NtReadFile already probes the entire destination for write access. */
+    if (File->Type != LxNull && (Write || File->Type != LxRegular) &&
+        !LxAccessible(Buffer, Count, !Write))
         return -14;
     if (File->Type == LxTerminal)
     {

@@ -1057,18 +1057,16 @@ MiDoPoolCopy(IN PEPROCESS SourceProcess,
     DPRINT("Copying %Iu bytes from process %p (address %p) to process %p (Address %p)\n",
         BufferSize, SourceProcess, SourceAddress, TargetProcess, TargetAddress);
 
-    //
-    // Calculate the maximum amount of data to move
-    //
-    TotalSize = MI_MAX_TRANSFER_SIZE;
-    if (BufferSize <= MI_MAX_TRANSFER_SIZE) TotalSize = BufferSize;
+    /* A local copy can reuse the stack buffer without mapping an MDL. */
+    TotalSize = SourceProcess == TargetProcess ? MI_POOL_COPY_BYTES : MI_MAX_TRANSFER_SIZE;
+    if (BufferSize < TotalSize) TotalSize = BufferSize;
     CurrentSize = TotalSize;
     RemainingSize = BufferSize;
 
     //
     // Check if we can use the stack
     //
-    if (BufferSize <= MI_POOL_COPY_BYTES)
+    if (TotalSize <= MI_POOL_COPY_BYTES)
     {
         //
         // Use it
@@ -1321,7 +1319,7 @@ MmCopyVirtualMemory(IN PEPROCESS SourceProcess,
     //
     // See if we should use the pool copy
     //
-    if (BufferSize > MI_POOL_COPY_BYTES)
+    if (SourceProcess != TargetProcess && BufferSize > MI_POOL_COPY_BYTES)
     {
         //
         // Use MDL-copy

@@ -64,6 +64,10 @@ TestFiles(void)
     Copy = Sys(dup, File, 0, 0, 0, 0);
     Check(Copy >= 0 && Sys(fcntl, Copy, 1, 0, 0, 0) == 0);
     Check(Sys(writev, File, Vector, 2, 0, 0) == 5);
+    Check(Sys(pread64, Copy, 1, 1, 0, 0) == -14);
+    Check(Sys(pwrite64, Copy, 1, 1, 0, 0) == -14);
+    Check(Sys(writev, File, 1, 1, 0, 0) == -14);
+    Check(Sys(statx, Copy, "", 0x1000, 0x7ff, 1) == -14);
     Check(Sys(pread64, Copy, Buffer, 2, 1, 0) == 2 && Buffer[0] == 'b' && Buffer[1] == 'c');
     Check(Sys(lseek, File, 0, 1, 0, 0) == 5);
     Check(Sys(pwrite64, Copy, "A", 1, 0, 0) == 1);
