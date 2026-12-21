@@ -19,7 +19,7 @@ typedef struct _VISUAL
     HWND hwnd;
     DWORD attr[DWMWA_LAST];
     MARGINS margins;
-    BOOL blur, changed, taskbar;
+    BOOL blur, changed, taskbar, active;
     RGNDATA *region, *shape;
     DWM_COMMAND *iconic, *live;
     DWORD *blurCache;

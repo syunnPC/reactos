@@ -11,3 +11,7 @@ add_cd_file(TARGET dwm DESTINATION reactos/system32 FOR all)
 add_executable(glassdemo WIN32 EXCLUDE_FROM_ALL glassdemo.c)
 set_module_type(glassdemo win32gui UNICODE)
 add_importlibs(glassdemo dwmapi user32 gdi32 msvcrt kernel32)
+
+add_executable(aerotheme WIN32 EXCLUDE_FROM_ALL aerotheme.c)
+set_module_type(aerotheme win32gui UNICODE)
+add_importlibs(aerotheme uxtheme user32 msvcrt kernel32)

@@ -219,6 +219,9 @@ static void ThemeCalculateCaptionButtonsPosEx(WINDOWINFO* wi, HWND hWnd, HTHEME 
     INT captionBtnWidth, captionBtnHeight, iPartId, i;
     RECT rcCurrent;
     SIZE ButtonSize;
+    MARGINS margins;
+    BOOL grouped;
+    INT gap = BUTTON_GAP_SIZE;
 
     /* First of all check if we have something to do here */
     style = GetWindowLongW(hWnd, GWL_STYLE);
@@ -248,22 +251,38 @@ static void ThemeCalculateCaptionButtonsPosEx(WINDOWINFO* wi, HWND hWnd, HTHEME 
 
     iPartId = wi->dwExStyle & WS_EX_TOOLWINDOW ? WP_SMALLCLOSEBUTTON : WP_CLOSEBUTTON;
 
-    GetThemePartSize(htheme, NULL, iPartId, 0, NULL, TS_MIN, &ButtonSize);
-
-    captionBtnWidth = MulDiv(ButtonSize.cx, buttonHeight, ButtonSize.cy);
-
+    /* A close button with caption margins positions a group against the
+     * top edge. Use each part's aspect ratio for both paint and hit tests. */
+    grouped = SUCCEEDED(GetThemeMargins(htheme, NULL, iPartId, 0, TMT_CAPTIONMARGINS,
+                                        NULL, &margins));
     captionBtnHeight = buttonHeight - 4;
-    captionBtnWidth -= 4;
+    if (grouped)
+    {
+        rcCurrent.top = margins.cyTopHeight;
+        rcCurrent.right += BUTTON_GAP_SIZE - margins.cxRightWidth;
+        captionBtnHeight = max(1, buttonHeight - margins.cyTopHeight - margins.cyBottomHeight);
+        gap = margins.cxLeftWidth;
+    }
 
     for (i = CLOSEBUTTON; i <= HELPBUTTON; i++)
     {
+        if (grouped && i != CLOSEBUTTON)
+            iPartId = i == MAXBUTTON ? WP_MAXBUTTON : i == MINBUTTON ? WP_MINBUTTON : WP_HELPBUTTON;
+        if (FAILED(GetThemePartSize(htheme, NULL, iPartId, 0, NULL, TS_MIN, &ButtonSize)) ||
+            ButtonSize.cy <= 0)
+            captionBtnWidth = captionBtnHeight;
+        else if (grouped)
+            captionBtnWidth = MulDiv(ButtonSize.cx, captionBtnHeight, ButtonSize.cy);
+        else
+            captionBtnWidth = MulDiv(ButtonSize.cx, buttonHeight, ButtonSize.cy) - 4;
+
         SetRect(&pwndData->rcCaptionButtons[i],
                 rcCurrent.right - captionBtnWidth,
                 rcCurrent.top,
                 rcCurrent.right,
                 rcCurrent.top + captionBtnHeight);
 
-        rcCurrent.right -= captionBtnWidth + BUTTON_GAP_SIZE;
+        rcCurrent.right -= captionBtnWidth + gap;
     }
 }
 
@@ -414,7 +433,8 @@ ThemeDrawCaption(PDRAW_CONTEXT pcontext, RECT* prcCurrent)
         ThemeDrawCaptionButton(pcontext, &rcPart, HELPBUTTON, iState);
     }
 
-    rcPart.top += 3 ;
+    iState = pcontext->Active ? FS_ACTIVE : FS_INACTIVE;
+    rcPart.top += 3;
 
     /* Draw the icon */
     if (hIcon)

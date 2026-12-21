@@ -43,66 +43,161 @@ def glyph(kind, x, y, state):
     return False
 
 
+def split(colors, t):
+    top, mid, low, bottom = colors
+    return mix(top, mid, 2 * t) if t < 128 else mix(low, bottom, 2 * t - 255)
+
+
+def rim(dx, dy, radius, border, light, fill):
+    d = max(0, radius - dx) ** 2 + max(0, radius - dy) ** 2
+    if d > radius ** 2 + 1:
+        return key
+    if min(dx, dy) == 0 or d > max(0, radius - 1) ** 2:
+        return border
+    if min(dx, dy) == 1 or d > max(0, radius - 2) ** 2:
+        return light
+    return fill
+
+
+# Border and four gradient stops, in normal, hot, pressed and disabled order.
+silver = [
+    (0x707070, 0xf2f2f2, 0xebebeb, 0xdddddd, 0xcfcfcf),
+    (0x3c7fb1, 0xeaf6fd, 0xd9f0fc, 0xbee6fd, 0xa7d9f5),
+    (0x2c628b, 0xc4e5f6, 0x98d1ef, 0x80c5e9, 0x68b3db),
+    (0xadb2b5, 0xf4f4f4, 0xeeeeee, 0xeaeaea, 0xe5e5e5),
+]
+
+
+def caption_button(kind, x, y, w, h, state):
+    dx, dy = min(x, w - 1 - x), min(y, h - 1 - y)
+    mode = state % 4
+    close = kind == "close"
+    colors = (0xeea596, 0xd86a58, 0xb52c18, 0xe25a34) if close else (
+        0xcde7f6, 0xa7c9df, 0x749cb9, 0x99c8e6)
+    if mode in (1, 2):
+        colors = (0xffb299, 0xff5c44, 0xe32108, 0xff873f) if close else (
+            0xa7edff, 0x40bff1, 0x087ebd, 0x61deff)
+    fill = split(colors, y * 255 // (h - 1))
+    if mode == 2:
+        fill = mix(fill, 0x07192a, 94)
+    if mode == 3 or state == 4:
+        fill = mix(fill, 0xc1d3e0, 128 if close and state == 4 else 196)
+    cx, cy = x - w // 2, y - h // 2
+    if glyph(kind, cx, cy, state):
+        return 0xe0ebf2 if mode == 3 else white
+    if any(glyph(kind, cx + u, cy + v, state) for u, v in
+           ((0, -1), (0, 1), (-1, 0), (1, 0))):
+        return mix(fill, 0x071425, 115 if mode == 3 else 190)
+    if not close and mode == 0:
+        # Separate ramp for the smoked glass behind the caption glyphs.
+        level = split((192, 147, 93, 153), y * 255 // (h - 1))
+        fill = level * 0x010101 + 0x001a2e
+    outer = (kind == "min" and x < 5) or (close and x >= w - 5)
+    border = 0x72362b if close and state != 4 else 0x48657a
+    return rim(dx, dy, 5 if outer and y >= h - 5 else 0, border,
+               mix(fill, white, 138 if y < h // 2 else 67), fill)
+
+
+def shell(kind, x, y, w, h, state):
+    dx, dy = min(x, w - 1 - x), min(y, h - 1 - y)
+    t = y * 255 // (h - 1)
+    if kind == "task":
+        if y < 2:
+            return (0x112435, 0x95adbe)[y]
+        level = 51 - t // 4 if t < 112 else 10 + (t - 112) // 9
+        return level * 0x010101 + 0x001425
+    if kind == "tray":
+        if x < 2 and dy > 2:
+            return (0x07192b, 0x738da4)[x]
+        return key
+    if kind == "desktop":
+        fill = split((0x809aad, 0x5d7993, 0x2a4664, 0x456481), t)
+        if state:
+            fill = mix(fill, 0x77daff if state == 1 else 0x0d3866, 130)
+        return rim(dx, dy, 0, 0x102b46, mix(fill, white, 110), fill)
+    if kind == "band":
+        if dx == 0:
+            return key
+        dx -= 1
+    if kind == "notify" and state in (0, 3):
+        return key
+    hot = state in (1, 5)
+    pressed = state in (2, 4, 5)
+    start = kind == "start"
+    if start:
+        fill = split((0x729cca, 0x27537d, 0x051c3c, 0x0457a2), t)
+    elif pressed:
+        fill = split((0x77a2bd, 0x4b789d, 0x1e486d, 0x387baa), t)
+    else:
+        fill = split((0x59748d, 0x425d76, 0x243e59, 0x395873), t)
+    # Elliptical pool of light at the lower lip of the glass.
+    u = (2 * x - w + 1) * 128 // w
+    bloom = max(0, 223 - u * u // 74 - (255 - t) ** 2 // 66)
+    if not (hot or pressed or start):
+        bloom //= 5
+    if hot:
+        fill = mix(fill, 0x17bfff, 61)
+    if state == 2:
+        fill = mix(fill, 0x00132f, 85)
+    fill = mix(fill, 0x57edff, bloom)
+    light = 0x98edff if hot else mix(fill, white, 116 if y < h // 2 else 55)
+    return rim(dx, dy, h // 2 - 1 if start else 4, 0x06172b, light, fill)
+
+
 def pixel(kind, w, h, x, y, state):
+    if kind.endswith("_v"):
+        return pixel(kind[:-2], h, w, y, x, state)
     dx, dy = min(x, w - x - 1), min(y, h - y - 1)
     t = y * 255 // (h - 1)
     mode = state % 4
-    title = kind in ("caption", "edge")
-    icon = kind in ("min", "max", "restore", "close")
-    bar = kind in ("task", "start", "band")
-    if title:
-        base = 0x76b8ec if state == 0 else 0xc6d7e4
-    elif icon:
-        base = 0xd53b29 if kind == "close" else 0x247ec3
-        if state >= 4:
-            base = mix(base, 0xc5d7e2, 74)
-    elif bar:
-        base = 0x163e6a if kind == "task" else 0x1868a9
-    else:
-        base = 0xcee2f3 if kind.startswith("thumb") else 0xe2ebf3
-        if kind == "tab" and state == 2:
-            base = 0xfaffff
-        if kind == "button" and state == 4:
-            base = 0xb2dfff
-    if not title:
-        if mode == 1:
-            base = mix(base, 0xff6841 if kind == "close" else 0x50cdff, 140)
-        elif mode == 2:
-            base = mix(base, 0x123657, 76)
-        elif mode == 3:
-            base = mix(base, 0xdee6eb, 165)
-
-    radius = 0 if kind in ("edge", "task", "track") else 4
-    if kind == "caption" and y > h // 2:
-        radius = 0
-    if kind == "radio":
-        radius = w // 2
-    d = max(0, radius - dx) ** 2 + max(0, radius - dy) ** 2
-    if d > radius * radius + 1:
-        return key
-    rim = mix(base, 0x082d50, 132 if mode != 1 else 90)
-    if min(dx, dy) == 0 or (radius and d > (radius - 1) ** 2):
-        return rim
-    if min(dx, dy) == 1:
-        return mix(base, white, 166 if dy == y else 82)
-    if glyph(kind, x - w // 2, y - h // 2, state):
-        return white if icon else 0x14466b
+    if kind in ("caption", "left", "right", "bottom"):
+        # Constant channel differences identify the glass ramp to compose.c.
+        level = (183 if state else 124) + (max(0, 42 - t // 3) if kind == "caption" else 0)
+        fill = level * 0x010101 + (0x000b15 if state else 0x00283c)
+        if kind == "caption":
+            return rim(dx, y, 6, 0x40576b, 0xe2f5ff, fill)
+        edge = {"left": x, "right": w - 1 - x, "bottom": h - 1 - y}[kind]
+        return (0x40576b, 0xe2f5ff)[edge] if edge < 2 else fill
+    if kind in ("min", "max", "restore", "close"):
+        return caption_button(kind, x, y, w, h, state)
+    if kind in ("task", "start", "band", "tray", "desktop", "notify"):
+        return shell(kind, x, y, w, h, state)
+    if kind == "sizer":
+        return (0x122639, 0x7796ac, 0x33475c)[y]
+    if kind == "chrome":
+        return 0xb6c5dc if y == h - 1 else mix(0xf6f9fd, 0xe5edf8, t)
+    if kind == "chunk":
+        return split((0xccffd1, 0x65dd7c, 0x06b025, 0x61df6a), t)
     if kind == "track":
-        return 0xf3f8fc
-    # A sharp reflection over a wider, softer bloom near the glass lip.
-    shine = 136 - t // 2 if t < 114 else (t - 114) * 2 // 5
-    if mode == 2 and not title:
-        shine //= 3
-    if kind == "edge":
-        shine = 52
-    if kind == "task":
-        shine //= 2
-    if icon and mode == 1:
-        shine += max(0, 80 - abs(x - w // 2) * 7 - dy * 4)
-    return mix(base, white, shine)
+        return 0xdedede if dy == 0 else mix(0xf1f1f1, 0xfafafa, t)
+    if kind == "tool":
+        if state in (0, 3):
+            return key
+        return rim(dx, dy, 3, 0x99d1ff, white, mix(0xe5f3ff, 0xbde3ff, t))
+    if kind == "tab" and state == 2:
+        return white if y == h - 1 else rim(dx, y, 2, 0xabadb3, white, white)
+    if glyph(kind, x - w // 2, y - h // 2, state):
+        return (0x162839, 0x054e78, 0x003f69, 0x969696)[mode]
+    border, *colors = silver[mode]
+    if mode == 0 and kind != "button":
+        border = 0xabadb3
+        colors = (0xfcfdfe, 0xf1f4f7, 0xe5e9ee, 0xdce1e7)
+    if kind == "button" and state == 4:
+        border = 0x3c7fb1
+    if kind in ("check", "radio"):
+        if mode == 0:
+            border = 0x707070
+            colors = (0xd9d9d9, 0xf5f5f5, 0xf5f5f5, white)
+        return rim(dx, dy, 6 if kind == "radio" else 0, border, white, split(colors, t))
+    if kind == "header":
+        return border if x == w - 1 or y == h - 1 else split(colors, t)
+    if kind == "bar":
+        return rim(dx, dy, 3, border, 0xe6e6e6, mix(0xcfcfcf, 0xf6f6f6, t))
+    light = 0x83cafa if state == 4 and kind == "button" else white
+    return rim(dx, dy, 3 if kind == "button" else 2, border, light, split(colors, t))
 
 
-def strip(kind, size, count, parts, margins="4, 4, 4, 4", extra=""):
+def strip(kind, size, count, parts, margins="4, 4, 4, 4", extra="", content="3, 3, 2, 2"):
     global rc, ini
     w, h = size
     data = bytearray()
@@ -128,31 +223,63 @@ SizingMargins = {margins or "0, 0, 0, 0"}
 SizingType = {sizing}
 Transparent = True
 TransparentColor = 255 0 255
-ContentMargins = 3, 3, 2, 2
+ContentMargins = {content}
 {extra}
 """
 
 
 strip("caption", (72, 28), 2, "Window.Caption Window.MaxCaption Window.MinCaption "
-      "Window.SmallCaption Window.SmallMaxCaption Window.SmallMinCaption",
-      "7, 7, 5, 4", "CaptionMargins = 4, 3, 0, 0")
-strip("edge", (8, 8), 2, " ".join("Window." + size + "Frame" + side
-      for size in ("", "Small") for side in ("Left", "Right", "Bottom")), "1, 1, 1, 1")
+      "Window.SmallCaption Window.SmallMaxCaption Window.SmallMinCaption", "7, 7, 3, 2")
+for side in ("Left", "Right", "Bottom"):
+    strip(side.lower(), (6, 6), 2, f"Window.Frame{side} Window.SmallFrame{side}", "2, 2, 2, 2")
 for name in ("Min", "Max", "Restore", "Close"):
-    strip(name.lower(), (21, 19), 8, f"Window.{name}Button Window.Small{name}Button", "3, 3, 3, 3")
-strip("button", (32, 24), 5, "Button.PushButton Header.HeaderItem", extra="TextColor = 16 43 66")
-strip("tab", (32, 24), 5, "Tab.TabItem Tab.TabItemLeftEdge Tab.TabItemRightEdge Tab.TabItemBothEdge")
+    width = 45 if name == "Close" else 27
+    parts = f"Window.{name}Button" + (" Window.SmallCloseButton" if name == "Close" else "")
+    strip(name.lower(), (width, 20), 8, parts, "5, 5, 3, 5",
+          "CaptionMargins = 0, 2, 1, 4")
+
+strip("button", (32, 24), 5, "Button.PushButton", extra="TextColor = 0 0 0")
+strip("header", (22, 22), 3, "Header.HeaderItem Header.HeaderItemLeft Header.HeaderItemRight",
+      "1, 1, 2, 2")
+strip("tab", (32, 24), 5, " ".join("Tab." + prefix + "TabItem" + suffix
+      for prefix in ("", "Top") for suffix in ("", "LeftEdge", "RightEdge", "BothEdge")))
 strip("radio", (13, 13), 8, "Button.RadioButton", None)
 strip("check", (13, 13), 12, "Button.CheckBox", None)
 strip("combo", (17, 17), 4, "ComboBox.DropDownButton")
-strip("thumb", (17, 17), 4, "ScrollBar.ThumbBtnVert ScrollBar.ThumbBtnHorz")
 strip("arrow", (17, 17), 16, "ScrollBar.ArrowBtn")
-strip("track", (12, 12), 4, " ".join("ScrollBar." + side + "Track" + axis
-      for side in ("Upper", "Lower") for axis in ("Horz", "Vert")))
-strip("task", (32, 32), 1, " ".join("TaskBar.Background" + side
-      for side in ("Bottom", "Top", "Left", "Right")), "1, 1, 5, 5")
-# Explorer supplies the official ReactOS Start icon and localized label.
-strip("start", (68, 28), 5, "Start::Button Start::Button.PushButton", extra="TextColor = 255 255 255")
-strip("band", (32, 26), 6, "TaskBand::Toolbar.Button TaskBand::Toolbar.Group", extra="TextColor = 255 255 255")
+for axis, suffix in (("Horz", ""), ("Vert", "_v")):
+    progress = "Vert" if suffix else ""
+    strip("thumb" + suffix, (17, 17), 4, "ScrollBar.ThumbBtn" + axis)
+    strip("track" + suffix, (12, 12), 4, f"ScrollBar.UpperTrack{axis} ScrollBar.LowerTrack{axis}")
+    strip("bar" + suffix, (16, 16), 1, "Progress.Bar" + progress, content="1, 1, 1, 1")
+    strip("chunk" + suffix, (16, 16), 1, "Progress.Chunk" + progress, "0, 0, 0, 0")
+
+strip("chrome", (16, 24), 1, "Rebar Rebar.Band Toolbar Menu.MenuBarItem", "0, 0, 1, 1")
+strip("tool", (22, 22), 6, "Toolbar.Button Toolbar.DropDownButton Toolbar.SplitButton "
+      "Toolbar.SplitButtonDropDown Menu.MenuItem ListView.ListItem")
+shadow = """TextColor = 255 255 255
+TextShadowType = Single
+TextShadowColor = 0 16 32
+TextShadowOffset = 0, 1"""
+strip("task", (24, 32), 1, "TaskBar TaskBar.BackgroundBottom TaskBar.BackgroundTop "
+      "TaskBand StartPanel StartPanelPriv StartPanel.UserPane "
+      "StartPanel.PlacesList StartPanel.Logoff", "0, 0, 3, 1", shadow)
+strip("task_v", (32, 24), 1, "TaskBar.BackgroundLeft TaskBar.BackgroundRight", "3, 1, 0, 0")
+strip("sizer", (8, 3), 1, "TaskBar.SizingBarBottom TaskBar.SizingBarTop", "0, 0, 1, 1")
+strip("sizer_v", (3, 8), 1, "TaskBar.SizingBarLeft TaskBar.SizingBarRight", "1, 1, 0, 0")
+# Explorer supplies the official ReactOS icon and localized Start label.
+strip("start", (72, 30), 5, "Start Start::Button Start::Button.PushButton",
+      "16, 16, 4, 4", shadow, "7, 7, 2, 2")
+strip("band", (64, 28), 6, "TaskBand::Toolbar TaskBand::Toolbar.Button TaskBand::Toolbar.DropDownButton "
+      "TaskBand.FlashButton TaskBand.FlashButtonGroupMenu", "6, 6, 4, 4", shadow, "3, 3, 0, 0")
+strip("notify", (24, 24), 6, "TaskBar::Toolbar TaskBar::Toolbar.Button "
+      "TrayNotify::Toolbar TrayNotify::Toolbar.Button", extra=shadow, content="1, 1, 1, 1")
+strip("tray", (10, 12), 1, "TrayNotify TrayNotify.Background TrayNotifyHoriz::TrayNotify "
+      "TrayNotifyHoriz::TrayNotify.Background", "2, 0, 3, 3", content="5, 0, 0, 0")
+strip("tray_v", (12, 10), 1, "TrayNotifyVert::TrayNotify TrayNotifyVert::TrayNotify.Background",
+      "3, 3, 2, 0", content="0, 0, 5, 0")
+# A dedicated Show Desktop theme uses part zero, with no PushButton part.
+strip("desktop", (15, 32), 3, "ShowDesktop ShowDesktop::Button", "2, 2, 2, 2")
+strip("desktop_v", (32, 15), 3, "VerticalShowDesktop::Button", "2, 2, 2, 2")
 (output / "sky.ini").write_bytes(ini.replace("\n", "\r\n").encode("utf-16le"))
 (output / "aero.rc").write_text(rc, encoding="ascii")

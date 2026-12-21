@@ -51,6 +51,7 @@ class CTrayClockWnd :
     public IOleWindow
 {
     HFONT hFont;
+    HFONT hThemeFont;
     COLORREF textColor;
     RECT rcText;
     SYSTEMTIME LocalTime;
@@ -157,6 +158,7 @@ public:
 
 CTrayClockWnd::CTrayClockWnd() :
         hFont(NULL),
+        hThemeFont(NULL),
         textColor(0),
         dwFlags(0),
         LineSpacing(0),
@@ -168,31 +170,35 @@ CTrayClockWnd::CTrayClockWnd() :
     ZeroMemory(LineSizes, sizeof(LineSizes));
     ZeroMemory(szLines, sizeof(szLines));
 }
-CTrayClockWnd::~CTrayClockWnd() { }
+CTrayClockWnd::~CTrayClockWnd()
+{
+    if (hThemeFont)
+        DeleteObject(hThemeFont);
+}
 
 LRESULT CTrayClockWnd::OnThemeChanged()
 {
     LOGFONTW clockFont;
-    HTHEME clockTheme;
-    HFONT hFont;
+    HTHEME clockTheme = OpenThemeData(m_hWnd, L"Clock");
 
-    clockTheme = OpenThemeData(m_hWnd, L"Clock");
-
+    /* Only the font created here belongs to the clock. WM_SETFONT may
+       supply a shared font when Explorer switches back to classic. */
+    if (hThemeFont)
+    {
+        if (hFont == hThemeFont)
+            hFont = NULL;
+        DeleteObject(hThemeFont);
+        hThemeFont = NULL;
+    }
+    textColor = ::GetSysColor(COLOR_BTNTEXT);
     if (clockTheme)
     {
-        GetThemeFont(clockTheme, NULL, CLP_TIME, 0, TMT_FONT, &clockFont);
-
-        hFont = CreateFontIndirectW(&clockFont);
-
+        if (SUCCEEDED(GetThemeFont(clockTheme, NULL, CLP_TIME, 0, TMT_FONT, &clockFont)))
+            hThemeFont = CreateFontIndirectW(&clockFont);
         GetThemeColor(clockTheme, CLP_TIME, 0, TMT_TEXTCOLOR, &textColor);
-
-        if (this->hFont != NULL)
-            DeleteObject(this->hFont);
-
-        SetFont(hFont, FALSE);
-
         CloseThemeData(clockTheme);
     }
+    SetFont(hThemeFont ? hThemeFont : hFont, TRUE);
 
     return TRUE;
 }

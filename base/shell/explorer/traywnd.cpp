@@ -1770,6 +1770,7 @@ ChangePos:
         if (StartSize.cx > rcClient.right)
             StartSize.cx = rcClient.right;
 
+        LONG rowOffset = 0;
         HWND hwndTaskToolbar = ::GetWindow(m_TaskSwitch, GW_CHILD);
         if (hwndTaskToolbar)
         {
@@ -1777,6 +1778,8 @@ ChangePos:
 
             /* Themed button covers Edge area as well */
             StartSize.cy = HIWORD(size) + (m_Theme ? GetSystemMetrics(SM_CYEDGE) : 0);
+            if (Horizontal && m_Theme && HIWORD(size))
+                rowOffset = (rcClient.bottom % HIWORD(size)) / 2;
         }
 
         if (m_StartButton.m_hWnd != NULL)
@@ -1785,7 +1788,7 @@ ChangePos:
             dwp = m_StartButton.DeferWindowPos(dwp,
                                                NULL,
                                                0,
-                                               0,
+                                               max(0, rowOffset - GetSystemMetrics(SM_CYEDGE) / 2),
                                                StartSize.cx,
                                                StartSize.cy,
                                                SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1847,7 +1850,8 @@ ChangePos:
             {
                 ptRebar.x = StartSize.cx + GetSystemMetrics(SM_CXSIZEFRAME);
                 szRebar.cx = ptTrayNotify.x - ptRebar.x;
-                szRebar.cy = rcClient.bottom;
+                ptRebar.y = rowOffset;
+                szRebar.cy = rcClient.bottom - rowOffset;
             }
             else
             {
@@ -2523,6 +2527,7 @@ ChangePos:
 
     LRESULT OnThemeChanged(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
     {
+        BOOL wasThemed = m_Theme != NULL;
         if (m_Theme)
             CloseThemeData(m_Theme);
 
@@ -2536,7 +2541,21 @@ ChangePos:
         {
             SetWindowStyle(m_hWnd, WS_THICKFRAME | WS_BORDER, WS_THICKFRAME | WS_BORDER);
         }
+        /* The classic frame extends beyond the monitor. Recompute the docked
+           rectangle when the theme service starts after Explorer. */
+        BOOL adjust = m_Rebar && wasThemed != (m_Theme != NULL);
+        if (adjust)
+        {
+            RECT screen = m_TrayRects[m_Position];
+            GetScreenRect(m_Monitor, &screen);
+            GetTrayRectFromScreenRect(m_Position, &screen, &m_TraySize, &m_TrayRects[m_Position]);
+        }
         SetWindowPos(NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+        if (adjust)
+        {
+            ResizeWorkArea();
+            ApplyClipping(TRUE);
+        }
 
         return TRUE;
     }

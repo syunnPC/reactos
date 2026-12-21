@@ -278,6 +278,20 @@ Blur(VISUAL *v, const RECT *bounds, const RECT *input, BOOL reset)
     return TRUE;
 }
 
+/* Reflections stay fixed to the screen as a window moves across them. */
+static unsigned
+Reflection(int x, int y)
+{
+    int phase = (x + (y * 3) / 5) & 511;
+    if (phase < 70)
+        return (70 - phase) / 2;
+    if (phase >= 80 && phase < 94)
+        return 94 - phase;
+    if (phase >= 233 && phase < 330)
+        return (330 - phase) / 5;
+    return 0;
+}
+
 static DWORD
 Glass(const DWM_SURFACE_INFO *w, const VISUAL *v, DWORD src, int x, int y)
 {
@@ -287,24 +301,63 @@ Glass(const DWM_SURFACE_INFO *w, const VISUAL *v, DWORD src, int x, int y)
     const DWORD *cache = v->blurCache;
     DWORD a = Blend(cache[i], cache[i + dx], (cx % STEP) * 64);
     DWORD b = Blend(cache[i + dy], cache[i + dy + dx], (cx % STEP) * 64);
-    DWORD glass = Blend(Blend(a, b, (cy % STEP) * 64), tint, tint >> 24);
-    int light = max(0, 60 - (y - w->Bounds.top) * 3);
+    DWORD back = Blend(a, b, (cy % STEP) * 64);
+    DWORD glass = Blend(back, tint, tint >> 24);
     int red = (src >> 16) & 255, green = (src >> 8) & 255, blue = src & 255;
+    unsigned light = Reflection(x, y);
 
-    glass = Blend(glass, 0xffffff, light);
+    /* The Sky bitmaps use fixed channel differences for their glass ramps.
+     * Leave text, icons, button artwork and classic GDI backgrounds intact. */
     if (v->taskbar)
-        return Blend(glass, src, red + green + blue > 530 ? 236 : 148);
+    {
+        if (green - red == 20 && blue - red == 37 && red <= 51)
+            return Blend(Blend(back, src, 182), 0xc6eaff, light / 2);
+        return src;
+    }
     if (Inside(&w->Client, x, y))
     {
+        glass = Blend(glass, 0xffffff, light + 24);
         if (!(src & 0xffffff))
             return glass;
         return Blend(glass, src, (src >> 24) ? src >> 24 : 175);
     }
-    /* Preserve glyphs, icons and caption buttons over the translucent frame. */
-    if (red + green + blue < 245 || red + green + blue > 730 ||
-        red > blue + 20 || blue > red + 135 || (red >= blue && green >= blue))
-        return src;
-    return Blend(glass, src, 86);
+    /* USER paints menu text and highlights directly into the non-client
+     * surface. Shade only the style's MenuBar background below the caption. */
+    if ((src & 0xffffff) == 0xeef3fa && y < w->Client.top)
+    {
+        int bottom = w->Client.top - y - 1;
+        return bottom == 0 ? 0xb6c5dc : Blend(0xe5edf8, 0xf6f9fd, min(256, bottom * 14));
+    }
+    if (green - red == 26 && blue - red == 46 && red >= 93 && red <= 192)
+        return Blend(glass, src, 180);
+    if (green - red == 40 && blue - red == 60 && red >= 124 && red <= 166)
+    {
+        glass = Blend(glass, 0x358ac8, 52);
+        return Blend(glass, 0xffffff, light + 20 + (red - 124) * 3);
+    }
+    if (green - red == 11 && blue - red == 21 && red >= 183 && red <= 225)
+    {
+        glass = Blend(back, 0xd9e7f2, 153);
+        return Blend(glass, 0xffffff, light + red - 183);
+    }
+    return src;
+}
+
+static BOOL
+InMask(const RGNDATA *mask, int x, int y)
+{
+    const RECT *rects = (const RECT *)mask->Buffer;
+    DWORD lo = 0, hi = mask->rdh.nCount;
+    /* GetRegionData orders rectangles by scan band, then by x. */
+    while (lo < hi)
+    {
+        DWORD mid = lo + (hi - lo) / 2;
+        if (rects[mid].bottom <= y || (rects[mid].top <= y && rects[mid].right <= x))
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < mask->rdh.nCount && Inside(&rects[lo], x, y);
 }
 
 static void
@@ -377,6 +430,8 @@ DrawPreviews(ULONG index, RECT damage)
                 if (cover[k] >= index)
                 {
                     int sx = src.left + (fx >> 16), end = min(sx + 1, src.right - 1);
+                    if (!image && source->shape && !InMask(source->shape, sx, sy))
+                        continue;
                     DWORD a = Blend(row[sx], row[end], (fx >> 8) & 255);
                     DWORD b = Blend(next[sx], next[end], (fx >> 8) & 255);
                     DWORD sample = Blend(a, b, (fy >> 8) & 255);
@@ -385,23 +440,6 @@ DrawPreviews(ULONG index, RECT damage)
             }
         }
     }
-}
-
-static BOOL
-InMask(const RGNDATA *mask, int x, int y)
-{
-    const RECT *rects = (const RECT *)mask->Buffer;
-    DWORD lo = 0, hi = mask->rdh.nCount;
-    /* GetRegionData orders rectangles by scan band, then by x. */
-    while (lo < hi)
-    {
-        DWORD mid = lo + (hi - lo) / 2;
-        if (rects[mid].bottom <= y || (rects[mid].top <= y && rects[mid].right <= x))
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return lo < mask->rdh.nCount && Inside(&rects[lo], x, y);
 }
 
 static BOOL
@@ -433,7 +471,7 @@ DrawLayer(ULONG i, VISUAL *v, const RECT *damage, const RECT *under)
                 int dx = max(0, max(w->Bounds.left - x, x - w->Bounds.right + 1));
                 int dy = max(0, max(w->Bounds.top - y + 3, y - w->Bounds.bottom - 2));
                 int falloff = max(0, SHADOW - dx) * max(0, SHADOW - dy);
-                pixels[k] = Blend(pixels[k], 0x061426, (falloff * falloff) / 210);
+                pixels[k] = Blend(pixels[k], 0x061426, (falloff * falloff) / (v->active ? 178 : 335));
                 continue;
             }
             if (v->shape && !InMask(v->shape, x - w->Bounds.left, y - w->Bounds.top))
@@ -467,6 +505,7 @@ Present(void)
     int x, y;
     ULONG i;
     HDC dc;
+    HWND foreground = GetForegroundWindow();
     BOOL ok = FALSE;
     PREVIEW *p;
 
@@ -487,7 +526,15 @@ Present(void)
         DWM_SURFACE_INFO *w = scene->Windows + i;
         if (!(layers[i] = GetVisual(w->Window)))
             goto done;
-        if (layers[i]->changed)
+        if (Framed(w, layers[i]) && layers[i]->active != (w->Window == foreground))
+        {
+            layers[i]->active = w->Window == foreground;
+            layers[i]->changed = TRUE;
+        }
+        /* UXTheme can install the rounded caption region after the first
+         * snapshot. Refresh it when the non-client area is repainted. */
+        if (layers[i]->changed || (Framed(w, layers[i]) && !IsRectEmpty(&w->Dirty) &&
+                                   w->Dirty.top == 0 && w->Dirty.left == 0))
         {
             HRGN shape = CreateRectRgn(0, 0, 0, 0);
             free(layers[i]->shape);
