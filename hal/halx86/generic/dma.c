@@ -1694,8 +1694,11 @@ IoFreeAdapterChannel(IN PADAPTER_OBJECT AdapterObject)
         AdapterObject->CurrentWcb = WaitContextBlock;
         AdapterObject->NumberOfMapRegisters = WaitContextBlock->NumberOfMapRegisters;
 
-        if ((WaitContextBlock->NumberOfMapRegisters) && (AdapterObject->MasterAdapter))
+        /* A queued bus master has the same mapping requirements as one
+         * that acquired the channel immediately. */
+        if (WaitContextBlock->NumberOfMapRegisters && AdapterObject->NeedsMapRegisters)
         {
+            Index = MAXULONG;
             KeAcquireSpinLock(&MasterAdapter->SpinLock, &OldIrql);
 
             if (IsListEmpty(&MasterAdapter->AdapterQueue))
