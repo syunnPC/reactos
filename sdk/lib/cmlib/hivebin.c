@@ -8,8 +8,40 @@
 
 #include "cmlib.h"
 
-PHBIN CMAPI
-HvpAddBin(
+#if !defined(CMLIB_HOST) && !defined(_BLDR_)
+#include <ndk/exfuncs.h>
+VOID NTAPI _KeEnterCriticalRegion(VOID);
+VOID NTAPI _KeLeaveCriticalRegion(VOID);
+
+static EX_PUSH_LOCK HvpBlockListLock;
+#endif
+
+/* Only the directory moves when a hive grows. Return the stable address
+ * of the block or bin before releasing the directory lock. */
+ULONG_PTR CMAPI
+HvpGetBlockAddress(PHHIVE Hive, HSTORAGE_TYPE Storage, ULONG Index, BOOLEAN Bin)
+{
+    PHMAP_ENTRY Entry;
+    ULONG_PTR Address = 0;
+
+#if !defined(CMLIB_HOST) && !defined(_BLDR_)
+    _KeEnterCriticalRegion();
+    ExfAcquirePushLockShared(&HvpBlockListLock);
+#endif
+    if (Index < Hive->Storage[Storage].Length)
+    {
+        Entry = &Hive->Storage[Storage].BlockList[Index];
+        Address = Bin ? Entry->BinAddress : Entry->BlockAddress;
+    }
+#if !defined(CMLIB_HOST) && !defined(_BLDR_)
+    ExfReleasePushLockShared(&HvpBlockListLock);
+    _KeLeaveCriticalRegion();
+#endif
+    return Address;
+}
+
+static PHBIN CMAPI
+HvpGrowHive(
     PHHIVE RegistryHive,
     ULONG Size,
     HSTORAGE_TYPE Storage)
@@ -103,5 +135,22 @@ HvpAddBin(
         RegistryHive->BaseBlock->Length += BinSize;
     }
 
+    return Bin;
+}
+
+PHBIN CMAPI
+HvpAddBin(PHHIVE RegistryHive, ULONG Size, HSTORAGE_TYPE Storage)
+{
+    PHBIN Bin;
+
+#if !defined(CMLIB_HOST) && !defined(_BLDR_)
+    _KeEnterCriticalRegion();
+    ExfAcquirePushLockExclusive(&HvpBlockListLock);
+#endif
+    Bin = HvpGrowHive(RegistryHive, Size, Storage);
+#if !defined(CMLIB_HOST) && !defined(_BLDR_)
+    ExfReleasePushLockExclusive(&HvpBlockListLock);
+    _KeLeaveCriticalRegion();
+#endif
     return Bin;
 }

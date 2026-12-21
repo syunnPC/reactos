@@ -569,6 +569,9 @@ HvpGetCellData(
     _In_ PHHIVE Hive,
     _In_ HCELL_INDEX CellIndex);
 
+ULONG_PTR CMAPI
+HvpGetBlockAddress(PHHIVE Hive, HSTORAGE_TYPE Storage, ULONG Index, BOOLEAN Bin);
+
 PHBIN CMAPI
 HvpAddBin(
    PHHIVE RegistryHive,

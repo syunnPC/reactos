@@ -37,7 +37,7 @@ HvpGetCellHeader(
         ULONG CellOffset = (CellIndex & HCELL_OFFSET_MASK) >> HCELL_OFFSET_SHIFT;
 
         ASSERT(CellBlock < RegistryHive->Storage[CellType].Length);
-        Block = (PVOID)RegistryHive->Storage[CellType].BlockList[CellBlock].BlockAddress;
+        Block = (PVOID)HvpGetBlockAddress(RegistryHive, CellType, CellBlock, FALSE);
         ASSERT(Block != NULL);
         return (PHCELL)((ULONG_PTR)Block + CellOffset);
     }
@@ -62,15 +62,7 @@ HvIsCellAllocated(IN PHHIVE RegistryHive,
     /* Otherwise, get the type and make sure it's valid */
     Type = HvGetCellType(CellIndex);
     Block = HvGetCellBlock(CellIndex);
-    if (Block >= RegistryHive->Storage[Type].Length)
-        return FALSE;
-
-    /* Try to get the cell block */
-    if (RegistryHive->Storage[Type].BlockList[Block].BlockAddress)
-        return TRUE;
-
-    /* No valid block, fail */
-    return FALSE;
+    return HvpGetBlockAddress(RegistryHive, Type, Block, FALSE) != 0;
 }
 
 PCELL_DATA CMAPI
@@ -497,7 +489,7 @@ HvFreeCell(
     CellBlock = HvGetCellBlock(CellIndex);
 
     /* FIXME: Merge free blocks */
-    Bin = (PHBIN)RegistryHive->Storage[CellType].BlockList[CellBlock].BinAddress;
+    Bin = (PHBIN)HvpGetBlockAddress(RegistryHive, CellType, CellBlock, TRUE);
 
     if ((CellIndex & ~HCELL_TYPE_MASK) + Free->Size <
         Bin->FileOffset + Bin->Size)
