@@ -9,6 +9,9 @@
 #include <linux/fcntl.h>
 #include <linux/sched.h>
 #include <linux/sysinfo.h>
+#ifdef __x86_64__
+#include <linux/elf.h>
+#endif
 
 typedef __INTPTR_TYPE__ word;
 typedef unsigned long long u64;
@@ -514,6 +517,67 @@ RecordLocks(void)
 
 #ifdef __x86_64__
 static void
+PrivateFile(void)
+{
+    static const struct
+    {
+        Elf64_Ehdr Header;
+        Elf64_Phdr Load[3];
+    } Image = {
+        { .e_ident = {ELFMAG0, ELFMAG1, ELFMAG2, ELFMAG3, ELFCLASS64, ELFDATA2LSB, EV_CURRENT},
+          .e_type = ET_DYN, .e_machine = EM_X86_64, .e_version = EV_CURRENT, .e_ehsize = sizeof(Elf64_Ehdr),
+          .e_phoff = sizeof(Elf64_Ehdr), .e_phentsize = sizeof(Elf64_Phdr), .e_phnum = 3 },
+        {
+            {PT_LOAD, PF_R, 0, 0, 0, PageSize, PageSize, PageSize},
+            {PT_LOAD, PF_R | PF_X, 2 * PageSize, PageSize, 0, 2 * PageSize, 2 * PageSize, PageSize},
+            {PT_LOAD, PF_R | PF_W, 4 * PageSize, 3 * PageSize, 0, PageSize, 3 * PageSize, PageSize}
+        }
+    };
+    const char *Path = "lx-private.tmp";
+    int Fd = Open(Path, O_CREAT | O_EXCL | O_RDWR);
+    word Flags = MAP_PRIVATE | MAP_FIXED;
+    char *Base;
+
+    Check(Fd >= 0);
+    Check(Sys(write, Fd, &Image, sizeof(Image), 0, 0, 0) == sizeof(Image));
+    Check(Sys(lseek, Fd, PageSize, 0, 0, 0, 0) == PageSize);
+    for (int i = 1; i < 5; ++i)
+    {
+        Buffer[0] = 'a' + i;
+        Check(Sys(write, Fd, Buffer, PageSize, 0, 0, 0) == PageSize);
+    }
+    /* The first mapping exposes raw file offsets until the linker replaces
+     * the individual loads at their virtual addresses. */
+    Base = (char *)Sys(mmap, 0, 6 * PageSize, PROT_READ, MAP_PRIVATE | MAP_DENYWRITE, Fd, 0);
+    Check((__UINTPTR_TYPE__)Base < (__UINTPTR_TYPE__)-4095);
+    Check(Base[0] == ELFMAG0 && Base[PageSize] == 'b' && Base[4 * PageSize] == 'e');
+    Check(Sys(mmap, Base + PageSize, 2 * PageSize, PROT_READ | PROT_EXEC, Flags, Fd, 2 * PageSize) ==
+          (word)(Base + PageSize));
+    Check(Base[PageSize] == 'c' && Base[2 * PageSize] == 'd' && Base[3 * PageSize] == 'd');
+    Check(Sys(mmap, Base + PageSize, 2 * PageSize, 3, Flags, Fd, 2 * PageSize) == (word)(Base + PageSize));
+    Check(Base[PageSize] == 'c' && Base[2 * PageSize] == 'd');
+    Base[PageSize] = 'x';
+    Check(Sys(mmap, Base + 2 * PageSize, PageSize, 3, Flags | MAP_ANONYMOUS, -1, 0) == (word)(Base + 2 * PageSize));
+    Check(Base[PageSize] == 'x' && !Base[2 * PageSize] && Base[3 * PageSize] == 'd');
+    Check(Sys(lseek, Fd, 0, 1, 0, 0, 0) == 5 * PageSize);
+    Check(Sys(pread64, Fd, Buffer, 1, 2 * PageSize, 0, 0) == 1 && Buffer[0] == 'c');
+    Check(!Sys(munmap, Base, 6 * PageSize, 0, 0, 0, 0));
+
+    Base = (char *)Sys(mmap, 0, 3 * PageSize, PROT_READ, MAP_PRIVATE, Fd, PageSize);
+    Check((__UINTPTR_TYPE__)Base < (__UINTPTR_TYPE__)-4095);
+    Check(Base[0] == 'b' && Base[2 * PageSize] == 'd');
+    Check(!Sys(munmap, Base + PageSize, PageSize, 0, 0, 0, 0));
+    Check(Sys(mmap, Base + PageSize, PageSize, PROT_READ, Flags, Fd, 4 * PageSize) == (word)(Base + PageSize));
+    Check(Base[0] == 'b' && Base[PageSize] == 'e' && Base[2 * PageSize] == 'd');
+    Check(Sys(mmap, Base + PageSize, PageSize, 3, Flags | MAP_ANONYMOUS, -1, 0) == (word)(Base + PageSize));
+    Check(Base[0] == 'b' && !Base[PageSize] && Base[2 * PageSize] == 'd');
+    Close(Fd);
+    Check(!Sys(munmap, Base, 3 * PageSize, 0, 0, 0, 0));
+    Check(!Sys(unlinkat, -100, Path, 0, 0, 0, 0));
+    Print("private file mappings passed\n");
+}
+
+static void
 Reserve(void)
 {
     word Size = 8LL << 30;
@@ -613,6 +677,8 @@ Memory(void)
     Print("memory and clone3 passed\n");
 }
 
+static const char ScriptPath[] = "runtime.sh";
+
 static void
 Images(void)
 {
@@ -620,21 +686,24 @@ Images(void)
     const char *Script[] = {"test", 0};
     int Fd[2], Code;
     word Child;
-    Fd[0] = Open("/mnt/c/runtime.sh", 01101);
+    Fd[0] = Open(ScriptPath, O_CREAT | O_EXCL | O_WRONLY);
 #ifdef __ia64__
     Check(Fd[0] >= 0 && Write(Fd[0], "#!/reactos/system32/lxruntime interpreter argument\n") > 0);
 #else
-    Check(Fd[0] >= 0 && Write(Fd[0], "#!/reactos/system32/busybox sh\nexit 42\n") > 0);
+    if (Sys(faccessat, -100, "/bin/busybox", 0, 0, 0, 0) == 0)
+        Check(Fd[0] >= 0 && Write(Fd[0], "#!/bin/busybox sh\nexit 42\n") > 0);
+    else
+        Check(Fd[0] >= 0 && Write(Fd[0], "#!/reactos/system32/busybox sh\nexit 42\n") > 0);
 #endif
     Close(Fd[0]);
     Child = Fork();
     if (!Child)
     {
-        Sys(execveat, -100, "/mnt/c/runtime.sh", Script, 0, 0, 0);
+        Sys(execveat, -100, ScriptPath, Script, 0, 0, 0);
         Exit(1);
     }
     Check(Sys(wait4, Child, &Code, 0, 0, 0, 0) == Child && Code == 42 * 256);
-    Check(!Sys(unlinkat, -100, "/mnt/c/runtime.sh", 0, 0, 0, 0));
+    Check(!Sys(unlinkat, -100, ScriptPath, 0, 0, 0, 0));
     Check(!Sys(pipe2, Fd, 0, 0, 0, 0, 0));
     Child = Fork();
     if (!Child)
@@ -657,7 +726,15 @@ Runtime(word *StackBase)
 #ifdef __ia64__
     if (Test == 'i')
     {
-        const char *Expected[] = {"interpreter argument", "/mnt/c/runtime.sh"};
+        const char *Expected[] = {"interpreter argument", Buffer};
+        word Length = Sys(getcwd, Buffer, sizeof(Buffer) - sizeof(ScriptPath), 0, 0, 0, 0);
+        Check(Length > 0);
+        if (Length > 2)
+            Buffer[Length - 1] = '/';
+        else
+            --Length;
+        for (int i = 0; i < sizeof(ScriptPath); ++i)
+            Buffer[Length + i] = ScriptPath[i];
         Check(StackBase[0] == 3);
         for (int i = 0; i < 2; ++i)
         {
@@ -690,7 +767,11 @@ Runtime(word *StackBase)
     if (Test == '4' || Test == 'g') TestInet(Test == 'g');
     if (!Test || Test == 'b') RecordLocks();
 #ifdef __x86_64__
-    if (!Test || Test == 'b') Reserve();
+    if (!Test || Test == 'b')
+    {
+        Reserve();
+        PrivateFile();
+    }
 #endif
     if (Test == 'a') TestTmpfs();
     if (Test == 'h') TestHostedSeat();

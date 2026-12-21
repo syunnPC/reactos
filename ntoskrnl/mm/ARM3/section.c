@@ -3502,13 +3502,8 @@ MiMapViewOfSectionCommon(
     ACCESS_MASK DesiredAccess;
     ULONG ProtectionMask;
     KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
-#if defined(_M_IX86) || defined(_M_AMD64)
     static const ULONG ValidAllocationType = (MEM_TOP_DOWN | MEM_LARGE_PAGES |
             MEM_DOS_LIM | SEC_NO_CHANGE | MEM_RESERVE);
-#else
-    static const ULONG ValidAllocationType = (MEM_TOP_DOWN | MEM_LARGE_PAGES |
-            SEC_NO_CHANGE | MEM_RESERVE);
-#endif
 
     /* Check for invalid inherit disposition */
     if ((InheritDisposition < ViewShare) || (InheritDisposition > ViewUnmap))
@@ -3636,6 +3631,19 @@ MiMapViewOfSectionCommon(
         ObDereferenceObject(Process);
         return Status;
     }
+
+#if !defined(_M_IX86) && !defined(_M_AMD64)
+    /* File-backed ELF loads can start at page-aligned offsets on every
+     * architecture. ARM3 sections still require allocation granularity. */
+    if ((AllocationType & MEM_DOS_LIM) &&
+        (!MiIsRosSectionObject(Section) || Section->u.Flags.Image || Section->u.Flags.PhysicalMemory ||
+         ((ULONG_PTR)SafeBaseAddress | SafeSectionOffset.LowPart) & (PAGE_SIZE - 1)))
+    {
+        ObDereferenceObject(Section);
+        ObDereferenceObject(Process);
+        return STATUS_INVALID_PARAMETER_9;
+    }
+#endif
 
     if (Section->u.Flags.PhysicalMemory)
     {

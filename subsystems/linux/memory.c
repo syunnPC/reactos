@@ -7,11 +7,24 @@
 #define _NTSYSTEM_
 #include "lx.h"
 #include "futex.h"
+#include <reactos/elf/common.h>
+#ifdef _WIN64
+#include <reactos/elf/elf64.h>
+typedef Elf64_Phdr LX_PHDR;
+#else
+#include <reactos/elf/elf32.h>
+typedef Elf32_Phdr LX_PHDR;
+#endif
+
+#ifndef MEM_DOS_LIM
+#define MEM_DOS_LIM 0x40000000
+#endif
 
 #define LX_MAP_SHARED 1
 #define LX_MAP_PRIVATE 2
 #define LX_MAP_FIXED 0x10
 #define LX_MAP_ANONYMOUS 0x20
+#define LX_MAP_DENYWRITE 0x800
 #define LX_MAP_FIXED_NOREPLACE 0x100000
 
 static const ULONG Protection[] = {PAGE_NOACCESS, PAGE_READONLY,     PAGE_READWRITE,         PAGE_READWRITE,
@@ -368,43 +381,28 @@ PrivateProtection(ULONG Prot)
 }
 
 static NTSTATUS
-PrivateSection(PVOID *Address, SIZE_T Length, ULONG Prot, HANDLE File, ULONGLONG Offset, BOOLEAN Fixed)
+MapPrivateView(HANDLE Section, PVOID *Address, SIZE_T Bytes, ULONGLONG Offset, ULONG Access, BOOLEAN Fixed)
 {
     LARGE_INTEGER Start;
-    IO_STATUS_BLOCK Io;
-    FILE_STANDARD_INFORMATION Info;
-    SIZE_T Bytes;
-    HANDLE Section;
-    NTSTATUS Status;
     PVOID Base = *Address;
     LX_PRIVATE *View;
-    ULONG Access = PrivateProtection(Prot);
+    NTSTATUS Status;
 
-    if ((Offset & (MM_ALLOCATION_GRANULARITY - 1)) ||
-        ((ULONG_PTR)Base & (MM_ALLOCATION_GRANULARITY - 1)) || !Prot)
-        return STATUS_NOT_SUPPORTED;
-    Status = NtQueryInformationFile(File, &Io, &Info, sizeof(Info), FileStandardInformation);
-    if (!NT_SUCCESS(Status) || Info.EndOfFile.QuadPart <= Offset + Length - PAGE_SIZE)
-        return STATUS_NOT_SUPPORTED;
-    Bytes = min(Length, (ULONGLONG)Info.EndOfFile.QuadPart - Offset);
     View = RtlAllocateHeap(RtlGetProcessHeap(), 0, sizeof(*View));
     if (!View)
         return STATUS_NO_MEMORY;
-    Start.QuadPart = Offset;
-    Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, NULL, NULL, Access, SEC_COMMIT, File);
-    if (NT_SUCCESS(Status))
+    do
     {
-        do
-        {
-            SIZE_T Size = Bytes;
-            Status = NtMapViewOfSection(Section, NtCurrentProcess(), &Base, 0, 0, &Start, &Size,
-                                        ViewShare, 0, Access);
-            if (NT_SUCCESS(Status) || !Base || Fixed)
-                break;
-            Base = NULL;
-        } while (TRUE);
-        NtClose(Section);
-    }
+        SIZE_T Size = Bytes;
+        /* File views may start on a page boundary inside an ELF image. */
+        ULONG Flags = ((ULONG_PTR)Base | Offset) & (MM_ALLOCATION_GRANULARITY - 1) ? MEM_DOS_LIM : 0;
+        Start.QuadPart = Offset;
+        Status = NtMapViewOfSection(Section, NtCurrentProcess(), &Base, 0, 0, &Start, &Size,
+                                    ViewShare, Flags, Access);
+        if (NT_SUCCESS(Status) || !Base || Fixed)
+            break;
+        Base = NULL;
+    } while (TRUE);
     if (!NT_SUCCESS(Status))
     {
         RtlFreeHeap(RtlGetProcessHeap(), 0, View);
@@ -412,9 +410,152 @@ PrivateSection(PVOID *Address, SIZE_T Length, ULONG Prot, HANDLE File, ULONGLONG
     }
     View->Next = PrivateViews;
     View->Base = *Address = Base;
-    View->Length = Length;
+    View->Length = ROUND_TO_PAGES(Bytes);
     PrivateViews = View;
     return STATUS_SUCCESS;
+}
+
+/* The dynamic linker initially maps the whole DSO with the first load's
+ * protection. Use separate data views at the subsequent PT_LOAD addresses
+ * so MAP_FIXED can replace each one without faulting in the other loads.
+ * The initial mapping still exposes file offsets, not relocated image data. */
+static NTSTATUS
+MapElfViews(HANDLE File, HANDLE Section, PVOID *Address, SIZE_T Length, SIZE_T Bytes, ULONG Access)
+{
+    HANDLE Image;
+    ELF_IMAGE_INFORMATION Info;
+    LX_PHDR *Headers;
+    LX_PRIVATE *Previous = PrivateViews;
+    PVOID Base = NULL, Part;
+    SIZE_T Size = Length, Offset = 0, FileEnd = ROUND_TO_PAGES(Bytes);
+    NTSTATUS Status;
+    ULONG i;
+
+    Status = NtCreateSection(&Image, SECTION_QUERY, NULL, NULL, PAGE_READONLY, SEC_IMAGE, File);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = NtQuerySection(Image, SectionElfImageInformation, &Info, sizeof(Info), NULL);
+    if (!NT_SUCCESS(Status) || Info.Type != ET_DYN || Info.ImageSize != Length ||
+        Info.PhEntSize != sizeof(*Headers))
+    {
+        NtClose(Image);
+        return STATUS_NOT_SUPPORTED;
+    }
+    Headers = RtlAllocateHeap(RtlGetProcessHeap(), 0, Info.PhNum * sizeof(*Headers));
+    if (!Headers)
+    {
+        NtClose(Image);
+        return STATUS_NO_MEMORY;
+    }
+    Status = NtQuerySection(Image, SectionElfProgramHeaders, Headers, Info.PhNum * sizeof(*Headers), NULL);
+    NtClose(Image);
+    if (!NT_SUCCESS(Status))
+        goto Done;
+
+    /* Keep the zero-filled tail beyond EOF as private memory. */
+    Status = NtAllocateVirtualMemory(NtCurrentProcess(), &Base, 0, &Size, MEM_RESERVE, Access);
+    if (!NT_SUCCESS(Status))
+        goto Done;
+    if (FileEnd < Length)
+    {
+        Part = (PUCHAR)Base + FileEnd;
+        Size = Length - FileEnd;
+        Status = NtAllocateVirtualMemory(NtCurrentProcess(), &Part, 0, &Size, MEM_COMMIT, Access);
+        if (!NT_SUCCESS(Status))
+            goto Release;
+    }
+    Size = FileEnd;
+    Status = NtFreeVirtualMemory(NtCurrentProcess(), &Base, &Size, MEM_RELEASE);
+    if (!NT_SUCCESS(Status))
+        goto Release;
+
+    for (i = 0; Offset < FileEnd; ++i)
+    {
+        SIZE_T End = FileEnd;
+        if (i < Info.PhNum)
+        {
+            if (Headers[i].p_type != PT_LOAD)
+                continue;
+            End = ALIGN_DOWN_BY(Headers[i].p_vaddr - Info.ImageBase, PAGE_SIZE);
+            if (End <= Offset || End >= FileEnd)
+                continue;
+        }
+        Part = (PUCHAR)Base + Offset;
+        Status = MapPrivateView(Section, &Part, min(End, Bytes) - Offset, Offset, Access, TRUE);
+        if (!NT_SUCCESS(Status))
+        {
+            while (PrivateViews != Previous)
+            {
+                LX_PRIVATE *View = PrivateViews;
+                PrivateViews = View->Next;
+                NtUnmapViewOfSection(NtCurrentProcess(), View->Base);
+                RtlFreeHeap(RtlGetProcessHeap(), 0, View);
+            }
+            if (FileEnd == Length)
+                goto Done;
+            Base = (PUCHAR)Base + FileEnd;
+            goto Release;
+        }
+        Offset = End;
+    }
+    *Address = Base;
+    goto Done;
+
+Release:
+    Size = 0;
+    NtFreeVirtualMemory(NtCurrentProcess(), &Base, &Size, MEM_RELEASE);
+Done:
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Headers);
+    return Status;
+}
+
+static NTSTATUS
+PrivateSection(PVOID *Address, SIZE_T Length, ULONG Prot, HANDLE File, ULONGLONG Offset, BOOLEAN Fixed,
+               BOOLEAN Image)
+{
+    IO_STATUS_BLOCK Io;
+    FILE_STANDARD_INFORMATION Info;
+    SIZE_T Bytes;
+    HANDLE Section;
+    NTSTATUS Status;
+    ULONG Access = PrivateProtection(Prot);
+
+    /* Writable relocation targets need private storage before the linker
+     * changes their protection for RELRO. */
+    if (!Prot || (Fixed && (Prot & 2)) || ((ULONG_PTR)*Address & (PAGE_SIZE - 1)))
+        return STATUS_NOT_SUPPORTED;
+    Status = NtQueryInformationFile(File, &Io, &Info, sizeof(Info), FileStandardInformation);
+    if (!NT_SUCCESS(Status) || Info.EndOfFile.QuadPart <= Offset)
+        return STATUS_NOT_SUPPORTED;
+    Bytes = min(Length, (ULONGLONG)Info.EndOfFile.QuadPart - Offset);
+    if (ROUND_TO_PAGES(Bytes) < Length && !Image)
+        return STATUS_NOT_SUPPORTED;
+    if (Prot & 4)
+    {
+        /* Reopen the same file object, even if the path has been renamed. */
+        OBJECT_ATTRIBUTES Attributes;
+        UNICODE_STRING Name = RTL_CONSTANT_STRING(L"");
+        HANDLE Executable;
+
+        InitializeObjectAttributes(&Attributes, &Name, 0, File, NULL);
+        Status = NtOpenFile(&Executable, FILE_READ_DATA | FILE_EXECUTE, &Attributes, &Io,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_NON_DIRECTORY_FILE);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, NULL, NULL, Access, SEC_COMMIT, Executable);
+        NtClose(Executable);
+    }
+    else
+        Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, NULL, NULL, Access, SEC_COMMIT, File);
+    if (NT_SUCCESS(Status))
+    {
+        if (Image)
+            Status = MapElfViews(File, Section, Address, Length, Bytes, Access);
+        if ((!Image || !NT_SUCCESS(Status)) && ROUND_TO_PAGES(Bytes) == Length)
+            Status = MapPrivateView(Section, Address, Bytes, Offset, Access, Fixed);
+        NtClose(Section);
+    }
+    return Status;
 }
 
 /* NT unmaps a section as a unit. Preserve private changes and per-region
@@ -469,7 +610,7 @@ DetachSection(LX_PRIVATE **Link, BOOLEAN Discard)
     {
         SIZE_T Length = Size;
         Status = NtAllocateVirtualMemory(NtCurrentProcess(), (PVOID *)&Base, 0, &Size,
-                                         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                                         MEM_RESERVE | MEM_COMMIT | MEM_DOS_LIM, PAGE_READWRITE);
         if (!NT_SUCCESS(Status))
             goto Done;
         RtlCopyMemory(Base, Snapshot, Length);
@@ -692,10 +833,26 @@ MapMemory(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGL
             Status = STATUS_OBJECT_NAME_COLLISION;
         goto Done;
     }
-    if (File && !Id && NT_SUCCESS(PrivateSection(&Base, Length, Prot, File, Offset, Fixed)))
+    if (Fixed && !(Flags & LX_MAP_FIXED_NOREPLACE))
     {
-        Status = STATUS_SUCCESS;
-        goto Done;
+        LX_PRIVATE **Link = PrivateAt(Base);
+        if (*Link && (*Link)->Base == Base && (*Link)->Length <= Length)
+        {
+            Result = UnmapMemory(Base, Length);
+            if (Result)
+            {
+                if (File)
+                    NtClose(File);
+                return Result;
+            }
+        }
+    }
+    if (File && !Id)
+    {
+        BOOLEAN Image = !Base && !Fixed && !Offset && Prot == 1 && (Flags & LX_MAP_DENYWRITE);
+        Status = PrivateSection(&Base, Length, Prot, File, Offset, Fixed, Image);
+        if (NT_SUCCESS(Status))
+            goto Done;
     }
     Size = Length;
     if (Fixed)
@@ -775,15 +932,7 @@ MapMemory(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGL
             goto Populate;
         }
         if ((ULONG_PTR)Base & (MM_ALLOCATION_GRANULARITY - 1))
-        {
-            SIZE_T Prefix = (ULONG_PTR)Base & (MM_ALLOCATION_GRANULARITY - 1);
-            PVOID Reserve = (PUCHAR)Base - Prefix;
-            SIZE_T Total = Length + Prefix;
-            Status = NtAllocateVirtualMemory(NtCurrentProcess(), &Reserve, 0, &Total, Allocation, Access);
-            if (NT_SUCCESS(Status))
-                Status = NtFreeVirtualMemory(NtCurrentProcess(), &Reserve, &Prefix, MEM_RELEASE);
-            goto Populate;
-        }
+            Allocation |= MEM_DOS_LIM;
     }
     else if ((ULONG_PTR)Base & (MM_ALLOCATION_GRANULARITY - 1))
         Base = NULL;

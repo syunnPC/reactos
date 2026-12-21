@@ -4709,6 +4709,7 @@ NtAllocateVirtualMemory(IN HANDLE ProcessHandle,
     PMMSUPPORT AddressSpace;
     PVOID PBaseAddress;
     ULONG_PTR PRegionSize, StartingAddress, EndingAddress;
+    ULONG_PTR Alignment = MM_VIRTMEM_GRANULARITY;
     ULONG_PTR HighestAddress = (ULONG_PTR)MM_HIGHEST_VAD_ADDRESS;
     PEPROCESS CurrentProcess = PsGetCurrentProcess();
     KPROCESSOR_MODE PreviousMode = KeGetPreviousMode();
@@ -4727,6 +4728,14 @@ NtAllocateVirtualMemory(IN HANDLE ProcessHandle,
     {
         DPRINT1("Too many zero bits\n");
         return STATUS_INVALID_PARAMETER_3;
+    }
+
+    /* Match the page alignment of section views when reserving a gap
+     * between them. Ordinary NT reservations retain 64 KiB alignment. */
+    if ((AllocationType & (MEM_RESERVE | MEM_DOS_LIM)) == (MEM_RESERVE | MEM_DOS_LIM))
+    {
+        Alignment = PAGE_SIZE;
+        AllocationType &= ~MEM_DOS_LIM;
     }
 
     /* Check for valid Allocation Types */
@@ -4965,13 +4974,8 @@ NtAllocateVirtualMemory(IN HANDLE ProcessHandle,
         }
         else
         {
-            //
-            // This is a reservation, so compute the starting address on the
-            // expected 64KB granularity, and see where the ending address will
-            // fall based on the aligned address and the passed in region size
-            //
             EndingAddress = ((ULONG_PTR)PBaseAddress + PRegionSize - 1) | (PAGE_SIZE - 1);
-            PRegionSize = EndingAddress + 1 - ROUND_DOWN((ULONG_PTR)PBaseAddress, _64K);
+            PRegionSize = EndingAddress + 1 - ROUND_DOWN((ULONG_PTR)PBaseAddress, Alignment);
             StartingAddress = (ULONG_PTR)PBaseAddress;
         }
 
@@ -5009,7 +5013,7 @@ NtAllocateVirtualMemory(IN HANDLE ProcessHandle,
                                &StartingAddress,
                                PRegionSize,
                                HighestAddress,
-                               MM_VIRTMEM_GRANULARITY,
+                               Alignment,
                                AllocationType);
         if (!NT_SUCCESS(Status))
         {
