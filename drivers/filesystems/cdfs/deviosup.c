@@ -365,7 +365,17 @@ Return Value:
         CdCreateUserMdl( IrpContext, ByteCount, TRUE, IoWriteAccess );
     }
 
-    CdMapUserBuffer( IrpContext, &UserBuffer);
+    // Aligned file reads pass the original MDL down without touching its data.
+    // Directory cache hits and synthesized audio files need a system address.
+    if ((SafeNodeType( Fcb ) == CDFS_NTC_FCB_INDEX) ||
+        (SafeNodeType( Fcb ) == CDFS_NTC_FCB_PATH_TABLE)) {
+
+        CdMapUserBuffer( IrpContext, &UserBuffer);
+
+    } else {
+
+        UserBuffer = MmGetMdlVirtualAddress( IrpContext->Irp->MdlAddress );
+    }
 
     //
     //  Special case the root directory and path table for a music volume.
@@ -1639,12 +1649,11 @@ Return Value:
             }
 
             //
-            //  Remember the offset and the number of bytes out of
-            //  the transfer buffer to copy into the user's buffer.
-            //  We will truncate the current read to end on a sector
-            //  boundary.
+            //  Only a partial sector needs a CPU copy after completion.
             //
 
+            CdMapUserBuffer( IrpContext, &ThisIoRun->UserBuffer );
+            ThisIoRun->UserBuffer = Add2Ptr( ThisIoRun->UserBuffer, CurrentUserBufferOffset, PVOID );
             ThisIoRun->TransferBufferOffset = SectorOffset( DiskOffset );
 
             //
@@ -2514,6 +2523,7 @@ Return Value:
     ULONG Index;
     PCD_SECTOR_CACHE_CHUNK Buffer;
     BOOLEAN Result = FALSE;
+    BOOLEAN Exclusive = FALSE;
 
     PAGED_CODE();
 
@@ -2557,6 +2567,12 @@ Return Value:
 
             if (NULL != Buffer) {
 
+                if (Exclusive) {
+
+                    CdConvertCacheToShared( IrpContext);
+                    Exclusive = FALSE;
+                }
+
                 BufferSectorOffset = Lbn - Buffer->BaseLbn;
                 Found = Min( CD_SEC_CHUNK_BLOCKS - BufferSectorOffset, Remaining);
 
@@ -2587,8 +2603,20 @@ Return Value:
             //  resource exclusive while we do so.
             //
 
-            CdReleaseCache( IrpContext);
-            CdAcquireCacheForUpdate( IrpContext);
+            if (!Exclusive) {
+
+                CdReleaseCache( IrpContext);
+                CdAcquireCacheForUpdate( IrpContext);
+                Exclusive = TRUE;
+
+                // Verify or another reader may have changed the cache.
+                if (NULL == Vcb->SectorCacheBuffer) {
+
+                    CdRaiseStatus( IrpContext, STATUS_VERIFY_REQUIRED);
+                }
+
+                continue;
+            }
 #if DBG
             Vcb->SecCacheMisses += 1;
 #endif
@@ -2739,14 +2767,12 @@ Return Value:
             }
 
             //
-            //  Update the buffer information, and drop the cache resource to shared
-            //  to allow in reads.
+            //  Publish the chunk. The next lookup downgrades to shared access.
             //
 
             Buffer->BaseLbn = StartBlock;
             Vcb->SecCacheLRUChunkIndex = (Vcb->SecCacheLRUChunkIndex + 1) % CD_SEC_CACHE_CHUNKS;
 
-            CdConvertCacheToShared( IrpContext);
 #if DBG
             JustRead = TRUE;
 #endif
@@ -3310,7 +3336,9 @@ Return Value:
         (NULL != Fcb->Vcb->SectorCacheBuffer) &&
         (VcbMounted == IrpContext->Vcb->VcbCondition)) {
 
-        if (CdReadDirDataThroughCache( IrpContext, Run )) {
+        // Send large contiguous directory reads straight to the original MDL.
+        if ((Run->DiskByteCount < CD_SEC_CHUNK_BLOCKS * SECTOR_SIZE) &&
+            CdReadDirDataThroughCache( IrpContext, Run )) {
 
             if (FlagOn( IrpContext->Flags, IRP_CONTEXT_FLAG_WAIT)) {
 

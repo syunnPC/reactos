@@ -13,148 +13,65 @@
 #define NDEBUG
 #include <debug.h>
 
-extern LARGE_INTEGER HalpCpuClockFrequency;
-
-/* HAL profiling variables */
-BOOLEAN HalIsProfiling = FALSE;
-ULONGLONG HalCurProfileInterval = 10000000;
-ULONGLONG HalMinProfileInterval = 1000;
-ULONGLONG HalMaxProfileInterval = 10000000;
-
-/* TIMER FUNCTIONS ************************************************************/
+/* A single local timer drives both clock and time profiling. Only the
+ * clock ISR programs the timer, including while profiling is stopped. */
+static ULONG HalpRequestedProfileInterval = 10000000;
+volatile ULONG HalpProfileInterval;
 
 VOID
-NTAPI
-ApicSetTimerInterval(ULONG MicroSeconds)
+HalpSampleProfile(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ ULONG Increment)
 {
-    LVT_REGISTER LvtEntry;
-    ULONGLONG TimerInterval;
+    static ULONG Elapsed[MAXIMUM_PROCESSORS];
+    ULONG Cpu = KeGetCurrentProcessorNumber();
+    ULONG Interval = HalpProfileInterval;
+    KIRQL OldIrql;
 
-    /* Calculate the Timer interval */
-    TimerInterval = HalpCpuClockFrequency.QuadPart * MicroSeconds / 1000000;
+    if (!Interval)
+        return;
 
-    /* Set the count interval */
-    ApicWrite(APIC_TICR, (ULONG)TimerInterval);
-
-    /* Set to periodic / masked */
-    LvtEntry.Long = 0;
-    LvtEntry.TimerMode = 1;
-    LvtEntry.Vector = APIC_PROFILE_VECTOR;
-    LvtEntry.Mask = 1;
-    ApicWrite(APIC_TMRLVTR, LvtEntry.Long);
-
-}
-
-VOID
-NTAPI
-ApicInitializeTimer(ULONG Cpu)
-{
-
-    /* Initialize the TSC */
-    //HalpInitializeTsc();
-
-    /* Set clock multiplier to 1 */
-    ApicWrite(APIC_TDCR, TIMER_DV_DivideBy1);
-
-    ApicSetTimerInterval(1000);
-
-// KeSetTimeIncrement
+    Elapsed[Cpu] += Increment;
+    if (Elapsed[Cpu] >= Interval)
+    {
+        Elapsed[Cpu] %= Interval;
+        KeRaiseIrql(APIC_PROFILE_LEVEL, &OldIrql);
+        KeProfileInterruptWithSource(TrapFrame, ProfileTime);
+        KeLowerIrql(OldIrql);
+    }
 }
 
 VOID
 FASTCALL
 HalpProfileInterruptHandler(_In_ PKTRAP_FRAME TrapFrame)
 {
-    KeProfileInterruptWithSource(TrapFrame, ProfileTime);
+    /* A profile vector may still be pending at boot. */
     ApicWrite(APIC_EOI, 0);
-}
-
-
-/* PUBLIC FUNCTIONS ***********************************************************/
-
-VOID
-NTAPI
-HalInitializeProfiling(VOID)
-{
-    KeGetPcr()->HalReserved[HAL_PROFILING_INTERVAL] = HalCurProfileInterval;
-    KeGetPcr()->HalReserved[HAL_PROFILING_MULTIPLIER] = 1; /* TODO: HACK */
 }
 
 VOID
 NTAPI
 HalStartProfileInterrupt(IN KPROFILE_SOURCE ProfileSource)
 {
-    LVT_REGISTER LvtEntry;
-
-    /* Only handle ProfileTime */
     if (ProfileSource == ProfileTime)
-    {
-        /* OK, we are profiling now */
-        HalIsProfiling = TRUE;
-
-        /* Set interrupt interval */
-        ApicWrite(APIC_TICR, KeGetPcr()->HalReserved[HAL_PROFILING_INTERVAL]);
-
-        /* Unmask it */
-        LvtEntry.Long = 0;
-        LvtEntry.TimerMode = 1;
-        LvtEntry.Vector = APIC_PROFILE_VECTOR;
-        LvtEntry.Mask = 0;
-        ApicWrite(APIC_TMRLVTR, LvtEntry.Long);
-    }
+        HalpProfileInterval = HalpRequestedProfileInterval;
 }
 
 VOID
 NTAPI
 HalStopProfileInterrupt(IN KPROFILE_SOURCE ProfileSource)
 {
-    LVT_REGISTER LvtEntry;
-
-    /* Only handle ProfileTime */
     if (ProfileSource == ProfileTime)
-    {
-        /* We are not profiling */
-        HalIsProfiling = FALSE;
-
-        /* Mask interrupt */
-        LvtEntry.Long = 0;
-        LvtEntry.TimerMode = 1;
-        LvtEntry.Vector = APIC_PROFILE_VECTOR;
-        LvtEntry.Mask = 1;
-        ApicWrite(APIC_TMRLVTR, LvtEntry.Long);
-    }
+        HalpProfileInterval = 0;
 }
 
 ULONG_PTR
 NTAPI
 HalSetProfileInterval(IN ULONG_PTR Interval)
 {
-    ULONGLONG TimerInterval;
-    ULONGLONG FixedInterval;
+    ULONG NewInterval = (ULONG)min(max(Interval, 1000), 10000000);
+    ULONG OldInterval = InterlockedExchange((PLONG)&HalpRequestedProfileInterval, NewInterval);
 
-    FixedInterval = (ULONGLONG)Interval;
-
-    /* Check bounds */
-    if (FixedInterval < HalMinProfileInterval)
-    {
-        FixedInterval = HalMinProfileInterval;
-    }
-    else if (FixedInterval > HalMaxProfileInterval)
-    {
-        FixedInterval = HalMaxProfileInterval;
-    }
-
-    /* Remember interval */
-    HalCurProfileInterval = FixedInterval;
-
-    /* Recalculate interval for APIC */
-    TimerInterval = FixedInterval * KeGetPcr()->HalReserved[HAL_PROFILING_MULTIPLIER] / HalMaxProfileInterval;
-
-    /* Remember recalculated interval in PCR */
-    KeGetPcr()->HalReserved[HAL_PROFILING_INTERVAL] = (ULONG)TimerInterval;
-
-    /* And set it */
-    ApicWrite(APIC_TICR, (ULONG)TimerInterval);
-
-    return Interval;
+    InterlockedCompareExchange((PLONG)&HalpProfileInterval, NewInterval, OldInterval);
+    return NewInterval;
 }

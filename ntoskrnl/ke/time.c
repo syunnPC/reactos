@@ -89,8 +89,11 @@ KeUpdateSystemTime(IN PKTRAP_FRAME TrapFrame,
         DbgBreakPointWithStatus(DBG_STATUS_CONTROL_C);
     }
 
-    /* Check for full tick */
-    if (OldTickOffset <= (LONG)Increment)
+    /* A delayed clock interrupt can account for several full ticks. */
+    if (OldTickOffset > (LONG)Increment)
+        Prcb->InterruptCount++;
+
+    while (OldTickOffset <= (LONG)Increment)
     {
         /* Update the system time */
         CurrentTime.QuadPart = *(ULONGLONG*)&SharedUserData->SystemTime;
@@ -109,14 +112,10 @@ KeUpdateSystemTime(IN PKTRAP_FRAME TrapFrame,
 
         /* Reset the tick offset */
         KiTickOffset += KeMaximumIncrement;
+        OldTickOffset += KeMaximumIncrement;
 
         /* Update processor/thread runtime */
         KeUpdateRunTime(TrapFrame, Irql);
-    }
-    else
-    {
-        /* Increase interrupt count only */
-        Prcb->InterruptCount++;
     }
 
 #ifdef _M_IX86 // x86 optimization
@@ -229,8 +228,9 @@ KeUpdateRunTime(IN PKTRAP_FRAME TrapFrame,
         }
     }
 
-    /* Decrement the thread quantum */
-    Thread->Quantum -= CLOCK_QUANTUM_DECREMENT;
+    /* Do not wrap an expired quantum while accounting for delayed ticks. */
+    if (Thread->Quantum > 0)
+        Thread->Quantum -= CLOCK_QUANTUM_DECREMENT;
 
     /* Check if the time expired */
     if ((Thread->Quantum <= 0) && (Thread != Prcb->IdleThread))

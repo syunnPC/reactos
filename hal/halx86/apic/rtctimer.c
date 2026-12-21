@@ -13,86 +13,109 @@
 
 #include <hal.h>
 #include "apicp.h"
+#include "tsc.h"
 #include <smp.h>
 #define NDEBUG
 #include <debug.h>
 
-/* GLOBALS ********************************************************************/
+#define CLOCK_MIN_RATE 6    /* 1024 Hz */
+#define CLOCK_MAX_RATE 10   /* 64 Hz */
+#define CLOCK_TICK 156250   /* 100 ns units */
+#define MSR_TSC_DEADLINE 0x6E0
 
-static const UCHAR RtcMinimumClockRate = 6;  /* Minimum rate  6: 1024 Hz / 0.97 ms */
-static const UCHAR RtcMaximumClockRate = 10; /* Maximum rate 10: 64 Hz / 15.6 ms */
-static UCHAR HalpCurrentClockRate = 10;  /* Initial rate  10: 64 Hz / 15.6 ms */
-static ULONG HalpCurrentTimeIncrement;
-static ULONG HalpMinimumTimeIncrement;
-static ULONG HalpMaximumTimeIncrement;
-static ULONG HalpCurrentFractionalIncrement;
-static ULONG HalpRunningFraction;
-static BOOLEAN HalpSetClockRate;
-static UCHAR HalpNextClockRate;
-
-/*!
-    \brief Converts the CMOS RTC rate into the time increment in 0.1ns intervals.
-
-    Rate Frequency Interval (ms) Precise increment (0.1ns)
-    ------------------------------------------------------
-     0   disabled
-     1   32768      0.03052            305,175
-     2   16384      0.06103            610,351
-     3    8192      0.12207          1,220,703
-     4    4096      0.24414          2,441,406
-     5    2048      0.48828          4,882,812
-     6    1024      0.97656          9,765,625 <- minimum
-     7     512      1.95313         19,531,250
-     8     256      3.90625         39,062,500
-     9     128      7.8125          78,125,000
-    10      64     15.6250         156,250,000 <- maximum / default
-    11      32     31.25           312,500,000
-    12      16     62.5            625,000,000
-    13       8    125            1,250,000,000
-    14       4    250            2,500,000,000
-    15       2    500            5,000,000,000
-
-*/
-FORCEINLINE
-ULONG
-RtcClockRateToPreciseIncrement(UCHAR Rate)
+typedef struct DECLSPEC_CACHEALIGN _HALP_CLOCK
 {
-    /* Calculate frequency */
-    ULONG Frequency = 32768 >> (Rate - 1);
+    ULONG64 Deadline;
+    ULONG64 Period;
+    ULONG Fraction;
+    ULONG RunTime;
+    UCHAR Rate;
+    BOOLEAN UseDeadline;
+    BOOLEAN StableTsc;
+} HALP_CLOCK, *PHALP_CLOCK;
 
-    /* Calculate interval in 0.1ns interval: Interval = (1 / Frequency) * 10,000,000,000 */
-    return 10000000000ULL / Frequency;
+static HALP_CLOCK HalpClocks[MAXIMUM_PROCESSORS];
+static volatile UCHAR HalpRequestedRate = CLOCK_MAX_RATE;
+
+/* RTC rate codes also describe the local clock periods. Carry 1/128 of a
+ * 100 ns unit so all supported periods, including profiling, are exact. */
+static ULONG
+HalpClockPeriod(UCHAR Rate)
+{
+    return (CLOCK_TICK * 128) >> (CLOCK_MAX_RATE - Rate);
 }
 
-VOID
-RtcSetClockRate(UCHAR ClockRate)
+static UCHAR
+HalpGetClockRate(VOID)
+{
+    UCHAR Rate = HalpRequestedRate;
+    ULONG Interval = HalpProfileInterval;
+    UCHAR Limit = HalpApicTimerFrequency ? 2 : CLOCK_MIN_RATE;
+
+    if (Interval)
+    {
+        while (Rate > Limit && HalpClockPeriod(Rate) > Interval * 128)
+            --Rate;
+    }
+    return Rate;
+}
+
+static VOID
+HalpSetRtcRate(UCHAR Rate)
 {
     UCHAR RegisterA;
-    ULONG PreciseIncrement;
 
-    /* Update the global values */
-    HalpCurrentClockRate = ClockRate;
-    PreciseIncrement = RtcClockRateToPreciseIncrement(ClockRate);
-    HalpCurrentTimeIncrement = PreciseIncrement / 1000;
-    HalpCurrentFractionalIncrement = PreciseIncrement % 1000;
-
-    /* Acquire CMOS lock */
     HalpAcquireCmosSpinLock();
-
-    // TODO: disable NMI
-
-    /* Read value of register A */
     RegisterA = HalpReadCmos(RTC_REGISTER_A);
-
-    /* Change lower 4 bits to new rate */
-    RegisterA &= 0xF0;
-    RegisterA |= ClockRate;
-
-    /* Write the new value */
-    HalpWriteCmos(RTC_REGISTER_A, RegisterA);
-
-    /* Release CMOS lock */
+    HalpWriteCmos(RTC_REGISTER_A, (RegisterA & 0xF0) | Rate);
     HalpReleaseCmosSpinLock();
+}
+
+static VOID
+HalpProgramClock(PHALP_CLOCK Clock, UCHAR Rate)
+{
+    ULONG Frequency = 32768 >> (Rate - 1);
+
+    Clock->Rate = Rate;
+    Clock->Period = (HalpCpuClockFrequency.QuadPart + Frequency / 2) / Frequency;
+    if (!Clock->UseDeadline)
+        ApicWrite(APIC_TICR, (HalpApicTimerFrequency + Frequency / 2) / Frequency);
+}
+
+CODE_SEG("INIT")
+VOID
+NTAPI
+ApicInitializeTimer(ULONG Cpu)
+{
+    PHALP_CLOCK Clock = &HalpClocks[Cpu];
+    LVT_REGISTER Lvt = {0};
+    int Info[4];
+
+    __cpuid(Info, 0x80000000);
+    if ((ULONG)Info[0] >= 0x80000007)
+    {
+        __cpuid(Info, 0x80000007);
+        Clock->StableTsc = !!(Info[3] & (1 << 8));
+    }
+
+    __cpuid(Info, 1);
+    Clock->UseDeadline = Clock->StableTsc && (Info[2] & (1 << 24));
+    /* A virtual TSC can keep running while the vCPU is descheduled. */
+    if (Info[2] & (1U << 31))
+        Clock->StableTsc = TRUE;
+
+    Lvt.Vector = APIC_CLOCK_VECTOR;
+    Lvt.TimerMode = Clock->UseDeadline ? 2 : 1;
+    ApicWrite(APIC_TDCR, TIMER_DV_DivideBy16);
+    ApicWrite(APIC_TMRLVTR, Lvt.Long);
+    HalpProgramClock(Clock, HalpGetClockRate());
+    Clock->Deadline = __rdtsc() + Clock->Period;
+    if (Clock->UseDeadline)
+    {
+        /* Order the xAPIC MMIO mode change before writing the deadline. */
+        KeMemoryBarrier();
+        __writemsr(MSR_TSC_DEADLINE, Clock->Deadline);
+    }
 }
 
 CODE_SEG("INIT")
@@ -100,108 +123,142 @@ VOID
 NTAPI
 HalpInitializeClock(VOID)
 {
-    ULONG_PTR EFlags;
+    ULONG_PTR Flags = __readeflags();
     UCHAR RegisterB;
 
-    /* Save EFlags and disable interrupts */
-    EFlags = __readeflags();
     _disable();
+    KeSetTimeIncrement(CLOCK_TICK, HalpClockPeriod(CLOCK_MIN_RATE) / 128);
 
-    // TODO: disable NMI
-
-    /* Acquire CMOS lock */
     HalpAcquireCmosSpinLock();
-
-    /* Enable the periodic interrupt in the CMOS */
     RegisterB = HalpReadCmos(RTC_REGISTER_B);
-    HalpWriteCmos(RTC_REGISTER_B, RegisterB | RTC_REG_B_PI);
-
-    /* Don't leave already pending */
-    HalpReadCmos(RTC_REGISTER_C);
-    HalpReadCmos(RTC_REGISTER_D);
-
-    /* Release CMOS lock */
-    HalpReleaseCmosSpinLock();
-
-    /* Set initial rate */
-    RtcSetClockRate(HalpCurrentClockRate);
-
-    /* Restore interrupt state */
-    __writeeflags(EFlags);
-
-    /* Calculate minumum and maximum increment */
-    HalpMinimumTimeIncrement = RtcClockRateToPreciseIncrement(RtcMinimumClockRate) / 1000;
-    HalpMaximumTimeIncrement = RtcClockRateToPreciseIncrement(RtcMaximumClockRate) / 1000;
-
-    /* Notify the kernel about the maximum and minimum increment */
-    KeSetTimeIncrement(HalpMaximumTimeIncrement, HalpMinimumTimeIncrement);
-
-    /* Enable the timer interrupt */
-    HalEnableSystemInterrupt(APIC_CLOCK_VECTOR, CLOCK_LEVEL, Latched);
-
-    /* The pin is edge triggered */
-    HalpAcquireCmosSpinLock();
+    if (HalpApicTimerFrequency)
+        RegisterB &= ~RTC_REG_B_PI;
+    else
+        RegisterB |= RTC_REG_B_PI;
+    HalpWriteCmos(RTC_REGISTER_B, RegisterB);
     HalpReadCmos(RTC_REGISTER_C);
     HalpReleaseCmosSpinLock();
 
-    DPRINT1("Clock initialized\n");
+    if (HalpApicTimerFrequency)
+    {
+        ApicInitializeTimer(0);
+        DPRINT1("APIC timer: %lu Hz, TSC %I64d Hz, %s\n",
+                HalpApicTimerFrequency, HalpCpuClockFrequency.QuadPart,
+                HalpClocks[0].UseDeadline ? "TSC deadline" : "periodic");
+    }
+    else
+    {
+        HalpClocks[0].Rate = CLOCK_MAX_RATE;
+        HalpSetRtcRate(CLOCK_MAX_RATE);
+        HalEnableSystemInterrupt(APIC_CLOCK_VECTOR, CLOCK_LEVEL, Latched);
+        HalpReadCmos(RTC_REGISTER_C);
+        DPRINT1("Clock initialized using RTC\n");
+    }
+    __writeeflags(Flags);
+}
+
+static ULONG
+HalpAdvanceLocalClock(PHALP_CLOCK Clock, UCHAR Rate)
+{
+    ULONG64 Now, Missed;
+    ULONG Periods = 1;
+
+    if (Clock->StableTsc)
+    {
+        Now = __rdtsc();
+        /* Coalesced interrupts count as elapsed periods. Bound catch-up to
+         * one second after a debugger stop or a suspended virtual machine. */
+        if ((LONG64)(Now - Clock->Deadline) >= (LONG64)Clock->Period)
+        {
+            Missed = (Now - Clock->Deadline) / Clock->Period;
+            Periods += (ULONG)min(Missed, (32768U >> (Clock->Rate - 1)) - 1);
+            Clock->Deadline += Missed * Clock->Period;
+        }
+        else if ((LONG64)(Clock->Deadline - Now) > (LONG64)(Clock->Period / 2))
+        {
+            /* An already pending periodic interrupt was accounted for. */
+            if (Clock->UseDeadline)
+                __writemsr(MSR_TSC_DEADLINE, Clock->Deadline);
+            return 0;
+        }
+    }
+
+    /* Charge the completed periods at the old rate on each CPU. */
+    if (Rate != Clock->Rate)
+        HalpProgramClock(Clock, Rate);
+    Clock->Deadline += Clock->Period;
+    if (Clock->UseDeadline)
+        __writemsr(MSR_TSC_DEADLINE, Clock->Deadline);
+
+    return Periods;
 }
 
 VOID
 FASTCALL
 HalpClockInterruptHandler(IN PKTRAP_FRAME TrapFrame)
 {
-    ULONG LastIncrement;
+    PHALP_CLOCK Clock;
+    ULONG Cpu, Increment, Period;
+    UCHAR Rate;
     KIRQL Irql;
 
-    /* Enter trap */
     KiEnterInterruptTrap(TrapFrame);
 #ifdef _M_AMD64
-    /* This is for debugging */
     TrapFrame->ErrorCode = 0xc10c4;
 #endif
-
-    /* Start the interrupt */
     if (!HalBeginSystemInterrupt(CLOCK_LEVEL, APIC_CLOCK_VECTOR, &Irql))
     {
-        /* Spurious, just end the interrupt */
 #ifdef _M_IX86
         KiEoiHelper(TrapFrame);
 #endif
         return;
     }
 
-    /* Read register C, so that the next interrupt can happen */
-    HalpReadCmos(RTC_REGISTER_C);
-
-    /* Save increment */
-    LastIncrement = HalpCurrentTimeIncrement;
-
-    /* Check if the running fraction has accounted for 100 ns */
-    HalpRunningFraction += HalpCurrentFractionalIncrement;
-    if (HalpRunningFraction >= 1000)
+    Cpu = KeGetCurrentProcessorNumber();
+    Clock = &HalpClocks[Cpu];
+    Period = HalpClockPeriod(Clock->Rate);
+    Rate = HalpGetClockRate();
+    if (HalpApicTimerFrequency)
     {
-        LastIncrement++;
-        HalpRunningFraction -= 1000;
+        Period *= HalpAdvanceLocalClock(Clock, Rate);
+    }
+    else
+    {
+        HalpReadCmos(RTC_REGISTER_C);
+        if (Clock->Rate != Rate)
+        {
+            HalpSetRtcRate(Rate);
+            Clock->Rate = Rate;
+        }
     }
 
-    /* Check if someone changed the time rate */
-    if (HalpSetClockRate)
+    Clock->Fraction += Period;
+    Increment = Clock->Fraction / 128;
+    Clock->Fraction %= 128;
+    if (Increment)
     {
-        /* Set new clock rate */
-        RtcSetClockRate(HalpNextClockRate);
+        if (HalpProfileInterval)
+            HalpSampleProfile(TrapFrame, Increment);
 
-        /* We're done */
-        HalpSetClockRate = FALSE;
+        /* KeUpdateSystemTime charges runtime only on full kernel ticks.
+         * Match that cadence on APs even at high timer resolution. */
+        if (Cpu || !HalpApicTimerFrequency)
+        {
+            Clock->RunTime += Increment;
+            while (Clock->RunTime >= CLOCK_TICK)
+            {
+                Clock->RunTime -= CLOCK_TICK;
+                if (Cpu)
+                    KeUpdateRunTime(TrapFrame, Irql);
+                else
+                    HalpBroadcastClockIpi(CLOCK_IPI_VECTOR);
+            }
+        }
+
+        if (!Cpu)
+            KeUpdateSystemTime(TrapFrame, Increment, Irql);
     }
 
-    /* Send the clock IPI to all other CPUs */
-    HalpBroadcastClockIpi(CLOCK_IPI_VECTOR);
-
-    /* Update the system time -- on x86 the kernel will exit this trap  */
-    KeUpdateSystemTime(TrapFrame, LastIncrement, Irql);
-
-    /* End the interrupt */
     KiEndInterrupt(Irql, TrapFrame);
 }
 
@@ -240,21 +297,14 @@ NTAPI
 HalSetTimeIncrement(IN ULONG Increment)
 {
     UCHAR Rate;
-    ULONG NextIncrement;
 
-    /* Lookup largest value below given Increment */
-    for (Rate = RtcMinimumClockRate; Rate < RtcMaximumClockRate; Rate++)
+    for (Rate = CLOCK_MIN_RATE; Rate < CLOCK_MAX_RATE; ++Rate)
     {
-        /* Check if this is the largest rate possible */
-        NextIncrement = RtcClockRateToPreciseIncrement(Rate + 1) / 1000;
-        if (NextIncrement > Increment)
+        if (HalpClockPeriod(Rate + 1) / 128 > Increment)
             break;
     }
 
-    /* Set the rate and tell HAL we want to change it */
-    HalpNextClockRate = Rate;
-    HalpSetClockRate = TRUE;
-
-    /* Return the real increment */
-    return RtcClockRateToPreciseIncrement(Rate) / 1000;
+    /* Each local ISR observes the new rate at its next tick boundary. */
+    HalpRequestedRate = Rate;
+    return HalpClockPeriod(Rate) / 128;
 }

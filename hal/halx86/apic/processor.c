@@ -133,6 +133,76 @@ HalpInitializeIntelPStates(VOID)
     _SEH2_END;
 }
 
+#ifdef _M_AMD64
+CODE_SEG("INIT")
+static ULONG
+HalpGetSmtShift(VOID)
+{
+    int Info[4];
+    static const ULONG TopologyLeaves[] = {0x1F, 0xB};
+    ULONG MaxLeaf, Index, Threads, Shift;
+
+    __cpuid(Info, 0);
+    MaxLeaf = Info[0];
+    for (Index = 0; Index < RTL_NUMBER_OF(TopologyLeaves); ++Index)
+    {
+        if (MaxLeaf < TopologyLeaves[Index])
+            continue;
+
+        __cpuidex(Info, TopologyLeaves[Index], 0);
+        if (((Info[2] >> 8) & 0xFF) == 1 && (Info[1] & 0xFFFF))
+            return Info[0] & 0x1F;
+    }
+
+    /* The AMD extended topology leaf reports threads per core on Zen. */
+    __cpuid(Info, 0x80000000);
+    if ((ULONG)Info[0] < 0x8000001E)
+        return 0;
+    __cpuid(Info, 0x80000001);
+    if (!(Info[2] & (1 << 22)) || ((Info[0] >> 20) & 0xFF) < 8)
+        return 0;
+
+    __cpuid(Info, 0x8000001E);
+    Threads = ((Info[1] >> 8) & 0xFF) + 1;
+    for (Shift = 0; (1UL << Shift) < Threads; ++Shift)
+        NOTHING;
+    return Shift;
+}
+
+CODE_SEG("INIT")
+static VOID
+HalpInitializeSmtSets(VOID)
+{
+    ULONG Cpu, Other, Shift;
+    PKPRCB Prcb, Master;
+    KAFFINITY Set;
+
+    Shift = HalpGetSmtShift();
+    if (!Shift)
+        return;
+
+    /* Processor numbers need not be adjacent or in APIC ID order. */
+    for (Cpu = 0; Cpu < KeNumberProcessors; ++Cpu)
+    {
+        Prcb = HalpProcessorIdentity[Cpu].ProcessorPrcb;
+        Set = 0;
+        Master = NULL;
+        for (Other = 0; Other < KeNumberProcessors; ++Other)
+        {
+            if ((HalpProcessorIdentity[Cpu].LapicId >> Shift) ==
+                (HalpProcessorIdentity[Other].LapicId >> Shift))
+            {
+                if (!Master)
+                    Master = HalpProcessorIdentity[Other].ProcessorPrcb;
+                Set |= (KAFFINITY)1 << Other;
+            }
+        }
+        Prcb->MultiThreadSetMaster = Master;
+        Prcb->MultiThreadProcessorSet = Set;
+    }
+}
+#endif
+
 /* FUNCTIONS *****************************************************************/
 
 /*
@@ -143,6 +213,11 @@ NTAPI
 HalAllProcessorsStarted(VOID)
 {
     ULONG Cpu;
+
+#ifdef _M_AMD64
+    if (KeNumberProcessors > 1)
+        HalpInitializeSmtSets();
+#endif
 
     /* Without interrupt remapping, I/O APIC destinations are only 8 bits.
      * CPUs with larger x2APIC IDs can still receive IPIs and run threads. */

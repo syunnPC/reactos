@@ -18,11 +18,92 @@ LARGE_INTEGER HalpCpuClockFrequency = {{INITIAL_STALL_COUNT * 1000000}};
 
 UCHAR TscCalibrationPhase;
 ULONG64 TscCalibrationArray[NUM_SAMPLES];
+ULONG HalpApicTimerFrequency;
 
 #define RTC_MODE 6 /* Mode 6 is 1024 Hz */
 #define SAMPLE_FREQUENCY ((32768 << 1) >> RTC_MODE)
 
 /* PRIVATE FUNCTIONS *********************************************************/
+
+#ifdef _M_AMD64
+/* Use the free-running PM timer so a delayed sample still measures the
+ * actual time elapsed. The low 24 bits are common to both timer widths. */
+CODE_SEG("INIT")
+static BOOLEAN
+HalpCalibrateTscFromPmTimer(VOID)
+{
+    const ULONG Frequency = 3579545;
+    ULONG Port = HalpFixedAcpiDescTable.pm_tmr_blk_io_port;
+    ULONG First, Delta, Poll;
+    ULONG64 Start, End, Before;
+
+    if (!Port || Port > MAXUSHORT || HalpFixedAcpiDescTable.pm_tmr_len != 4)
+        return FALSE;
+
+    for (Poll = 0; Poll < 16; ++Poll)
+    {
+        Before = __rdtsc();
+        First = __indword((USHORT)Port);
+        Start = __rdtsc();
+        if (Start - Before <= 100000)
+            break;
+    }
+    if (Poll == 16)
+        return FALSE;
+
+    for (Poll = 0; Poll < 1000000; ++Poll)
+    {
+        Before = __rdtsc();
+        Delta = (__indword((USHORT)Port) - First) & 0xFFFFFF;
+        End = __rdtsc();
+        if (Delta < Frequency / 25 || End - Before > 100000)
+            continue;
+        if (Delta > Frequency / 2 || End - Start < 100000 || End - Start > 5000000000ULL)
+            return FALSE;
+
+        HalpCpuClockFrequency.QuadPart = ((End - Start) * Frequency + Delta / 2) / Delta;
+        return HalpCpuClockFrequency.QuadPart >= 10000000 &&
+               HalpCpuClockFrequency.QuadPart <= 10000000000LL;
+    }
+    return FALSE;
+}
+#endif
+
+/* The local timer is masked during calibration. Measure its divided
+ * frequency against the calibrated TSC without changing the TSC epoch. */
+CODE_SEG("INIT")
+static VOID
+HalpCalibrateApicTimer(VOID)
+{
+    ULONG64 Start, Elapsed, Frequency = HalpCpuClockFrequency.QuadPart;
+    ULONG First, Last, Attempt;
+
+    ApicWrite(APIC_TDCR, TIMER_DV_DivideBy16);
+    ApicWrite(APIC_TICR, MAXULONG);
+    for (Attempt = 0; Attempt < 8; ++Attempt)
+    {
+        Start = __rdtsc();
+        First = ApicRead(APIC_TCCR);
+        if (__rdtsc() - Start > Frequency / 10000)
+            continue;
+
+        while (__rdtsc() - Start < Frequency / 25)
+            YieldProcessor();
+
+        Elapsed = __rdtsc() - Start;
+        Last = ApicRead(APIC_TCCR);
+        if (__rdtsc() - Start - Elapsed > Frequency / 10000)
+            continue;
+
+        if (!Last || First <= Last || Elapsed > Frequency)
+            break;
+        Frequency = ((First - Last) * Frequency + Elapsed / 2) / Elapsed;
+        if (Frequency >= 100000 && Frequency <= 1000000000)
+            HalpApicTimerFrequency = (ULONG)Frequency;
+        break;
+    }
+    ApicWrite(APIC_TICR, 0);
+}
 
 static
 ULONG64
@@ -64,11 +145,19 @@ HalpInitializeTsc(VOID)
         KeBugCheck(HAL_INITIALIZATION_FAILED);
     }
 
-     /* Save flags and disable interrupts */
+    /* Save flags and disable interrupts */
     Flags = __readeflags();
     _disable();
 
-    /* Enable the periodic interrupt in the CMOS */
+#ifdef _M_AMD64
+    if (HalpCalibrateTscFromPmTimer())
+    {
+        __writeeflags(Flags);
+        return;
+    }
+#endif
+
+    /* Fall back to RTC calibration. */
     RegisterB = HalpReadCmos(RTC_REGISTER_B);
     HalpWriteCmos(RTC_REGISTER_B, RegisterB | RTC_REG_B_PI);
 
@@ -118,9 +207,8 @@ VOID
 NTAPI
 HalpCalibrateStallExecution(VOID)
 {
-    // Timer interrupt is now active
-
     HalpInitializeTsc();
+    HalpCalibrateApicTimer();
 
     KeGetPcr()->StallScaleFactor = (ULONG)((HalpCpuClockFrequency.QuadPart + 999999) / 1000000);
 }

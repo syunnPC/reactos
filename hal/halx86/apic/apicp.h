@@ -301,7 +301,7 @@ typedef union _LVT_REGISTER
         UINT32 RemoteIRR:1;
         UINT32 TriggerMode:1;
         UINT32 Mask:1;
-        UINT32 TimerMode:1;
+        UINT32 TimerMode:2;
         UINT32 Reserved2MBZ:13;
     };
 } LVT_REGISTER;
@@ -365,9 +365,13 @@ VOID
 NTAPI
 ApicInitializeTimer(ULONG Cpu);
 
+extern ULONG HalpApicTimerFrequency;
+extern volatile ULONG HalpProfileInterval;
+
 VOID
-NTAPI
-HalInitializeProfiling(VOID);
+HalpSampleProfile(
+    _In_ PKTRAP_FRAME TrapFrame,
+    _In_ ULONG Increment);
 
 VOID
 NTAPI

@@ -35,11 +35,9 @@ HalpInitProcessor(
     /* Initialize the local APIC for this cpu */
     ApicInitializeLocalApic(ProcessorNumber);
 
-    /* Initialize profiling data (but don't start it) */
-    HalInitializeProfiling();
-
-    /* Initialize the timer */
-    //ApicInitializeTimer(ProcessorNumber);
+    /* The BSP calibrates both timers before starting the APs. */
+    if (ProcessorNumber && HalpApicTimerFrequency)
+        ApicInitializeTimer(ProcessorNumber);
 }
 
 VOID
@@ -53,13 +51,9 @@ HalpInitPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     HalpInterruptControllerType = HALP_INTERRUPT_CONTROLLER_APIC;
 
-    /* Enable clock interrupt handler */
-    HalpEnableInterruptHandler(IDT_INTERNAL,
-                               0,
-                               APIC_CLOCK_VECTOR,
-                               CLOCK2_LEVEL,
-                               HalpClockInterrupt,
-                               Latched);
+    /* HalpInitializeClock installed the handler. Keep IRQ 8 masked
+     * when the local timer owns the clock vector. */
+    HalpRegisterVector(IDT_INTERNAL | IDT_LATCHED, 0, APIC_CLOCK_VECTOR, CLOCK2_LEVEL);
 
     /* Enable profile interrupt handler */
     HalpEnableInterruptHandler(IDT_DEVICE,

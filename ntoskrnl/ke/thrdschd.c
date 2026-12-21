@@ -111,6 +111,40 @@ KiFindIdealProcessor(
     return Processor;
 }
 
+#ifdef _M_AMD64
+static ULONG
+KiSelectIdleProcessor(
+    _In_ PKTHREAD Thread,
+    _In_ KAFFINITY Candidates,
+    _In_ KAFFINITY Idle)
+{
+    ULONG Preferred, Processor;
+    KAFFINITY Siblings;
+
+    /* Keep the usual choice if the entire core is idle. */
+    Preferred = Thread->IdealProcessor;
+    if (!(Candidates & AFFINITY_MASK(Preferred)))
+        NT_VERIFY(BitScanForwardAffinity(&Preferred, Candidates));
+
+    Processor = Preferred;
+    for (;;)
+    {
+        Siblings = KiProcessorBlock[Processor]->MultiThreadProcessorSet;
+        if (!(Siblings & ~Idle))
+            return Processor;
+
+        Candidates &= ~Siblings;
+        if (!Candidates)
+            return Preferred;
+
+        /* Prefer the previous CPU among the remaining idle cores. */
+        Processor = Thread->NextProcessor;
+        if (Processor >= MAXIMUM_PROCESSORS || !(Candidates & AFFINITY_MASK(Processor)))
+            NT_VERIFY(BitScanForwardAffinity(&Processor, Candidates));
+    }
+}
+#endif
+
 static
 ULONG
 KiSelectNextProcessor(
@@ -123,11 +157,17 @@ KiSelectNextProcessor(
     PreferredSet = Thread->Affinity;
 
     /* If we have matching idle processors, use them */
+#ifdef _M_AMD64
+    IdleSet = KiIdleSummary;
+    if (PreferredSet & IdleSet)
+        return KiSelectIdleProcessor(Thread, PreferredSet & IdleSet, IdleSet);
+#else
     IdleSet = PreferredSet & KiIdleSummary;
     if (IdleSet != 0)
     {
         PreferredSet = IdleSet;
     }
+#endif
 
     /* Check if we can use the ideal processor */
     if (PreferredSet & AFFINITY_MASK(Thread->IdealProcessor))
@@ -411,9 +451,6 @@ KiSelectNextThread(IN PKPRCB Prcb)
         /* Enable idle scheduling */
         InterlockedOrSetMember(&KiIdleSummary, Prcb->SetMember);
         Prcb->IdleSchedule = TRUE;
-
-        /* FIXME: SMT support */
-        //ASSERTMSG("SMP: Not yet implemented\n", FALSE);
     }
 
     /* Sanity checks and return the thread */

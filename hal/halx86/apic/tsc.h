@@ -2,7 +2,7 @@
 #ifndef _TSC_H_
 #define _TSC_H_
 
-#define NUM_SAMPLES 4
+#define NUM_SAMPLES 33
 
 #ifndef __ASM__
 

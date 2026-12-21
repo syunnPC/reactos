@@ -103,6 +103,8 @@ typedef struct _RAMDISK_DRIVE_EXTENSION
     LONG DiskOffset;
     WCHAR DriveLetter;
     ULONG BasePage;
+    PUCHAR BootView;
+    ULONG BootViewLength;
 
     /* Data we get from the disk */
     ULONG BytesPerSector;
@@ -358,7 +360,7 @@ RamdiskCreateDiskDevice(IN PRAMDISK_BUS_EXTENSION DeviceExtension,
     PRAMDISK_DRIVE_EXTENSION DriveExtension;
     PVOID Buffer;
     WCHAR LocalBuffer[16];
-    UNICODE_STRING SymbolicLinkName, DriveString, GuidString, DeviceName;
+    UNICODE_STRING SymbolicLinkName = {0}, DriveString, GuidString, DeviceName;
     PPACKED_BOOT_SECTOR BootSector;
     BIOS_PARAMETER_BLOCK BiosBlock;
     ULONG BytesPerSector, SectorsPerTrack, Heads, BytesRead;
@@ -375,7 +377,8 @@ RamdiskCreateDiskDevice(IN PRAMDISK_BUS_EXTENSION DeviceExtension,
         {
             /* NTLDR mounted us somewhere */
             BasePage = Input->BasePage;
-            if (!BasePage) return STATUS_INVALID_PARAMETER;
+            if (!BasePage || Input->DiskLength.QuadPart <= 0)
+                return STATUS_INVALID_PARAMETER;
 
             /* Sanitize disk options */
             Input->Options.Fixed = TRUE;
@@ -608,6 +611,22 @@ RamdiskCreateDiskDevice(IN PRAMDISK_BUS_EXTENSION DeviceExtension,
         {
             /* Align cylinder size up */
             DriveExtension->Cylinders++;
+        }
+
+        /* Publish an immutable view with the device. Keep the per-request
+         * mapping path for large images and fragmented system PTE space. */
+        if (DiskType == RAMDISK_BOOT_DISK && DiskLength.QuadPart > 0)
+        {
+            ULONG Limit = min(MaximumViewLength, MaximumPerDiskViewLength);
+#ifndef _WIN64
+            Limit = min(Limit, 16 * 1024 * 1024);
+#endif
+            Length = (ULONG)min(DiskLength.QuadPart, Limit);
+            CurrentOffset.QuadPart = 0;
+            DriveExtension->BootView = RamdiskMapPages(DriveExtension,
+                                                       CurrentOffset,
+                                                       Length,
+                                                       &DriveExtension->BootViewLength);
         }
 
         /* Acquire the disk lock */
@@ -939,95 +958,46 @@ NTAPI
 RamdiskReadWriteReal(IN PIRP Irp,
                      IN PRAMDISK_DRIVE_EXTENSION DeviceExtension)
 {
-    PMDL Mdl;
-    PVOID CurrentBase, SystemVa, BaseAddress;
-    PIO_STACK_LOCATION IoStackLocation;
-    LARGE_INTEGER CurrentOffset;
-    ULONG BytesRead, BytesLeft, CopyLength;
-    PVOID Source, Destination;
-    NTSTATUS Status;
+    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+    LARGE_INTEGER Offset = Stack->Parameters.Read.ByteOffset;
+    ULONG Length = Stack->Parameters.Read.Length;
+    ULONG MappedLength;
+    PVOID Buffer, View;
 
-    /* Get the MDL and check if it's mapped */
-    Mdl = Irp->MdlAddress;
-    if (Mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL))
+    Irp->IoStatus.Information = 0;
+    if (!Length || !Irp->MdlAddress || Length > MmGetMdlByteCount(Irp->MdlAddress) ||
+        Offset.QuadPart < 0 || Offset.QuadPart > DeviceExtension->DiskLength.QuadPart ||
+        Length > DeviceExtension->DiskLength.QuadPart - Offset.QuadPart)
     {
-        /* Use the mapped address */
-        SystemVa = Mdl->MappedSystemVa;
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    Buffer = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
+    if (!Buffer)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    if (DeviceExtension->BootView &&
+        Offset.QuadPart + Length <= DeviceExtension->BootViewLength)
+    {
+        View = DeviceExtension->BootView + Offset.LowPart;
+        MappedLength = 0;
     }
     else
     {
-        /* Map it ourselves */
-        SystemVa = MmMapLockedPagesSpecifyCache(Mdl,
-                                                0,
-                                                MmCached,
-                                                NULL,
-                                                0,
-                                                NormalPagePriority);
+        View = RamdiskMapPages(DeviceExtension, Offset, Length, &MappedLength);
+        if (!View)
+            return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    /* Make sure we were able to map it */
-    CurrentBase = SystemVa;
-    if (!SystemVa) return STATUS_INSUFFICIENT_RESOURCES;
+    if (Stack->MajorFunction == IRP_MJ_READ)
+        RtlCopyMemory(Buffer, View, Length);
+    else
+        RtlCopyMemory(View, Buffer, Length);
 
-    /* Initialize default */
-    Irp->IoStatus.Information = 0;
-
-    /* Get the I/O Stack Location and capture the data */
-    IoStackLocation = IoGetCurrentIrpStackLocation(Irp);
-    CurrentOffset = IoStackLocation->Parameters.Read.ByteOffset;
-    BytesLeft = IoStackLocation->Parameters.Read.Length;
-    if (!BytesLeft) return STATUS_INVALID_PARAMETER;
-
-    /* Do the copy loop */
-    while (TRUE)
-    {
-        /* Map the pages */
-        BaseAddress = RamdiskMapPages(DeviceExtension,
-                                      CurrentOffset,
-                                      BytesLeft,
-                                      &BytesRead);
-        if (!BaseAddress) return STATUS_INSUFFICIENT_RESOURCES;
-
-        /* Update our lengths */
-        Irp->IoStatus.Information += BytesRead;
-        CopyLength = BytesRead;
-
-        /* Check if this was a read or write */
-        Status = STATUS_SUCCESS;
-        if (IoStackLocation->MajorFunction == IRP_MJ_READ)
-        {
-            /* Set our copy parameters */
-            Destination = CurrentBase;
-            Source = BaseAddress;
-            goto DoCopy;
-        }
-        else if (IoStackLocation->MajorFunction == IRP_MJ_WRITE)
-        {
-            /* Set our copy parameters */
-            Destination = BaseAddress;
-            Source = CurrentBase;
-DoCopy:
-            /* Copy the data */
-            RtlCopyMemory(Destination, Source, CopyLength);
-        }
-        else
-        {
-            /* Prepare us for failure */
-            BytesLeft = CopyLength;
-            Status = STATUS_INVALID_PARAMETER;
-        }
-
-        /* Unmap the pages */
-        RamdiskUnmapPages(DeviceExtension, BaseAddress, CurrentOffset, BytesRead);
-
-        /* Update offset and bytes left */
-        BytesLeft -= BytesRead;
-        CurrentOffset.QuadPart += BytesRead;
-        CurrentBase = (PVOID)((ULONG_PTR)CurrentBase + BytesRead);
-
-        /* Check if we are done */
-        if (!BytesLeft) return Status;
-    }
+    if (MappedLength)
+        RamdiskUnmapPages(DeviceExtension, View, Offset, MappedLength);
+    Irp->IoStatus.Information = Length;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -1048,8 +1018,6 @@ RamdiskReadWrite(IN PDEVICE_OBJECT DeviceObject,
                  IN PIRP Irp)
 {
     PRAMDISK_DRIVE_EXTENSION DeviceExtension;
-    // ULONG Length;
-    // LARGE_INTEGER ByteOffset;
     PIO_STACK_LOCATION IoStackLocation;
     NTSTATUS Status, ReturnStatus;
 
@@ -1062,14 +1030,7 @@ RamdiskReadWrite(IN PDEVICE_OBJECT DeviceObject,
         goto Complete;
     }
 
-    /* Capture parameters */
     IoStackLocation = IoGetCurrentIrpStackLocation(Irp);
-    // Length = IoStackLocation->Parameters.Read.Length;
-    // ByteOffset = IoStackLocation->Parameters.Read.ByteOffset;
-
-    /* FIXME: Validate offset */
-
-    /* FIXME: Validate sector */
 
     /* Validate write */
     if ((IoStackLocation->MajorFunction == IRP_MJ_WRITE) &&
@@ -1083,8 +1044,12 @@ RamdiskReadWrite(IN PDEVICE_OBJECT DeviceObject,
     /* See if we want to do this sync or async */
     if (DeviceExtension->DiskType > RAMDISK_MEMORY_MAPPED_DISK)
     {
-        /* Do it sync */
-        Status = RamdiskReadWriteReal(Irp, DeviceExtension);
+        Status = IoAcquireRemoveLock(&DeviceExtension->RemoveLock, Irp);
+        if (NT_SUCCESS(Status))
+        {
+            Status = RamdiskReadWriteReal(Irp, DeviceExtension);
+            IoReleaseRemoveLock(&DeviceExtension->RemoveLock, Irp);
+        }
         goto Complete;
     }
 
@@ -1373,7 +1338,6 @@ RamdiskQueryDeviceRelations(IN DEVICE_RELATION_TYPE Type,
     PDEVICE_RELATIONS DeviceRelations, OurDeviceRelations;
     ULONG Count, DiskCount, FinalCount;
     PLIST_ENTRY ListHead, NextEntry;
-    PDEVICE_OBJECT* DriveDeviceObject;
     RAMDISK_DEVICE_STATE State;
 
     /* Get the device extension and check if this is a drive */
@@ -1488,9 +1452,6 @@ RamdiskQueryDeviceRelations(IN DEVICE_RELATION_TYPE Type,
     NextEntry = ListHead->Flink;
     while (NextEntry != ListHead)
     {
-        /* Go to the end of the list */
-        DriveDeviceObject = &OurDeviceRelations->Objects[Count];
-
         /* Get the drive state */
         DriveExtension = CONTAINING_RECORD(NextEntry,
                                            RAMDISK_DRIVE_EXTENSION,
@@ -1509,14 +1470,10 @@ RamdiskQueryDeviceRelations(IN DEVICE_RELATION_TYPE Type,
         }
         else
         {
-            /* First time it's enumerated, reference the device object */
-            ObReferenceObject(DriveExtension->DeviceObject);
-
-            /* Save the object pointer and move on */
-            *DriveDeviceObject++ = DriveExtension->PhysicalDeviceObject;
+            /* Retain the PDO returned to PnP across drive removal. */
+            ObReferenceObject(DriveExtension->PhysicalDeviceObject);
+            OurDeviceRelations->Objects[Count++] = DriveExtension->PhysicalDeviceObject;
         }
-
-        if (DriveExtension->State < RamdiskStateBusRemoved) DiskCount++;
 
         /* Move to the next one */
         NextEntry = NextEntry->Flink;
@@ -1544,7 +1501,46 @@ NTAPI
 RamdiskDeleteDiskDevice(IN PDEVICE_OBJECT DeviceObject,
                         IN PIRP Irp)
 {
-    UNIMPLEMENTED_DBGBREAK();
+    PRAMDISK_DRIVE_EXTENSION Drive = DeviceObject->DeviceExtension;
+    PRAMDISK_BUS_EXTENSION Bus = Drive->AttachedDevice->DeviceExtension;
+    LARGE_INTEGER Zero = {{0}};
+
+    /* Bus removal already holds the disk list lock. */
+    if (Irp)
+    {
+        KeEnterCriticalRegion();
+        ExAcquireFastMutex(&Bus->DiskListLock);
+    }
+    if (IsListEmpty(&Drive->DiskList))
+    {
+        /* The bus has already detached this drive and is draining I/O. */
+        ExReleaseFastMutex(&Bus->DiskListLock);
+        KeLeaveCriticalRegion();
+        IoReleaseRemoveLock(&Drive->RemoveLock, Irp);
+        return STATUS_SUCCESS;
+    }
+    RemoveEntryList(&Drive->DiskList);
+    InitializeListHead(&Drive->DiskList);
+    ExReleaseFastMutex(&Bus->DiskListLock);
+    KeLeaveCriticalRegion();
+
+    IoReleaseRemoveLockAndWait(&Drive->RemoveLock, Irp);
+    if (Drive->BootView)
+        RamdiskUnmapPages(Drive, Drive->BootView, Zero, Drive->BootViewLength);
+
+    if (Drive->DriveDeviceName.Buffer)
+    {
+        if (Drive->State == RamdiskStateStarted)
+            IoSetDeviceInterfaceState(&Drive->DriveDeviceName, FALSE);
+        RtlFreeUnicodeString(&Drive->DriveDeviceName);
+    }
+    if (Drive->SymbolicLinkName.Buffer)
+    {
+        IoDeleteSymbolicLink(&Drive->SymbolicLinkName);
+        RtlFreeUnicodeString(&Drive->SymbolicLinkName);
+    }
+    RtlFreeUnicodeString(&Drive->GuidString);
+    IoDeleteDevice(DeviceObject);
     return STATUS_SUCCESS;
 }
 
@@ -1580,6 +1576,7 @@ RamdiskRemoveBusDevice(IN PDEVICE_OBJECT DeviceObject,
         /* RamdiskDeleteDiskDevice releases list lock, so reacquire it */
         KeEnterCriticalRegion();
         ExAcquireFastMutex(&DeviceExtension->DiskListLock);
+        NextEntry = ListHead->Flink;
     }
 
     /* Release disks list lock */
@@ -1931,7 +1928,7 @@ RamdiskPnp(IN PDEVICE_OBJECT DeviceObject,
                 /* If we already have a drive name, free it */
                 if (DriveExtension->DriveDeviceName.Buffer)
                 {
-                    ExFreePool(DriveExtension->DriveDeviceName.Buffer);
+                    RtlFreeUnicodeString(&DriveExtension->DriveDeviceName);
                 }
 
                 /* Register our device interface */
