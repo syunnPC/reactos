@@ -152,16 +152,52 @@ add_subdirectory(win32ss/user/user32 EXCLUDE_FROM_ALL)
 add_subdirectory(win32ss/user/user32_vista EXCLUDE_FROM_ALL)
 add_subdirectory(win32ss/user/winsrv EXCLUDE_FROM_ALL)
 
-# Delay-loaded DLLs only need import definitions on the build host.
-set(delay_imports iphlpapi ole32 oleaut32 secur32 shell32 wininet)
-foreach(module IN LISTS delay_imports)
-    generate_import_lib(lib${module} ${module}.dll dll/win32/${module}/${module}.spec
-        "--version=${DLL_EXPORT_VERSION}" "$<$<BOOL:${DBG}>:--dbg>")
+add_subdirectory(sdk/lib/3rdparty/adns EXCLUDE_FROM_ALL)
+add_subdirectory(sdk/lib/3rdparty/symcrypt EXCLUDE_FROM_ALL)
+add_subdirectory(sdk/lib/atl EXCLUDE_FROM_ALL)
+add_subdirectory(sdk/lib/conutils EXCLUDE_FROM_ALL)
+add_subdirectory(sdk/lib/cpprt EXCLUDE_FROM_ALL)
+add_subdirectory(sdk/lib/crtheap EXCLUDE_FROM_ALL)
+add_subdirectory(sdk/lib/pathcch EXCLUDE_FROM_ALL)
+add_subdirectory(sdk/lib/tdilib EXCLUDE_FROM_ALL)
+
+add_subdirectory(drivers/network/afd EXCLUDE_FROM_ALL)
+add_subdirectory(drivers/network/dd/e1000 EXCLUDE_FROM_ALL)
+add_subdirectory(drivers/network/ndis EXCLUDE_FROM_ALL)
+add_subdirectory(drivers/network/tcpip EXCLUDE_FROM_ALL)
+add_subdirectory(drivers/network/tdi EXCLUDE_FROM_ALL)
+
+add_subdirectory(dll/3rdparty/libjpeg EXCLUDE_FROM_ALL)
+add_subdirectory(dll/3rdparty/libtiff EXCLUDE_FROM_ALL)
+add_subdirectory(dll/3rdparty/mbedtls EXCLUDE_FROM_ALL)
+add_subdirectory(dll/nls/normaliz EXCLUDE_FROM_ALL)
+add_subdirectory(win32ss/printing/base/winspool EXCLUDE_FROM_ALL)
+target_include_directories(winspool PRIVATE win32ss/printing/include)
+foreach(module
+        advpack bcrypt browseui combase comctl32 comdlg32 coml2 crypt32 cryptnet
+        cryptui dbghelp devmgr dnsapi fmifs gdiplus ieframe imagehlp iphlpapi kernelbase
+        lsasrv mlang mpr msafd msgina msimg32 msv1_0 mswsock netapi32 newdev
+        ole32 oleaut32 powrprof propsys samlib samsrv secur32 setupapi shcore
+        shdocvw shell32 shlwapi snmpapi urlmon userenv uxtheme windowscodecs
+        wininet winmm wintrust wshtcpip)
+    add_subdirectory(dll/win32/${module} EXCLUDE_FROM_ALL)
 endforeach()
-foreach(module ${delay_imports} advapi32 libpng psapi user32 usp10)
-    _add_library(lib${module}_delayed INTERFACE)
-    target_link_libraries(lib${module}_delayed INTERFACE lib${module})
-    target_link_options(lib${module}_delayed INTERFACE "--delayload=${module}.dll")
+
+add_subdirectory(base/services/dhcpcsvc EXCLUDE_FROM_ALL)
+add_subdirectory(base/services/rpcss EXCLUDE_FROM_ALL)
+add_subdirectory(base/system/lsass EXCLUDE_FROM_ALL)
+add_subdirectory(base/system/services EXCLUDE_FROM_ALL)
+add_subdirectory(base/system/winlogon EXCLUDE_FROM_ALL)
+add_subdirectory(base/shell/cmd EXCLUDE_FROM_ALL)
+add_subdirectory(base/shell/explorer EXCLUDE_FROM_ALL)
+add_subdirectory(base/shell/filebrowser EXCLUDE_FROM_ALL)
+add_subdirectory(base/shell/rshell EXCLUDE_FROM_ALL)
+add_subdirectory(base/applications/calc EXCLUDE_FROM_ALL)
+add_subdirectory(base/applications/cmdutils/whoami EXCLUDE_FROM_ALL)
+add_subdirectory(base/applications/notepad EXCLUDE_FROM_ALL)
+add_subdirectory(base/applications/taskmgr EXCLUDE_FROM_ALL)
+foreach(module arp ipconfig netstat nslookup ping route tracert)
+    add_subdirectory(base/applications/network/${module} EXCLUDE_FROM_ALL)
 endforeach()
 
 add_subdirectory(boot/minwin EXCLUDE_FROM_ALL)

@@ -630,11 +630,19 @@ typedef enum _MINIDUMP_CALLBACK_TYPE
     MemoryCallback,
 } MINIDUMP_CALLBACK_TYPE;
 
+/* The callback ABI is packed to four bytes, even on IA-64 where a
+ * stand-alone CONTEXT has 16-byte alignment. */
+#if defined(_M_IA64) && defined(__GNUC__)
+typedef CONTEXT MINIDUMP_THREAD_CONTEXT __attribute__((aligned(4)));
+#else
+typedef CONTEXT MINIDUMP_THREAD_CONTEXT;
+#endif
+
 typedef struct _MINIDUMP_THREAD_CALLBACK
 {
     ULONG                       ThreadId;
     HANDLE                      ThreadHandle;
-    CONTEXT                     Context;
+    MINIDUMP_THREAD_CONTEXT     Context;
     ULONG                       SizeOfContext;
     ULONG64                     StackBase;
     ULONG64                     StackEnd;
@@ -644,7 +652,7 @@ typedef struct _MINIDUMP_THREAD_EX_CALLBACK
 {
     ULONG                       ThreadId;
     HANDLE                      ThreadHandle;
-    CONTEXT                     Context;
+    MINIDUMP_THREAD_CONTEXT     Context;
     ULONG                       SizeOfContext;
     ULONG64                     StackBase;
     ULONG64                     StackEnd;

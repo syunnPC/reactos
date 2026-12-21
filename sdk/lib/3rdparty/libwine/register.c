@@ -32,7 +32,7 @@
 
 static inline void *image_base(void)
 {
-#if defined(__MINGW32__) || defined(_MSC_VER)
+#if defined(__MINGW32__) || defined(_MSC_VER) || (defined(__REACTOS__) && defined(_M_IA64))
     extern IMAGE_DOS_HEADER __ImageBase;
     return (void *)&__ImageBase;
 #else

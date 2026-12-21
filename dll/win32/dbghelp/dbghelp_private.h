@@ -398,7 +398,7 @@ struct module
     unsigned                    sorttab_size;
     struct symt_ht**            addr_sorttab;
     struct hash_table           ht_symbols;
-#ifdef __x86_64__
+#if defined(_WIN64) || defined(__LP64__)
     struct hash_table           ht_symaddr;
 #endif
 

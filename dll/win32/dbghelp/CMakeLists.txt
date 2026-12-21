@@ -63,6 +63,10 @@ else()
         type.c
         precomp.h)
 
+    if(ARCH STREQUAL "ia64")
+        list(APPEND SOURCE cpu_ia64.c)
+    endif()
+
     add_library(dbghelp MODULE
         ${SOURCE}
         version.rc

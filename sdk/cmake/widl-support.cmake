@@ -201,7 +201,7 @@ function(add_idl_reg_scripts TARGET TYPE)
         set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/${NAME}${__suffix}.res PROPERTIES
             GENERATED TRUE EXTERNAL_OBJECT TRUE)
 
-        if(MSVC)
+        if(MSVC OR USE_LLD OR ARCH STREQUAL "ia64")
             list(APPEND RCFILES ${CMAKE_CURRENT_BINARY_DIR}/${NAME}${__suffix}.res)
         else()
             # convert the .res file into a .o file for GCC/Clang using windres

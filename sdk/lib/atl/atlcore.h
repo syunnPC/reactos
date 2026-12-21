@@ -217,8 +217,8 @@ public:
     HINSTANCE GetHInstanceAt(int i);
 };
 
-__declspec(selectany) CAtlBaseModule _AtlBaseModule;
-__declspec(selectany) bool CAtlBaseModule::m_bInitFailed = false;
+DECLSPEC_SELECTANY CAtlBaseModule _AtlBaseModule;
+DECLSPEC_SELECTANY bool CAtlBaseModule::m_bInitFailed = false;
 
 
 ///

@@ -65,6 +65,7 @@ SECTIONS
     .data ALIGN(0x2000) :
     {
         *(.data .data.* .gnu.linkonce.d.*)
+        KEEP(*(SORT(ATL$*)))
         *(.tls)
         *(SORT(.tls$*))
     } :data

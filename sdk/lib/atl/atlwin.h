@@ -251,6 +251,27 @@ struct thunkCode
 };
 #pragma pack(pop)
 
+#elif defined(_M_IA64)
+
+// IA-64 function pointers address a pair of entry point and global pointer.
+extern "C" LRESULT CALLBACK AtlWndProcThunk(HWND, UINT, WPARAM, LPARAM);
+
+struct thunkCode
+{
+    ULONG_PTR m_entry;
+    void* m_gp;
+    void* m_this;
+    WNDPROC m_proc;
+
+    void Init(WNDPROC proc, void* pThis)
+    {
+        m_entry = *reinterpret_cast<const ULONG_PTR*>(&AtlWndProcThunk);
+        m_gp = &m_this;
+        m_this = pThis;
+        m_proc = proc;
+    }
+};
+
 #else
 #error ARCH not supported
 #endif
@@ -258,19 +279,28 @@ struct thunkCode
 class CWndProcThunk
 {
 public:
+#ifdef _M_IA64
+    thunkCode m_descriptor;
+#endif
     thunkCode *m_pthunk;
     _AtlCreateWndData cd;
 
 public:
     CWndProcThunk()
     {
+#ifdef _M_IA64
+        m_pthunk = &m_descriptor;
+#else
         m_pthunk = (thunkCode*)VirtualAlloc(NULL, sizeof(thunkCode), MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+#endif
     }
 
     ~CWndProcThunk()
     {
+#ifndef _M_IA64
         if (m_pthunk != NULL)
             VirtualFree(m_pthunk, 0, MEM_RELEASE);
+#endif
     }
 
     BOOL Init(WNDPROC proc, void *pThis)
@@ -1393,7 +1423,7 @@ public:
     }
 };
 
-__declspec(selectany) RECT CWindow::rcDefault = { CW_USEDEFAULT, CW_USEDEFAULT, 0, 0 };
+DECLSPEC_SELECTANY RECT CWindow::rcDefault = { CW_USEDEFAULT, CW_USEDEFAULT, 0, 0 };
 
 template <class TBase = CWindow>
 class CWindowImplRoot : public TBase, public CMessageMap

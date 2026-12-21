@@ -14,6 +14,12 @@
 
 #pragma once
 
+/* IA-64 machine check codes in mce.h share names with lwIP errors. */
+#ifdef _M_IA64
+#define ERR_MEM MCA_ERR_MEM
+#define ERR_TIMEOUT MCA_ERR_TIMEOUT
+#endif
+
 #ifdef _MSC_VER
 #include <basetsd.h>
 #include <ntddk.h>
@@ -26,6 +32,11 @@
 #include <ndis.h>
 #include <tdikrnl.h>
 #include <tdiinfo.h>
+#endif
+
+#ifdef _M_IA64
+#undef ERR_MEM
+#undef ERR_TIMEOUT
 #endif
 
 #include <debug.h>
@@ -65,53 +76,35 @@
 #define NDIS_BUFFER_TAG FOURCC('n','b','u','f')
 #define NDIS_PACKET_TAG FOURCC('n','p','k','t')
 
-#if defined(i386) || defined(_AMD64_) || defined(_ARM_)
+#if defined(i386) || defined(_AMD64_) || defined(_ARM_) || defined(_ARM64_) || defined(_IA64_)
 
-/* DWORD network to host byte order conversion for i386 */
+/* DWORD network to host byte order conversion */
 #define DN2H(dw) \
     ((((dw) & 0xFF000000L) >> 24) | \
 	 (((dw) & 0x00FF0000L) >> 8) | \
 	 (((dw) & 0x0000FF00L) << 8) | \
 	 (((dw) & 0x000000FFL) << 24))
 
-/* DWORD host to network byte order conversion for i386 */
+/* DWORD host to network byte order conversion */
 #define DH2N(dw) \
 	((((dw) & 0xFF000000L) >> 24) | \
 	 (((dw) & 0x00FF0000L) >> 8) | \
 	 (((dw) & 0x0000FF00L) << 8) | \
 	 (((dw) & 0x000000FFL) << 24))
 
-/* WORD network to host order conversion for i386 */
+/* WORD network to host order conversion */
 #define WN2H(w) \
 	((((w) & 0xFF00) >> 8) | \
 	 (((w) & 0x00FF) << 8))
 
-/* WORD host to network byte order conversion for i386 */
+/* WORD host to network byte order conversion */
 #define WH2N(w) \
 	((((w) & 0xFF00) >> 8) | \
 	 (((w) & 0x00FF) << 8))
 
-#else /* defined(i386) || defined(_AMD64_) || defined(_ARM_) */
-
+#else
 #error Unsupported architecture
-
-/* DWORD network to host byte order conversion for other architectures */
-#define DN2H(dw) \
-    (dw)
-
-/* DWORD host to network byte order conversion for other architectures */
-#define DH2N(dw) \
-    (dw)
-
-/* WORD network to host order conversion for other architectures */
-#define WN2H(w) \
-    (w)
-
-/* WORD host to network byte order conversion for other architectures */
-#define WH2N(w) \
-    (w)
-
-#endif /* defined(i386) || defined(_AMD64_) || defined(_ARM_) */
+#endif
 
 /* AF_INET and other things Arty likes to use ;) */
 #define AF_INET 2

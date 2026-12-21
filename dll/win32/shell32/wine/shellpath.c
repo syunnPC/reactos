@@ -398,7 +398,7 @@ BOOL SHELL_GetUserProfileDirectoryW(HANDLE hToken, LPWSTR szPath, LPDWORD lpcchP
         result = GetUserProfileDirectoryW(hToken, szPath, lpcchPath);
         CloseHandle(hToken);
     }
-    else if ((INT) hToken == -1)
+    else if (hToken == INVALID_HANDLE_VALUE)
     {
         result = GetDefaultUserProfileDirectoryW(szPath, lpcchPath);
     }

@@ -5,6 +5,7 @@
 #include <ndk/section_attribs.h>
 
 int Value = 42;
+DATA_SEG(".data") const WCHAR *KeyName = L"Layout key";
 DATA_SEG("INITDATA") int *InitialValue = &Value;
 
 CODE_SEG("PAGE")

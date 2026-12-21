@@ -130,6 +130,10 @@ def verify(path, subsystem, dll, exports=None, kernel=False):
             assert export <= address < export + size
             assert image[address : image.index(0, address)] == target
         assert init == alias and not gap
+        # Keyboard layout consumers retain only the .data section.
+        name = image.index("Layout key".encode("utf-16le"))
+        assert name in sections[b".data"]
+        assert any(pointer(rva) == base + delta + name for rva in relocated if rva in sections[b".data"])
         tls, length = directory(9)
         assert length == 40 and all(tls + i in relocated for i in range(0, 32, 8))
         start, end, index, callbacks = (pointer(tls + i) - base - delta for i in range(0, 32, 8))

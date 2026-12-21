@@ -166,7 +166,8 @@ foreach(_keyboard_layout ${_keyboard_layouts})
             -Wl,--Xlink=/MERGE:.bss=.data
             -Xlinker --Xlink=/SECTION:.data,ER)
     elseif(ARCH STREQUAL "ia64")
-        # GCC emits ELF sections before conversion to PE.
+        # Win32k loads only .data, including the UTF-16 key names.
+        target_link_options(${_keyboard_layout} PRIVATE --merge-rdata)
         target_compile_definitions(${_keyboard_layout} PRIVATE allocate=section)
         set_module_type_toolchain(${_keyboard_layout} nativedll)
     else()

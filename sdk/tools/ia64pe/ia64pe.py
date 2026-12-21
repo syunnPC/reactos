@@ -576,12 +576,46 @@ def bind_data(path, symbols):
     path.write_bytes(raw)
 
 
+def classify_exports(partial, records):
+    # A .def can use DATA to request only an IAT symbol in the import
+    # library (e.g. msvcrt!_onexit). The actual export still needs a
+    # function descriptor whenever its definition is an ELF function.
+    raw = partial.read_bytes()
+    headers, _, _ = elf_headers(raw, 1)
+    functions = set()
+    for _, kind, _, _, offset, size, link, _, _, stride in headers:
+        if kind != 2:  # SHT_SYMTAB
+            continue
+        strings = headers[link][4]
+        for pos in range(offset, offset + size, stride):
+            name, info, _, section = struct.unpack_from('<IBBH', raw, pos)
+            if section and info >> 4 and info & 15 == 2:  # non-local STT_FUNC
+                start = strings + name
+                functions.add(raw[start : raw.index(0, start)])
+    for record in records:
+        if record.data and record.symbol.encode() in functions:
+            record.data = False
+
+
 def resolve_imports(args, inputs, directory):
     # Let ld extract archive members before selecting imports, including when
     # the startup routine itself lives in a static library.
     partial = Path(directory) / 'partial.o'
     roots = [f'--undefined={name}' for name in args.roots]
-    subprocess.run([args.cross + 'ld', '-r', '-o', partial, *roots, *inputs], check=True)
+    options = []
+    if args.merge_rdata:
+        # Merge input constants before laying out the image. Keep function
+        # descriptors, unwind tables and the global offset table separate.
+        script = Path(directory) / 'merge.lds'
+        script.write_text('SECTIONS { .data : { *(.data .data.* .rodata .rodata.* .gnu.linkonce.r.*) } }')
+        options = ['-T', script]
+    subprocess.run([args.cross + 'ld', '-r', '-o', partial, *options, *roots, *inputs], check=True)
+    if args.merge_rdata:
+        inputs[:] = [partial]
+    if any(record.data for record in args.local_exports):
+        classify_exports(partial, args.local_exports)
+    if not args.implib:
+        return {}
     symbols = subprocess.check_output([args.cross + 'nm', '-u', '-P', partial], text=True)
     needed = {line.split()[0] for line in symbols.splitlines() if line.split()[1] == 'U'}
     definitions = {}
@@ -636,6 +670,7 @@ def main():
     parser.add_argument('--subsystem', choices=SUBSYSTEMS, default='native')
     parser.add_argument('--def', dest='definition', type=Path)
     parser.add_argument('--dll', action='store_true')
+    parser.add_argument('--merge-rdata', action='store_true')
     parser.add_argument('--delayload', action='append', default=[], type=str.lower)
     parser.add_argument('--implib', type=Path, action='append', default=[])
     parser.add_argument('--import', dest='imports', metavar='DLL!NAME', action='append', default=[])
@@ -676,7 +711,9 @@ def main():
 def link(args, inputs, directory):
     if args.delayload:
         args.roots.append('__delayLoadHelper2')
-    direct = resolve_imports(args, inputs, directory) if args.implib else {}
+    direct = {}
+    if args.implib or args.merge_rdata or any(record.data for record in args.local_exports):
+        direct = resolve_imports(args, inputs, directory)
     args.data_names = set()
     modules = {}
     delayed = {}

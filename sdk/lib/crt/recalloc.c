@@ -25,7 +25,10 @@ void* __cdecl recalloc(void *mem, size_t num, size_t size)
     return ret;
 }
 
-#ifdef _WIN64
+#if defined(_M_IA64) && defined(__ELF__)
+/* The ELF compiler emits a direct call, without an __imp_ indirection. */
+extern __typeof__(recalloc) _recalloc __attribute__((alias("recalloc")));
+#elif defined(_WIN64)
 void* __imp__recalloc = recalloc;
 #else
 void* _imp___recalloc = recalloc;

@@ -311,17 +311,26 @@ DriverEntry(
     }
 
     {
+        HANDLE ServiceKey;
+        OBJECT_ATTRIBUTES Attributes;
         UNICODE_STRING Key = {0, sizeof(BootClassKey), BootClassKey};
         RTL_QUERY_REGISTRY_TABLE Query[] =
         {
             {NULL, RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_REQUIRED, L"BootClassKey", &Key},
             {NULL}
         };
-        if (NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, RegistryPath->Buffer,
-                                              Query, NULL, NULL)) && Key.Length)
+        /* DriverEntry receives a counted path, which need not end in a NUL. */
+        InitializeObjectAttributes(&Attributes, RegistryPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                                   NULL, NULL);
+        if (NT_SUCCESS(ZwOpenKey(&ServiceKey, KEY_QUERY_VALUE, &Attributes)))
         {
-            NdisAddDevice = DriverObject->DriverExtension->AddDevice;
-            DriverObject->DriverExtension->AddDevice = BootAddDevice;
+            if (NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_HANDLE, (PCWSTR)ServiceKey,
+                                                  Query, NULL, NULL)) && Key.Length)
+            {
+                NdisAddDevice = DriverObject->DriverExtension->AddDevice;
+                DriverObject->DriverExtension->AddDevice = BootAddDevice;
+            }
+            ZwClose(ServiceKey);
         }
     }
     return NDIS_STATUS_SUCCESS;

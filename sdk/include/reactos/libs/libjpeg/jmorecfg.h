@@ -288,7 +288,10 @@ typedef unsigned int JDIMENSION;
 #      undef JPEG_STATIC
 #    endif
 #  endif
-#  if defined(JPEG_DLL)
+#  if defined(_M_IA64) && defined(__ELF__)
+/* Imports and exports are resolved by ia64pe after the ELF link. */
+#    define JPEG_IMPEXP
+#  elif defined(JPEG_DLL)
 /* building a DLL */
 #    define JPEG_IMPEXP __declspec(dllexport)
 #  elif defined(JPEG_STATIC)

@@ -95,9 +95,17 @@ extern "C" {
 
 #ifndef _STDSTREAM_DEFINED
 #define _STDSTREAM_DEFINED
+#if defined(_M_IA64) && defined(__ELF__)
+/* An ELF constant pointer to an element of imported data cannot be
+ * represented by a PE import address table entry. */
+#define stdin (&__iob_func()[0])
+#define stdout (&__iob_func()[1])
+#define stderr (&__iob_func()[2])
+#else
 #define stdin (&_iob[0])
 #define stdout (&_iob[1])
 #define stderr (&_iob[2])
+#endif
 #endif /* !_STDSTREAM_DEFINED */
 
 #ifndef _FPOS_T_DEFINED

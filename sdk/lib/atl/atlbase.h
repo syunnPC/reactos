@@ -56,8 +56,8 @@ namespace ATL
 class CAtlModule;
 class CComModule;
 class CAtlComModule;
-__declspec(selectany) CAtlModule *_pAtlModule = NULL;
-__declspec(selectany) CComModule *_pModule = NULL;
+DECLSPEC_SELECTANY CAtlModule *_pAtlModule = NULL;
+DECLSPEC_SELECTANY CComModule *_pModule = NULL;
 
 template <bool isDll, typename T> struct CAtlValidateModuleConfiguration
 {
@@ -217,8 +217,8 @@ static int __attribute__((optimize("O0"), unused)) hack_for_gcc(const _ATL_OBJMA
 
 extern "C"
 {
-    __declspec(selectany) _ATLALLOC("ATL$__a") _ATL_OBJMAP_ENTRY *__pobjMapEntryFirst = NULL;
-    __declspec(selectany) _ATLALLOC("ATL$__z") _ATL_OBJMAP_ENTRY *__pobjMapEntryLast = NULL;
+    DECLSPEC_SELECTANY _ATLALLOC("ATL$__a") _ATL_OBJMAP_ENTRY *__pobjMapEntryFirst = NULL;
+    DECLSPEC_SELECTANY _ATLALLOC("ATL$__z") _ATL_OBJMAP_ENTRY *__pobjMapEntryLast = NULL;
 }
 
 
@@ -572,7 +572,7 @@ private:
     }
 };
 
-__declspec(selectany) GUID CAtlModule::m_libid = {0x0, 0x0, 0x0, {0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0} };
+DECLSPEC_SELECTANY GUID CAtlModule::m_libid = {0x0, 0x0, 0x0, {0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0} };
 
 template <class T>
 class CAtlModuleT : public CAtlModule
@@ -660,7 +660,7 @@ public:
     }
 };
 
-__declspec(selectany) CAtlComModule _AtlComModule;
+DECLSPEC_SELECTANY CAtlComModule _AtlComModule;
 
 
 template <class T>
@@ -1087,7 +1087,7 @@ public:
     }
 };
 
-__declspec(selectany) CAtlWinModule _AtlWinModule;
+DECLSPEC_SELECTANY CAtlWinModule _AtlWinModule;
 
 
 class CComAllocator

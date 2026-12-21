@@ -501,8 +501,8 @@ _InterlockedBitTestAndSet(
     _Inout_ _Interlocked_operand_ volatile LONG *Target,
     _In_ LONG Bit)
 {
-    ULONG Mask = 1 << (Bit & 31);
-    return (BOOLEAN)((InterlockedOr(&Target[Bit / 32], Mask) & Mask) != 0);
+    ULONG Mask = 1UL << (Bit & 31);
+    return (BOOLEAN)((InterlockedOr((volatile long *)&Target[Bit / 32], Mask) & Mask) != 0);
 }
 
 #undef _InterlockedBitTestAndReset
@@ -513,8 +513,8 @@ _InterlockedBitTestAndReset(
     _Inout_ _Interlocked_operand_ volatile LONG *Target,
     _In_ LONG Bit)
 {
-    ULONG Mask = 1 << (Bit & 31);
-    return (BOOLEAN)((InterlockedAnd(&Target[Bit / 32], ~Mask) & Mask) != 0);
+    ULONG Mask = 1UL << (Bit & 31);
+    return (BOOLEAN)((InterlockedAnd((volatile long *)&Target[Bit / 32], ~Mask) & Mask) != 0);
 }
 
 #undef _InterlockedBitTestAndSet64
@@ -525,7 +525,7 @@ _InterlockedBitTestAndSet64(
     _Inout_ _Interlocked_operand_ volatile LONG64 *Target,
     _In_ LONG64 Bit)
 {
-    ULONG64 Mask = 1LL << (Bit & 63);
+    ULONG64 Mask = 1ULL << (Bit & 63);
     return (BOOLEAN)((InterlockedOr64(&Target[Bit / 64], Mask) & Mask) != 0);
 }
 
@@ -537,7 +537,7 @@ _InterlockedBitTestAndReset64(
     _Inout_ _Interlocked_operand_ volatile LONG64 *Target,
     _In_ LONG64 Bit)
 {
-    ULONG64 Mask = 1LL << (Bit & 63);
+    ULONG64 Mask = 1ULL << (Bit & 63);
     return (BOOLEAN)((InterlockedAnd64(&Target[Bit / 64], ~Mask) & Mask) != 0);
 }
 
@@ -549,8 +549,8 @@ _InterlockedBitTestAndComplement(
     _Inout_ _Interlocked_operand_ volatile LONG *Target,
     _In_ LONG Bit)
 {
-    ULONG Mask = 1 << (Bit & 31);
-    return (BOOLEAN)((InterlockedXor(&Target[Bit / 32], Mask) & Mask) != 0);
+    ULONG Mask = 1UL << (Bit & 31);
+    return (BOOLEAN)((InterlockedXor((volatile long *)&Target[Bit / 32], Mask) & Mask) != 0);
 }
 
 #undef _InterlockedBitTestAndComplement64
@@ -561,7 +561,7 @@ _InterlockedBitTestAndComplement64(
     _Inout_ _Interlocked_operand_ volatile LONG64 *Target,
     _In_ LONG64 Bit)
 {
-    ULONG64 Mask = 1LL << (Bit & 63);
+    ULONG64 Mask = 1ULL << (Bit & 63);
     return (BOOLEAN)((InterlockedXor64(&Target[Bit / 64], Mask) & Mask) != 0);
 }
 

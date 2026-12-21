@@ -469,23 +469,31 @@ NdisAllocatePacketPoolEx(
 
     *PoolHandle = NULL;
 
-    if (NumberOfDescriptors > 0xffff)
+    if (NumberOfDescriptors > MAXUSHORT ||
+        ProtocolReservedLength > MAXUSHORT - sizeof(NDIS_PACKET) -
+                                 sizeof(NDIS_PACKET_OOB_DATA) - sizeof(NDIS_PACKET_EXTENSION) - 7)
     {
-        NDIS_DbgPrint(MIN_TRACE, ("Invalid number of descriptors (%lx)\n", NumberOfDescriptors))
+        NDIS_DbgPrint(MIN_TRACE, ("Invalid packet count or reserved length (%u, %u)\n",
+                                  NumberOfDescriptors, ProtocolReservedLength));
         *Status = NDIS_STATUS_RESOURCES;
     }
     else
     {
-        NumberOfDescriptors += NumberOfOverflowDescriptors;
-        if (NumberOfDescriptors > 0xffff)
+        if (NumberOfOverflowDescriptors > MAXUSHORT - NumberOfDescriptors)
         {
-            NDIS_DbgPrint(MIN_TRACE, ("Total number of descriptors > 0xffff (%lx)\n", NumberOfDescriptors));
-            NumberOfDescriptors = 0xffff;
+            NDIS_DbgPrint(MIN_TRACE, ("Total number of descriptors exceeds 0xffff\n"));
+            NumberOfDescriptors = MAXUSHORT;
+        }
+        else
+        {
+            NumberOfDescriptors += NumberOfOverflowDescriptors;
         }
 
-        Length = sizeof(NDIS_PACKET) + sizeof(NDIS_PACKET_OOB_DATA) +
-                 sizeof(NDIS_PACKET_EXTENSION) + ProtocolReservedLength;
-        Size   = sizeof(NDISI_PACKET_POOL) + Length * NumberOfDescriptors;
+        /* Align both the first packet and the stride for pointer-sized
+         * free-list links and the 64-bit timestamps in the OOB data. */
+        Length = ALIGN_UP_BY(sizeof(NDIS_PACKET) + sizeof(NDIS_PACKET_OOB_DATA) +
+                             sizeof(NDIS_PACKET_EXTENSION) + ProtocolReservedLength, sizeof(ULONGLONG));
+        Size = FIELD_OFFSET(NDISI_PACKET_POOL, Buffer) + Length * NumberOfDescriptors;
 
         Pool   = ExAllocatePool(NonPagedPool, Size);
         if (Pool)

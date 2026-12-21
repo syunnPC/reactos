@@ -41,6 +41,7 @@ set_property(TARGET native APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_
 set_target_properties(native PROPERTIES SUFFIX ".exe")
 
 add_library(segments MODULE segments.c segments.def ntdef.h)
+target_link_options(segments PRIVATE --merge-rdata)
 set_target_properties(segments PROPERTIES PREFIX "")
 set_entrypoint(segments 0)
 set_subsystem(segments console)

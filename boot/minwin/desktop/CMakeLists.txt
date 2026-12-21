@@ -1,4 +1,4 @@
-if(NOT ARCH MATCHES "^(amd64|i386)$")
+if(NOT ARCH MATCHES "^(amd64|i386|arm64)$")
     return()
 endif()
 
