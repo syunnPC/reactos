@@ -8,7 +8,6 @@
 
 #include <ndk/exfuncs.h>
 #include <ndk/lpctypes.h>
-#include <ndk/sefuncs.h>
 #include <winbase.h>
 #include <ndk/psfuncs.h>
 #include <ndk/obfuncs.h>

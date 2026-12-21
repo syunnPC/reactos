@@ -37,6 +37,62 @@ NTSTATUS
 /* API HANDLERS ***************************************************************/
 
 static NTSTATUS
+SmpCheckAdminOrSystem(PSMP_CLIENT_CONTEXT Client)
+{
+    static const SID SystemSid = {SID_REVISION, 1, {SECURITY_NT_AUTHORITY}, {SECURITY_LOCAL_SYSTEM_RID}};
+    static const struct
+    {
+        UCHAR Revision, SubAuthorityCount;
+        SID_IDENTIFIER_AUTHORITY Authority;
+        ULONG SubAuthority[2];
+    } AdminSid = {SID_REVISION, 2, {SECURITY_NT_AUTHORITY}, {SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS}};
+    HANDLE Token;
+    ULONG Length = 0, Index;
+    PTOKEN_USER User = NULL;
+    PTOKEN_GROUPS Groups = NULL;
+    BOOLEAN Allowed = FALSE;
+    NTSTATUS Status;
+
+    Status = NtOpenProcessToken(Client->ProcessHandle, TOKEN_QUERY, &Token);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = NtQueryInformationToken(Token, TokenUser, NULL, 0, &Length);
+    if (Status == STATUS_BUFFER_TOO_SMALL && Length)
+    {
+        User = RtlAllocateHeap(SmpHeap, 0, Length);
+        if (User && NT_SUCCESS(NtQueryInformationToken(Token, TokenUser, User, Length, &Length)))
+            Allowed = RtlEqualSid(User->User.Sid, (PSID)&SystemSid);
+        if (User)
+            RtlFreeHeap(SmpHeap, 0, User);
+    }
+    if (!Allowed)
+    {
+        Length = 0;
+        Status = NtQueryInformationToken(Token, TokenGroups, NULL, 0, &Length);
+        if (Status == STATUS_BUFFER_TOO_SMALL && Length)
+        {
+            Groups = RtlAllocateHeap(SmpHeap, 0, Length);
+            if (Groups && NT_SUCCESS(NtQueryInformationToken(Token, TokenGroups, Groups, Length, &Length)))
+            {
+                for (Index = 0; Index < Groups->GroupCount; ++Index)
+                {
+                    if ((Groups->Groups[Index].Attributes & SE_GROUP_ENABLED) &&
+                        RtlEqualSid(Groups->Groups[Index].Sid, (PSID)&AdminSid))
+                    {
+                        Allowed = TRUE;
+                        break;
+                    }
+                }
+            }
+            if (Groups)
+                RtlFreeHeap(SmpHeap, 0, Groups);
+        }
+    }
+    NtClose(Token);
+    return Allowed ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+}
+
+static NTSTATUS
 SmpCreateClientSession(PSM_API_MSG SmApiMsg, PSMP_CLIENT_CONTEXT ClientContext, BOOLEAN Foreign)
 {
     PSM_EXEC_PGM_MSG Request = &SmApiMsg->u.ExecPgm;
@@ -104,6 +160,9 @@ SmpCreateClientSession(PSM_API_MSG SmApiMsg, PSMP_CLIENT_CONTEXT ClientContext, 
             else
                 Status = SmpSbCreateSessionEx(SessionId, &Info, NULL, ClientContext->Subsystem, &Create->SessionId);
         }
+        else if (Info.ImageInformation.SubSystemType == IMAGE_SUBSYSTEM_NATIVE &&
+                 !NT_SUCCESS(SmpCheckAdminOrSystem(ClientContext)))
+            Status = STATUS_ACCESS_DENIED;
         else
             Status = SmpSbCreateSession(SessionId, &Info, Request->DebugFlag ? &SmApiMsg->h.ClientId : NULL);
     }
@@ -153,6 +212,11 @@ SmpLoadDeferedSubsystem(
     PSM_LOAD_DEFERED_SUBSYSTEM_MSG SmLoadDefered = &SmApiMsg->u.LoadDefered;
     UNICODE_STRING DeferedSubsystem;
     ULONG MuSessionId;
+
+    /* Restrict deferred subsystem loading to SYSTEM and Administrators */
+    Status = SmpCheckAdminOrSystem(ClientContext);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     /* Validate DeferedSubsystem's length */
     if (!SmLoadDefered->Length || (SmLoadDefered->Length % sizeof(WCHAR)) ||

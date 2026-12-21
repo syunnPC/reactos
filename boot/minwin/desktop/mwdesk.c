@@ -70,6 +70,24 @@ InitializeDesktop(VOID)
 }
 
 static VOID
+StartDhcp(VOID)
+{
+    WCHAR Command[MAX_PATH];
+    STARTUPINFOW Startup = {sizeof(Startup)};
+    PROCESS_INFORMATION Process;
+
+    ExpandEnvironmentStringsW(L"%SystemRoot%\\System32\\mwdhcp.exe", Command, ARRAYSIZE(Command));
+    if (GetFileAttributesW(Command) == INVALID_FILE_ATTRIBUTES)
+        return;
+    Startup.lpDesktop = L"WinSta0\\Winlogon";
+    if (CreateProcessW(Command, NULL, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &Startup, &Process))
+    {
+        CloseHandle(Process.hThread);
+        CloseHandle(Process.hProcess);
+    }
+}
+
+static VOID
 CheckSerial(VOID)
 {
     UNICODE_STRING Image = RTL_CONSTANT_STRING(L"\\SystemRoot\\System32\\ntsh.exe");
@@ -536,7 +554,10 @@ SessionMain(VOID)
     else if (!(Dialog = InitializeLogon()))
         DbgPrint("mwdesk: dialog initialization failed %lu\n", GetLastError());
     else
+    {
+        StartDhcp();
         Code = RunDesktop(Dialog);
+    }
     RegisterLogonProcess(GetCurrentProcessId(), FALSE);
     ExitProcess(Code);
 }

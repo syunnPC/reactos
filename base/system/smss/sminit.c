@@ -1052,7 +1052,7 @@ SmpCreateSecurityDescriptors(IN BOOLEAN InitialCall)
 {
     NTSTATUS Status;
     PSID WorldSid = NULL, AdminSid = NULL, SystemSid = NULL;
-    PSID RestrictedSid = NULL, OwnerSid = NULL;
+    PSID RestrictedSid = NULL, OwnerSid = NULL, AuthenticatedSid = NULL;
     SID_IDENTIFIER_AUTHORITY WorldAuthority = {SECURITY_WORLD_SID_AUTHORITY};
     SID_IDENTIFIER_AUTHORITY NtAuthority = {SECURITY_NT_AUTHORITY};
     SID_IDENTIFIER_AUTHORITY CreatorAuthority = {SECURITY_CREATOR_SID_AUTHORITY};
@@ -1171,6 +1171,17 @@ SmpCreateSecurityDescriptors(IN BOOLEAN InitialCall)
         goto Quickie;
     }
 
+    /* Build the authenticated users SID */
+    Status = RtlAllocateAndInitializeSid(&NtAuthority, 1,
+                                         SECURITY_AUTHENTICATED_USER_RID,
+                                         0, 0, 0, 0, 0, 0, 0,
+                                         &AuthenticatedSid);
+    if (!NT_SUCCESS(Status))
+    {
+        AuthenticatedSid = NULL;
+        goto Quickie;
+    }
+
     /* Now check if we're creating the core descriptors */
     if (!InitialCall)
     {
@@ -1180,19 +1191,21 @@ SmpCreateSecurityDescriptors(IN BOOLEAN InitialCall)
         goto NotInitial;
     }
 
-    /* Allocate an ACL with two ACEs with two SIDs each */
-    SidLength = RtlLengthSid(SystemSid) + RtlLengthSid(AdminSid);
-    AclLength = sizeof(ACL) + 2 * sizeof(ACCESS_ALLOWED_ACE) + SidLength;
+    /* Allocate an ACL for \SmApiPort (privileged APIs enforce caller checks in smloop.c) */
+    SidLength = RtlLengthSid(SystemSid) + RtlLengthSid(AdminSid) + RtlLengthSid(AuthenticatedSid);
+    AclLength = sizeof(ACL) + 3 * sizeof(ACCESS_ALLOWED_ACE) + SidLength;
     Acl = RtlAllocateHeap(RtlGetProcessHeap(), 0, AclLength);
     if (!Acl) Status = STATUS_NO_MEMORY;
     if (!NT_SUCCESS(Status)) goto NextAcl;
 
-    /* Now build the ACL and add the two ACEs */
+    /* Now build the ACL and add the three ACEs */
     Status = RtlCreateAcl(Acl, AclLength, ACL_REVISION2);
     ASSERT(NT_SUCCESS(Status));
     Status = RtlAddAccessAllowedAce(Acl, ACL_REVISION2, GENERIC_ALL, AdminSid);
     ASSERT(NT_SUCCESS(Status));
     Status = RtlAddAccessAllowedAce(Acl, ACL_REVISION2, GENERIC_ALL, SystemSid);
+    ASSERT(NT_SUCCESS(Status));
+    Status = RtlAddAccessAllowedAce(Acl, ACL_REVISION2, GENERIC_READ | GENERIC_WRITE, AuthenticatedSid);
     ASSERT(NT_SUCCESS(Status));
 
     /* Set this as the DACL */
@@ -1346,6 +1359,7 @@ Quickie:
     if (AdminSid) RtlFreeHeap(RtlGetProcessHeap(), 0, AdminSid);
     if (WorldSid) RtlFreeHeap(RtlGetProcessHeap(), 0, WorldSid);
     if (SystemSid) RtlFreeHeap(RtlGetProcessHeap(), 0, SystemSid);
+    if (AuthenticatedSid) RtlFreeHeap(RtlGetProcessHeap(), 0, AuthenticatedSid);
     if (RestrictedSid) RtlFreeHeap(RtlGetProcessHeap(), 0, RestrictedSid);
     return Status;
 }
