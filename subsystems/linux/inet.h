@@ -25,3 +25,4 @@ LONG LxInetCreate(ULONG Flags, ULONG Protocol);
 LONG LxInetOperation(LX_FILE *File, ULONG Op, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, ULONG_PTR E);
 LONG LxInetMessage(LX_FILE *File, LX_MESSAGE *Message, ULONG Flags, BOOLEAN Write, PUCHAR Data, ULONG Size);
 LONG LxInetEvents(LX_FILE *File, PULONG Available, PULONG Sequence, LX_WAIT_SET *Set);
+LONG LxRouteDump(PVOID Data, ULONG Length, ULONG Port, PUCHAR Output, ULONG Capacity);

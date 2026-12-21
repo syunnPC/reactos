@@ -63,7 +63,16 @@ typedef struct
 {
     ULONG Input, Output, Control, Local;
     UCHAR Line, Chars[19];
+    ULONG InputSpeed, OutputSpeed;
 } LX_TERMIOS;
+
+#define LX_TCGETS2  0x802c542a
+#define LX_TCSETS2  0x402c542b
+#define LX_TCSETSW2 0x402c542c
+#define LX_TCSETSF2 0x402c542d
+
+LONG LxReadTermios(LX_TERMIOS *Settings, ULONG Code, PVOID Data);
+LONG LxWriteTermios(LX_TERMIOS *Settings, ULONG Code, PVOID Data);
 
 typedef struct
 {

@@ -115,6 +115,9 @@ Worker(void)
     __asm__ volatile("mrs %0,tpidr_el0" : "=r"(Ptr));
     Value = *(int *)Ptr;
 #elif defined(__x86_64__)
+    __asm__ volatile("mov %%gs:0,%0" : "=r"(Value));
+    Check(Value == OriginalTls);
+    Check(!Sys(arch_prctl, 0x1001, &Tls, 0, 0, 0, 0));
     __asm__ volatile("mov %%fs:0,%0" : "=r"(Value));
 #else
     __asm__ volatile("mov %%gs:0,%0" : "=r"(Value));
@@ -160,6 +163,7 @@ TestThreads(void)
     __asm__ volatile("mrs %0,tpidr_el0" : "=r"(Result));
     Value = *(int *)Result;
 #elif defined(__x86_64__)
+    Check(!Sys(arch_prctl, 0x1001, &OriginalTls, 0, 0, 0, 0));
     Check(!Sys(arch_prctl, 0x1002, &OriginalTls, 0, 0, 0, 0));
     register word R10 __asm__("r10") = (word)&ChildTid;
     register word R8 __asm__("r8") = (word)&Tls;
@@ -192,6 +196,11 @@ TestThreads(void)
         Check(!Result || Result == -11);
     }
     Check(Node.Owner == 0x40000000);
+#ifdef __x86_64__
+    __asm__ volatile("mov %%gs:0,%0" : "=r"(Value));
+    Check(Value == OriginalTls);
+    Check(!Sys(arch_prctl, 0x1001, 0, 0, 0, 0, 0));
+#endif
     Print(1, "thread ABI passed\n");
 }
 
@@ -362,6 +371,31 @@ typedef struct
 
 #define Ctl(Op, Fd) Sys(epoll_ctl, Ep, Op, Fd, &Interest, 0, 0)
 #define Wait(Ms) Sys(epoll_pwait, Ep, &Ready, 1, Ms, 0, 8)
+
+static void
+TestManyTimers(void)
+{
+    int Ep = Sys(epoll_create1, 0, 0, 0, 0, 0, 0), Fds[96];
+    Event Interest = {1, 0}, Ready;
+    word Setting[4] = {0, 0, 5, 0};
+
+    Check(Ep >= 0);
+    for (int i = 0; i < 96; ++i)
+    {
+        Fds[i] = Sys(timerfd_create, 1, O_NONBLOCK, 0, 0, 0, 0);
+        Interest.Data = i;
+        Check(Fds[i] >= 0 && !Ctl(1, Fds[i]));
+        Check(!Sys(timerfd_settime, Fds[i], 0, Setting, 0, 0, 0));
+    }
+    Setting[2] = 0;
+    Setting[3] = 30000000;
+    Check(!Sys(timerfd_settime, Fds[95], 0, Setting, 0, 0, 0));
+    Check(Wait(2000) == 1 && Ready.Data == 95 && Ready.Events == 1);
+    for (int i = 0; i < 96; ++i)
+        Close(Fds[i]);
+    Close(Ep);
+    Print(1, "large epoll set passed\n");
+}
 
 static void
 TestEvents(void)
@@ -723,6 +757,52 @@ TestAllocate(void)
 }
 
 static void
+TestSealedBuffers(void)
+{
+    int Fd[192], i, Value;
+    for (i = 0; i < 192; ++i)
+    {
+        Fd[i] = Sys(memfd_create, "sealed", 3, 0, 0, 0, 0);
+        Check(Fd[i] >= 0 && !Sys(ftruncate, Fd[i], 4096, 0, 0, 0, 0));
+        Check(!Sys(fcntl, Fd[i], 1033, 6, 0, 0, 0));
+        Check(Write(Fd[i], &i, sizeof(i)) == sizeof(i));
+    }
+    while (i--)
+    {
+        Check(Sys(pread64, Fd[i], &Value, sizeof(Value), 0, 0, 0) == sizeof(Value) && Value == i);
+        Close(Fd[i]);
+    }
+    Print(1, "sealed buffers passed\n");
+}
+
+static void
+TestReopen(void)
+{
+    char Path[32] = "/proc/self/fd/", Digits[12], Byte;
+    int Fd = Sys(memfd_create, "region", 2, 0, 0, 0, 0), Other, Index = 14, Count = 0;
+
+    Check(Fd >= 0 && Write(Fd, "ab", 2) == 2);
+    Other = Fd;
+    do
+    {
+        Digits[Count++] = '0' + Other % 10;
+        Other /= 10;
+    } while (Other);
+    while (Count)
+        Path[Index++] = Digits[--Count];
+    Other = Sys(openat, -100, Path, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    Check(Other >= 0 && !(Sys(fcntl, Other, F_GETFL, 0, 0, 0, 0) & O_ACCMODE));
+    Check(Write(Other, "x", 1) == -9 && Read(Other, &Byte, 1) == 1 && Byte == 'a');
+    Check(Write(Fd, "c", 1) == 1 && !Sys(fcntl, Fd, 1033, 4, 0, 0, 0));
+    Close(Fd);
+    Check(Sys(fcntl, Other, 1034, 0, 0, 0, 0) == 4);
+    Check(Read(Other, &Byte, 1) == 1 && Byte == 'b');
+    Check(Read(Other, &Byte, 1) == 1 && Byte == 'c');
+    Close(Other);
+    Print(1, "memfd reopen passed\n");
+}
+
+static void
 TestResize(void)
 {
     int Fd = Sys(memfd_create, "pool", 2, 0, 0, 0, 0);
@@ -839,12 +919,15 @@ TestIpc(word *StackBase)
     TestRuntimeFiles();
     TestNested();
     TestAllocate();
+    TestSealedBuffers();
+    TestReopen();
     TestResize();
     TestSenderExit(1);
     TestSenderExit(2);
     TestSenderExit(5);
     Print(1, "sender exit ABI passed\n");
     TestThreads();
+    TestManyTimers();
     TestEvents();
     TestExec((const char *)StackBase[1]);
     TestCredentials();

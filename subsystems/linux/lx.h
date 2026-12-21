@@ -69,7 +69,7 @@ LxLockMemory(VOID);
 VOID
 LxUnlockMemory(BOOLEAN Child);
 
-VOID
+NTSTATUS
 LxLockFiles(VOID);
 
 VOID
@@ -248,7 +248,9 @@ LxCopyIn(PVOID Destination, const VOID *Source, SIZE_T Size)
 
 ULONG LxGroup(VOID);
 ULONG LxSession(VOID);
+LONG LxSysInfo(PVOID Buffer);
 ULONG LxThreadCount(VOID);
+ULONG LxTaskId(ULONG Index);
 ULONG LxTerminalId(VOID);
 VOID LxSetTerminal(ULONG Session, ULONG Terminal);
 BOOLEAN LxSessionGroup(ULONG Group);
@@ -257,6 +259,7 @@ LONG LxKill(LONG Pid, ULONG Signal);
 BOOLEAN LxInterrupted(VOID);
 extern CHAR LxName[16];
 LONG_PTR LxMemoryCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, ULONG_PTR E);
+BOOLEAN LxInitialNoNewPrivileges(VOID);
 ULONG LxFileLimit(VOID);
 VOID LxBrokenPipe(VOID);
 VOID LxRestoreWaitMask(ULONGLONG Mask, LONG_PTR Result);

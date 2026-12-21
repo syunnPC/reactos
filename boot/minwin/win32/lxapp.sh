@@ -52,6 +52,12 @@ if [ "$1" = --stop ]; then
     exit 0
 fi
 
+# Loading a browser from removable media can outlast Weston's idle timeout.
+case "$1" in
+    firefox|chromium|chrome|/opt/firefox/firefox|/opt/chromium/chrome)
+        /bin/busybox mkdir "$socket.launch" 2>/dev/null || : ;;
+esac
+
 if ! ready; then
     weston --no-config --backend=headless --renderer=pixman --shell=ntseamless-shell.so \
         --width=4096 --height=3072 --idle-time=0 --socket="$WAYLAND_DISPLAY" \
@@ -72,4 +78,48 @@ fi
 /bin/busybox rmdir "$lock" || exit 1
 trap - EXIT
 [ "$#" -gt 0 ] || set -- weston-terminal
-exec "$@"
+
+case "$1" in
+    firefox|/opt/firefox/firefox)
+        program=/opt/firefox/firefox
+        export MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland
+        shift ;;
+    chromium|chrome|/opt/chromium/chrome)
+        program=/opt/chromium/chrome
+        shift
+        set -- --ozone-platform=wayland "$@" ;;
+    /opt/*|/usr/bin/*)
+        program=$1
+        shift ;;
+    */*) exec "$@" ;;
+    *)
+        if command -v "$1" >/dev/null 2>&1; then
+            exec "$@"
+        fi
+        program=/usr/bin/$1
+        shift ;;
+esac
+
+case "$LX_APPS_ROOT" in
+    [A-Za-z]:*)
+        drive=$(echo "${LX_APPS_ROOT%%:*}" | /bin/busybox tr A-Z a-z)
+        path=$(printf '%s' "${LX_APPS_ROOT#*:}" | /bin/busybox tr '\\' '/')
+        LX_APPS_ROOT=/mnt/$drive$path ;;
+esac
+
+for root in "${LX_APPS_ROOT:-/}" / /mnt/?/linux-apps /mnt/?/linux /mnt/?; do
+    root=${root%/}
+    [ -f "$root$program" ] || continue
+    if [ -n "$root" ]; then
+        export LX_APPS_ROOT=$root
+        export PATH=$PATH:$root/usr/bin:$root/bin
+        export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$root/usr/lib/x86_64-linux-gnu
+        export XDG_DATA_DIRS=$root/usr/share:/usr/share
+        if [ -f "$root/usr/share/glib-2.0/schemas/gschemas.compiled" ]; then
+            export GSETTINGS_SCHEMA_DIR=$root/usr/share/glib-2.0/schemas
+        fi
+    fi
+    exec "$root$program" "$@"
+done
+echo "Cannot find $program on the Linux filesystem or application volumes" >&2
+exit 127

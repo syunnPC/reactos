@@ -86,6 +86,25 @@ LxThreadCount(VOID)
 }
 
 ULONG
+LxTaskId(ULONG Index)
+{
+    LX_SIGNAL_THREAD *Thread;
+    ULONG Tid = 0;
+
+    LxIpcLock();
+    for (Thread = Threads; Thread; Thread = Thread->Next)
+    {
+        if (!Index--)
+        {
+            Tid = Thread->Tid;
+            break;
+        }
+    }
+    LxIpcUnlock();
+    return Tid;
+}
+
+ULONG
 LxTerminalId(VOID)
 {
     return Self->Terminal;
@@ -137,6 +156,7 @@ LxForgetChild(ULONG Id)
     LX_JOB *Job;
     ULONG i;
     LxIpcLock();
+    LxUnlockProcess(Id, NULL);
     Job = FindJob(Id, FALSE);
     if (Job)
         RtlZeroMemory(Job, sizeof(*Job));
@@ -150,7 +170,7 @@ LxForgetChild(ULONG Id)
 }
 
 LONG
-LxJobStatus(ULONG Id, BOOLEAN Stops, BOOLEAN Continues)
+LxJobStatus(ULONG Id, BOOLEAN Stops, BOOLEAN Continues, BOOLEAN Peek)
 {
     LONG Status = 0;
     LX_JOB *Job;
@@ -160,7 +180,8 @@ LxJobStatus(ULONG Id, BOOLEAN Stops, BOOLEAN Continues)
     if (Job && (Job->WaitStatus == 0xffff ? Continues : Stops))
     {
         Status = Job->WaitStatus;
-        Job->WaitStatus = 0;
+        if (!Peek)
+            Job->WaitStatus = 0;
     }
     LxIpcUnlock();
     return Status;
@@ -685,10 +706,10 @@ static NTSTATUS NTAPI
 SignalWorker(PVOID Parameter)
 {
     LX_SIGNAL_THREAD *Thread;
-    BOOLEAN CheckChildren, Stopped, Changed;
+    BOOLEAN CheckChildren, Stopped, Changed, Retry;
     LARGE_INTEGER Delay;
-    LONGLONG Now;
-    HANDLE Event;
+    LONGLONG Now, Due;
+    HANDLE Events[2];
 
     for (;;)
     {
@@ -719,7 +740,7 @@ SignalWorker(PVOID Parameter)
             }
         }
         Stopped = !!Self->StopSignal;
-        Changed = FALSE;
+        Changed = Retry = FALSE;
         for (Thread = Threads; Thread; Thread = Thread->Next)
         {
             if (Stopped != Thread->Suspended)
@@ -739,7 +760,10 @@ SignalWorker(PVOID Parameter)
                 }
             }
             if (!Self->StopSignal && Take(Thread, ~Thread->Mask, NULL, FALSE))
+            {
                 Interrupt(Thread);
+                Retry = TRUE;
+            }
         }
         if (Changed)
         {
@@ -747,20 +771,25 @@ SignalWorker(PVOID Parameter)
             LxNotify();
         }
         CheckChildren = LxActions[17].Handler || (Threads && (Threads->Mask & LX_BIT(17)));
-        Event = LxWatchChanges();
-        Delay.QuadPart = -1000000;
-        if (Self->Due)
-            Delay.QuadPart = -min(1000000LL, max(1LL, Self->Due - Now));
+        Events[0] = LxWatchChanges();
+        Events[1] = LxDeathSignal ? ParentHandle : NULL;
+        Due = Self->Due;
         LxIpcUnlock();
-        if (Event)
+
+        /* Subscribe before checking for children. A new fork or a changed
+         * signal disposition wakes an otherwise idle process. */
+        if (CheckChildren && LxCheckChildren())
+            Retry = TRUE;
+        Delay.QuadPart = Due ? -max(1LL, Due - LxMonotonicTime()) : -1000000;
+        if (Retry || !Events[0])
+            Delay.QuadPart = max(Delay.QuadPart, -1000000LL);
+        if (Events[0])
         {
-            NtWaitForSingleObject(Event, FALSE, &Delay);
-            NtClose(Event);
+            NtWaitForMultipleObjects(Events[1] ? 2 : 1, Events, WaitAny, FALSE, Due || Retry ? &Delay : NULL);
+            NtClose(Events[0]);
         }
         else
             NtDelayExecution(FALSE, &Delay);
-        if (CheckChildren)
-            LxCheckChildren();
     }
 }
 
@@ -873,6 +902,8 @@ LxSignalMask(ULONG How, PVOID Set, PVOID Previous, SIZE_T Size)
         if (LxCopyIn(&Mask, Set, Size))
             return -14;
         Thread->Mask = (How == 0 ? Old | Mask : How == 1 ? Old & ~Mask : Mask) & ~LX_UNBLOCKABLE;
+        if ((Old ^ Thread->Mask) & LX_BIT(17))
+            LxNotify();
     }
     return Previous ? LxCopyOut(Previous, &Old, Size) : 0;
 }
@@ -1003,6 +1034,8 @@ LxSignalCall(ULONG Number, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, P
             {
                 Action.Mask &= ~LX_UNBLOCKABLE;
                 LxActions[A] = Action;
+                if (A == LX_SIGCHLD)
+                    LxNotify();
             }
             LxIpcUnlock();
             return C ? LxCopyOut((PVOID)C, &Old, sizeof(Old)) : 0;

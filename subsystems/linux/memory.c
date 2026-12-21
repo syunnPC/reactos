@@ -500,6 +500,15 @@ Done:
     return Status;
 }
 
+/* Anonymous PROT_NONE mappings reserve address space without charging every
+ * page. Other NT reservations, including the brk tail, are not Linux VMAs. */
+static BOOLEAN
+SparseRegion(const MEMORY_BASIC_INFORMATION *Info)
+{
+    return Info->Type == MEM_PRIVATE && Info->State == MEM_RESERVE &&
+           Info->AllocationProtect == PAGE_NOACCESS;
+}
+
 static LONG_PTR
 ProtectMemory(PVOID Address, SIZE_T Length, ULONG Prot)
 {
@@ -528,12 +537,19 @@ ProtectMemory(PVOID Address, SIZE_T Length, ULONG Prot)
         SIZE_T Size;
 
         Status = NtQueryVirtualMemory(NtCurrentProcess(), Address, MemoryBasicInformation, &Info, sizeof(Info), NULL);
-        if (!NT_SUCCESS(Status) || Info.State != MEM_COMMIT)
+        if (!NT_SUCCESS(Status) || (Info.State != MEM_COMMIT && !SparseRegion(&Info)))
             return -12;
         Size = Info.RegionSize - ((ULONG_PTR)Address - (ULONG_PTR)Info.BaseAddress);
         Size = min(Length, ROUND_TO_PAGES(Size));
-        Status = NtProtectVirtualMemory(NtCurrentProcess(), &Address, &Size,
-                                        *PrivateAt(Address) ? PrivateProtection(Prot) : Protection[Prot], &Old);
+        if (SparseRegion(&Info))
+        {
+            if (Prot)
+                Status = NtAllocateVirtualMemory(NtCurrentProcess(), &Address, 0, &Size,
+                                                 MEM_COMMIT, Protection[Prot]);
+        }
+        else
+            Status = NtProtectVirtualMemory(NtCurrentProcess(), &Address, &Size,
+                                            *PrivateAt(Address) ? PrivateProtection(Prot) : Protection[Prot], &Old);
         if (!NT_SUCCESS(Status))
             return LxError(Status);
         Address = (PUCHAR)Address + Size;
@@ -642,6 +658,9 @@ MapMemory(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGL
     PVOID Base = Address;
     SIZE_T Size;
     BOOLEAN Fixed = !!(Flags & (LX_MAP_FIXED | LX_MAP_FIXED_NOREPLACE));
+    BOOLEAN Sparse = !Prot && (Flags & LX_MAP_ANONYMOUS);
+    ULONG Allocation = Sparse ? MEM_RESERVE : MEM_RESERVE | MEM_COMMIT;
+    ULONG Access = Sparse ? PAGE_NOACCESS : PAGE_READWRITE;
     NTSTATUS Status;
     LONG_PTR Result;
 
@@ -704,6 +723,44 @@ MapMemory(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGL
                 Status = STATUS_CONFLICTING_ADDRESSES;
                 goto Done;
             }
+            if (Info.AllocationProtect == PAGE_NOACCESS)
+            {
+                /* A fixed mapping can span both untouched and committed parts
+                 * of a reservation. Drop only pages that have backing. */
+                SIZE_T Remaining = Length;
+                PUCHAR Cursor = Base;
+                for (;;)
+                {
+                    PVOID Part = Cursor;
+                    SIZE_T Bytes = min(Info.RegionSize, Remaining);
+                    if (Info.Type != MEM_PRIVATE || Info.AllocationProtect != PAGE_NOACCESS)
+                    {
+                        Status = STATUS_CONFLICTING_ADDRESSES;
+                        goto Done;
+                    }
+                    if (Info.State == MEM_COMMIT)
+                    {
+                        Status = NtFreeVirtualMemory(NtCurrentProcess(), &Part, &Bytes, MEM_DECOMMIT);
+                        if (!NT_SUCCESS(Status))
+                            goto Done;
+                    }
+                    if (!Sparse)
+                    {
+                        Status = NtAllocateVirtualMemory(NtCurrentProcess(), &Part, 0, &Bytes,
+                                                         MEM_COMMIT, PAGE_READWRITE);
+                        if (!NT_SUCCESS(Status))
+                            goto Done;
+                    }
+                    Remaining -= Bytes;
+                    if (!Remaining)
+                        goto Populate;
+                    Cursor += Bytes;
+                    Status = NtQueryVirtualMemory(NtCurrentProcess(), Cursor, MemoryBasicInformation,
+                                                  &Info, sizeof(Info), NULL);
+                    if (!NT_SUCCESS(Status))
+                        goto Done;
+                }
+            }
             Result = ProtectMemory(Base, Length, 3);
             if (Result)
             {
@@ -712,6 +769,8 @@ MapMemory(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGL
                 return Result;
             }
             RtlZeroMemory(Base, Length);
+            if (Sparse)
+                return ProtectMemory(Base, Length, 0);
             Status = STATUS_SUCCESS;
             goto Populate;
         }
@@ -720,8 +779,7 @@ MapMemory(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGL
             SIZE_T Prefix = (ULONG_PTR)Base & (MM_ALLOCATION_GRANULARITY - 1);
             PVOID Reserve = (PUCHAR)Base - Prefix;
             SIZE_T Total = Length + Prefix;
-            Status = NtAllocateVirtualMemory(NtCurrentProcess(), &Reserve, 0, &Total,
-                                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            Status = NtAllocateVirtualMemory(NtCurrentProcess(), &Reserve, 0, &Total, Allocation, Access);
             if (NT_SUCCESS(Status))
                 Status = NtFreeVirtualMemory(NtCurrentProcess(), &Reserve, &Prefix, MEM_RELEASE);
             goto Populate;
@@ -730,12 +788,12 @@ MapMemory(PVOID Address, SIZE_T Length, ULONG Prot, ULONG Flags, LONG Fd, ULONGL
     else if ((ULONG_PTR)Base & (MM_ALLOCATION_GRANULARITY - 1))
         Base = NULL;
 
-    Status = NtAllocateVirtualMemory(NtCurrentProcess(), &Base, 0, &Size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Status = NtAllocateVirtualMemory(NtCurrentProcess(), &Base, 0, &Size, Allocation, Access);
     if (!NT_SUCCESS(Status) && Address && !Fixed)
     {
         Base = NULL;
         Size = Length;
-        Status = NtAllocateVirtualMemory(NtCurrentProcess(), &Base, 0, &Size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Status = NtAllocateVirtualMemory(NtCurrentProcess(), &Base, 0, &Size, Allocation, Access);
     }
 Populate:
     if (NT_SUCCESS(Status))
@@ -757,7 +815,7 @@ Populate:
         }
         else if (File && !Id)
             Status = ReadMapping(File, Base, Length, Offset);
-        if (NT_SUCCESS(Status) && Protection[Prot] != PAGE_READWRITE)
+        if (NT_SUCCESS(Status) && !Sparse && Protection[Prot] != PAGE_READWRITE)
         {
             ULONG Old;
             Status = NtProtectVirtualMemory(NtCurrentProcess(), &Base, &Size, Protection[Prot], &Old);
@@ -1033,7 +1091,6 @@ static LONG
 Advise(PUCHAR Base, SIZE_T Length, ULONG Advice, PUCHAR Vector)
 {
     MEMORY_BASIC_INFORMATION Info;
-    ULONG Old, Ignore;
     SIZE_T Size;
     NTSTATUS Status;
     if (((ULONG_PTR)Base & (PAGE_SIZE - 1)) || Length > MAXULONG_PTR - PAGE_SIZE)
@@ -1049,10 +1106,18 @@ Advise(PUCHAR Base, SIZE_T Length, ULONG Advice, PUCHAR Vector)
     {
         PVOID Part = Base;
         Status = NtQueryVirtualMemory(NtCurrentProcess(), Base, MemoryBasicInformation, &Info, sizeof(Info), NULL);
-        if (!NT_SUCCESS(Status) || Info.State != MEM_COMMIT)
+        if (!NT_SUCCESS(Status) || (Info.State != MEM_COMMIT && !SparseRegion(&Info)))
             return -12;
         Size = min(Length, Info.RegionSize);
-        if (Vector)
+        if (SparseRegion(&Info))
+        {
+            if (Vector)
+            {
+                RtlZeroMemory(Vector, Size / PAGE_SIZE);
+                Vector += Size / PAGE_SIZE;
+            }
+        }
+        else if (Vector)
         {
             struct { PVOID Address; ULONG_PTR Flags; } Page;
             for (SIZE_T i = 0; i < Size; i += PAGE_SIZE)
@@ -1064,13 +1129,15 @@ Advise(PUCHAR Base, SIZE_T Length, ULONG Advice, PUCHAR Vector)
                 *Vector++ = Page.Flags & 1;
             }
         }
-        else if (Advice == 4 && Info.Type == MEM_PRIVATE)
+        else if (Advice == 8 && Info.Type != MEM_PRIVATE)
+            return -22;
+        else if ((Advice == 4 || Advice == 8) && Info.Type == MEM_PRIVATE)
         {
-            Status = NtProtectVirtualMemory(NtCurrentProcess(), &Part, &Size, PAGE_READWRITE, &Old);
-            if (!NT_SUCCESS(Status))
-                return LxError(Status);
-            RtlZeroMemory(Base, Size);
-            Status = NtProtectVirtualMemory(NtCurrentProcess(), &Part, &Size, Old, &Ignore);
+            /* MADV_FREE permits immediate reclamation. Recommit demand-zero
+             * pages with their original access, including PROT_NONE. */
+            Status = NtFreeVirtualMemory(NtCurrentProcess(), &Part, &Size, MEM_DECOMMIT);
+            if (NT_SUCCESS(Status))
+                Status = NtAllocateVirtualMemory(NtCurrentProcess(), &Part, 0, &Size, MEM_COMMIT, Info.Protect);
             if (!NT_SUCCESS(Status))
                 return LxError(Status);
         }

@@ -1661,6 +1661,8 @@ typedef struct _ETHREAD
     PVOID ElfDispatcher;
 #ifdef _M_AMD64
     ULONG_PTR ElfFsBase;
+    ULONG_PTR ElfGsBase;
+    BOOLEAN ElfGsSet, ElfGsActive;
 #elif defined(_M_IX86)
     KGDTENTRY ElfTls[3];
 #endif

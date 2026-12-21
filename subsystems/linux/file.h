@@ -42,7 +42,11 @@ typedef struct _LX_STATE
 {
     ULONG Flags, Sequence;
     ULONG Seals, Clock;
-    ULONGLONG Counter;
+    union
+    {
+        ULONGLONG Counter;
+        ULONGLONG InodeId;
+    };
     LONGLONG Due, Interval;
     LONGLONG Size, Offset;
     BOOLEAN Semaphore, Relative, DmaBuf, Revoked, NoExec;
@@ -52,8 +56,8 @@ typedef struct _LX_STATE
 typedef struct
 {
     HANDLE Handle;
-    HANDLE Shared;
-    LX_STATE *State;
+    HANDLE Shared, Backing;
+    LX_STATE *State, *Inode;
     ULONGLONG Id;
     ULONG Socket;
     ULONG Sequence;
@@ -105,11 +109,17 @@ LxReadTimeout(PVOID Buffer, BOOLEAN Wide, BOOLEAN Nano, PLONGLONG Timeout);
 typedef struct
 {
     HANDLE Handles[MAXIMUM_WAIT_OBJECTS];
+    LONGLONG Due[2];
+    ULONG TimerIndex[2];
     ULONG Count;
     BOOLEAN Rescan;
     ULONG Depth;
 } LX_WAIT_SET;
 
+#define LX_MEM_STATE(File) ((File)->Inode ? (File)->Inode : (File)->State)
+#define LX_MEM_ID(File) ((File)->Inode ? (File)->Inode->InodeId : (File)->Id)
+NTSTATUS LxEnsureMemfd(LX_FILE *File);
+LONG LxReopenMemfd(LX_FILE *Source, ULONG Flags);
 LONG LxDmaBuffer(LX_FILE *Source, ULONG Bytes, ULONG Flags, LX_FILE **Result);
 NTSTATUS LxCreateState(LX_FILE *File, ULONG Extra);
 NTSTATUS LxInitializeIpc(VOID);
@@ -136,7 +146,7 @@ LONG LxSignalRead(LX_FILE *File, LX_IOVEC *Vector, ULONG Count);
 LONG LxSignalEvents(LX_FILE *File, PULONG Sequence);
 LONG LxEpollEvents(LX_FILE *File, LX_WAIT_SET *Set, PULONG Sequence);
 LONG
-LxIpcEvents(LX_FILE *File, PULONG Sequence);
+LxIpcEvents(LX_FILE *File, PULONG Sequence, LX_WAIT_SET *Set);
 LONG
 LxSocketEvents(LX_FILE *File, PULONG Available, PULONG Sequence, LX_WAIT_SET *Set);
 VOID
@@ -184,6 +194,17 @@ typedef struct
     ULONGLONG Owner;
     BOOLEAN Exclusive;
 } LX_FILE_LOCK;
+
+typedef struct
+{
+    LX_FILE_KEY Key;
+    ULONGLONG Description;
+    LONGLONG Start, End;
+    LONG Pid;
+    SHORT Type;
+} LX_RECORD;
+
+VOID LxUnlockProcess(ULONG Pid, LX_FILE_KEY *Key);
 
 #define LX_VT_COUNT 63
 
@@ -245,7 +266,8 @@ typedef struct
     LX_NOTIFY_QUEUE Queues[32];
     ULONG Active, Pending;
     LX_VT Console[LX_VT_COUNT];
-    ULONG Edges, Locks, Modes;
+    ULONG Edges, Locks, Modes, Records;
+    LX_RECORD Record[4096];
     LX_EDGE Graph[4096];
     LX_FILE_LOCK Lock[4096];
     LX_FILE_MODE Mode[8192];
@@ -267,6 +289,8 @@ ULONG LxVirtualFs(PCWSTR Path);
 LX_TYPE LxVirtualType(PCWSTR Path);
 NTSTATUS LxVirtualEntry(LX_FILE *File, PWSTR Name, PULONG Type);
 LONG LxVirtualRead(LX_FILE *File, PVOID Buffer, ULONG Count, PLARGE_INTEGER Offset);
+VOID LxInitializeApps(PCWSTR Root);
+PCWSTR LxApplicationRoot(PCWSTR Path);
 VOID LxVirtualArgs(PULONG_PTR Args);
 ULONG LxDescriptorCount(VOID);
 LONG LxExecPath(LONG Dir, PCSTR User, ULONG Flags, PCHAR Buffer, ULONG Size);

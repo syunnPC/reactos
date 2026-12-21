@@ -81,6 +81,7 @@ VOID
 LxBeginWait(LX_WAIT_SET *Set, BOOLEAN Wait)
 {
     Set->Count = Set->Depth = 0;
+    Set->Due[0] = Set->Due[1] = 0;
     Set->Rescan = FALSE;
     if (Wait)
     {

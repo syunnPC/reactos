@@ -193,7 +193,54 @@ LxTmpInitialize(VOID)
 }
 
 LONG
-LxTmpOpen(PWSTR Path, ULONG Flags, ULONG Mode)
+LxTmpSymlink(PCWSTR Path, PCWSTR Target)
+{
+    LX_TMP_NODE *Node;
+    LONG Result;
+    ULONG Bytes;
+
+    if (!*Target)
+        return -2;
+    if (wcslen(Target) >= COUNT(Node->Target))
+        return -36;
+    if (!NT_SUCCESS(RtlUnicodeToUTF8N(NULL, 0, &Bytes, Target, wcslen(Target) * sizeof(WCHAR))))
+        return -84;
+    LxIpcLock();
+    Result = Create(Path, 0120777, &Node);
+    if (!Result)
+    {
+        wcscpy(Node->Target, Target);
+        Node->Size = Bytes;
+    }
+    LxIpcUnlock();
+    return Result;
+}
+
+LONG
+LxTmpReadLink(PCWSTR Path, PWSTR *Target)
+{
+    LX_TMP_NODE *Node;
+    LONG Result = 0;
+    LxIpcLock();
+    Node = Lookup(Path);
+    if (!Node)
+        Result = -2;
+    else if (!Node->Target[0])
+        Result = -22;
+    else if (Target)
+    {
+        *Target = RtlAllocateHeap(RtlGetProcessHeap(), 0, (wcslen(Node->Target) + 1) * sizeof(WCHAR));
+        if (*Target)
+            wcscpy(*Target, Node->Target);
+        else
+            Result = -12;
+    }
+    LxIpcUnlock();
+    return Result;
+}
+
+LONG
+LxTmpOpen(PWSTR Path, ULONG Flags, ULONG Mode, LX_FILE *Source)
 {
     LX_FILE *File = NULL;
     LX_TMP_NODE *Node;
@@ -202,7 +249,7 @@ LxTmpOpen(PWSTR Path, ULONG Flags, ULONG Mode)
     HANDLE Section;
 
     LxIpcLock();
-    Node = Lookup(Path);
+    Node = Source ? LX_FILE_NODE(Source) : Lookup(Path);
     if (!Node && (Flags & LX_O_DIRECTORY) && (Flags & LX_O_CREAT))
         Error = -22;
     else if (!Node)
@@ -273,7 +320,7 @@ LxTmpClose(LX_FILE *File)
     {
         NtClose(File->Shared);
         File->Shared = NULL;
-        if (LxSessionFiles->Locks)
+        if (LxSessionFiles->Locks || LxSessionFiles->Records)
             LxNotify();
     }
     LxIpcUnlock();

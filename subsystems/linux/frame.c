@@ -106,6 +106,8 @@ LxSignalContext(PCONTEXT Context, PULONG_PTR Args, LONG_PTR Result, BOOLEAN Rest
     PC(Context) = Args[9] - (Restart ? 2 : 0);
     Context->EFlags = Args[8];
 #ifdef _M_AMD64
+    Context->P5Home = (ULONG_PTR)NtCurrentTeb();
+    Context->P6Home = ~Context->P5Home;
     Context->Rax = Restart ? Args[0] : Result;
     Context->Rdi = Args[1];
     Context->Rsi = Args[2];
@@ -356,6 +358,10 @@ LxReturnSignal(PULONG_PTR Args)
     Thread->Stack = Frame->User.Stack;
 #ifdef _M_IX86
     RestoreGs(&Context);
+#elif defined(_M_AMD64)
+    /* Asynchronous signals can originate from NtGetContextThread. */
+    Context.P5Home = (ULONG_PTR)NtCurrentTeb();
+    Context.P6Home = ~Context.P5Home;
 #endif
     Thread->Busy = 0;
     return LxError(NtContinue(&Context, FALSE));

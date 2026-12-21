@@ -137,7 +137,7 @@ LxInotifyWatch(LX_FILE *File, PCWSTR Path, ULONG Mask, LONG Id)
 
     if (File->Type != LxInotify)
         return -22;
-    if (Path && (!(Mask & 0xfff) || (Mask & ~0xb7000fffU) ||
+    if (Path && (!(Mask & 0xfff) || (Mask & ~0xf700efffU) ||
                  ((Mask & IN_MASK_ADD) && (Mask & IN_MASK_CREATE))))
         return -22;
     LxIpcLock();

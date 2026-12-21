@@ -131,6 +131,11 @@ KiDispatchExceptionToUser(
 
         /* Copy Context and ExceptionFrame */
         UserStack->Context = *Context;
+        if (PsGetCurrentThread()->ElfGsActive)
+        {
+            UserStack->Context.P5Home = (ULONG_PTR)KeGetCurrentThread()->Teb;
+            UserStack->Context.P6Home = ~UserStack->Context.P5Home;
+        }
         UserStack->ExceptionRecord = *ExceptionRecord;
 
         /* Setup the machine frame */
@@ -168,6 +173,11 @@ KiDispatchExceptionToUser(
 
     /* Set RIP to the User-mode Dispatcher */
     TrapFrame->Rip = (ULONG64)KeUserExceptionDispatcher;
+    if (PsGetCurrentThread()->ElfGsActive)
+    {
+        PsGetCurrentThread()->ElfGsActive = FALSE;
+        __writemsr(MSR_GS_SWAP, (ULONG_PTR)KeGetCurrentThread()->Teb);
+    }
 
     _disable();
 

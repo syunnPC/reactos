@@ -26,6 +26,14 @@ LxAttachState(LX_FILE *File, HANDLE Section)
     SIZE_T Bytes = 0;
 
     File->Shared = Section;
+    if (File->Backing)
+    {
+        NTSTATUS Status = NtMapViewOfSection(File->Backing, NtCurrentProcess(), (PVOID *)&File->Inode,
+                                             0, 0, NULL, &Bytes, ViewShare, 0, PAGE_READWRITE);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        Bytes = 0;
+    }
     if (File->Type == LxRegular || File->Type == LxDirectory)
         return STATUS_SUCCESS;
     return NtMapViewOfSection(
@@ -44,7 +52,10 @@ LxCreateState(LX_FILE *File, ULONG Extra)
 
     InitializeObjectAttributes(&Attributes, NULL, OBJ_INHERIT, NULL, NULL);
     Size.QuadPart = sizeof(LX_STATE) + Extra;
-    Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, &Attributes, &Size, PAGE_READWRITE, SEC_COMMIT, NULL);
+    if (File->Type == LxMemfd && !Extra)
+        Status = LxDescription(File->Id, &Section, TRUE);
+    else
+        Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, &Attributes, &Size, PAGE_READWRITE, SEC_COMMIT, NULL);
     if (NT_SUCCESS(Status))
         Status = LxAttachState(File, Section);
     return Status;
@@ -62,18 +73,24 @@ LxNewIpcFile(LX_TYPE Type, ULONG Flags, ULONG Extra, LX_FILE **Result)
     if (!File)
         return -12;
     InitializeObjectAttributes(&Attributes, NULL, OBJ_INHERIT, NULL, NULL);
-    Status = LxCreateState(File, Extra);
+    Status = STATUS_SUCCESS;
+    if (Type == LxMemfd)
+    {
+        /* Size and seals belong to the inode. Reopening through procfs
+         * shares them while allocating an independent file description. */
+        Size.QuadPart = sizeof(LX_STATE);
+        Status = NtCreateSection(&File->Backing, SECTION_ALL_ACCESS, &Attributes, &Size, PAGE_READWRITE,
+                                 SEC_COMMIT, NULL);
+    }
+    if (NT_SUCCESS(Status))
+        Status = LxCreateState(File, Extra);
     if (NT_SUCCESS(Status))
     {
         File->State->Flags = File->Flags;
         switch (Type)
         {
             case LxMemfd:
-                /* Pagefile sections cannot be extended by MmExtendSection.
-                 * Only touched pages need backing storage. */
-                Size.QuadPart = LX_MEM_LIMIT;
-                Status = NtCreateSection(
-                    &File->Handle, SECTION_ALL_ACCESS, &Attributes, &Size, PAGE_READWRITE, SEC_COMMIT, NULL);
+                File->Inode->InodeId = File->Id;
                 break;
             case LxTimer:
                 Status = NtCreateTimer(&File->Handle, TIMER_ALL_ACCESS, &Attributes, NotificationTimer);
@@ -160,9 +177,69 @@ MemCreate(PCSTR Name, ULONG Flags)
     Result = LxNewIpcFile(LxMemfd, 0, 0, &File);
     if (Result)
         return Result;
-    File->State->NoExec = !!(Flags & 8);
-    File->State->Seals = File->State->NoExec ? LX_SEAL_EXEC : Flags & 2 ? 0 : LX_SEAL_SEAL;
+    File->Inode->NoExec = !!(Flags & 8);
+    File->Inode->Seals = File->Inode->NoExec ? LX_SEAL_EXEC : Flags & 2 ? 0 : LX_SEAL_SEAL;
     return LxInstall(File, 0, FALSE, Flags & 1);
+}
+
+/* A pagefile section charges prototype PTEs for its entire capacity.
+ * Defer creation until the first access or export so F_SEAL_GROW can
+ * bound that charge. Hold the IPC lock until the handle is published. */
+NTSTATUS
+LxEnsureMemfd(LX_FILE *File)
+{
+    OBJECT_ATTRIBUTES Attributes;
+    LARGE_INTEGER Size;
+    HANDLE Section;
+    NTSTATUS Status;
+
+    if (File->Type != LxMemfd || File->Handle)
+        return STATUS_SUCCESS;
+    Size.QuadPart = (LX_MEM_STATE(File)->Seals & LX_SEAL_GROW) ?
+                    max(PAGE_SIZE, LX_FILE_SIZE(File)) : LX_MEM_LIMIT;
+    InitializeObjectAttributes(&Attributes, NULL, OBJ_INHERIT, NULL, NULL);
+    Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, &Attributes, &Size, PAGE_READWRITE, SEC_COMMIT, NULL);
+    if (NT_SUCCESS(Status))
+        File->Handle = Section;
+    return Status;
+}
+
+LONG
+LxReopenMemfd(LX_FILE *Source, ULONG Flags)
+{
+    LX_FILE *File;
+    NTSTATUS Status;
+    LONG Result;
+
+    if (Flags & LX_O_DIRECTORY)
+        return -20;
+    File = LxNewFile(NULL, Flags, LxMemfd, NULL);
+    if (!File)
+        return -12;
+    LxIpcLock();
+    Status = LxEnsureMemfd(Source);
+    LxIpcUnlock();
+    if (NT_SUCCESS(Status))
+        Status = NtDuplicateObject(NtCurrentProcess(), Source->Handle, NtCurrentProcess(),
+                                   &File->Handle, 0, OBJ_INHERIT, DUPLICATE_SAME_ACCESS);
+    if (NT_SUCCESS(Status))
+        Status = NtDuplicateObject(NtCurrentProcess(), Source->Backing, NtCurrentProcess(),
+                                   &File->Backing, 0, OBJ_INHERIT, DUPLICATE_SAME_ACCESS);
+    if (NT_SUCCESS(Status))
+        Status = LxCreateState(File, 0);
+    Result = LxError(Status);
+    if (!Result)
+    {
+        File->State->Flags = File->Flags;
+        if (Flags & LX_O_TRUNC)
+            Result = LxMemTruncate(File, 0);
+    }
+    if (Result)
+    {
+        LxRelease(File);
+        return Result;
+    }
+    return LxInstall(File, 0, FALSE, !!(Flags & LX_O_CLOEXEC));
 }
 
 /* A shared mapping may outlive every descriptor. Keep one handle per
@@ -195,14 +272,15 @@ LxMemMapped(ULONGLONG Id)
 NTSTATUS
 LxMemMapping(LX_FILE *File, PHANDLE Writer, BOOLEAN Writable)
 {
-    if (!Writer)
-        return STATUS_SUCCESS;
+    NTSTATUS Status = LxEnsureMemfd(File);
+    if (!NT_SUCCESS(Status) || !Writer)
+        return Status;
     if ((File->State->DmaBuf && !(File->Flags & LX_O_RDWR)) ||
-        (File->State->Seals & (LX_SEAL_WRITE | LX_SEAL_FUTURE_WRITE)))
+        (LX_MEM_STATE(File)->Seals & (LX_SEAL_WRITE | LX_SEAL_FUTURE_WRITE)))
         return Writable ? STATUS_PRIVILEGE_NOT_HELD : STATUS_SUCCESS;
-    if (LX_TMP_FILE(File) && Writable && !(File->Flags & LX_O_RDWR))
-        return STATUS_ACCESS_DENIED;
-    return MemWriters(LX_TMP_FILE(File) ? LX_FILE_NODE(File)->Id : File->Id, Writer, TRUE);
+    if (!(File->Flags & LX_O_RDWR))
+        return Writable ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
+    return MemWriters(LX_TMP_FILE(File) ? LX_FILE_NODE(File)->Id : LX_MEM_ID(File), Writer, TRUE);
 }
 
 LONG
@@ -215,22 +293,24 @@ LxSeals(LX_FILE *File, ULONG Command, ULONG Value)
         return -22;
     LxIpcLock();
     if (Command == 1034)
-        Result = File->State->Seals;
+        Result = LX_MEM_STATE(File)->Seals;
+    else if (!(File->Flags & LX_O_ACCMODE))
+        Result = -1;
     else if (Value & ~63)
         Result = -22;
-    else if (File->State->Seals & LX_SEAL_SEAL)
+    else if (LX_MEM_STATE(File)->Seals & LX_SEAL_SEAL)
         Result = -1;
-    else if (((Value & LX_SEAL_WRITE) || ((Value & LX_SEAL_EXEC) && !File->State->NoExec)) &&
-             NT_SUCCESS(MemWriters(File->Id, &Writer, FALSE)))
+    else if (((Value & LX_SEAL_WRITE) || ((Value & LX_SEAL_EXEC) && !LX_MEM_STATE(File)->NoExec)) &&
+             NT_SUCCESS(MemWriters(LX_MEM_ID(File), &Writer, FALSE)))
     {
         NtClose(Writer);
         Result = -16;
     }
     else
     {
-        if ((Value & LX_SEAL_EXEC) && !File->State->NoExec)
+        if ((Value & LX_SEAL_EXEC) && !LX_MEM_STATE(File)->NoExec)
             Value |= LX_SEAL_SHRINK | LX_SEAL_GROW | LX_SEAL_WRITE | LX_SEAL_FUTURE_WRITE;
-        File->State->Seals |= Value;
+        LX_MEM_STATE(File)->Seals |= Value;
     }
     LxIpcUnlock();
     return Result;
@@ -248,6 +328,9 @@ MemCopy(LX_FILE *File, PVOID Buffer, ULONG Length, BOOLEAN Write, LONGLONG Offse
 
     if (!Length)
         return 0;
+    Status = LxEnsureMemfd(File);
+    if (!NT_SUCCESS(Status))
+        return LxError(Status);
     Start.QuadPart = Offset - Prefix;
     Status =
         NtMapViewOfSection(File->Handle, NtCurrentProcess(), &View, 0, 0, &Start, &Bytes, ViewUnmap, 0, PAGE_READWRITE);
@@ -280,7 +363,7 @@ ZeroRange(LX_FILE *File, LONGLONG Start, LONGLONG End)
 LONG
 LxMemTruncate(LX_FILE *File, LONGLONG Size)
 {
-    LX_STATE *State = File->State;
+    LX_STATE *State = LX_MEM_STATE(File);
     LONG Result = 0;
 
     LxIpcLock();
@@ -292,11 +375,11 @@ LxMemTruncate(LX_FILE *File, LONGLONG Size)
         (Size < LX_FILE_SIZE(File) && (State->Seals & LX_SEAL_SHRINK)) ||
         (Size > LX_FILE_SIZE(File) && (State->Seals & LX_SEAL_GROW)))
         Result = -1;
-    else if (Size < LX_FILE_SIZE(File))
+    else if (File->Handle && Size < LX_FILE_SIZE(File))
         Result = ZeroRange(File, Size, LX_FILE_SIZE(File));
     else if (LX_TMP_FILE(File))
         Result = ZeroRange(File, LX_FILE_SIZE(File), Size);
-    else if (Size > LX_FILE_SIZE(File) && (LX_FILE_SIZE(File) & (PAGE_SIZE - 1)))
+    else if (File->Handle && Size > LX_FILE_SIZE(File) && (LX_FILE_SIZE(File) & (PAGE_SIZE - 1)))
     {
         /* A shared writer can dirty the last page beyond the logical EOF. */
         LONGLONG End = min(Size, (LX_FILE_SIZE(File) + PAGE_SIZE - 1) & ~(LONGLONG)(PAGE_SIZE - 1));
@@ -359,8 +442,8 @@ MemIo(LX_FILE *File, LX_IOVEC *Vector, ULONG Count, BOOLEAN Write, BOOLEAN Posit
             break;
         }
         Length = min(Io.Length, (SIZE_T)(Limit - Offset));
-        if (Write && ((State->Seals & (LX_SEAL_WRITE | LX_SEAL_FUTURE_WRITE)) ||
-                      ((State->Seals & LX_SEAL_GROW) && Offset + Length > LX_FILE_SIZE(File))))
+        if (Write && ((LX_MEM_STATE(File)->Seals & (LX_SEAL_WRITE | LX_SEAL_FUTURE_WRITE)) ||
+                      ((LX_MEM_STATE(File)->Seals & LX_SEAL_GROW) && Offset + Length > LX_FILE_SIZE(File))))
         {
             Result = -1;
             break;
@@ -511,7 +594,7 @@ Done:
 }
 
 LONG
-LxIpcEvents(LX_FILE *File, PULONG Sequence)
+LxIpcEvents(LX_FILE *File, PULONG Sequence, LX_WAIT_SET *Set)
 {
     LX_STATE *State = File->State;
     LONG Events = 0;
@@ -524,8 +607,35 @@ LxIpcEvents(LX_FILE *File, PULONG Sequence)
         if (State->Counter < (~0ULL) - 1)
             Events |= LX_POLLOUT | LX_POLLWRNORM;
     }
-    else if (File->Type == LxTimer && State->Due && TimerNow(State) >= State->Due)
-        Events = LX_POLLIN | LX_POLLRDNORM;
+    else if (File->Type == LxTimer && State->Due)
+    {
+        /* Only the first deadline in each clock domain can wake us.
+         * Rearming a timer and changing an eventfd counter both signal
+         * the change event acquired by LxBeginWait before the scan. */
+        ULONG Clock = State->Clock || State->Relative;
+        if (TimerNow(State) >= State->Due)
+            Events = LX_POLLIN | LX_POLLRDNORM;
+        else if (Set && Set->Count && (!Set->Due[Clock] || State->Due < Set->Due[Clock]))
+        {
+            ULONG Index = Set->Due[Clock] ? Set->TimerIndex[Clock] : Set->Count;
+            HANDLE Copy;
+
+            if (Index >= RTL_NUMBER_OF(Set->Handles) ||
+                !NT_SUCCESS(NtDuplicateObject(NtCurrentProcess(), File->Handle, NtCurrentProcess(),
+                                              &Copy, SYNCHRONIZE, 0, 0)))
+                Set->Rescan = TRUE;
+            else
+            {
+                if (Index == Set->Count)
+                    ++Set->Count;
+                else
+                    NtClose(Set->Handles[Index]);
+                Set->Handles[Index] = Copy;
+                Set->TimerIndex[Clock] = Index;
+                Set->Due[Clock] = State->Due;
+            }
+        }
+    }
     if (Sequence)
         *Sequence = State->Sequence;
     LxIpcUnlock();

@@ -335,6 +335,18 @@ NTSTATUS TiCloseFileObject(
 }
 
 
+static BOOLEAN
+TiIsAdministrator(VOID)
+{
+    SECURITY_SUBJECT_CONTEXT Subject;
+    BOOLEAN Allowed;
+
+    SeCaptureSubjectContext(&Subject);
+    Allowed = SeTokenIsAdmin(SeQuerySubjectContextToken(&Subject));
+    SeReleaseSubjectContext(&Subject);
+    return Allowed;
+}
+
 NTSTATUS NTAPI
 TiDispatchOpenClose(
     IN PDEVICE_OBJECT DeviceObject,
@@ -358,7 +370,13 @@ TiDispatchOpenClose(
     switch (IrpSp->MajorFunction) {
     /* Open an address file, connection endpoint, or control connection */
     case IRP_MJ_CREATE:
-        Status = TiCreateFileObject(DeviceObject, Irp);
+        /* AFD opens the transport in kernel mode on behalf of its caller.
+         * Restrict raw endpoints even when the transport handle is internal. */
+        if (Irp->AssociatedIrp.SystemBuffer && (DeviceObject == RawIPDeviceObject || DeviceObject == IPDeviceObject) &&
+            !TiIsAdministrator())
+            Status = STATUS_ACCESS_DENIED;
+        else
+            Status = TiCreateFileObject(DeviceObject, Irp);
         break;
 
     /* Close an address file, connection endpoint, or control connection */
@@ -504,6 +522,19 @@ TiDispatch(
 
     Irp->IoStatus.Information = 0;
 
+    if (Irp->RequestorMode != KernelMode)
+    {
+        switch (IrpSp->Parameters.DeviceIoControl.IoControlCode)
+        {
+            case IOCTL_TCP_SET_INFORMATION_EX:
+            case IOCTL_SET_IP_ADDRESS:
+            case IOCTL_DELETE_IP_ADDRESS:
+                if (!TiIsAdministrator())
+                    return IRPFinish(Irp, STATUS_ACCESS_DENIED);
+                break;
+        }
+    }
+
 #if 0
     Status = TdiMapUserRequest(DeviceObject, Irp, IrpSp);
     if (NT_SUCCESS(Status))
@@ -564,6 +595,7 @@ TiDispatch(
 
 static
 NTSTATUS TiCreateSecurityDescriptor(
+    _In_ BOOLEAN Raw,
     _Out_ PSECURITY_DESCRIPTOR *SecurityDescriptor)
 {
     NTSTATUS Status;
@@ -586,6 +618,8 @@ NTSTATUS TiCreateSecurityDescriptor(
                sizeof(ACCESS_ALLOWED_ACE) + RtlLengthSid(SeExports->SeLocalSystemSid) +
                sizeof(ACCESS_ALLOWED_ACE) + RtlLengthSid(SeExports->SeAliasAdminsSid) +
                sizeof(ACCESS_ALLOWED_ACE) + RtlLengthSid(SeExports->SeNetworkServiceSid);
+    if (!Raw)
+        DaclSize += sizeof(ACCESS_ALLOWED_ACE) + RtlLengthSid(SeExports->SeAuthenticatedUsersSid);
     Dacl = ExAllocatePoolWithTag(PagedPool,
                                  DaclSize,
                                  DEVICE_OBJ_SECURITY_TAG);
@@ -634,6 +668,18 @@ NTSTATUS TiCreateSecurityDescriptor(
     {
         TI_DbgPrint(MIN_TRACE, ("Failed to add access allowed ACE for Network Service SID (0x%X)\n", Status));
         goto Quit;
+    }
+
+    if (!Raw)
+    {
+        /* Query and synchronize access also lets AFD return a bound
+         * address handle without granting configuration write access. */
+        Status = RtlAddAccessAllowedAce(Dacl,
+                                        ACL_REVISION,
+                                        FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+                                        SeExports->SeAuthenticatedUsersSid);
+        if (!NT_SUCCESS(Status))
+            goto Quit;
     }
 
     /* Assign security data to SD */
@@ -724,7 +770,7 @@ NTSTATUS TiSetupTcpDeviceSD(
     SECURITY_INFORMATION Info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
     /* Obtain a security descriptor */
-    Status = TiCreateSecurityDescriptor(&Sd);
+    Status = TiCreateSecurityDescriptor(DeviceObject == RawIPDeviceObject, &Sd);
     if (!NT_SUCCESS(Status))
     {
         TI_DbgPrint(MIN_TRACE, ("Failed to create a security descriptor for the device object\n"));
@@ -749,20 +795,14 @@ NTSTATUS TiSecurityStartup(
     VOID)
 {
     NTSTATUS Status;
+    PDEVICE_OBJECT Devices[] = {TCPDeviceObject, UDPDeviceObject, IPDeviceObject, RawIPDeviceObject};
+    ULONG Index;
 
-    /* Set security data for the TCP and IP device objects */
-    Status = TiSetupTcpDeviceSD(TCPDeviceObject);
-    if (!NT_SUCCESS(Status))
+    for (Index = 0; Index < RTL_NUMBER_OF(Devices); ++Index)
     {
-        TI_DbgPrint(MIN_TRACE, ("Failed to set security data for TCP device object\n"));
-        return Status;
-    }
-
-    Status = TiSetupTcpDeviceSD(IPDeviceObject);
-    if (!NT_SUCCESS(Status))
-    {
-        TI_DbgPrint(MIN_TRACE, ("Failed to set security data for IP device object\n"));
-        return Status;
+        Status = TiSetupTcpDeviceSD(Devices[Index]);
+        if (!NT_SUCCESS(Status))
+            return Status;
     }
 
     return STATUS_SUCCESS;
@@ -869,7 +909,7 @@ DriverEntry(
 
     /* Create IP device object */
     Status = IoCreateDevice(DriverObject, 0, &strIpDeviceName,
-        FILE_DEVICE_NETWORK, 0, FALSE, &IPDeviceObject);
+        FILE_DEVICE_NETWORK, FILE_DEVICE_SECURE_OPEN, FALSE, &IPDeviceObject);
     if (!NT_SUCCESS(Status)) {
         TI_DbgPrint(MIN_TRACE, ("Failed to create IP device object. Status (0x%X).\n", Status));
         TiUnload(DriverObject);
@@ -880,7 +920,7 @@ DriverEntry(
 
     /* Create RawIP device object */
     Status = IoCreateDevice(DriverObject, 0, &strRawDeviceName,
-        FILE_DEVICE_NETWORK, 0, FALSE, &RawIPDeviceObject);
+        FILE_DEVICE_NETWORK, FILE_DEVICE_SECURE_OPEN, FALSE, &RawIPDeviceObject);
     if (!NT_SUCCESS(Status)) {
         TI_DbgPrint(MIN_TRACE, ("Failed to create RawIP device object. Status (0x%X).\n", Status));
         TiUnload(DriverObject);
@@ -889,7 +929,7 @@ DriverEntry(
 
     /* Create UDP device object */
     Status = IoCreateDevice(DriverObject, 0, &strUdpDeviceName,
-        FILE_DEVICE_NETWORK, 0, FALSE, &UDPDeviceObject);
+        FILE_DEVICE_NETWORK, FILE_DEVICE_SECURE_OPEN, FALSE, &UDPDeviceObject);
     if (!NT_SUCCESS(Status)) {
         TI_DbgPrint(MIN_TRACE, ("Failed to create UDP device object. Status (0x%X).\n", Status));
         TiUnload(DriverObject);
@@ -898,7 +938,7 @@ DriverEntry(
 
     /* Create TCP device object */
     Status = IoCreateDevice(DriverObject, 0, &strTcpDeviceName,
-        FILE_DEVICE_NETWORK, 0, FALSE, &TCPDeviceObject);
+        FILE_DEVICE_NETWORK, FILE_DEVICE_SECURE_OPEN, FALSE, &TCPDeviceObject);
     if (!NT_SUCCESS(Status)) {
         TI_DbgPrint(MIN_TRACE, ("Failed to create TCP device object. Status (0x%X).\n", Status));
         TiUnload(DriverObject);

@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -80,6 +81,15 @@ typedef struct
     struct nts_clip Info;
 } CLIP_OFFER;
 
+typedef struct
+{
+    pthread_mutex_t Lock;
+    struct wl_list Jobs;
+    unsigned Count;
+    int Fd;
+    bool Stopping;
+} CLIP_QUEUE;
+
 struct _CLIPBOARD
 {
     struct weston_seat *Seat;
@@ -92,7 +102,7 @@ struct _CLIPBOARD
     unsigned Formats, Pending, Size, Generation;
     bool Publishing;
     pthread_t Worker;
-    int Requests[2], Replies[2];
+    CLIP_QUEUE Requests, Replies;
 };
 
 static void
@@ -110,28 +120,82 @@ FreeJob(CLIP_JOB *Job)
     free(Job);
 }
 
+/* One eventfd semaphore token per job. Unlike a pipe, this descriptor
+ * can participate directly in the native wait for the surface device. */
 static bool
-QueueJob(int Fd, CLIP_JOB *Job)
+InitQueue(CLIP_QUEUE *Queue)
 {
-    ssize_t Result;
-    do
-        Result = write(Fd, &Job, sizeof(Job));
-    while (Result < 0 && errno == EINTR);
-    if (Result == sizeof(Job))
+    wl_list_init(&Queue->Jobs);
+    Queue->Fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE);
+    if (Queue->Fd < 0)
+        return false;
+    if (!pthread_mutex_init(&Queue->Lock, NULL))
         return true;
-    FreeJob(Job);
+    close(Queue->Fd);
     return false;
 }
 
-static CLIP_JOB *
-NextJob(int Fd)
+static void
+DestroyQueue(CLIP_QUEUE *Queue)
 {
-    CLIP_JOB *Job;
-    ssize_t Result;
+    CLIP_JOB *Job, *Next;
+    wl_list_for_each_safe(Job, Next, &Queue->Jobs, Link)
+    {
+        wl_list_remove(&Job->Link);
+        FreeJob(Job);
+    }
+    close(Queue->Fd);
+    pthread_mutex_destroy(&Queue->Lock);
+}
+
+static bool
+SignalQueue(CLIP_QUEUE *Queue)
+{
+    int Result;
     do
-        Result = read(Fd, &Job, sizeof(Job));
+        Result = eventfd_write(Queue->Fd, 1);
     while (Result < 0 && errno == EINTR);
-    return Result == sizeof(Job) ? Job : NULL;
+    return Result == 0;
+}
+
+static bool
+QueueJob(CLIP_QUEUE *Queue, CLIP_JOB *Job)
+{
+    bool Queued = false;
+    pthread_mutex_lock(&Queue->Lock);
+    if (!Queue->Stopping && Queue->Count < 512 && SignalQueue(Queue))
+    {
+        wl_list_insert(Queue->Jobs.prev, &Job->Link);
+        ++Queue->Count;
+        Queued = true;
+    }
+    pthread_mutex_unlock(&Queue->Lock);
+    if (!Queued)
+        FreeJob(Job);
+    return Queued;
+}
+
+static CLIP_JOB *
+NextJob(CLIP_QUEUE *Queue)
+{
+    eventfd_t Value;
+    CLIP_JOB *Job = NULL;
+    int Result;
+
+    do
+        Result = eventfd_read(Queue->Fd, &Value);
+    while (Result < 0 && errno == EINTR);
+    if (Result < 0)
+        return NULL;
+    pthread_mutex_lock(&Queue->Lock);
+    if (!Queue->Stopping && Queue->Count)
+    {
+        Job = wl_container_of(Queue->Jobs.next, Job, Link);
+        wl_list_remove(&Job->Link);
+        --Queue->Count;
+    }
+    pthread_mutex_unlock(&Queue->Lock);
+    return Job;
 }
 
 /* The worker owns the device. A slow renderer in another Windows process
@@ -149,7 +213,7 @@ QuerySelection(CLIPBOARD *Clip, int Device, unsigned *Generation, bool Initial)
         return;
     }
     unsigned Current = Job->Info.generation;
-    if (QueueJob(Clip->Replies[1], Job))
+    if (QueueJob(&Clip->Replies, Job))
         *Generation = Current;
 }
 
@@ -170,7 +234,7 @@ FetchSelection(CLIPBOARD *Clip, int Device, CLIP_JOB *Job)
     Job->Size = Size;
     if (ioctl(Device, NTS_CLIP_GET, &Job->Info) >= 0)
     {
-        QueueJob(Clip->Replies[1], Job);
+        QueueJob(&Clip->Replies, Job);
         return;
     }
 Done:
@@ -182,7 +246,7 @@ ClipboardWorker(void *Data)
 {
     CLIPBOARD *Clip = Data;
     int Device = open("/dev/ntsurface", O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    struct pollfd Poll[] = {{Clip->Requests[0], POLLIN, 0}, {Device, POLLIN, 0}};
+    struct pollfd Poll[] = {{Clip->Requests.Fd, POLLIN, 0}, {Device, POLLIN, 0}};
     unsigned Generation = 0, External;
 
     if (Device < 0)
@@ -212,9 +276,9 @@ ClipboardWorker(void *Data)
         }
         if (Poll[0].revents & POLLIN)
         {
-            CLIP_JOB *Job = NextJob(Clip->Requests[0]);
+            CLIP_JOB *Job = NextJob(&Clip->Requests);
             if (!Job)
-                continue;
+                break;
             if (Job->Fd >= 0)
                 FetchSelection(Clip, Device, Job);
             else if (Job->Info.generation != External)
@@ -287,7 +351,7 @@ SendSelection(struct weston_data_source *Source, const char *Type, int Fd)
         Job->Fd = Fd;
         Job->Info.generation = Offer->Info.generation;
         Job->Info.formats = 1u << i;
-        QueueJob(Clip->Requests[1], Job);
+        QueueJob(&Clip->Requests, Job);
         return;
     }
     close(Fd);
@@ -349,7 +413,7 @@ CommitSelection(CLIPBOARD *Clip)
                 memcpy(Job->Bytes + Offset, Reader->Data, Reader->Size);
             Offset += Reader->Size;
         }
-        QueueJob(Clip->Requests[1], Job);
+        QueueJob(&Clip->Requests, Job);
     }
     CancelReaders(Clip);
 }
@@ -504,7 +568,7 @@ ClipboardReady(int Fd, uint32_t Mask, void *Data)
     CLIPBOARD *Clip = Data;
     CLIP_JOB *Job;
 
-    while ((Job = NextJob(Fd)))
+    while ((Job = NextJob(&Clip->Replies)))
     {
         if (Job->Fd < 0)
             PublishSelection(Clip, Job->Info);
@@ -531,17 +595,16 @@ StartClipboard(struct weston_seat *Seat)
     Clip->Seat = Seat;
     Clip->Loop = wl_display_get_event_loop(Seat->compositor->wl_display);
     wl_list_init(&Clip->Writers);
-    if (pipe2(Clip->Requests, O_NONBLOCK | O_CLOEXEC) < 0)
+    if (!InitQueue(&Clip->Requests))
         goto Failure;
-    if (pipe2(Clip->Replies, O_NONBLOCK | O_CLOEXEC) < 0)
+    if (!InitQueue(&Clip->Replies))
         goto CloseRequests;
-    Clip->Ready = wl_event_loop_add_fd(Clip->Loop, Clip->Replies[0], WL_EVENT_READABLE, ClipboardReady, Clip);
+    Clip->Ready = wl_event_loop_add_fd(Clip->Loop, Clip->Replies.Fd, WL_EVENT_READABLE, ClipboardReady, Clip);
     if (!Clip->Ready || pthread_create(&Clip->Worker, NULL, ClipboardWorker, Clip))
     {
         if (Clip->Ready)
             wl_event_source_remove(Clip->Ready);
-        close(Clip->Replies[0]);
-        close(Clip->Replies[1]);
+        DestroyQueue(&Clip->Replies);
         goto CloseRequests;
     }
     Clip->Selection.notify = SelectionChanged;
@@ -549,8 +612,7 @@ StartClipboard(struct weston_seat *Seat)
     return Clip;
 
 CloseRequests:
-    close(Clip->Requests[0]);
-    close(Clip->Requests[1]);
+    DestroyQueue(&Clip->Requests);
 Failure:
     free(Clip);
     return NULL;
@@ -570,15 +632,13 @@ StopClipboard(CLIPBOARD *Clip)
         weston_seat_set_selection(Clip->Seat, NULL, wl_display_next_serial(Clip->Seat->compositor->wl_display));
         FreeOffer(Clip->Offer);
     }
-    close(Clip->Requests[1]);
+    pthread_mutex_lock(&Clip->Requests.Lock);
+    Clip->Requests.Stopping = true;
+    SignalQueue(&Clip->Requests);
+    pthread_mutex_unlock(&Clip->Requests.Lock);
     pthread_join(Clip->Worker, NULL);
-    while ((Job = NextJob(Clip->Requests[0])))
-        FreeJob(Job);
-    while ((Job = NextJob(Clip->Replies[0])))
-        FreeJob(Job);
-    close(Clip->Requests[0]);
-    close(Clip->Replies[0]);
-    close(Clip->Replies[1]);
+    DestroyQueue(&Clip->Requests);
+    DestroyQueue(&Clip->Replies);
     wl_list_for_each_safe(Job, Next, &Clip->Writers, Link)
         FreeJob(Job);
     free(Clip);
@@ -594,7 +654,9 @@ typedef struct
     struct weston_seat Seat;
     CLIPBOARD *Clipboard;
     struct weston_output *Output;
-    struct wl_listener Frame, Destroy;
+    struct wl_listener Frame, Destroy, Connected, Disconnected;
+    struct wl_event_source *Idle;
+    bool HadWindow;
     struct wl_list Windows;
     READ_PIXELS Read;
     WINDOW *Focus;
@@ -889,6 +951,20 @@ Place(WINDOW *Window, int Width, int Height)
     return false;
 }
 
+/* Consume a launch request once, including when the client fails to start. */
+static bool
+TakeLaunch(void)
+{
+    const char *Runtime = getenv("XDG_RUNTIME_DIR");
+    char Path[PATH_MAX];
+    int Length;
+
+    if (!Runtime)
+        return false;
+    Length = snprintf(Path, sizeof(Path), "%s/wayland-seamless.launch", Runtime);
+    return Length > 0 && (size_t)Length < sizeof(Path) && !rmdir(Path);
+}
+
 static void
 Added(struct weston_desktop_surface *Desktop, void *Data)
 {
@@ -904,6 +980,8 @@ Added(struct weston_desktop_surface *Desktop, void *Data)
     Window->Fd = -1;
     Window->Shell = Shell;
     Window->Desktop = Desktop;
+    Shell->HadWindow = true;
+    TakeLaunch();
     Window->Metadata.notify = Metadata;
     weston_desktop_surface_add_metadata_listener(Desktop, &Window->Metadata);
     weston_desktop_surface_set_user_data(Desktop, Window);
@@ -1152,12 +1230,56 @@ static const struct weston_desktop_api DesktopApi = {
     .minimized_requested = Minimize
 };
 
+/* Observe one connected client at a time. An open connection keeps the
+ * compositor alive even when all its toplevels are temporarily unmapped. */
+static void
+Disconnected(struct wl_listener *Listener, void *Data)
+{
+    SHELL *Shell = wl_container_of(Listener, Shell, Disconnected);
+    wl_list_remove(&Listener->link);
+    wl_list_init(&Listener->link);
+    wl_event_source_timer_update(Shell->Idle, Shell->HadWindow ? 5000 : 60000);
+}
+
+static void
+Connected(struct wl_listener *Listener, void *Data)
+{
+    SHELL *Shell = wl_container_of(Listener, Shell, Connected);
+    if (wl_list_empty(&Shell->Disconnected.link))
+    {
+        wl_event_source_timer_update(Shell->Idle, 0);
+        wl_client_add_destroy_listener(Data, &Shell->Disconnected);
+    }
+}
+
+static int
+Idle(void *Data)
+{
+    SHELL *Shell = Data;
+    struct wl_display *Display = Shell->Compositor->wl_display;
+    struct wl_list *Clients = wl_display_get_client_list(Display);
+
+    if (!wl_list_empty(Clients))
+        Connected(&Shell->Connected, wl_client_from_link(Clients->next));
+    else if (TakeLaunch())
+        wl_event_source_timer_update(Shell->Idle, 120000);
+    else if (wl_list_empty(&Shell->Windows))
+        wl_display_terminate(Display);
+    return 0;
+}
+
 static void
 Destroy(struct wl_listener *Listener, void *Data)
 {
     SHELL *Shell = wl_container_of(Listener, Shell, Destroy);
     WINDOW *Window;
 
+    if (Shell->Idle)
+    {
+        wl_event_source_remove(Shell->Idle);
+        wl_list_remove(&Shell->Connected.link);
+        wl_list_remove(&Shell->Disconnected.link);
+    }
     StopClipboard(Shell->Clipboard);
     wl_list_remove(&Shell->Destroy.link);
     wl_list_remove(&Shell->Frame.link);
@@ -1219,6 +1341,14 @@ wet_shell_init(struct weston_compositor *Compositor, int *Argc, char *Argv[])
     Shell->Desktop = weston_desktop_create(Compositor, &DesktopApi, Shell);
     if (!Shell->Desktop)
         return -1;
+    Shell->Idle = wl_event_loop_add_timer(wl_display_get_event_loop(Compositor->wl_display), Idle, Shell);
+    if (!Shell->Idle)
+        return -1;
+    Shell->Connected.notify = Connected;
+    Shell->Disconnected.notify = Disconnected;
+    wl_list_init(&Shell->Disconnected.link);
+    wl_display_add_client_created_listener(Compositor->wl_display, &Shell->Connected);
+    wl_event_source_timer_update(Shell->Idle, 60000);
     signal(SIGPIPE, SIG_IGN);
     Shell->Clipboard = StartClipboard(&Shell->Seat);
     if (!Shell->Clipboard)

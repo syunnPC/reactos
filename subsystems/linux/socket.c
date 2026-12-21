@@ -47,7 +47,7 @@ typedef struct
 typedef struct
 {
     ULONGLONG Id;
-    ULONG Handle, Shared, Type, Flags, Socket;
+    ULONG Handle, Shared, Backing, Type, Flags, Socket;
 } LX_RIGHT;
 
 typedef struct
@@ -69,7 +69,7 @@ typedef struct
     ULONG Type, Owner, Alternate, Peer, Head, Tail, Bytes;
     ULONG Backlog, Pending, Next, Sequence;
     ULONG ReadLimit, WriteLimit, Filter, Instructions;
-    BOOLEAN Bound, Listening, ReadClosed, WriteClosed, PassCred;
+    BOOLEAN Bound, Listening, ReadClosed, WriteClosed, PassCred, Route;
     LX_ADDRESS Local, Remote;
     LX_CREDENTIAL Credentials, PeerCred;
 } LX_ENDPOINT;
@@ -397,7 +397,8 @@ BindMonitor(LX_ENDPOINT *Socket, PVOID User, ULONG Length)
         return -14;
     if (Address.Family != LX_NETLINK)
         return -22;
-    LxScanInput();
+    if (!Socket->Route)
+        LxScanInput();
     RtlCopyMemory(&Other, &Socket->Local, sizeof(Other));
     Port = Address.Port ? Address.Port : Socket->Bound ? Other.Port : LxGetPid();
     if (Socket->Bound && Port != Other.Port)
@@ -405,7 +406,7 @@ BindMonitor(LX_ENDPOINT *Socket, PVOID User, ULONG Length)
     for (i = 1; i < RTL_NUMBER_OF(Transport->Sockets); ++i)
     {
         LX_ENDPOINT *Entry = &Transport->Sockets[i];
-        if (Entry == Socket || Entry->Local.Family != LX_NETLINK || !Entry->Bound)
+        if (Entry == Socket || Entry->Route != Socket->Route || Entry->Local.Family != LX_NETLINK || !Entry->Bound)
             continue;
         RtlCopyMemory(&Other, &Entry->Local, sizeof(Other));
         if (Other.Port == Port)
@@ -543,7 +544,7 @@ LxMulticast(ULONG Group, PVOID Data, ULONG Length)
     for (i = 1; i < RTL_NUMBER_OF(Transport->Sockets); ++i)
     {
         LX_ENDPOINT *Socket = &Transport->Sockets[i];
-        if (!Socket->Bound || Socket->Local.Family != LX_NETLINK || Socket->ReadClosed)
+        if (Socket->Route || !Socket->Bound || Socket->Local.Family != LX_NETLINK || Socket->ReadClosed)
             continue;
         RtlCopyMemory(&Address, &Socket->Local, sizeof(Address));
         if (!(Address.Groups & Group))
@@ -555,6 +556,51 @@ LxMulticast(ULONG Group, PVOID Data, ULONG Length)
         if (Index)
             QueuePacket(Socket, Index, &Packet, Data);
     }
+}
+
+static LONG
+RouteRequest(LX_ENDPOINT *Socket, LX_MESSAGE *Message, PUCHAR Data, ULONG Size)
+{
+    LX_NETLINK_ADDRESS Address = {LX_NETLINK};
+    LX_PACKET Packet = {0};
+    ULONG Index;
+    LONG Result;
+    PUCHAR Reply;
+
+    if (Message->Name)
+    {
+        if (Message->NameLength < sizeof(Address))
+            return -22;
+        if (!FileCopyIn(&Address, Message->Name, sizeof(Address)))
+            return -14;
+        if (Address.Family != LX_NETLINK || Address.Port || Address.Groups)
+            return -95;
+    }
+    if (!Socket->Bound)
+    {
+        Result = BindMonitor(Socket, &Address, sizeof(Address));
+        if (Result)
+            return Result;
+    }
+    RtlCopyMemory(&Address, &Socket->Local, sizeof(Address));
+    Reply = RtlAllocateHeap(RtlGetProcessHeap(), 0, 65536);
+    if (!Reply)
+        return -12;
+    Result = LxRouteDump(Data, Size, Address.Port, Reply, 65536);
+    if (Result > 0)
+    {
+        Packet.Source.Family = LX_NETLINK;
+        Packet.Source.Length = sizeof(Address);
+        Packet.Offset = sizeof(Packet);
+        Packet.Length = Result;
+        Index = Socket->Bytes + Packet.Length <= Socket->ReadLimit ?
+                AllocateBlocks(Packet.Offset + Packet.Length) : 0;
+        if (Index)
+            QueuePacket(Socket, Index, &Packet, Reply);
+        Result = Index ? (LONG)Size : -105;
+    }
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Reply);
+    return Result;
 }
 
 static LONG
@@ -570,7 +616,7 @@ CreateSocket(ULONG Domain, ULONG Flags, ULONG Protocol, PLONG Pair)
     {
         if (Pair)
             return -95;
-        if (Protocol != LX_KOBJECT_UEVENT)
+        if (Protocol && Protocol != LX_KOBJECT_UEVENT)
             return -93;
         if (Type != LX_DGRAM && Type != 3)
             return -94;
@@ -588,6 +634,7 @@ CreateSocket(ULONG Domain, ULONG Flags, ULONG Protocol, PLONG Pair)
     Left = AllocateSocket(Type);
     if (Left && Domain == LX_NETLINK)
     {
+        Transport->Sockets[Left].Route = !Protocol;
         Transport->Sockets[Left].Local.Family = LX_NETLINK;
         Transport->Sockets[Left].Local.Length = sizeof(LX_NETLINK_ADDRESS);
     }
@@ -869,11 +916,13 @@ SaveRight(LONG Fd, HANDLE Owner, LX_RIGHT *Right)
 {
     LX_FILE *File = LxLookup(Fd);
     NTSTATUS Status;
-    HANDLE Handle, Shared;
+    HANDLE Handle, Shared, Backing;
 
     if (!File)
         return -9;
-    Status = TransferHandle(NtCurrentProcess(), File->Handle, Owner, &Handle, FALSE, FALSE);
+    Status = LxEnsureMemfd(File);
+    if (NT_SUCCESS(Status))
+        Status = TransferHandle(NtCurrentProcess(), File->Handle, Owner, &Handle, FALSE, FALSE);
     if (NT_SUCCESS(Status))
     {
         Status = TransferHandle(NtCurrentProcess(), File->Shared, Owner, &Shared, FALSE, FALSE);
@@ -881,6 +930,15 @@ SaveRight(LONG Fd, HANDLE Owner, LX_RIGHT *Right)
             DropHandle(Owner, Handle);
         else
         {
+            Status = TransferHandle(NtCurrentProcess(), File->Backing, Owner, &Backing, FALSE, FALSE);
+            if (!NT_SUCCESS(Status))
+            {
+                DropHandle(Owner, Handle);
+                DropHandle(Owner, Shared);
+                LxRelease(File);
+                return LxError(Status);
+            }
+            Right->Backing = HandleToUlong(Backing);
             Right->Handle = HandleToUlong(Handle);
             Right->Shared = HandleToUlong(Shared);
             Right->Flags = File->Flags;
@@ -896,7 +954,7 @@ SaveRight(LONG Fd, HANDLE Owner, LX_RIGHT *Right)
 static LONG
 LoadRight(LX_RIGHT *Right, HANDLE Owner, BOOLEAN Peek, BOOLEAN Install, BOOLEAN CloseOnExec)
 {
-    HANDLE Handle, Shared;
+    HANDLE Handle, Shared, Backing;
     NTSTATUS Status;
     LX_FILE *File;
 
@@ -910,6 +968,15 @@ LoadRight(LX_RIGHT *Right, HANDLE Owner, BOOLEAN Peek, BOOLEAN Install, BOOLEAN 
             NtClose(Handle);
         return LxError(Status);
     }
+    Status = TransferHandle(Owner, UlongToHandle(Right->Backing), NtCurrentProcess(), &Backing, !Peek, TRUE);
+    if (!NT_SUCCESS(Status))
+    {
+        if (Handle)
+            NtClose(Handle);
+        if (Shared)
+            NtClose(Shared);
+        return LxError(Status);
+    }
     File = LxNewFile(Handle, Right->Flags, Right->Type, NULL);
     if (!File)
     {
@@ -917,8 +984,11 @@ LoadRight(LX_RIGHT *Right, HANDLE Owner, BOOLEAN Peek, BOOLEAN Install, BOOLEAN 
             NtClose(Handle);
         if (Shared)
             NtClose(Shared);
+        if (Backing)
+            NtClose(Backing);
         return -12;
     }
+    File->Backing = Backing;
     File->Id = Right->Id;
     File->Socket = Right->Socket;
     if (Shared && !NT_SUCCESS(LxAttachState(File, Shared)))
@@ -1130,7 +1200,7 @@ LxSocketEvents(LX_FILE *File, PULONG Available, PULONG Sequence, LX_WAIT_SET *Se
         Result = LX_POLLERR;
     else
     {
-        if (Socket->Local.Family == LX_NETLINK)
+        if (Socket->Local.Family == LX_NETLINK && !Socket->Route)
         {
             if (Set)
                 Set->Rescan = TRUE;
@@ -1279,7 +1349,7 @@ ReceivePacket(LX_FILE *File, LX_ENDPOINT *Socket, LX_MESSAGE *Message, ULONG Fla
     }
     while (!Socket->Head)
     {
-        if (Socket->Local.Family == LX_NETLINK)
+        if (Socket->Local.Family == LX_NETLINK && !Socket->Route)
         {
             LxScanInput();
             if (Socket->Head)
@@ -1404,7 +1474,7 @@ MessageIo(LX_FILE *File, LX_MESSAGE *Message, ULONG Flags, BOOLEAN Write)
         if (!Socket)
             Result = -9;
         else if (Write && Socket->Local.Family == LX_NETLINK)
-            Result = -95;
+            Result = Socket->Route ? RouteRequest(Socket, Message, Data, Size) : -95;
         else if (Write && Length > Limit && Socket->Type != LX_STREAM)
             Result = -90;
         else if (Write)
@@ -1535,7 +1605,7 @@ SocketOption(LX_ENDPOINT *Socket, BOOLEAN Set, ULONG Level, ULONG Name, PVOID Da
             Value = Socket->Listening;
             break;
         case 38:
-            Value = Socket->Local.Family == LX_NETLINK ? LX_KOBJECT_UEVENT : 0;
+            Value = Socket->Local.Family == LX_NETLINK && !Socket->Route ? LX_KOBJECT_UEVENT : 0;
             break;
         case 39:
             Value = Socket->Local.Family;

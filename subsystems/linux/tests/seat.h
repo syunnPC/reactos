@@ -61,7 +61,7 @@ TestInotify(void)
     Check(Read(Fd, 256) == -11);
     Check(!Sys(epoll_ctl, Ep, 1, Fd, &Interest, 0, 0));
     Sys(unlinkat, -100, Path, 0, 0, 0, 0);
-    Watch = Sys(inotify_add_watch, Fd, "/dev/shm", IN_CREATE | IN_ONLYDIR, 0, 0, 0);
+    Watch = Sys(inotify_add_watch, Fd, "/dev/shm", IN_CREATE | IN_ONLYDIR | IN_UNMOUNT, 0, 0, 0);
     Check(Watch > 0);
     Check(Sys(inotify_add_watch, Fd, "/dev/shm", IN_DELETE | IN_MASK_ADD, 0, 0, 0) == Watch);
     File = Open(Path, O_CREAT | O_RDWR | O_EXCL);

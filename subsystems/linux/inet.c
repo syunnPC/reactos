@@ -6,6 +6,7 @@
 
 #define _NTSYSTEM_
 #include <wchar.h>
+#include <stdio.h>
 #include "lx.h"
 #include "fileabi.h"
 #include "file.h"
@@ -819,4 +820,304 @@ LxInetMessage(LX_FILE *File, LX_MESSAGE *Message, ULONG Flags, BOOLEAN Write, PU
         }
     }
     return (Flags & LX_TRUNC) ? Bytes : min(Bytes, Size);
+}
+
+typedef struct
+{
+    ULONG Length;
+    USHORT Type, Flags;
+    ULONG Sequence, Port;
+} LX_NETLINK_HEADER;
+
+typedef struct
+{
+    UCHAR Family, Prefix, Flags, Scope;
+    ULONG Index;
+} LX_ADDRESS_INFO;
+
+typedef struct
+{
+    UCHAR Family, Pad;
+    USHORT Type;
+    ULONG Index, Flags, Change;
+} LX_LINK_INFO;
+
+typedef struct
+{
+    UCHAR Family, Prefix, SourcePrefix, Tos;
+    UCHAR Table, Protocol, Scope, Type;
+    ULONG Flags;
+} LX_ROUTE_INFO;
+
+/* Layout of the TCP/IP driver's IPROUTE_ENTRY. */
+typedef struct
+{
+    ULONG Destination, Index, Metric[4], Gateway, Type, Protocol, Age, Mask, Metric5, Info;
+} LX_IP_ROUTE;
+
+static UCHAR
+PrefixLength(ULONG Mask)
+{
+    UCHAR Prefix = 0;
+    while (Mask)
+    {
+        Mask &= Mask - 1;
+        ++Prefix;
+    }
+    return Prefix;
+}
+
+static VOID
+RouteAttribute(LX_NETLINK_HEADER *Header, USHORT Type, PVOID Data, ULONG Length)
+{
+    PUSHORT Attribute = (PUSHORT)((PUCHAR)Header + Header->Length);
+    Attribute[0] = Length + 4;
+    Attribute[1] = Type;
+    RtlCopyMemory(Attribute + 2, Data, Length);
+    Header->Length += ALIGN_UP_BY(Length + 4, 4);
+}
+
+static LONG
+RouteError(LX_NETLINK_HEADER *Request, ULONG Port, PUCHAR Output, LONG Error)
+{
+    LX_NETLINK_HEADER *Reply = (LX_NETLINK_HEADER *)Output;
+
+    Reply->Length = 2 * sizeof(*Reply) + sizeof(Error);
+    Reply->Type = 2; /* NLMSG_ERROR */
+    Reply->Flags = 0x100; /* NLM_F_CAPPED */
+    Reply->Sequence = Request->Sequence;
+    Reply->Port = Port;
+    RtlCopyMemory(Reply + 1, &Error, sizeof(Error));
+    RtlCopyMemory(Output + sizeof(*Reply) + sizeof(Error), Request, sizeof(*Request));
+    return Reply->Length;
+}
+
+static ULONG
+RouteMessage(LX_NETLINK_HEADER *Reply, ULONG Sequence, ULONG Port, LX_IP_ROUTE *Route,
+             IPAddrEntry *Entry, PULONG Destination)
+{
+    LX_ROUTE_INFO *Info = (LX_ROUTE_INFO *)(Reply + 1);
+    BOOLEAN Direct = !Route->Gateway || Route->Gateway == Entry->iae_addr;
+
+    RtlZeroMemory(Reply, sizeof(*Reply) + sizeof(*Info));
+    Reply->Length = sizeof(*Reply) + sizeof(*Info);
+    Reply->Type = 24; /* RTM_NEWROUTE */
+    Reply->Flags = Destination ? 0 : 2;
+    Reply->Sequence = Sequence;
+    Reply->Port = Port;
+    Info->Family = LX_INET;
+    Info->Prefix = Destination ? 32 : PrefixLength(Route->Mask);
+    Info->Table = 254; /* RT_TABLE_MAIN */
+    Info->Scope = Direct ? 253 : 0;
+    Info->Type = 1; /* RTN_UNICAST */
+    if (Destination || Route->Mask)
+        RouteAttribute(Reply, 1, Destination ? Destination : &Route->Destination, 4);
+    RouteAttribute(Reply, 4, &Entry->iae_index, 4);
+    if (!Direct)
+        RouteAttribute(Reply, 5, &Route->Gateway, 4);
+    RouteAttribute(Reply, 6, &Route->Metric[0], 4);
+    RouteAttribute(Reply, 7, &Entry->iae_addr, 4);
+    return Reply->Length;
+}
+
+/* Translate the same IP address and interface tables used by IP Helper.
+ * The netlink port identifies the recipient, not necessarily its PID. */
+LONG
+LxRouteDump(PVOID Data, ULONG Length, ULONG Port, PUCHAR Output, ULONG Capacity)
+{
+    LX_NETLINK_HEADER *Request = Data, *Reply;
+    ULONG Used = 0, i, Count;
+    UNICODE_STRING Name = RTL_CONSTANT_STRING(L"\\Device\\Ip");
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK Io;
+    HANDLE Tcp;
+    TCP_REQUEST_QUERY_INFORMATION_EX Query = {0};
+    TDIEntityID *Entities;
+    ULONG_PTR Bytes;
+    LONG Result;
+    NTSTATUS Status;
+    BOOLEAN Links, Routes;
+    LX_IP_ROUTE *Table = NULL, Selected, *Best = NULL;
+    IPAddrEntry Source = {0};
+    ULONG Destination = 0, Interface = 0;
+    BOOLEAN Lookup;
+
+    if (Capacity < 128 || Length < sizeof(*Request) + 1 || Request->Length < sizeof(*Request) + 1 || Request->Length > Length)
+        return -22;
+    Links = Request->Type == 18;
+    Routes = Request->Type == 26;
+    Lookup = Routes && (Request->Flags & 0x301) == 1;
+    if (Lookup)
+    {
+        ULONG Offset = sizeof(*Request) + sizeof(LX_ROUTE_INFO);
+        if (Request->Length < Offset)
+            return -22;
+        if (*(PUCHAR)(Request + 1) != LX_INET)
+            return RouteError(Request, Port, Output, -101);
+        while (Offset < Request->Length)
+        {
+            PUSHORT Attribute = (PUSHORT)((PUCHAR)Request + Offset);
+            if (Request->Length - Offset < 4 || Attribute[0] < 4 || Attribute[0] > Request->Length - Offset)
+                return -22;
+            if (Attribute[1] == 1 || Attribute[1] == 4)
+            {
+                if (Attribute[0] != 8)
+                    return -22;
+                RtlCopyMemory(Attribute[1] == 1 ? &Destination : &Interface, Attribute + 2, 4);
+            }
+            Offset += ALIGN_UP_BY((ULONG)Attribute[0], 4);
+        }
+    }
+    else if ((!Links && !Routes && Request->Type != 22) || (Request->Flags & 0x301) != 0x301)
+        return -95;
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = NtCreateFile(&Tcp, GENERIC_EXECUTE, &Attributes, &Io, NULL, 0,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF, 0, NULL, 0);
+    if (!NT_SUCCESS(Status))
+        return LxError(Status);
+    Entities = RtlAllocateHeap(RtlGetProcessHeap(), 0, MAX_TDI_ENTITIES * sizeof(*Entities));
+    if (!Entities)
+    {
+        NtClose(Tcp);
+        return -12;
+    }
+    Query.ID.toi_class = INFO_CLASS_GENERIC;
+    Query.ID.toi_type = INFO_TYPE_PROVIDER;
+    Query.ID.toi_id = ENTITY_LIST_ID;
+    Query.ID.toi_entity.tei_entity = GENERIC_ENTITY;
+    Result = Control(Tcp, IOCTL_TCP_QUERY_INFORMATION_EX, &Query, sizeof(Query), Entities,
+                     MAX_TDI_ENTITIES * sizeof(*Entities), &Bytes);
+    if (Result)
+        goto Done;
+    Count = min(MAX_TDI_ENTITIES, Bytes / sizeof(*Entities));
+    Query.ID.toi_class = INFO_CLASS_PROTOCOL;
+    Query.ID.toi_id = Links ? IF_MIB_STATS_ID : IP_MIB_ADDRTABLE_ENTRY_ID;
+    if (Routes)
+    {
+        Table = RtlAllocateHeap(RtlGetProcessHeap(), 0, Capacity);
+        if (!Table)
+        {
+            Result = -12;
+            goto Done;
+        }
+    }
+    for (i = 0; i < Count; ++i)
+    {
+        CHAR Label[16];
+        ULONG Index;
+        BOOLEAN Loop;
+        if (Links ? Entities[i].tei_entity != IF_ENTITY :
+            (Entities[i].tei_entity != CL_NL_ENTITY && Entities[i].tei_entity != CO_NL_ENTITY))
+            continue;
+        if (Capacity - Used < 128)
+        {
+            Result = -105;
+            goto Done;
+        }
+        Query.ID.toi_entity = Entities[i];
+        Reply = (LX_NETLINK_HEADER *)(Output + Used);
+        RtlZeroMemory(Reply, 128);
+        Reply->Type = Links ? 16 : 20;
+        Reply->Flags = 2;
+        Reply->Sequence = Request->Sequence;
+        Reply->Port = Port;
+        if (Links)
+        {
+            ULONG Storage[128];
+            IFEntry *Entry = (IFEntry *)Storage;
+            LX_LINK_INFO *Info = (LX_LINK_INFO *)(Reply + 1);
+            if (Control(Tcp, IOCTL_TCP_QUERY_INFORMATION_EX, &Query, sizeof(Query), Entry, sizeof(Storage), &Bytes) ||
+                Bytes < FIELD_OFFSET(IFEntry, if_descr))
+                continue;
+            Index = Entry->if_index;
+            Loop = Entry->if_type == 24;
+            Info->Type = Loop ? 772 : 1;
+            Info->Index = Index;
+            Info->Flags = (Loop ? 8 : 0x1002) | (Entry->if_adminstatus == 1 ? 1 : 0) |
+                          (Entry->if_operstatus >= 4 ? 0x10040 : 0);
+            Reply->Length = sizeof(*Reply) + sizeof(*Info);
+            RouteAttribute(Reply, 4, &Entry->if_mtu, 4);
+            RouteAttribute(Reply, 1, Entry->if_physaddr, min(Entry->if_physaddrlen, sizeof(Entry->if_physaddr)));
+        }
+        else
+        {
+            IPAddrEntry Entry;
+            LX_ADDRESS_INFO *Info = (LX_ADDRESS_INFO *)(Reply + 1);
+            UCHAR Family = *(PUCHAR)(Request + 1);
+            if (Family && Family != LX_INET)
+                continue;
+            if (Control(Tcp, IOCTL_TCP_QUERY_INFORMATION_EX, &Query, sizeof(Query), &Entry, sizeof(Entry), &Bytes) ||
+                Bytes != sizeof(Entry) || !Entry.iae_addr)
+                continue;
+            if (Routes)
+            {
+                ULONG j;
+                Query.ID.toi_id = IP_MIB_ARPTABLE_ENTRY_ID;
+                Result = Control(Tcp, IOCTL_TCP_QUERY_INFORMATION_EX, &Query, sizeof(Query), Table, Capacity, &Bytes);
+                Query.ID.toi_id = IP_MIB_ADDRTABLE_ENTRY_ID;
+                if (Result)
+                    goto Done;
+                for (j = 0; j < Bytes / sizeof(*Table); ++j)
+                {
+                    LX_IP_ROUTE *Route = &Table[j];
+                    if (Lookup)
+                    {
+                        if ((Interface && Interface != Entry.iae_index) ||
+                            (Destination & Route->Mask) != Route->Destination)
+                            continue;
+                        if (!Best || PrefixLength(Route->Mask) > PrefixLength(Best->Mask) ||
+                            (Route->Mask == Best->Mask && Route->Metric[0] < Best->Metric[0]))
+                        {
+                            Best = &Selected;
+                            *Best = *Route;
+                            Source = Entry;
+                        }
+                        continue;
+                    }
+                    if (Capacity - Used < 80)
+                    {
+                        Result = -105;
+                        goto Done;
+                    }
+                    Reply = (LX_NETLINK_HEADER *)(Output + Used);
+                    Used += RouteMessage(Reply, Request->Sequence, Port, Route, &Entry, NULL);
+                }
+                continue;
+            }
+            Index = Entry.iae_index;
+            Loop = (Entry.iae_addr & 255) == 127;
+            Info->Family = LX_INET;
+            Info->Index = Index;
+            Info->Scope = Loop ? 254 : 0;
+            Info->Flags = 0x80;
+            Info->Prefix = PrefixLength(Entry.iae_mask);
+            Reply->Length = sizeof(*Reply) + sizeof(*Info);
+            RouteAttribute(Reply, 1, &Entry.iae_addr, 4);
+            RouteAttribute(Reply, 2, &Entry.iae_addr, 4);
+            if (!Loop)
+                RouteAttribute(Reply, 4, &Entry.iae_bcastaddr, 4);
+        }
+        _snprintf(Label, sizeof(Label), Loop ? "lo" : "eth%lu", Index);
+        RouteAttribute(Reply, 3, Label, strlen(Label) + 1);
+        Used += Reply->Length;
+    }
+    if (Lookup)
+    {
+        Result = Best ? (LONG)RouteMessage((LX_NETLINK_HEADER *)Output, Request->Sequence, Port,
+                                          Best, &Source, &Destination) : RouteError(Request, Port, Output, -101);
+        goto Done;
+    }
+    Reply = (LX_NETLINK_HEADER *)(Output + Used);
+    Reply->Length = sizeof(*Reply);
+    Reply->Type = 3;
+    Reply->Flags = 2;
+    Reply->Sequence = Request->Sequence;
+    Reply->Port = Port;
+    Result = Used + sizeof(*Reply);
+Done:
+    if (Table)
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Table);
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Entities);
+    NtClose(Tcp);
+    return Result;
 }

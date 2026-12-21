@@ -8,6 +8,7 @@
 #include <linux/mman.h>
 #include <linux/fcntl.h>
 #include <linux/sched.h>
+#include <linux/sysinfo.h>
 
 typedef __INTPTR_TYPE__ word;
 typedef unsigned long long u64;
@@ -137,6 +138,23 @@ Catch(int Signal)
 }
 
 static void
+TestWaitId(void)
+{
+    int Data[32], Code;
+    word Child = Fork();
+
+    if (!Child)
+        Exit(43);
+    Check(Child > 0);
+    Check(!Sys(waitid, 1, Child, Data, 0x1000004, 0, 0));
+    Check(Data[0] == 17 && Data[2] == 1);
+    Check(Data[sizeof(word) == 8 ? 4 : 3] == Child && Data[sizeof(word) == 8 ? 6 : 5] == 43);
+    Check(Sys(wait4, Child, &Code, 0, 0, 0, 0) == Child && Code == (43 << 8));
+    Check(Sys(waitid, 1, Child, Data, 5, 0, 0) == -10);
+    Print("waitid passed\n");
+}
+
+static void
 Signals(void)
 {
     word AltStack[] = {(word)Alt, 0, sizeof(Alt)}, Time[] = {0, 0, 0, 50000}, Sleep[] = {2, 0};
@@ -144,6 +162,12 @@ Signals(void)
     word Child;
     u64 Mask = 512, Pending;
 
+#ifdef __x86_64__
+    word Base, Sentinel = 0x55aa1234;
+    Check(!Sys(arch_prctl, 0x1001, &Sentinel, 0, 0, 0, 0));
+    Check(!Sys(arch_prctl, 0x1004, &Base, 0, 0, 0, 0) && Base == (word)&Sentinel);
+    Check(Sys(arch_prctl, 0x1001, -1, 0, 0, 0, 0) < 0);
+#endif
     Check(!Sys(sigaltstack, AltStack, 0, 0, 0, 0, 0));
     Catch(10);
     Catch(11);
@@ -163,6 +187,10 @@ Signals(void)
     __asm__ volatile("xor %%eax,%%eax; .byte 0x8b,0x00" ::: "eax", "cc", "memory");
 #endif
     Check(Received == 11);
+#ifdef __x86_64__
+    __asm__ volatile("mov %%gs:0,%0" : "=r"(Base) : : "memory");
+    Check(Base == Sentinel);
+#endif
     Check(!Sys(setitimer, 0, Time, 0, 0, 0, 0));
     Check(Sys(nanosleep, Sleep, 0, 0, 0, 0, 0) == -4 && Received == 14);
     Received = 0;
@@ -170,6 +198,12 @@ Signals(void)
     for (volatile unsigned i = 0; i < 1000000000 && !Received; ++i)
         ;
     Check(Received == 14);
+#ifdef __x86_64__
+    __asm__ volatile("mov %%gs:0,%0" : "=r"(Base) : : "memory");
+    Check(Base == Sentinel);
+    Check(!Sys(arch_prctl, 0x1001, 0, 0, 0, 0, 0));
+    Print("GS context passed\n");
+#endif
 #ifdef __NR_alarm
     Check(!Sys(alarm, 2, 0, 0, 0, 0, 0) && Sys(alarm, 0, 0, 0, 0, 0, 0) > 0);
 #endif
@@ -229,7 +263,7 @@ Terminal(void)
     int Master, Slave, Index, Unlock = 0, Group, Ep;
     char Path[32] = "/dev/pts/";
     unsigned short Size[] = {37, 92, 0, 0};
-    unsigned Settings[9];
+    unsigned Settings[11];
     struct { int Fd; short Events, Result; } Poll;
     struct { unsigned Events; u64 Data; }
 #if defined(__i386__) || defined(__x86_64__)
@@ -240,6 +274,12 @@ Terminal(void)
     word Zero[] = {0, 0};
 
     word AltStack[] = {(word)Alt, 0, sizeof(Alt)};
+#ifdef __x86_64__
+    word Base, Sentinel = 0x55aa1234;
+    Check(!Sys(arch_prctl, 0x1001, &Sentinel, 0, 0, 0, 0));
+    Check(!Sys(arch_prctl, 0x1004, &Base, 0, 0, 0, 0) && Base == (word)&Sentinel);
+    Check(Sys(arch_prctl, 0x1001, -1, 0, 0, 0, 0) < 0);
+#endif
     Check(!Sys(sigaltstack, AltStack, 0, 0, 0, 0, 0));
     Catch(1);
     Catch(2);
@@ -254,6 +294,12 @@ Terminal(void)
     Path[i] = '0' + Index % 10;
     Slave = Open(Path, 2);
     Check(Slave >= 0 && !Ioctl(Slave, 0x540e, 0));
+    Check(!Ioctl(Slave, 0x802c542a, Settings) && Settings[9] && Settings[10]);
+    Settings[2] = (Settings[2] & ~0x100f) | 0x1000;
+    Settings[10] = 125000;
+    Check(!Ioctl(Slave, 0x402c542b, Settings));
+    Settings[10] = 0;
+    Check(!Ioctl(Master, 0x802c542a, Settings) && Settings[10] == 125000);
     i = Open("/dev/tty", 2);
     Check(i >= 0 && !Ioctl(i, 0x540f, &Group) && Group == Pid());
     Close(i);
@@ -306,9 +352,9 @@ Terminal(void)
 }
 
 static void
-TestLinks(void)
+TestLinks(const char *Data, const char *Link)
 {
-    int Fd = Open("/dev/shm/runtime-data", 01102);
+    int Fd = Open(Data, 01102);
     word Result;
     u64 Stat[32];
 
@@ -316,19 +362,20 @@ TestLinks(void)
     Check(Write(Fd, "abc") == 3);
     Check(!Sys(fchmod, Fd, 0600, 0, 0, 0, 0));
     Close(Fd);
-    Result = Sys(symlinkat, "runtime-data", -100, "/dev/shm/runtime-link", 0, 0, 0);
+    Result = Sys(symlinkat, "runtime-data", -100, Link, 0, 0, 0);
     if (Result != -95)
     {
         Check(!Result);
-        Check(Sys(readlinkat, -100, "/dev/shm/runtime-link", Buffer, sizeof(Buffer), 0, 0) == 12);
-        Check(!Sys(statx, -100, "/dev/shm/runtime-link", 0x100, 0x7ff, Stat, 0));
+        Check(Sys(symlinkat, "duplicate", -100, Link, 0, 0, 0) == -17);
+        Check(Sys(readlinkat, -100, Link, Buffer, sizeof(Buffer), 0, 0) == 12);
+        Check(!Sys(statx, -100, Link, 0x100, 0x7ff, Stat, 0));
         Check((*(unsigned short *)((char *)Stat + 28) & 0170000) == 0120000);
-        Fd = Open("/dev/shm/runtime-link", 0);
+        Fd = Open(Link, 0);
         Check(Fd >= 0 && Read(Fd, 3) == 3 && Buffer[0] == 'a');
         Close(Fd);
-        Check(!Sys(unlinkat, -100, "/dev/shm/runtime-link", 0, 0, 0, 0));
+        Check(!Sys(unlinkat, -100, Link, 0, 0, 0, 0));
     }
-    Check(!Sys(unlinkat, -100, "/dev/shm/runtime-data", 0, 0, 0, 0));
+    Check(!Sys(unlinkat, -100, Data, 0, 0, 0, 0));
     if (Result == -95)
         Print("shared directory passed, filesystem has no symlink support\n");
     else
@@ -374,6 +421,119 @@ Files(void)
 #endif
 
 static void
+TestRouteDump(unsigned short Type)
+{
+    struct { unsigned short Family, Padding; unsigned Port, Groups; } Address = {16};
+    struct Header { unsigned Length; unsigned short Type, Flags; unsigned Sequence, Port; };
+    struct { struct Header Header; unsigned Family; } Request = {{20, Type, 0x301, 41, 0}, 0};
+    unsigned Data[2048], Size = sizeof(Address);
+    int Fd = Sys(socket, 16, 3, 0, 0, 0, 0), Done = 0, Count = 0;
+
+    Check(Fd >= 0 && !Sys(bind, Fd, &Address, sizeof(Address), 0, 0, 0));
+    Check(!Sys(getsockname, Fd, &Address, &Size, 0, 0, 0) && Address.Port);
+    Check(Sys(write, Fd, &Request, sizeof(Request), 0, 0, 0) == sizeof(Request));
+    while (!Done)
+    {
+        word Bytes = Sys(read, Fd, Data, sizeof(Data), 0, 0, 0);
+        Check(Bytes > 0);
+        for (word Offset = 0; Offset < Bytes;)
+        {
+            struct Header *Header = (struct Header *)((char *)Data + Offset);
+            Check(Bytes - Offset >= 16 && Header->Length >= 16 && Header->Length <= Bytes - Offset);
+            Check(Header->Sequence == 41 && Header->Port == Address.Port);
+            Check(Header->Type == 3 || Header->Type == Type - 2);
+            if (Header->Type == 3)
+                Done = 1;
+            else
+                ++Count;
+            Offset += (Header->Length + 3) & ~3;
+        }
+    }
+    Check(Count > 0);
+    Close(Fd);
+}
+
+static void
+TestRoutes(void)
+{
+    unsigned Request[] = {36, 26 | (1 << 16), 42, 0, 2 | (32 << 8), 0, 0, 8 | (1 << 16), 0x0100007f};
+    unsigned Reply[64];
+    int Fd = Sys(socket, 16, 3, 0, 0, 0, 0);
+    Check(Fd >= 0 && Sys(write, Fd, Request, sizeof(Request), 0, 0, 0) == sizeof(Request));
+    Check(Sys(read, Fd, Reply, sizeof(Reply), 0, 0, 0) >= 28);
+    Check((Reply[1] & 0xffff) == 24 && Reply[2] == 42 && (Reply[4] & 0xffff) == 0x2002);
+    Close(Fd);
+    TestRouteDump(18);
+    TestRouteDump(22);
+    TestRouteDump(26);
+    Print("netlink links, addresses and routes passed\n");
+}
+
+static void
+RecordLocks(void)
+{
+    int First, Second, Alias, Code;
+    word Child;
+    struct flock Lock = {F_WRLCK, 0, 100, 40, 0};
+
+    First = Open("/dev/shm/lx-lock", O_CREAT | O_RDWR);
+    Second = Open("/dev/shm/lx-lock", O_RDWR);
+    Check(First >= 0 && Second >= 0);
+    Check(!Sys(unlinkat, -100, "/dev/shm/lx-lock", 0, 0, 0, 0));
+    Check(!Sys(fcntl, First, F_SETLK, &Lock, 0, 0, 0));
+    Lock.l_start = 110;
+    Lock.l_len = 10;
+    Lock.l_type = F_UNLCK;
+    Check(!Sys(fcntl, Second, F_SETLK, &Lock, 0, 0, 0));
+    Lock.l_type = F_WRLCK;
+    Check(!Sys(fcntl, Second, F_OFD_SETLK, &Lock, 0, 0, 0));
+    Lock.l_start = 120;
+    Check(Sys(fcntl, Second, F_OFD_SETLK, &Lock, 0, 0, 0) == -11);
+    Check(!Sys(fcntl, Second, F_OFD_GETLK, &Lock, 0, 0, 0));
+    Check(Lock.l_type == F_WRLCK && Lock.l_pid == Pid() && Lock.l_start == 120 && Lock.l_len == 20);
+    Alias = Sys(fcntl, Second, F_DUPFD, 0, 0, 0, 0);
+    Check(Alias >= 0 && !Close(Second));
+    Lock.l_pid = 0;
+    Check(!Sys(fcntl, First, F_OFD_SETLK, &Lock, 0, 0, 0));
+    Lock.l_start = 110;
+    Lock.l_len = 1;
+    Check(!Sys(fcntl, First, F_GETLK, &Lock, 0, 0, 0) && Lock.l_pid == -1);
+    Check(!Close(Alias));
+    Check(!Sys(fcntl, First, F_SETLKW, &Lock, 0, 0, 0));
+    Child = Fork();
+    Check(Child >= 0);
+    if (!Child)
+    {
+        Check(Sys(fcntl, First, F_SETLK, &Lock, 0, 0, 0) == -11);
+        Exit(0);
+    }
+    Check(Sys(wait4, Child, &Code, 0, 0, 0, 0) == Child && !Code);
+    Close(First);
+    Print("record locks passed\n");
+}
+
+#ifdef __x86_64__
+static void
+Reserve(void)
+{
+    word Size = 8LL << 30;
+    word Base = Sys(mmap, 0, Size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    volatile char *Page = (char *)(Base + Size - PageSize);
+
+    Check((__UINTPTR_TYPE__)Base < (__UINTPTR_TYPE__)-4095);
+    Check(!Sys(mprotect, Page, PageSize, 3, 0, 0, 0));
+    *Page = 43;
+    Check(!Sys(mprotect, Page, PageSize, 0, 0, 0, 0));
+    Check(!Sys(mprotect, Page, PageSize, 3, 0, 0, 0) && *Page == 43);
+    Check(!Sys(madvise, Page, PageSize, MADV_DONTNEED, 0, 0, 0) && !*Page);
+    Check(!Sys(madvise, Page, PageSize, MADV_FREE, 0, 0, 0));
+    Check(Sys(mmap, Base, PageSize, 3, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == Base);
+    Check(!Sys(munmap, Base, Size, 0, 0, 0, 0));
+    Print("sparse mappings passed\n");
+}
+#endif
+
+static void
 Memory(void)
 {
     char *P, *Q;
@@ -383,6 +543,14 @@ Memory(void)
     word Id, Clock[2], Resolution[2], Previous[2];
     int i;
 
+    struct sysinfo Info;
+    unsigned long Mask = 0;
+
+    Check(!Sys(sysinfo, &Info, 0, 0, 0, 0, 0));
+    Check(Info.uptime >= 0 && Info.totalram && Info.freeram <= Info.totalram);
+    Check(Info.procs && Info.mem_unit && Info.freeswap <= Info.totalswap);
+    Id = Sys(gettid, 0, 0, 0, 0, 0, 0);
+    Check(Sys(sched_getaffinity, Id, sizeof(Mask), &Mask, 0, 0, 0) > 0 && Mask);
     Check(!Sys(clock_gettime, 4, Clock, 0, 0, 0, 0));
     Check(Clock[0] >= 0 && (unsigned long)Clock[1] < 1000000000);
     for (i = 0; i < 128; ++i)
@@ -415,6 +583,18 @@ Memory(void)
     Check(!Sys(munmap, P, 3 * PageSize, 0, 0, 0, 0));
     Close(Fd);
     Check(!Sys(prlimit64, 0, 7, 0, Limits, 0, 0) && Limits[0] > 2);
+    Check(Sys(prctl, 38, 0, 0, 0, 0, 0) == -22);
+    Check(Sys(prctl, 38, 1, 1, 0, 0, 0) == -22);
+    Check(!Sys(prctl, 38, 1, 0, 0, 0, 0));
+    Check(Sys(prctl, 39, 0, 0, 0, 0, 0) == 1);
+    Check(Sys(prctl, 39, 1, 0, 0, 0, 0) == -22);
+    {
+        unsigned Stat[64];
+        Check(!Sys(statx, -100, "/proc/self/task", 0, 4, Stat, 0) && Stat[4] == 3);
+    }
+    Fd = Open("/proc/self/task", O_DIRECTORY);
+    Check(Fd >= 0 && Sys(getdents64, Fd, Buffer, sizeof(Buffer), 0, 0, 0) > 48);
+    Close(Fd);
     Check(!Sys(prctl, 15, "runtime", 0, 0, 0, 0));
     Check(!Sys(prctl, 16, Buffer, 0, 0, 0, 0) && Buffer[0] == 'r');
     Check(Sys(getrandom, Buffer, 16, 0, 0, 0, 0) == 16);
@@ -506,7 +686,12 @@ Runtime(word *StackBase)
         Exit(77);
 #endif
     }
+    if (Test == 'r') TestRoutes();
     if (Test == '4' || Test == 'g') TestInet(Test == 'g');
+    if (!Test || Test == 'b') RecordLocks();
+#ifdef __x86_64__
+    if (!Test || Test == 'b') Reserve();
+#endif
     if (Test == 'a') TestTmpfs();
     if (Test == 'h') TestHostedSeat();
     if (Test == 'u') TestSurface();
@@ -516,9 +701,19 @@ Runtime(word *StackBase)
     if (Test == 'v') TestLiveInput();
     if (Test == 'o') TestOverflow();
     if (Test == 't') TestTablet();
-    if (!Test || Test == 'l') TestLinks();
+    if (!Test || Test == 'l') TestLinks("/dev/shm/runtime-data", "/dev/shm/runtime-link");
+    if (Test == 'y')
+    {
+        int Fd = Open(".", O_DIRECTORY);
+        Check(Sys(mkdirat, -100, "/", 0700, 0, 0, 0) == -17);
+        Check(Sys(mkdirat, -100, "/mnt", 0700, 0, 0, 0) == -17);
+        Check(Fd >= 0 && !Sys(fsync, Fd, 0, 0, 0, 0, 0));
+        Close(Fd);
+        TestLinks("runtime-data", "runtime-link");
+    }
     if (!Test || Test == 'f') Files();
     if (!Test || Test == 'm') Memory();
+    if (!Test || Test == 's') TestWaitId();
     if (!Test || Test == 's') Signals();
     if (!Test || Test == 'p') Terminal();
     if (!Test || Test == 'e') Images();

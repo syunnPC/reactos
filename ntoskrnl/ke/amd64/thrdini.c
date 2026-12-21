@@ -207,6 +207,7 @@ KiSwapContextResume(
     PKIPCR Pcr = (PKIPCR)KeGetPcr();
     PKPROCESS OldProcess, NewProcess;
     ULONG64 CurrentCycleTime, ElapsedCycles;
+    ULONG64 UserGsBase = (ULONG64)NewThread->Teb;
 
     /* Setup ring 0 stack pointer */
     Pcr->TssBase->Rsp0 = (ULONG64)NewThread->InitialStack;
@@ -247,15 +248,20 @@ KiSwapContextResume(
     InterlockedAdd64((PLONG64)&((PEPROCESS)OldProcess)->CycleTime, ElapsedCycles);
     Pcr->Prcb.StartCycles = CurrentCycleTime;
 
-    if (((PETHREAD)OldThread)->ElfFsBase || ((PETHREAD)NewThread)->ElfFsBase)
-        __writemsr(MSR_FS_BASE, ((PETHREAD)NewThread)->ElfFsBase);
+    if (((PETHREAD)OldThread)->ElfDispatcher || ((PETHREAD)NewThread)->ElfDispatcher)
+    {
+        if (((PETHREAD)OldThread)->ElfFsBase || ((PETHREAD)NewThread)->ElfFsBase)
+            __writemsr(MSR_FS_BASE, ((PETHREAD)NewThread)->ElfFsBase);
+        if (((PETHREAD)NewThread)->ElfGsActive)
+            UserGsBase = ((PETHREAD)NewThread)->ElfGsBase;
+    }
 
     /* Set TEB pointer and GS base */
     Pcr->NtTib.Self = (PVOID)NewThread->Teb;
     if (NewThread->Teb)
     {
        /* This will switch the usermode gs */
-       __writemsr(MSR_GS_SWAP, (ULONG64)NewThread->Teb);
+       __writemsr(MSR_GS_SWAP, UserGsBase);
 
        if (((PEPROCESS)NewProcess)->Wow64Process)
        {

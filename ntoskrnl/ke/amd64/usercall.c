@@ -79,6 +79,11 @@ KiInitializeUserApc(
         Context->P2Home = (ULONG64)SystemArgument1;
         Context->P3Home = (ULONG64)SystemArgument2;
         Context->P4Home = (ULONG64)NormalRoutine;
+        if (PsGetCurrentThread()->ElfGsActive)
+        {
+            Context->P5Home = (ULONG_PTR)KeGetCurrentThread()->Teb;
+            Context->P6Home = ~Context->P5Home;
+        }
 
         /* Set up the machine frame for unwinding */
         ApcFrame->MachineFrame.Rip = TrapFrame->Rip;
@@ -101,6 +106,11 @@ KiInitializeUserApc(
 
     /* We jump to KiUserApcDispatcher in ntdll */
     TrapFrame->Rip = (ULONG64)KeUserApcDispatcher;
+    if (PsGetCurrentThread()->ElfGsActive)
+    {
+        PsGetCurrentThread()->ElfGsActive = FALSE;
+        __writemsr(MSR_GS_SWAP, (ULONG_PTR)KeGetCurrentThread()->Teb);
+    }
 
     /* Setup Ring 3 segments */
     TrapFrame->SegCs = KGDT64_R3_CODE | RPL_MASK;

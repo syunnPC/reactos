@@ -8,6 +8,7 @@
 #include <string.h>
 #include "lx.h"
 #include "fileabi.h"
+#include <ndk/kefuncs.h>
 #include <ndk/lpcfuncs.h>
 #include <reactos/subsys/sm/smmsg.h>
 #include "../unix/process.h"
@@ -33,6 +34,12 @@ typedef struct
 } LX_ATTRIBUTES;
 
 static LX_ATTRIBUTES Attributes;
+
+BOOLEAN
+LxInitialNoNewPrivileges(VOID)
+{
+    return Attributes.NoNewPrivileges;
+}
 
 ULONG
 LxFileLimit(VOID)
@@ -90,7 +97,10 @@ Control(ULONG Option, ULONG_PTR Value)
         case 1:
             if (Value > 64)
                 return -22;
+            LxIpcLock();
             LxDeathSignal = Value;
+            LxNotify();
+            LxIpcUnlock();
             return 0;
         case 2:
             return LxCopyOut((PVOID)Value, &LxDeathSignal, sizeof(LxDeathSignal));
@@ -118,10 +128,10 @@ Control(ULONG Option, ULONG_PTR Value)
         case 38:
             if (Value != 1)
                 return -22;
-            Attributes.NoNewPrivileges = 1;
+            LxCurrentSignals()->NoNewPrivileges = TRUE;
             return 0;
         case 39:
-            return Attributes.NoNewPrivileges;
+            return LxCurrentSignals()->NoNewPrivileges;
         default:
             return -22;
     }
@@ -129,7 +139,9 @@ Control(ULONG Option, ULONG_PTR Value)
 
 #define LX_WNOHANG    1
 #define LX_WUNTRACED  2
+#define LX_WEXITED    4
 #define LX_WCONTINUED 8
+#define LX_WNOWAIT    0x01000000
 #define LX_WNOTHREAD  0x20000000
 #define LX_WALL       0x40000000
 #define LX_WCLONE     0x80000000
@@ -181,39 +193,56 @@ ReleaseChild(UNIX_CHILD *Child)
 /* No child record may be retained across a blocking wait. A competing
  * waiter can reap it or exec can replace the table while we sleep. */
 static NTSTATUS
-WaitChild(LONG Id, ULONG Flags, ULONG Options, UNIX_CHILD **Result, PLONG Change)
+WaitChild(LONG Id, ULONG Group, ULONG Flags, ULONG Options, UNIX_CHILD **Result, PLONG Change)
 {
     HANDLE Handles[MAXIMUM_WAIT_OBJECTS];
-    UNIX_CHILD *Child;
+    UNIX_CHILD *Child, **Link;
     ULONG Count;
-    LARGE_INTEGER Delay;
+    LARGE_INTEGER Delay, Zero = {{0}};
     NTSTATUS Status;
 
     for (;;)
     {
-        if (Options & (LX_WUNTRACED | LX_WCONTINUED))
+        Status = STATUS_NOT_FOUND;
+        for (Link = &Children; (Child = *Link); Link = &Child->Next)
         {
-            for (Child = Children; Child; Child = Child->Next)
+            if ((Id != -1 && Child->Id != Id) ||
+                (!(Flags & UNIX_WAIT_ALL) && !!(Flags & UNIX_WAIT_CLONE) != Child->Clone) ||
+                (Group && LxJobControl(LX_NR(132, 121, 155, 1079), Child->Id, 0) != Group))
+                continue;
+            Status = STATUS_TIMEOUT;
+            if (Options & (LX_WUNTRACED | LX_WCONTINUED))
             {
-                if ((Id != -1 && Child->Id != Id) ||
-                    (!(Flags & UNIX_WAIT_ALL) && !!(Flags & UNIX_WAIT_CLONE) != Child->Clone))
-                    continue;
-                *Change = LxJobStatus(Child->Id, Options & LX_WUNTRACED, Options & LX_WCONTINUED);
+                *Change = LxJobStatus(Child->Id, Options & LX_WUNTRACED, Options & LX_WCONTINUED,
+                                      !!(Options & LX_WNOWAIT));
                 if (*Change)
                 {
                     *Result = Child;
                     return STATUS_SUCCESS;
                 }
             }
+            if (!(Options & LX_WEXITED))
+                continue;
+            Status = NtWaitForSingleObject(Child->Handle, FALSE, &Zero);
+            if (!NT_SUCCESS(Status))
+                return Status;
+            if (Status == STATUS_SUCCESS)
+            {
+                *Link = Child->Next;
+                *Result = Child;
+                return STATUS_SUCCESS;
+            }
         }
-        Status = UnixWaitChild(&Children, Id, Flags | UNIX_WAIT_NONBLOCK, Result);
         if (Status != STATUS_TIMEOUT || (Flags & UNIX_WAIT_NONBLOCK))
             return Status;
         Count = 0;
         for (Child = Children; Child && Count < RTL_NUMBER_OF(Handles); Child = Child->Next)
         {
-            if ((Id != -1 && Id != Child->Id) || ((Flags & UNIX_WAIT_NOTIFY) && Child->Notified) ||
-                (!(Flags & UNIX_WAIT_ALL) && !!(Flags & UNIX_WAIT_CLONE) != Child->Clone))
+            if (!(Options & LX_WEXITED))
+                break;
+            if ((Id != -1 && Id != Child->Id) ||
+                (!(Flags & UNIX_WAIT_ALL) && !!(Flags & UNIX_WAIT_CLONE) != Child->Clone) ||
+                (Group && LxJobControl(LX_NR(132, 121, 155, 1079), Child->Id, 0) != Group))
                 continue;
             Status = NtDuplicateObject(NtCurrentProcess(), Child->Handle, NtCurrentProcess(),
                                        &Handles[Count], SYNCHRONIZE, 0, 0);
@@ -223,8 +252,9 @@ WaitChild(LONG Id, ULONG Flags, ULONG Options, UNIX_CHILD **Result, PLONG Change
         }
         RtlReleaseSRWLockExclusive(&ProcessLock);
         Delay.QuadPart = -1000000;
-        if (NT_SUCCESS(Status) && Count)
-            Status = NtWaitForMultipleObjects(Count, Handles, WaitAny, TRUE, &Delay);
+        if (NT_SUCCESS(Status))
+            Status = Count ? NtWaitForMultipleObjects(Count, Handles, WaitAny, TRUE, &Delay) :
+                             NtDelayExecution(TRUE, &Delay);
         while (Count)
             NtClose(Handles[--Count]);
         RtlAcquireSRWLockExclusive(&ProcessLock);
@@ -334,8 +364,9 @@ Clone(ULONG Flags, ULONG_PTR Stack, PULONG ParentTid, PULONG ChildTid)
     LxStopSignalWorker();
 #endif
     LxLockMemory();
-    LxLockFiles();
-    Status = RtlCloneUserProcess(RTL_CLONE_PROCESS_FLAGS_INHERIT_HANDLES, NULL, NULL, NULL, &Info);
+    Status = LxLockFiles();
+    if (NT_SUCCESS(Status))
+        Status = RtlCloneUserProcess(RTL_CLONE_PROCESS_FLAGS_INHERIT_HANDLES, NULL, NULL, NULL, &Info);
     LxUnlockMemory(Status == STATUS_PROCESS_CLONED);
     if (Status != STATUS_PROCESS_CLONED && NT_SUCCESS(Status))
         LxRegisterChild(HandleToUlong(Info.ClientId.UniqueProcess));
@@ -381,6 +412,7 @@ Clone(ULONG Flags, ULONG_PTR Stack, PULONG ParentTid, PULONG ChildTid)
     UnixTrackChild(
         &Children, Child, Info.ProcessHandle, HandleToUlong(Info.ClientId.UniqueProcess),
         (Flags & LX_CSIGNAL) != LX_SIGCHLD);
+    LxNotify();
     if (Flags & LX_CLONE_PARENT_SETTID)
         LxCopyOut(ParentTid, &Child->Id, sizeof(Child->Id));
     if (Event)
@@ -423,12 +455,14 @@ WaitStatus(NTSTATUS Status)
     }
 }
 
-VOID
+BOOLEAN
 LxCheckChildren(VOID)
 {
     UNIX_CHILD *Child;
+    BOOLEAN Pending;
+
     if (!RtlTryAcquireSRWLockExclusive(&ProcessLock))
-        return;
+        return TRUE;
     while (UnixWaitChild(&Children, -1, UNIX_WAIT_NONBLOCK | UNIX_WAIT_NOTIFY, &Child) == STATUS_SUCCESS)
     {
         if (ChildAction.Handler != 1)
@@ -442,7 +476,9 @@ LxCheckChildren(VOID)
             Children = Child;
         }
     }
+    Pending = Children != NULL;
     RtlReleaseSRWLockExclusive(&ProcessLock);
+    return Pending;
 }
 
 static VOID
@@ -467,7 +503,7 @@ GetUsage(HANDLE Handle, LX_RUSAGE *Usage)
 }
 
 static LONG_PTR
-Wait(LONG Id, PLONG Code, ULONG Options, LX_RUSAGE *Usage, PULONG_PTR Frame)
+Wait(LONG Id, PVOID Output, ULONG Options, LX_RUSAGE *Usage, LONG IdType)
 {
     UNIX_CHILD *Child;
     LX_RUSAGE Resources;
@@ -475,12 +511,36 @@ Wait(LONG Id, PLONG Code, ULONG Options, LX_RUSAGE *Usage, PULONG_PTR Frame)
     LONG Result;
     BOOLEAN Discard;
     LONG Change = 0;
-    ULONG Flags = 0;
+    ULONG Flags = 0, Group = 0;
+    LX_SIGINFO Info = {0};
+    BOOLEAN Extended = IdType != -1;
 
-    if (Options & ~(LX_WNOHANG | LX_WUNTRACED | LX_WCONTINUED | LX_WNOTHREAD | LX_WALL | LX_WCLONE))
+    if (Options & ~(LX_WNOHANG | LX_WUNTRACED | LX_WCONTINUED | LX_WNOTHREAD | LX_WALL | LX_WCLONE |
+                    (Extended ? LX_WEXITED | LX_WNOWAIT : 0)))
         return -22;
-    if (!Id || Id == -(LONG)LxGroup())
-        Id = -1;
+    if (Extended)
+    {
+        if (!(Options & (LX_WEXITED | LX_WUNTRACED | LX_WCONTINUED)))
+            return -22;
+        if (IdType == 0) /* P_ALL */
+            Id = -1;
+        else if (IdType == 2 && Id >= 0) /* P_PGID */
+        {
+            Group = Id ? (ULONG)Id : LxGroup();
+            Id = -1;
+        }
+        else if (IdType != 1 || Id <= 0)
+            return IdType == 3 ? -9 : -22;
+    }
+    else
+    {
+        Options |= LX_WEXITED;
+        if (!Id || Id < -1)
+        {
+            Group = Id ? 0u - (ULONG)Id : LxGroup();
+            Id = -1;
+        }
+    }
     if (Options & LX_WNOHANG)
         Flags |= UNIX_WAIT_NONBLOCK;
     if (Options & LX_WCLONE)
@@ -490,13 +550,13 @@ Wait(LONG Id, PLONG Code, ULONG Options, LX_RUSAGE *Usage, PULONG_PTR Frame)
 
     for (;;)
     {
-        Status = WaitChild(Id, Flags, Options, &Child, &Change);
+        Status = WaitChild(Id, Group, Flags, Options, &Child, &Change);
         if (Change)
             break;
         if (Status == STATUS_ALERTED)
             return -4;
         if (Status == STATUS_TIMEOUT)
-            return 0;
+            return Extended && Output ? LxCopyOut(Output, &Info, sizeof(Info)) : 0;
         if (Status == STATUS_NOT_FOUND)
             return -10;
         if (!NT_SUCCESS(Status))
@@ -510,7 +570,16 @@ Wait(LONG Id, PLONG Code, ULONG Options, LX_RUSAGE *Usage, PULONG_PTR Frame)
     }
     Id = Child->Id;
     Result = Change ? Change : WaitStatus(UnixExitStatus(Child->Handle));
-    if (Code && LxCopyOut(Code, &Result, sizeof(Result)))
+    if (Extended)
+    {
+        Info.Signal = LX_SIGCHLD;
+        Info.Sender.Pid = Id;
+        Info.Sender.Uid = LxUserId;
+        Info.Code = Change ? (Change == 0xffff ? 6 : 5) : (Result & 127 ? 2 : 1);
+        Info.Sender.Status = Change == 0xffff ? 18 : Change || !(Result & 127) ? Result >> 8 : Result & 127;
+        Id = Output ? LxCopyOut(Output, &Info, sizeof(Info)) : 0;
+    }
+    else if (Output && LxCopyOut(Output, &Result, sizeof(Result)))
         Id = -14;
     if (Usage)
     {
@@ -518,7 +587,13 @@ Wait(LONG Id, PLONG Code, ULONG Options, LX_RUSAGE *Usage, PULONG_PTR Frame)
         if (LxCopyOut(Usage, &Resources, sizeof(Resources)))
             Id = -14;
     }
-    if (!Change)
+    if (!Change && (Options & LX_WNOWAIT))
+    {
+        Child->Notified = TRUE;
+        Child->Next = Children;
+        Children = Child;
+    }
+    else if (!Change)
         ReleaseChild(Child);
     return Id;
 }
@@ -603,6 +678,7 @@ CreateImage(PUNICODE_STRING Image, PWSTR Command, PWSTR Environment, BOOLEAN Lin
     Data->Mask = LxCurrentSignals()->Mask;
     Data->Attributes = Attributes;
     Data->Attributes.DeathSignal = LxDeathSignal;
+    Data->Attributes.NoNewPrivileges = LxCurrentSignals()->NoNewPrivileges;
     Data->Attributes.Ignored = 0;
     for (ULONG i = 1; i <= 64; ++i)
         if (LxActions[i].Handler == 1)
@@ -831,6 +907,8 @@ ProcessCall(
         case LX_NR(75, 160, 164, 1084):
             return Limit(0, A, (PVOID)B, NULL, FALSE);
         case LX_NR(172, 157, 167, 1170):
+            if ((A == 38 || A == 39) && (C || D || E || (A == 39 && B)))
+                return -22;
             return Control(A, B);
         case LX_NR(435, 435, 435, 1459):
         {
@@ -933,14 +1011,18 @@ ProcessCall(
 #endif
 #ifdef _M_IX86
         case 7:
-            return Wait(A, (PLONG)B, C, NULL, Frame);
+            return Wait(A, (PLONG)B, C, NULL, -1);
 #endif
         case LX_NR(11, 59, 221, 1033):
             return Exec(LX_AT_FDCWD, (PCSTR)A, (char **)B, (char **)C, 0, 0);
         case LX_NR(358, 322, 281, 1342):
             return Exec(A, (PCSTR)B, (char **)C, (char **)D, E, 0);
         case LX_NR(114, 61, 260, 1126):
-            return Wait((LONG)A, (PLONG)B, (ULONG)C, (LX_RUSAGE *)D, Frame);
+            return Wait((LONG)A, (PLONG)B, (ULONG)C, (LX_RUSAGE *)D, -1);
+        case LX_NR(284, 247, 95, 1270): /* waitid */
+            if ((LONG)A < 0)
+                return -22;
+            return Wait((LONG)B, (PVOID)C, (ULONG)D, (LX_RUSAGE *)E, (LONG)A);
         case LX_NR(64, 110, 173, 1042):
             return Parent;
 #if defined(_M_IX86) || defined(_M_AMD64)

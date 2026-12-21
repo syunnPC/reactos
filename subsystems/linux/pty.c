@@ -70,7 +70,7 @@ LONG
 LxPtyOpen(LX_FILE *File)
 {
     static const LX_TERMIOS Defaults = {0x500, 5, 0xbf, 0x8a3b, 0,
-                                        {3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22}};
+                                        {3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22}, 38400, 38400};
     BOOLEAN Master = File->Type == LxPtyMaster;
     OBJECT_ATTRIBUTES Attributes;
     WCHAR Buffer[80];
@@ -330,6 +330,38 @@ LxPtyTransfer(LX_FILE *File, PUCHAR Buffer, ULONG Count, BOOLEAN Write)
     return Done ? (LONG)Done : Result;
 }
 
+static ULONG
+BaudRate(ULONG Flags, ULONG Custom)
+{
+    static const ULONG Speeds[] = {
+        0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400,
+        0, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000,
+        2000000, 2500000, 3000000, 3500000, 4000000
+    };
+    ULONG Index = (Flags & 15) | ((Flags & 0x1000) >> 8);
+    return Index == 16 ? Custom : Speeds[Index];
+}
+
+LONG
+LxReadTermios(LX_TERMIOS *Settings, ULONG Code, PVOID Data)
+{
+    ULONG Size = Code == LX_TCGETS2 ? sizeof(*Settings) : FIELD_OFFSET(LX_TERMIOS, InputSpeed);
+    return LxCopyOut(Data, Settings, Size);
+}
+
+LONG
+LxWriteTermios(LX_TERMIOS *Settings, ULONG Code, PVOID Data)
+{
+    LX_TERMIOS New = *Settings;
+    ULONG Size = Code >= LX_TCSETS2 ? sizeof(New) : FIELD_OFFSET(LX_TERMIOS, InputSpeed);
+    if (LxCopyIn(&New, Data, Size))
+        return -14;
+    New.OutputSpeed = BaudRate(New.Control, New.OutputSpeed);
+    New.InputSpeed = New.Control & 0x100f0000 ? BaudRate(New.Control >> 16, New.InputSpeed) : New.OutputSpeed;
+    *Settings = New;
+    return 0;
+}
+
 LONG
 LxPtyControl(LX_FILE *File, ULONG Code, PVOID Data)
 {
@@ -364,15 +396,19 @@ LxPtyControl(LX_FILE *File, ULONG Code, PVOID Data)
             }
             break;
         case 0x5401:
-            Result = LxCopyOut(Data, &Pty->Settings, sizeof(Pty->Settings));
+        case LX_TCGETS2:
+            Result = LxReadTermios(&Pty->Settings, Code, Data);
             break;
         case 0x5402:
         case 0x5403:
         case 0x5404:
-            Result = LxCopyIn(&Pty->Settings, Data, sizeof(Pty->Settings));
+        case LX_TCSETS2:
+        case LX_TCSETSW2:
+        case LX_TCSETSF2:
+            Result = LxWriteTermios(&Pty->Settings, Code, Data);
             if (!Result)
             {
-                if (Code == 0x5404)
+                if (Code == 0x5404 || Code == LX_TCSETSF2)
                     Pty->Input.Count = Pty->Input.Ready = 0;
                 if (!(Pty->Settings.Local & LX_ICANON))
                     Pty->Input.Ready = Pty->Input.Count;

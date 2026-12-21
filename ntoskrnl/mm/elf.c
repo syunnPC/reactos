@@ -500,7 +500,7 @@ ElfFmtCreateSection(
     }
     Image->BasedAddress = (PVOID)(ULONG_PTR)Base;
     SectionInfo->SubSystemType = IMAGE_SUBSYSTEM_ELF;
-    SectionInfo->MaximumStackSize = max(0x100000, (SIZE_T)Info->StackSize);
+    SectionInfo->MaximumStackSize = max(8 * 1024 * 1024, (SIZE_T)Info->StackSize);
     SectionInfo->CommittedStackSize = PAGE_SIZE;
     SectionInfo->Machine = MiElfMachine(Info);
     SectionInfo->ImageFileSize = (ULONG)min(Info->ImageSize, MAXULONG);

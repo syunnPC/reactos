@@ -56,6 +56,12 @@ PspSetElfThreadInformation(THREADINFOCLASS Class, PVOID Buffer, ULONG Length)
 #ifdef _M_IX86
     ELF_TLS_DESCRIPTOR Tls;
     ULONG Size = Class == ThreadElfTls ? sizeof(Tls) : sizeof(Address);
+#elif defined(_M_AMD64)
+    /* The two-word TLS form registers a user GS base and optionally
+     * activates it on the final return from the Linux dispatcher. */
+    BOOLEAN Gs = Class == ThreadElfTls && Length == 2 * sizeof(Address);
+    ULONG Size = Gs ? Length : sizeof(Address);
+    ULONG_PTR Activate = 0;
 #else
     ULONG Size = sizeof(Address);
 #endif
@@ -72,6 +78,10 @@ PspSetElfThreadInformation(THREADINFOCLASS Class, PVOID Buffer, ULONG Length)
         else
 #endif
             Address = *(PVOID *)Buffer;
+#ifdef _M_AMD64
+        if (Gs)
+            Activate = ((PULONG_PTR)Buffer)[1];
+#endif
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
     {
@@ -98,6 +108,16 @@ PspSetElfThreadInformation(THREADINFOCLASS Class, PVOID Buffer, ULONG Length)
 #ifdef _M_IX86
     return PspSetElfTls(Thread, &Tls);
 #elif defined(_M_AMD64)
+    if (Gs)
+    {
+        if (Activate > 1)
+            return STATUS_INVALID_PARAMETER;
+        Thread->ElfGsSet = TRUE;
+        Thread->ElfGsBase = (ULONG_PTR)Address;
+        Thread->ElfGsActive = (BOOLEAN)Activate;
+        __writemsr(MSR_GS_SWAP, Activate ? Thread->ElfGsBase : (ULONG_PTR)Thread->Tcb.Teb);
+        return STATUS_SUCCESS;
+    }
     Thread->ElfFsBase = (ULONG_PTR)Address;
     __writemsr(MSR_FS_BASE, Thread->ElfFsBase);
     return STATUS_SUCCESS;
@@ -115,6 +135,13 @@ PspDispatchElfCall(PKTRAP_FRAME Frame)
     /* Calls through the NT system DLL keep the native calling convention. */
     if (Frame->Rip - 2 - (ULONG_PTR)PspSystemDllBase < PspSystemDllSize)
         return FALSE;
+
+    /* The native dispatcher and ntdll use GS for the TEB. */
+    if (Thread->ElfGsActive)
+    {
+        Thread->ElfGsActive = FALSE;
+        __writemsr(MSR_GS_SWAP, (ULONG_PTR)Thread->Tcb.Teb);
+    }
 
     /* IRETQ leaves the SYSCALL return PC in RCX for the user dispatcher. */
     Frame->R10 = Frame->Rcx;

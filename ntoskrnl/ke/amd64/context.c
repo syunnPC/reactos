@@ -108,6 +108,16 @@ KeContextToTrapFrame(IN PCONTEXT Context,
 
             TrapFrame->SegSs = Context->SegSs;
 
+            /* The two unused home slots identify a continuation into ELF
+             * code. Never load an MSR value from the supplied context. */
+            if (PsGetCurrentThread()->ElfGsSet &&
+                Context->P5Home == (ULONG_PTR)KeGetCurrentThread()->Teb &&
+                Context->P6Home == ~Context->P5Home)
+            {
+                PsGetCurrentThread()->ElfGsActive = TRUE;
+                __writemsr(MSR_GS_SWAP, PsGetCurrentThread()->ElfGsBase);
+            }
+
             /* Set valid EFLAGS */
             TrapFrame->EFlags &= EFLAGS_USER_SANITIZE;
             TrapFrame->EFlags |= EFLAGS_INTERRUPT_MASK;

@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <wchar.h>
 #include "lx.h"
+#include <ndk/cmfuncs.h>
+#include <winreg.h>
 #include "fileabi.h"
 #include "file.h"
 #include "tmpfs.h"
@@ -20,11 +22,12 @@ static const struct
     UCHAR Type;
 } Nodes[] = {
     {L"/proc", 4}, {L"/proc/self", 10}, {L"/proc/self/fd", 4}, {L"/proc/self/cwd", 10},
-    {L"/proc/self/exe", 10}, {L"/proc/self/maps", 8}, {L"/proc/self/cmdline", 8},
+    {L"/proc/self/task", 4}, {L"/proc/self/exe", 10}, {L"/proc/self/maps", 8}, {L"/proc/self/cmdline", 8},
     {L"/proc/self/environ", 8}, {L"/proc/self/status", 8}, {L"/proc/self/stat", 8},
     {L"/proc/self/comm", 8}, {L"/proc/self/mounts", 8}, {L"/proc/self/mountinfo", 8}, {L"/proc/cpuinfo", 8},
     {L"/proc/meminfo", 8}, {L"/proc/uptime", 8}, {L"/proc/version", 8}, {L"/proc/stat", 8},
     {L"/proc/filesystems", 8}, {L"/proc/sys", 4}, {L"/proc/sys/kernel", 4},
+    {L"/proc/sys/fs", 4}, {L"/proc/sys/fs/inotify", 4}, {L"/proc/sys/fs/inotify/max_user_watches", 8},
     {L"/proc/sys/kernel/pid_max", 8}, {L"/sys", 4}, {L"/sys/devices", 4},
     {L"/sys/devices/system", 4}, {L"/sys/devices/system/cpu", 4},
     {L"/sys/devices/system/cpu/possible", 8}, {L"/sys/devices/system/cpu/online", 8},
@@ -38,6 +41,68 @@ static const struct
     {L"/dev/pts", 4}, {L"/dev/shm", 4}, {L"/dev/fd", 10}, {L"/dev/stdin", 10},
     {L"/dev/stdout", 10}, {L"/dev/stderr", 10}
 };
+
+static WCHAR AppsRoot[MAX_PATH];
+static BOOLEAN GenerateResolver;
+
+VOID
+LxInitializeApps(PCWSTR Root)
+{
+    UNICODE_STRING Key = RTL_CONSTANT_STRING(L"LX_APPS_ROOT"), Value;
+    WCHAR Buffer[MAX_PATH];
+    PWSTR Path;
+    ULONG Length;
+
+    if (wcslen(Root) + RTL_NUMBER_OF(L"\\etc\\resolv.conf") <= RTL_NUMBER_OF(Buffer))
+    {
+        wcscpy(Buffer, Root);
+        wcscat(Buffer, L"\\etc\\resolv.conf");
+        GenerateResolver = !RtlDoesFileExists_U(Buffer);
+    }
+    RtlInitEmptyUnicodeString(&Value, Buffer, sizeof(Buffer) - sizeof(WCHAR));
+    if (!NT_SUCCESS(RtlQueryEnvironmentVariable_U(NULL, &Key, &Value)))
+        return;
+    Length = Value.Length / sizeof(WCHAR);
+    Buffer[Length] = 0;
+    Path = Buffer;
+    if (Length >= 6 && !wcsncmp(Buffer, L"/mnt/", 5) && (!Buffer[6] || Buffer[6] == L'/'))
+    {
+        Path += 4;
+        Path[0] = Path[1];
+        Path[1] = L':';
+    }
+    if (RtlDowncaseUnicodeChar(Path[0]) < L'a' || RtlDowncaseUnicodeChar(Path[0]) > L'z' ||
+        Path[1] != L':' || (Path[2] && Path[2] != L'/' && Path[2] != L'\\'))
+        return;
+    wcscpy(AppsRoot, Path);
+    for (Path = AppsRoot; *Path; ++Path)
+        if (*Path == L'/')
+            *Path = L'\\';
+    while (Path[-1] == L'\\')
+        *--Path = 0;
+}
+
+/* Only supply application files. Never redirect device, home or temporary paths. */
+PCWSTR
+LxApplicationRoot(PCWSTR Path)
+{
+    WCHAR Name[MAX_PATH + 4];
+    PWSTR Cursor;
+    if (!*AppsRoot || (wcsncmp(Path, L"/opt/", 5) && wcscmp(Path, L"/opt") &&
+                       wcsncmp(Path, L"/usr/", 5) && wcsncmp(Path, L"/etc/", 5)))
+        return NULL;
+    if (wcslen(AppsRoot) + wcslen(Path) >= MAX_PATH)
+        return NULL;
+    wcscpy(Name, AppsRoot);
+    Cursor = Name + wcslen(Name);
+    while (*Path)
+    {
+        *Cursor++ = *Path == L'/' ? L'\\' : *Path;
+        ++Path;
+    }
+    *Cursor = 0;
+    return RtlDoesFileExists_U(Name) ? AppsRoot : NULL;
+}
 
 static PULONG_PTR Arguments, Environment;
 CHAR LxName[16];
@@ -81,8 +146,18 @@ LxVirtualType(PCWSTR Path)
 {
     ULONG i;
     LX_TYPE Type;
+    if (GenerateResolver && !wcscmp(Path, L"/etc/resolv.conf"))
+        return LxVirtualFile;
     if (!LxVirtualFs(Path))
         return LxRegular;
+    if (!wcsncmp(Path, L"/proc/self/task/", 16) && Path[16] &&
+        !Path[16 + wcsspn(Path + 16, L"0123456789")])
+    {
+        ULONG Tid;
+        for (i = 0; (Tid = LxTaskId(i)); ++i)
+            if (Tid == _wtoi(Path + 16))
+                return LxDirectory;
+    }
     if (LxVtNumber(Path) >= 0)
         return LxTerminal;
     if (!wcscmp(Path, L"/dev/ntsurface"))
@@ -122,6 +197,14 @@ LxVirtualEntry(LX_FILE *File, PWSTR Name, PULONG Type)
     if (!wcscmp(Path, L"/proc") && !Index--)
     {
         _snwprintf(Name, 16, L"%lu", LxGetPid());
+        return STATUS_SUCCESS;
+    }
+    if (!wcscmp(Path, L"/proc/self/task"))
+    {
+        ULONG Tid = LxTaskId(Index);
+        if (!Tid)
+            return STATUS_NO_MORE_FILES;
+        _snwprintf(Name, 16, L"%lu", Tid);
         return STATUS_SUCCESS;
     }
     if (!wcscmp(Path, L"/dev"))
@@ -196,6 +279,66 @@ Append(LX_TEXT *Text, PCSTR String, ULONG Size)
     return TRUE;
 }
 
+LONG
+LxSysInfo(PVOID Buffer)
+{
+    struct
+    {
+        LONG_PTR Uptime;
+        ULONG_PTR Loads[3], Total, Free, Shared, Buffers, TotalSwap, FreeSwap;
+        USHORT Processes, Pad;
+        ULONG_PTR TotalHigh, FreeHigh;
+        ULONG Unit;
+#ifndef _WIN64
+        UCHAR Reserved[8];
+#endif
+    } Info = {0};
+    SYSTEM_BASIC_INFORMATION Basic;
+    SYSTEM_PERFORMANCE_INFORMATION Perf;
+    SYSTEM_PAGEFILE_INFORMATION Swap;
+    PSYSTEM_PROCESS_INFORMATION Process;
+    PUCHAR List;
+    ULONG Size = 65536, Required, Count = 0;
+    NTSTATUS Status;
+
+    if (!NT_SUCCESS(NtQuerySystemInformation(SystemBasicInformation, &Basic, sizeof(Basic), NULL)) ||
+        !NT_SUCCESS(NtQuerySystemInformation(SystemPerformanceInformation, &Perf, sizeof(Perf), NULL)))
+        return -5;
+    Info.Uptime = LxMonotonicTime() / 10000000;
+    Info.Unit = Basic.PageSize;
+    Info.Total = Basic.NumberOfPhysicalPages;
+    Info.Free = Perf.AvailablePages;
+    if (NT_SUCCESS(NtQuerySystemInformation(SystemPageFileInformation, &Swap, sizeof(Swap), NULL)))
+    {
+        Info.TotalSwap = Swap.TotalSize;
+        Info.FreeSwap = Swap.TotalSize - Swap.TotalInUse;
+    }
+    for (;;)
+    {
+        List = RtlAllocateHeap(RtlGetProcessHeap(), 0, Size);
+        if (!List)
+            return -12;
+        Status = NtQuerySystemInformation(SystemProcessInformation, List, Size, &Required);
+        if (NT_SUCCESS(Status))
+            break;
+        RtlFreeHeap(RtlGetProcessHeap(), 0, List);
+        if (Status != STATUS_INFO_LENGTH_MISMATCH || Required > MAXULONG - 65536 || Required < Size)
+            return LxError(Status);
+        Size = Required + 65536;
+    }
+    Process = (PSYSTEM_PROCESS_INFORMATION)List;
+    for (;;)
+    {
+        Count += Process->NumberOfThreads;
+        if (!Process->NextEntryOffset)
+            break;
+        Process = (PSYSTEM_PROCESS_INFORMATION)((PUCHAR)Process + Process->NextEntryOffset);
+    }
+    RtlFreeHeap(RtlGetProcessHeap(), 0, List);
+    Info.Processes = min(Count, MAXUSHORT);
+    return LxCopyOut(Buffer, &Info, sizeof(Info));
+}
+
 static LONG
 CpuTimes(LX_TEXT *Text, ULONG Count, ULONG Switches)
 {
@@ -237,6 +380,93 @@ CpuTimes(LX_TEXT *Text, ULONG Count, ULONG Switches)
     return !Result && Append(Text, Line, strlen(Line)) ? 0 : -12;
 }
 
+static VOID
+ReadServers(HANDLE Key, PCWSTR ValueName, PULONG Addresses, PULONG Count)
+{
+    ULONG Buffer[256], Length;
+    PKEY_VALUE_PARTIAL_INFORMATION Value = (PKEY_VALUE_PARTIAL_INFORMATION)Buffer;
+    UNICODE_STRING Name;
+    PCWSTR End, Term, Cursor;
+
+    RtlInitUnicodeString(&Name, ValueName);
+    if (!NT_SUCCESS(NtQueryValueKey(Key, &Name, KeyValuePartialInformation, Buffer,
+                                    sizeof(Buffer) - sizeof(WCHAR), &Length)) ||
+        (Value->Type != REG_SZ && Value->Type != REG_MULTI_SZ))
+        return;
+    Cursor = (PCWSTR)Value->Data;
+    End = Cursor + Value->DataLength / sizeof(WCHAR);
+    *(PWSTR)End = 0;
+    while (Cursor < End && *Count < 3)
+    {
+        ULONG Address, i;
+        while (Cursor < End && (!*Cursor || wcschr(L" ,;\t", *Cursor)))
+            ++Cursor;
+        if (Cursor == End)
+            break;
+        if (NT_SUCCESS(RtlIpv4StringToAddressW(Cursor, TRUE, &Term, (struct in_addr *)&Address)) &&
+            Address && (!*Term || wcschr(L" ,;\t", *Term)))
+        {
+            for (i = 0; i < *Count && Addresses[i] != Address; ++i)
+                ;
+            if (i == *Count)
+                Addresses[(*Count)++] = Address;
+        }
+        while (Cursor < End && *Cursor && !wcschr(L" ,;\t", *Cursor))
+            ++Cursor;
+    }
+}
+
+static LONG
+Resolver(LX_TEXT *Text)
+{
+    UNICODE_STRING Name = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Tcpip\\Parameters");
+    OBJECT_ATTRIBUTES Attributes;
+    ULONG Servers[3], Gateways[3], Count = 0, Fallback = 0, Index, Length;
+    ULONG Buffer[160];
+    PKEY_BASIC_INFORMATION Item = (PKEY_BASIC_INFORMATION)Buffer;
+    HANDLE Parameters, Interfaces, Adapter;
+    CHAR Line[32] = "nameserver ";
+
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(NtOpenKey(&Parameters, KEY_READ, &Attributes)))
+        return -2;
+    ReadServers(Parameters, L"NameServer", Servers, &Count);
+    if (!Count)
+        ReadServers(Parameters, L"DhcpNameServer", Servers, &Count);
+    RtlInitUnicodeString(&Name, L"Interfaces");
+    Attributes.RootDirectory = Parameters;
+    if (!Count && NT_SUCCESS(NtOpenKey(&Interfaces, KEY_ENUMERATE_SUB_KEYS, &Attributes)))
+    {
+        Attributes.RootDirectory = Interfaces;
+        for (Index = 0; Count < 3 &&
+             NT_SUCCESS(NtEnumerateKey(Interfaces, Index, KeyBasicInformation, Item, sizeof(Buffer), &Length)); ++Index)
+        {
+            ULONG Before = Count;
+            Name.Buffer = Item->Name;
+            Name.Length = Name.MaximumLength = Item->NameLength;
+            if (!NT_SUCCESS(NtOpenKey(&Adapter, KEY_QUERY_VALUE, &Attributes)))
+                continue;
+            ReadServers(Adapter, L"NameServer", Servers, &Count);
+            if (Before == Count)
+                ReadServers(Adapter, L"DhcpNameServer", Servers, &Count);
+            ReadServers(Adapter, L"DefaultGateway", Gateways, &Fallback);
+            ReadServers(Adapter, L"DhcpDefaultGateway", Gateways, &Fallback);
+            NtClose(Adapter);
+        }
+        NtClose(Interfaces);
+    }
+    NtClose(Parameters);
+    for (Index = 0; Index < (Count ? Count : Fallback); ++Index)
+    {
+        PULONG Address = Count ? Servers + Index : Gateways + Index;
+        PCHAR End = RtlIpv4AddressToStringA((struct in_addr *)Address, Line + 11);
+        *End++ = '\n';
+        if (!Append(Text, Line, End - Line))
+            return -12;
+    }
+    return 0;
+}
+
 static LONG
 Generate(PCWSTR Path, LX_TEXT *Text)
 {
@@ -250,6 +480,8 @@ Generate(PCWSTR Path, LX_TEXT *Text)
     MEMORY_BASIC_INFORMATION Info;
     PULONG_PTR Vector;
 
+    if (!wcscmp(Path, L"/etc/resolv.conf"))
+        return Resolver(Text);
     if (!wcscmp(Path, L"/proc/self/maps"))
     {
         while (NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), (PVOID)Base, MemoryBasicInformation,
@@ -365,6 +597,8 @@ Generate(PCWSTR Path, LX_TEXT *Text)
         strcpy(Line, "nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevtmpfs\n");
     else if (!wcscmp(Path, L"/proc/version"))
         strcpy(Line, "Linux version 6.1.0 (ReactOS)\n");
+    else if (!wcscmp(Path, L"/proc/sys/fs/inotify/max_user_watches"))
+        _snprintf(Line, sizeof(Line), "%lu\n", (ULONG)RTL_NUMBER_OF(LxSessionFiles->Watch));
     else if (!wcscmp(Path, L"/proc/sys/kernel/pid_max"))
         strcpy(Line, "4194304\n");
     else

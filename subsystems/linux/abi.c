@@ -47,7 +47,8 @@ typedef struct _LX_THREAD
     LX_ROBUST_HEAD *Robust;
     LX_SIGNAL_THREAD Signals;
 #ifdef _M_AMD64
-    PVOID FsBase;
+    PVOID FsBase, GsBase;
+    BOOLEAN GsSet;
 #elif defined(_M_IX86)
     ELF_TLS_DESCRIPTOR Tls[ELF_TLS_COUNT];
 #endif
@@ -135,6 +136,15 @@ LxError(NTSTATUS Status)
     }
 }
 
+#ifdef _M_AMD64
+static NTSTATUS
+SetUserGs(PVOID Base, BOOLEAN Activate)
+{
+    ULONG_PTR Gs[2] = {(ULONG_PTR)Base, Activate};
+    return NtSetInformationThread(NtCurrentThread(), ThreadElfTls, Gs, sizeof(Gs));
+}
+#endif
+
 static NTSTATUS
 InitializeThread(LX_THREAD *Thread)
 {
@@ -153,6 +163,8 @@ InitializeThread(LX_THREAD *Thread)
 #ifdef _M_AMD64
     if (Thread->FsBase)
         Status = NtSetInformationThread(NtCurrentThread(), ThreadElfTls, &Thread->FsBase, sizeof(Thread->FsBase));
+    if (NT_SUCCESS(Status) && Thread->GsSet)
+        Status = SetUserGs(Thread->GsBase, FALSE);
 #elif defined(_M_IX86)
     for (i = 0; i < ELF_TLS_COUNT; ++i)
     {
@@ -176,7 +188,10 @@ LxAfterForkThread(PVOID Original, PULONG ClearTid)
     if (!Thread)
         return STATUS_NO_MEMORY;
     if (!Original)
+    {
+        Thread->Signals.NoNewPrivileges = LxInitialNoNewPrivileges();
         RtlCopyMemory(Thread->Signals.Name, LxName, sizeof(LxName));
+    }
     else
         RtlCopyMemory(LxName, Thread->Signals.Name, sizeof(LxName));
     Thread->Signals.Leader = TRUE;
@@ -344,6 +359,10 @@ StartThread(PVOID Argument)
     if (Thread->SetTid)
         LxCopyOut(Thread->SetTid, &Thread->Tid, sizeof(Thread->Tid));
 #if defined(_M_AMD64) || defined(_M_IX86)
+#ifdef _M_AMD64
+    if (Thread->GsSet)
+        SetUserGs(Thread->GsBase, TRUE);
+#endif
     LxResumeThread(Thread->Frame, ALIGN_UP_POINTER_BY(Thread->Float, 16));
 #else
 #ifdef _M_ARM64
@@ -388,6 +407,7 @@ LxCloneThread(ULONG Flags, ULONG_PTR Stack, PULONG ParentTid, PULONG ChildTid, U
         return -12;
     Thread->Worker = TRUE;
     Thread->Signals.Mask = CurrentThread()->Signals.Mask;
+    Thread->Signals.NoNewPrivileges = CurrentThread()->Signals.NoNewPrivileges;
     RtlCopyMemory(Thread->Signals.Name, CurrentThread()->Signals.Name, sizeof(LxName));
     if (Flags & LX_CLONE_CHILD_CLEARTID)
         Thread->ClearTid = ChildTid;
@@ -396,6 +416,8 @@ LxCloneThread(ULONG Flags, ULONG_PTR Stack, PULONG ParentTid, PULONG ChildTid, U
 #if defined(_M_AMD64) || defined(_M_IX86)
 #ifdef _M_AMD64
     Thread->FsBase = Flags & LX_CLONE_SETTLS ? (PVOID)Tls : CurrentThread()->FsBase;
+    Thread->GsBase = CurrentThread()->GsBase;
+    Thread->GsSet = CurrentThread()->GsSet;
     RtlCopyMemory(Thread->Frame, Frame, 15 * sizeof(*Frame));
 #else
     RtlCopyMemory(Thread->Tls, CurrentThread()->Tls, sizeof(Thread->Tls));
@@ -528,6 +550,16 @@ ArchControl(ULONG Code, PVOID Address)
 
     switch (Code)
     {
+        case 0x1001: /* ARCH_SET_GS */
+            Status = SetUserGs(Address, FALSE);
+            if (NT_SUCCESS(Status))
+            {
+                CurrentThread()->GsBase = Address;
+                CurrentThread()->GsSet = TRUE;
+            }
+            return Status == STATUS_ACCESS_VIOLATION ? -1 : LxError(Status);
+        case 0x1004: /* ARCH_GET_GS */
+            return LxCopyOut(Address, &CurrentThread()->GsBase, sizeof(CurrentThread()->GsBase));
         case 0x1002: /* ARCH_SET_FS */
             Status = NtSetInformationThread(NtCurrentThread(), ThreadElfTls, &Address, sizeof(Address));
             if (NT_SUCCESS(Status))
@@ -727,7 +759,15 @@ GetAffinity(ULONG_PTR Pid, SIZE_T Size, PULONG_PTR Mask)
     if (!NT_SUCCESS(Status))
         return LxError(Status);
     if (Pid && Pid != LxGetPid())
-        return -3;
+    {
+        LX_THREAD *Thread;
+        RtlAcquireSRWLockShared(&ThreadLock);
+        for (Thread = Threads; Thread && Thread->Tid != Pid; Thread = Thread->Next)
+            ;
+        RtlReleaseSRWLockShared(&ThreadLock);
+        if (!Thread)
+            return -3;
+    }
     if (Size < sizeof(*Mask) || Size % sizeof(*Mask))
         return -22;
     if (LxCopyOut(Mask, &Basic.AffinityMask, sizeof(*Mask)))
@@ -805,6 +845,8 @@ SystemCall(PULONG_PTR Frame)
         case LX_NR(158, 24, 124, 1164):
             Status = NtYieldExecution();
             return Status == STATUS_NO_YIELD_PERFORMED ? 0 : LxError(Status);
+        case LX_NR(116, 99, 179, 1127):
+            return LxSysInfo((PVOID)A);
         case LX_NR(122, 63, 160, 1130):
             return Uname((PCHAR)A);
         case LX_NR(386, 334, 293, 1357):
@@ -943,6 +985,11 @@ LxDispatch(PULONG_PTR Args)
     _SEH2_END;
     LxDispatchSignals(Args, Result);
     Args[0] = LxTakeChildStack();
+#ifdef _M_AMD64
+    /* No TEB accesses are permitted after restoring the guest GS base. */
+    if (CurrentThread()->GsSet)
+        SetUserGs(CurrentThread()->GsBase, TRUE);
+#endif
     return Result;
 }
 
