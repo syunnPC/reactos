@@ -7,6 +7,7 @@
  */
 
 #include <win32k.h>
+#include "../../../base/system/dwm/channel.h"
 DBG_DEFAULT_CHANNEL(UserWinpos);
 
 PREGION FASTCALL
@@ -60,6 +61,14 @@ VIS_ComputeVisibleRegion(
          return NULL;
       }
 
+      /* A redirected top-level has its own pixels even behind siblings. */
+      if (UserIsDesktopWindow(CurrentWindow) && DwmRedirected(Wnd))
+      {
+          if (VisRgn && (PreviousWindow->style & WS_MINIMIZE))
+              REGION_SetRectRgn(VisRgn, 0, 0, 0, 0);
+          break;
+      }
+
       ClipRgn = IntSysCreateRectpRgnIndirect(&CurrentWindow->rcClient);
       IntGdiCombineRgn(VisRgn, VisRgn, ClipRgn, RGN_AND);
       REGION_Delete(ClipRgn);
@@ -98,7 +107,7 @@ VIS_ComputeVisibleRegion(
       CurrentWindow = CurrentWindow->spwndParent;
    }
 
-   if (ClipChildren)
+   if (ClipChildren && !(UserIsDesktopWindow(Wnd) && DwmRedirected(Wnd)))
    {
       CurrentWindow = Wnd->spwndChild;
       while (CurrentWindow)
@@ -152,6 +161,10 @@ co_VIS_WindowLayoutChanged(
    ASSERT_REFS_CO(Wnd);
 
    Parent = Wnd->spwndParent;
+   /* The desktop and lower windows retain the newly exposed pixels. */
+   if (UserIsDesktopWindow(Parent) && DwmRedirected(Wnd))
+       return;
+
    if(Parent)
    {
        PREGION TempRgn = IntSysCreateRectpRgn(0, 0, 0, 0);

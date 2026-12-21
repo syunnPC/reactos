@@ -1,0 +1,15 @@
+[Version]
+Signature = "$Windows NT$"
+
+[AddReg]
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Run","Aero Visual Style",0,"aerotheme.exe"
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Run","Desktop Window Manager",0,"dwm.exe"
+HKCU,"Software\Microsoft\Windows\DWM","ColorizationColor",0x00010001,0x6b74b8fc
+HKCU,"Software\Microsoft\Windows\CurrentVersion\ThemeManager","ThemeActive",0,"1"
+HKCU,"Software\Microsoft\Windows\CurrentVersion\ThemeManager","DllName",0x00020000,"%SystemRoot%\Resources\Themes\Aero\aero.msstyles"
+HKCU,"Software\Microsoft\Windows\CurrentVersion\ThemeManager","ColorName",0,"Sky"
+HKCU,"Software\Microsoft\Windows\CurrentVersion\ThemeManager","SizeName",0,"NormalSize"
+HKCU,"Control Panel\Desktop\WindowMetrics","CaptionHeight",0,"25"
+HKCU,"Control Panel\Desktop\WindowMetrics","CaptionWidth",0,"26"
+HKCU,"Control Panel\Desktop\WindowMetrics","SmCaptionHeight",0,"20"
+HKCU,"Control Panel\Desktop\WindowMetrics","SmCaptionWidth",0,"21"

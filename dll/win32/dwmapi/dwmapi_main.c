@@ -19,320 +19,346 @@
  *
  */
 
-#include <stdarg.h>
+#include <windows.h>
+#include <dwmapi.h>
+#include "../../../base/system/dwm/channel.h"
 
-#ifdef __REACTOS__
-#include <rtlfuncs.h>
-#else
-#include "winternl.h"
-#endif
+static HRESULT
+CallServer(DWM_COMMAND *cmd, DWORD_PTR *result)
+{
+    HWND server = DwmServer();
+    COPYDATASTRUCT packet;
+    DWORD_PTR value;
 
-#define COBJMACROS
-#include "windef.h"
-#include "winbase.h"
-#include "wingdi.h"
-#include "winuser.h"
-#include "dwmapi.h"
-#include "wine/debug.h"
+    if (!server && cmd->Request == DwmToggle)
+        server = FindWindowW(DWM_CLASS, NULL);
+    if (!server)
+        return DWM_E_COMPOSITIONDISABLED;
 
-WINE_DEFAULT_DEBUG_CHANNEL(dwmapi);
+    packet.dwData = DWM_PACKET;
+    packet.cbData = sizeof(*cmd) + cmd->DataSize;
+    packet.lpData = cmd;
+    if (!SendMessageTimeoutW(server, WM_COPYDATA, 0, (LPARAM)&packet,
+                             SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &value))
+        return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    if (!value && cmd->Request != DwmColor)
+        return E_INVALIDARG;
+    if (result)
+        *result = value;
+    return S_OK;
+}
 
-
-/**********************************************************************
- *           DwmIsCompositionEnabled         (DWMAPI.@)
- */
 HRESULT WINAPI DwmIsCompositionEnabled(BOOL *enabled)
 {
-
-#ifdef __REACTOS__
-    RTL_OSVERSIONINFOW version;
-#else
-    RTL_OSVERSIONINFOEXW version;
-#endif
-
-    TRACE("%p\n", enabled);
-
     if (!enabled)
         return E_INVALIDARG;
-
-    *enabled = FALSE;
-    version.dwOSVersionInfoSize = sizeof(version);
-    if (!RtlGetVersion(&version))
-        *enabled = (version.dwMajorVersion > 6 || (version.dwMajorVersion == 6 && version.dwMinorVersion >= 3));
-
+    *enabled = DwmServer() != NULL;
     return S_OK;
 }
 
-/**********************************************************************
- *           DwmEnableComposition         (DWMAPI.102)
- */
-HRESULT WINAPI DwmEnableComposition(UINT uCompositionAction)
+HRESULT WINAPI DwmEnableComposition(UINT action)
 {
-    FIXME("(%d) stub\n", uCompositionAction);
-
-    return S_OK;
+    DWM_COMMAND cmd = {DwmToggle};
+    if (action > 1)
+        return E_INVALIDARG;
+    if (!!DwmServer() == action)
+        return S_OK;
+    if (action && !FindWindowW(DWM_CLASS, NULL))
+    {
+        WCHAR path[MAX_PATH];
+        STARTUPINFOW startup = {sizeof(startup)};
+        PROCESS_INFORMATION process;
+        UINT length = GetSystemDirectoryW(path, ARRAYSIZE(path));
+        if (!length || length >= ARRAYSIZE(path) - 9)
+            return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+        lstrcatW(path, L"\\dwm.exe");
+        if (!CreateProcessW(path, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process))
+            return HRESULT_FROM_WIN32(GetLastError());
+        /* USER input-idle can precede the first present. Only the kernel
+         * registration acknowledges a fully initialized compositor. */
+        for (length = 0; length < 200 && !DwmServer(); ++length)
+            if (WaitForSingleObject(process.hProcess, 25) != WAIT_TIMEOUT)
+                break;
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        return DwmServer() ? S_OK : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+    cmd.Value = action;
+    return CallServer(&cmd, NULL);
 }
 
-/**********************************************************************
- *           DwmExtendFrameIntoClientArea    (DWMAPI.@)
- */
-HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS* margins)
+HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS *margins)
 {
-    FIXME("(%p, %p) stub\n", hwnd, margins);
-
-    return S_OK;
+    DWM_COMMAND cmd = {DwmMargins, hwnd};
+    if (!hwnd || !margins)
+        return E_INVALIDARG;
+    cmd.Margins = *margins;
+    return CallServer(&cmd, NULL);
 }
 
-/**********************************************************************
- *           DwmGetColorizationColor      (DWMAPI.@)
- */
-HRESULT WINAPI DwmGetColorizationColor(DWORD *colorization, BOOL *opaque_blend)
+HRESULT WINAPI DwmEnableBlurBehindWindow(HWND hwnd, const DWM_BLURBEHIND *blur)
 {
-    FIXME("(%p, %p) stub\n", colorization, opaque_blend);
-
-    return E_NOTIMPL;
+    DWM_COMMAND *cmd;
+    HRESULT hr;
+    DWORD size = 0;
+    if (!hwnd || !blur || (blur->dwFlags & ~7))
+        return E_INVALIDARG;
+    if ((blur->dwFlags & DWM_BB_BLURREGION) && blur->hRgnBlur)
+    {
+        size = GetRegionData(blur->hRgnBlur, 0, NULL);
+        if (!size || size > DWM_REGION_LIMIT)
+            return E_INVALIDARG;
+    }
+    cmd = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*cmd) + size);
+    if (!cmd)
+        return E_OUTOFMEMORY;
+    cmd->Request = DwmBlur;
+    cmd->Window = hwnd;
+    cmd->Value = blur->fEnable;
+    cmd->Attribute = blur->dwFlags;
+    cmd->DataSize = size;
+    if (size && !GetRegionData(blur->hRgnBlur, size, (RGNDATA *)(cmd + 1)))
+        hr = E_INVALIDARG;
+    else
+        hr = CallServer(cmd, NULL);
+    HeapFree(GetProcessHeap(), 0, cmd);
+    return hr;
 }
 
-/**********************************************************************
- *                  DwmFlush              (DWMAPI.@)
- */
+HRESULT WINAPI DwmGetColorizationColor(DWORD *color, BOOL *opaque)
+{
+    DWM_COMMAND cmd = {DwmColor};
+    DWORD_PTR result;
+    HRESULT hr;
+    if (!color || !opaque)
+        return E_INVALIDARG;
+    hr = CallServer(&cmd, &result);
+    if (SUCCEEDED(hr))
+    {
+        *color = (DWORD)result;
+        *opaque = (*color >> 24) == 255;
+    }
+    return hr;
+}
+
 HRESULT WINAPI DwmFlush(void)
 {
-    static BOOL once;
-
-    if (!once++) FIXME("() stub\n");
-
-    return S_OK;
+    DWM_COMMAND cmd = {DwmSync};
+    GdiFlush();
+    return CallServer(&cmd, NULL);
 }
 
-/**********************************************************************
- *        DwmInvalidateIconicBitmaps      (DWMAPI.@)
- */
 HRESULT WINAPI DwmInvalidateIconicBitmaps(HWND hwnd)
 {
-    static BOOL once;
-
-    if (!once++) FIXME("(%p) stub\n", hwnd);
-
-    return E_NOTIMPL;
+    DWM_COMMAND cmd = {DwmInvalidate, hwnd};
+    return CallServer(&cmd, NULL);
 }
 
-/**********************************************************************
- *           DwmSetWindowAttribute         (DWMAPI.@)
- */
-HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attribute, DWORD size)
+HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attribute, LPCVOID data, DWORD size)
 {
-    static BOOL once;
+    DWM_COMMAND cmd = {DwmSet, hwnd};
+    if (!hwnd || !data || size != sizeof(DWORD))
+        return E_INVALIDARG;
+    cmd.Attribute = attribute;
+    cmd.Value = *(const DWORD *)data;
+    return CallServer(&cmd, NULL);
+}
 
-    if (!once++) FIXME("(%p, %lx, %p, %lx) stub\n", hwnd, attributenum, attribute, size);
-
+HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attribute, PVOID data, DWORD size)
+{
+    DWM_COMMAND cmd = {DwmGet, hwnd};
+    DWORD_PTR result;
+    HRESULT hr;
+    if (!hwnd || !data || size < sizeof(DWORD))
+        return E_INVALIDARG;
+    cmd.Attribute = attribute;
+    hr = CallServer(&cmd, &result);
+    if (FAILED(hr))
+        return hr;
+    if (attribute == DWMWA_EXTENDED_FRAME_BOUNDS)
+        return size >= sizeof(RECT) && GetWindowRect(hwnd, data) ? S_OK : E_INVALIDARG;
+    *(DWORD *)data = (DWORD)(result - 1);
     return S_OK;
 }
 
-/**********************************************************************
- *           DwmGetGraphicsStreamClient         (DWMAPI.@)
- */
-HRESULT WINAPI DwmGetGraphicsStreamClient(UINT uIndex, UUID *pClientUuid)
+HRESULT WINAPI DwmRegisterThumbnail(HWND dest, HWND src, PHTHUMBNAIL thumbnail)
 {
-    FIXME("(%d, %p) stub\n", uIndex, pClientUuid);
-
-    return E_NOTIMPL;
+    DWM_COMMAND cmd = {DwmRegister, dest, src};
+    DWORD_PTR result;
+    DWORD process;
+    HRESULT hr;
+    if (!thumbnail || !GetWindowThreadProcessId(dest, &process) ||
+        process != GetCurrentProcessId() || dest == src || !src)
+        return E_INVALIDARG;
+    *thumbnail = NULL;
+    hr = CallServer(&cmd, &result);
+    if (SUCCEEDED(hr))
+        *thumbnail = (HTHUMBNAIL)result;
+    return hr;
 }
 
-/**********************************************************************
- *           DwmGetTransportAttributes         (DWMAPI.@)
- */
-HRESULT WINAPI DwmGetTransportAttributes(BOOL *pfIsRemoting, BOOL *pfIsConnected, DWORD *pDwGeneration)
+HRESULT WINAPI DwmUpdateThumbnailProperties(HTHUMBNAIL thumbnail, const DWM_THUMBNAIL_PROPERTIES *props)
 {
-    FIXME("(%p, %p, %p) stub\n", pfIsRemoting, pfIsConnected, pDwGeneration);
-
-    return DWM_E_COMPOSITIONDISABLED;
+    DWM_COMMAND cmd = {DwmUpdate};
+    if (!thumbnail || !props)
+        return E_INVALIDARG;
+    cmd.Thumbnail = thumbnail;
+    cmd.Props = *props;
+    return CallServer(&cmd, NULL);
 }
 
-/**********************************************************************
- *           DwmUnregisterThumbnail         (DWMAPI.@)
- */
 HRESULT WINAPI DwmUnregisterThumbnail(HTHUMBNAIL thumbnail)
 {
-    FIXME("(%p) stub\n", thumbnail);
-
-    return E_NOTIMPL;
+    DWM_COMMAND cmd = {DwmUnregister};
+    cmd.Thumbnail = thumbnail;
+    return CallServer(&cmd, NULL);
 }
 
-/**********************************************************************
- *           DwmEnableMMCSS         (DWMAPI.@)
- */
-HRESULT WINAPI DwmEnableMMCSS(BOOL enableMMCSS)
+HRESULT WINAPI DwmQueryThumbnailSourceSize(HTHUMBNAIL thumbnail, SIZE *size)
 {
-    FIXME("(%d) stub\n", enableMMCSS);
-
+    DWM_COMMAND cmd = {DwmSource};
+    DWORD_PTR result;
+    RECT rect;
+    HRESULT hr;
+    if (!thumbnail || !size)
+        return E_INVALIDARG;
+    cmd.Thumbnail = thumbnail;
+    hr = CallServer(&cmd, &result);
+    if (FAILED(hr))
+        return hr;
+    if (!GetWindowRect((HWND)result, &rect))
+        return E_INVALIDARG;
+    size->cx = rect.right - rect.left;
+    size->cy = rect.bottom - rect.top;
     return S_OK;
 }
 
-/**********************************************************************
- *           DwmGetGraphicsStreamTransformHint         (DWMAPI.@)
- */
-HRESULT WINAPI DwmGetGraphicsStreamTransformHint(UINT uIndex, MilMatrix3x2D *pTransform)
+HRESULT WINAPI DwmGetTransportAttributes(BOOL *remote, BOOL *connected, DWORD *generation)
 {
-    FIXME("(%d, %p) stub\n", uIndex, pTransform);
-
-    return E_NOTIMPL;
+    if (!remote || !connected || !generation)
+        return E_INVALIDARG;
+    if (!DwmServer())
+        return DWM_E_COMPOSITIONDISABLED;
+    *remote = GetSystemMetrics(SM_REMOTESESSION);
+    *connected = TRUE;
+    *generation = 0;
+    return S_OK;
 }
 
-/**********************************************************************
- *           DwmEnableBlurBehindWindow         (DWMAPI.@)
- */
-HRESULT WINAPI DwmEnableBlurBehindWindow(HWND hWnd, const DWM_BLURBEHIND *pBlurBuf)
+HRESULT WINAPI DwmGetCompositionTimingInfo(HWND hwnd, DWM_TIMING_INFO *info)
 {
-    FIXME("%p %p\n", hWnd, pBlurBuf);
-
-    return E_NOTIMPL;
+    DWM_COMMAND cmd = {DwmFrames, hwnd};
+    DWORD_PTR frames;
+    DEVMODEW mode = {0};
+    LARGE_INTEGER frequency;
+    HRESULT hr;
+    if (!info)
+        return E_INVALIDARG;
+    if (info->cbSize != sizeof(*info))
+        return MILERR_MISMATCHED_SIZE;
+    hr = CallServer(&cmd, &frames);
+    if (FAILED(hr))
+        return hr;
+    ZeroMemory(info, sizeof(*info));
+    info->cbSize = sizeof(*info);
+    info->cFrame = info->cFrameComplete = info->cFrameDisplayed = frames - 1;
+    mode.dmSize = sizeof(mode);
+    if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
+    {
+        info->rateRefresh.uiNumerator = mode.dmDisplayFrequency;
+        info->rateRefresh.uiDenominator = 1;
+        QueryPerformanceFrequency(&frequency);
+        info->qpcRefreshPeriod = frequency.QuadPart / mode.dmDisplayFrequency;
+    }
+    return S_OK;
 }
 
-/**********************************************************************
- *           DwmDefWindowProc         (DWMAPI.@)
- */
-BOOL WINAPI DwmDefWindowProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, LRESULT *plResult)
+/* The software compositor leaves non-client input to USER and has no
+ * Media Integration Layer, DX stream, or multimedia scheduling service. */
+BOOL WINAPI DwmDefWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT *result)
 {
-    static int i;
-
-    if (!i++) FIXME("stub\n");
-
     return FALSE;
 }
 
-/**********************************************************************
- *           DwmGetWindowAttribute         (DWMAPI.@)
- */
-HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attribute, PVOID pv_attribute, DWORD size)
+HRESULT WINAPI DwmEnableMMCSS(BOOL enable) { return E_NOTIMPL; }
+HRESULT WINAPI DwmAttachMilContent(HWND hwnd) { return E_NOTIMPL; }
+HRESULT WINAPI DwmDetachMilContent(HWND hwnd) { return E_NOTIMPL; }
+HRESULT WINAPI DwmGetGraphicsStreamClient(UINT index, UUID *uuid) { return E_NOTIMPL; }
+HRESULT WINAPI DwmGetGraphicsStreamTransformHint(UINT index, MilMatrix3x2D *matrix) { return E_NOTIMPL; }
+HRESULT WINAPI DwmSetPresentParameters(HWND hwnd, DWM_PRESENT_PARAMETERS *params) { return E_NOTIMPL; }
+/* Bitmap handles belong to the client. Copy their pixels before returning
+ * so the caller can release the bitmap as soon as the call completes. */
+static HRESULT
+SubmitBitmap(HWND hwnd, HBITMAP bitmap, const POINT *position, DWORD flags, UINT request)
 {
-    FIXME("(%p %ld %p %ld) stub\n", hwnd, attribute, pv_attribute, size);
+    BITMAP bm;
+    BITMAPINFO info = {0};
+    DWM_COMMAND *cmd;
+    DWORD size, owner;
+    HRESULT hr = E_INVALIDARG;
+    HDC dc;
 
-    return E_NOTIMPL;
-}
-
-/**********************************************************************
- *           DwmRegisterThumbnail         (DWMAPI.@)
- */
-HRESULT WINAPI DwmRegisterThumbnail(HWND dest, HWND src, PHTHUMBNAIL thumbnail_id)
-{
-    FIXME("(%p %p %p) stub\n", dest, src, thumbnail_id);
-
-    return E_NOTIMPL;
-}
-
-static int get_display_frequency(void)
-{
-    DEVMODEW mode;
-    BOOL ret;
-
-    memset(&mode, 0, sizeof(mode));
-    mode.dmSize = sizeof(mode);
-    ret = EnumDisplaySettingsExW(NULL, ENUM_CURRENT_SETTINGS, &mode, 0);
-    if (ret && mode.dmFields & DM_DISPLAYFREQUENCY && mode.dmDisplayFrequency)
-    {
-        return mode.dmDisplayFrequency;
-    }
-    else
-    {
-        WARN("Failed to query display frequency, returning a fallback value.\n");
-        return 60;
-    }
-}
-
-/**********************************************************************
- *           DwmGetCompositionTimingInfo         (DWMAPI.@)
- */
-HRESULT WINAPI DwmGetCompositionTimingInfo(HWND hwnd, DWM_TIMING_INFO *info)
-{
-    LARGE_INTEGER performance_frequency, qpc;
-    static int i, display_frequency;
-
-    if (!info)
+    if ((flags & ~DWM_SIT_DISPLAYFRAME) || !GetWindowThreadProcessId(hwnd, &owner) ||
+        owner != GetCurrentProcessId() || !GetObjectW(bitmap, sizeof(bm), &bm) ||
+        bm.bmBitsPixel != 32 || bm.bmWidth <= 0 || bm.bmHeight <= 0 ||
+        bm.bmWidth > DWM_BITMAP_LIMIT / sizeof(DWORD) / bm.bmHeight)
         return E_INVALIDARG;
 
-    if (info->cbSize != sizeof(DWM_TIMING_INFO))
-        return MILERR_MISMATCHED_SIZE;
-
-    if(!i++) FIXME("(%p %p)\n", hwnd, info);
-
-    memset(info, 0, info->cbSize);
-    info->cbSize = sizeof(DWM_TIMING_INFO);
-
-    display_frequency = get_display_frequency();
-    info->rateRefresh.uiNumerator = display_frequency;
-    info->rateRefresh.uiDenominator = 1;
-    info->rateCompose.uiNumerator = display_frequency;
-    info->rateCompose.uiDenominator = 1;
-
-    QueryPerformanceFrequency(&performance_frequency);
-    info->qpcRefreshPeriod = performance_frequency.QuadPart / display_frequency;
-
-    QueryPerformanceCounter(&qpc);
-    info->qpcVBlank = (qpc.QuadPart / info->qpcRefreshPeriod) * info->qpcRefreshPeriod;
-
-    return S_OK;
+    size = bm.bmWidth * bm.bmHeight * sizeof(DWORD);
+    cmd = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*cmd) + size);
+    if (!cmd)
+        return E_OUTOFMEMORY;
+    cmd->Request = request;
+    cmd->Window = hwnd;
+    cmd->Value = flags;
+    cmd->BitmapSize.cx = bm.bmWidth;
+    cmd->BitmapSize.cy = bm.bmHeight;
+    if (position)
+        cmd->Position = *position;
+    cmd->DataSize = size;
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = bm.bmWidth;
+    info.bmiHeader.biHeight = -bm.bmHeight;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    dc = CreateCompatibleDC(NULL);
+    if (dc)
+    {
+        if (GetDIBits(dc, bitmap, 0, bm.bmHeight, cmd + 1, &info, DIB_RGB_COLORS) == bm.bmHeight)
+            hr = CallServer(cmd, NULL);
+        DeleteDC(dc);
+    }
+    HeapFree(GetProcessHeap(), 0, cmd);
+    return hr;
 }
 
-/**********************************************************************
- *           DwmAttachMilContent         (DWMAPI.@)
- */
-HRESULT WINAPI DwmAttachMilContent(HWND hwnd)
+HRESULT WINAPI DwmSetIconicLivePreviewBitmap(HWND hwnd, HBITMAP bmp, POINT *pos, DWORD flags)
 {
-    FIXME("(%p) stub\n", hwnd);
-    return E_NOTIMPL;
+    return SubmitBitmap(hwnd, bmp, pos, flags, DwmLiveBitmap);
 }
 
-/**********************************************************************
- *           DwmDetachMilContent         (DWMAPI.@)
- */
-HRESULT WINAPI DwmDetachMilContent(HWND hwnd)
+HRESULT WINAPI DwmSetIconicThumbnail(HWND hwnd, HBITMAP bmp, DWORD flags)
 {
-    FIXME("(%p) stub\n", hwnd);
-    return E_NOTIMPL;
+    return SubmitBitmap(hwnd, bmp, NULL, flags, DwmIconicBitmap);
 }
 
-/**********************************************************************
- *           DwmUpdateThumbnailProperties         (DWMAPI.@)
- */
-HRESULT WINAPI DwmUpdateThumbnailProperties(HTHUMBNAIL thumbnail, const DWM_THUMBNAIL_PROPERTIES *props)
-{
-    FIXME("(%p, %p) stub\n", thumbnail, props);
-    return E_NOTIMPL;
-}
-
-/**********************************************************************
- *           DwmSetPresentParameters         (DWMAPI.@)
- */
-HRESULT WINAPI DwmSetPresentParameters(HWND hwnd, DWM_PRESENT_PARAMETERS *params)
-{
-    FIXME("(%p %p) stub\n", hwnd, params);
-    return S_OK;
-};
-
-/**********************************************************************
- *           DwmSetIconicLivePreviewBitmap         (DWMAPI.@)
- */
-HRESULT WINAPI DwmSetIconicLivePreviewBitmap(HWND hwnd, HBITMAP hbmp, POINT *pos, DWORD flags)
-{
-    FIXME("(%p %p %p %lx) stub\n", hwnd, hbmp, pos, flags);
-    return S_OK;
-};
-
-/**********************************************************************
- *           DwmSetIconicThumbnail         (DWMAPI.@)
- */
-HRESULT WINAPI DwmSetIconicThumbnail(HWND hwnd, HBITMAP hbmp, DWORD flags)
-{
-    FIXME("(%p %p %lx) stub\n", hwnd, hbmp, flags);
-    return S_OK;
-};
-
-/**********************************************************************
- *           DwmpGetColorizationParameters         (DWMAPI.@)
- */
 HRESULT WINAPI DwmpGetColorizationParameters(void *params)
 {
-    FIXME("(%p) stub\n", params);
-    return E_NOTIMPL;
+    DWORD color;
+    BOOL opaque;
+    HRESULT hr;
+    if (!params)
+        return E_INVALIDARG;
+    hr = DwmGetColorizationColor(&color, &opaque);
+    if (SUCCEEDED(hr))
+    {
+        DWORD *values = params;
+        values[0] = values[1] = color;
+        values[2] = (color >> 24) * 100 / 255;
+        values[3] = 0;
+        values[4] = 100 - values[2];
+        values[5] = 0;
+        values[6] = opaque;
+    }
+    return hr;
 }

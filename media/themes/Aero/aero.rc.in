@@ -1,0 +1,31 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#define REACTOS_VERSION_DLL
+#define REACTOS_STR_FILE_DESCRIPTION "ReactOS Aero Glass\0"
+#define REACTOS_STR_INTERNAL_NAME "Aero\0"
+#define REACTOS_STR_ORIGINAL_FILENAME "aero.msstyles\0"
+#include <reactos/version.rc>
+#include <windows.h>
+
+LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
+1 PACKTHEM_VERSION { 0x03 }
+1 COLORNAMES { L"Sky\0\0" }
+1 SIZENAMES { L"NormalSize\0\0" }
+1 FILERESNAMES { L"SKY_INI\0\0" }
+1 MINDEPTH { 0x000f, 0 }
+COMBO COMBODATA { 1, 1, 0 }
+THEMES_INI TEXTFILE { L"\r\n" }
+SKY_INI TEXTFILE "sky.ini"
+STRINGTABLE
+{
+    1000, "Sky"
+    2000, "Sky blue"
+    3000, "NormalSize"
+    4000, "Normal"
+    5000, "ReactOS Aero Glass"
+    5001, "Visual Style"
+    5002, "ReactOS Project"
+    5004, "GPL-2.0-or-later"
+    5005, "https://reactos.org/"
+    5006, "1.0"
+    5007, "Frosted glass and sky blue highlights for ReactOS"
+}

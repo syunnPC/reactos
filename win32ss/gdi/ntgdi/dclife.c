@@ -7,6 +7,7 @@
  */
 
 #include <win32k.h>
+#include "../../../base/system/dwm/channel.h"
 
 #define NDEBUG
 #include <debug.h>
@@ -553,19 +554,23 @@ DC_vPrepareDCsForBlit(
     if (pdcDest->fs & DC_DIRTY_RAO)
         CLIPPING_UpdateGCRegion(pdcDest);
 
+    if (pdcDest->fs & DC_REDIRECTION)
+        DwmBeginDraw(pdcDest, rcDest);
+
     /* Lock and update first DC */
     if (pdcFirst->dctype == DCTYPE_DIRECT)
     {
         EngAcquireSemaphore(pdcFirst->ppdev->hsemDevLock);
 
         /* Update surface if needed */
-        if (pdcFirst->ppdev->pSurface != pdcFirst->dclevel.pSurface)
+        if (!(pdcFirst->fs & DC_REDIRECTION) &&
+            pdcFirst->ppdev->pSurface != pdcFirst->dclevel.pSurface)
         {
             DC_vUpdateDC(pdcFirst);
         }
     }
 
-    if (pdcFirst->dctype == DCTYPE_DIRECT)
+    if (pdcFirst->dctype == DCTYPE_DIRECT && !(pdcFirst->fs & DC_REDIRECTION))
     {
         if (!prcFirst)
             prcFirst = &pdcFirst->erclClip;
@@ -590,13 +595,14 @@ DC_vPrepareDCsForBlit(
         EngAcquireSemaphore(pdcSecond->ppdev->hsemDevLock);
 
         /* Update surface if needed */
-        if (pdcSecond->ppdev->pSurface != pdcSecond->dclevel.pSurface)
+        if (!(pdcSecond->fs & DC_REDIRECTION) &&
+            pdcSecond->ppdev->pSurface != pdcSecond->dclevel.pSurface)
         {
             DC_vUpdateDC(pdcSecond);
         }
     }
 
-    if (pdcSecond->dctype == DCTYPE_DIRECT)
+    if (pdcSecond->dctype == DCTYPE_DIRECT && !(pdcSecond->fs & DC_REDIRECTION))
     {
         if (!prcSecond)
             prcSecond = &pdcSecond->erclClip;
@@ -617,9 +623,12 @@ VOID
 FASTCALL
 DC_vFinishBlit(PDC pdc1, PDC pdc2)
 {
+    if (pdc1->fs & DC_REDIRECTION)
+        DwmEndDraw(pdc1);
     if (pdc1->dctype == DCTYPE_DIRECT)
     {
-        MouseSafetyOnDrawEnd(pdc1->ppdev);
+        if (!(pdc1->fs & DC_REDIRECTION))
+            MouseSafetyOnDrawEnd(pdc1->ppdev);
         EngReleaseSemaphore(pdc1->ppdev->hsemDevLock);
     }
 #if DBG
@@ -630,7 +639,8 @@ DC_vFinishBlit(PDC pdc1, PDC pdc2)
     {
         if (pdc2->dctype == DCTYPE_DIRECT)
         {
-            MouseSafetyOnDrawEnd(pdc2->ppdev);
+            if (!(pdc2->fs & DC_REDIRECTION))
+                MouseSafetyOnDrawEnd(pdc2->ppdev);
             EngReleaseSemaphore(pdc2->ppdev->hsemDevLock);
         }
 #if DBG

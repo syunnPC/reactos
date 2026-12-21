@@ -7,6 +7,7 @@
  */
 
 #include <win32k.h>
+#include "../../../base/system/dwm/channel.h"
 DBG_DEFAULT_CHANNEL(UserDce);
 
 /* GLOBALS *******************************************************************/
@@ -22,6 +23,439 @@ static INT DCECount = 0; // Count of DCE in system.
                               DCX_LAYEREDWIN | DCX_CACHE | DCX_WINDOW | \
                               DCX_PARENTCLIP)
 
+/* USER serializes desktop membership and surface lifetime. GDI drawing can
+ * run without USER, so only touch the damage accumulator under DwmLock. */
+typedef struct _DWM_DESKTOP
+{
+    LIST_ENTRY Link, Surfaces;
+    PWND Desktop;
+    PTHREADINFO Owner;
+    HWND Server;
+    PKEVENT Event;
+    BOOL Ready;
+} DWM_DESKTOP;
+
+typedef struct _DWM_SURFACE
+{
+    LIST_ENTRY Link;
+    DWM_DESKTOP *Manager;
+    PSURFACE Bitmap;
+    PENGSECTION Section;
+    DWM_SURFACE_INFO Info;
+    RECT Pending;
+    ULONG Writers;
+    BOOL InScene;
+} DWM_SURFACE;
+
+static LIST_ENTRY DwmDesktops;
+static FAST_MUTEX DwmLock;
+LPSTR NTAPI PsGetProcessImageFileName(PEPROCESS Process);
+
+static DWM_DESKTOP *
+DwmFind(PWND Desktop)
+{
+    PLIST_ENTRY Entry;
+    for (Entry = DwmDesktops.Flink; Entry != &DwmDesktops; Entry = Entry->Flink)
+    {
+        DWM_DESKTOP *Manager = CONTAINING_RECORD(Entry, DWM_DESKTOP, Link);
+        if (Manager->Desktop == Desktop)
+            return Manager;
+    }
+    return NULL;
+}
+
+static PWND
+DwmRoot(PWND Window)
+{
+    while (Window && Window->spwndParent && !UserIsDesktopWindow(Window->spwndParent))
+        Window = Window->spwndParent;
+    return Window;
+}
+
+static DWM_DESKTOP *
+DwmManager(PWND Root)
+{
+    return Root ? DwmFind(UserIsDesktopWindow(Root) ? Root : Root->spwndParent) : NULL;
+}
+
+BOOL FASTCALL
+DwmRedirected(PWND Window)
+{
+    return !IsListEmpty(&DwmDesktops) && DwmManager(DwmRoot(Window)) != NULL;
+}
+
+static VOID
+DwmReleaseBitmap(DWM_SURFACE *Surface)
+{
+    if (!Surface->Bitmap)
+        return;
+
+    ExAcquireFastMutex(&DwmLock);
+    Surface->Bitmap->hMirrorParent = NULL;
+    ExReleaseFastMutex(&DwmLock);
+    /* BMF_KMSECTION keeps the kernel view alive until the last DC drops it.
+     * The compositor retires its own read-only view after the next snapshot. */
+    SURFACE_ShareUnlockSurface(Surface->Bitmap);
+    EngFreeSectionMem(Surface->Section, NULL);
+    Surface->Bitmap = NULL;
+    Surface->Info.Bits = NULL;
+}
+
+static VOID
+DwmFreeSurface(DWM_SURFACE *Surface)
+{
+    RemoveEntryList(&Surface->Link);
+    DwmReleaseBitmap(Surface);
+    ExFreePoolWithTag(Surface, USERTAG_REDIRECT);
+}
+
+static DWM_SURFACE *
+DwmLookup(DWM_DESKTOP *Manager, PWND Root)
+{
+    PLIST_ENTRY Entry;
+    for (Entry = Manager->Surfaces.Flink; Entry != &Manager->Surfaces; Entry = Entry->Flink)
+    {
+        DWM_SURFACE *Surface = CONTAINING_RECORD(Entry, DWM_SURFACE, Link);
+        if (Surface->Info.Window == UserHMGetHandle(Root))
+            return Surface;
+    }
+    return NULL;
+}
+
+static DWM_SURFACE *
+DwmEnsure(DWM_DESKTOP *Manager, PWND Root)
+{
+    DWM_SURFACE *Surface = DwmLookup(Manager, Root);
+    ULONG Width = (ULONG)Root->rcWindow.right - Root->rcWindow.left;
+    ULONG Height = (ULONG)Root->rcWindow.bottom - Root->rcWindow.top;
+    PSURFACE Bitmap;
+    PVOID Section, Bits;
+    ULONG Row, Bytes;
+
+    if (!Width || !Height || Width > 16384 || Height > 16384 || Width * Height > 16777216)
+        return NULL;
+
+    if (Surface && Surface->Bitmap &&
+        Surface->Bitmap->SurfObj.sizlBitmap.cx == Width &&
+        Surface->Bitmap->SurfObj.sizlBitmap.cy == Height)
+        return Surface;
+
+    if (!Surface)
+    {
+        Surface = ExAllocatePoolWithTag(PagedPool, sizeof(*Surface), USERTAG_REDIRECT);
+        if (!Surface)
+            return NULL;
+        RtlZeroMemory(Surface, sizeof(*Surface));
+        Surface->Info.Window = UserHMGetHandle(Root);
+        Surface->Info.Alpha = 255;
+        if (Root->ExStyle & WS_EX_LAYERED)
+            DwmReadLayer(Root, &Surface->Info);
+        Surface->Manager = Manager;
+        InsertTailList(&Manager->Surfaces, &Surface->Link);
+    }
+
+    Bytes = Width * Height * sizeof(DWORD);
+    Bits = EngAllocSectionMem(&Section, FL_ZERO_MEMORY, Bytes, USERTAG_REDIRECT);
+    if (!Bits)
+        return NULL;
+    Bitmap = SURFACE_AllocSurface(STYPE_BITMAP, Width, Height, BMF_32BPP,
+                                  BMF_TOPDOWN | BMF_KMSECTION, Width * 4, Bytes, Bits);
+    if (!Bitmap)
+    {
+        EngFreeSectionMem(Section, Bits);
+        return NULL;
+    }
+    /* The bitmap is internal. Only DC references and the window own it. */
+    GDIOBJ_vSetObjectOwner(&Bitmap->BaseObject, GDI_OBJ_HMGR_PUBLIC);
+    SURFACE_ShareLockByPointer(Bitmap);
+    GDIOBJ_vDeleteObject(&Bitmap->BaseObject);
+    if (Surface->Bitmap)
+    {
+        SURFOBJ *Old = &Surface->Bitmap->SurfObj;
+        for (Row = 0; Row < min(Height, (ULONG)Old->sizlBitmap.cy); ++Row)
+            RtlCopyMemory((PBYTE)Bits + Row * Width * 4,
+                          (PBYTE)Old->pvBits + Row * Old->lDelta,
+                          min(Width, (ULONG)Old->sizlBitmap.cx) * 4);
+        DwmReleaseBitmap(Surface);
+    }
+    Surface->Bitmap = Bitmap;
+    Surface->Section = Section;
+    Bitmap->hMirrorParent = Surface;
+    Surface->Writers = 0;
+    RECTL_vSetEmptyRect(&Surface->Pending);
+    RECTL_vSetRect(&Surface->Info.Dirty, 0, 0, Width, Height);
+    KeSetEvent(Manager->Event, IO_NO_INCREMENT, FALSE);
+    return Surface;
+}
+
+VOID FASTCALL
+DwmBeginDraw(PDC Dc, const RECT *Rect)
+{
+    DWM_SURFACE *Surface;
+    RECT Dirty = Dc->erclClip;
+    /* Text output may prepare the DC before its ink bounds are known. */
+    if (Rect && Rect->left != Rect->right && Rect->top != Rect->bottom)
+    {
+        Dirty = *Rect;
+        RECTL_vMakeWellOrdered(&Dirty);
+        RECTL_bIntersectRect(&Dirty, &Dirty, &Dc->erclClip);
+    }
+
+    ExAcquireFastMutex(&DwmLock);
+    Surface = Dc->dclevel.pSurface->hMirrorParent;
+    if (Surface)
+    {
+        ++Surface->Writers;
+        RECTL_bUnionRect(&Surface->Pending, &Surface->Pending, &Dirty);
+    }
+    ExReleaseFastMutex(&DwmLock);
+}
+
+VOID FASTCALL
+DwmEndDraw(PDC Dc)
+{
+    DWM_SURFACE *Surface;
+    ExAcquireFastMutex(&DwmLock);
+    Surface = Dc->dclevel.pSurface->hMirrorParent;
+    if (Surface && Surface->Writers && !--Surface->Writers &&
+        !RECTL_bIsEmptyRect(&Surface->Pending))
+    {
+        RECTL_bUnionRect(&Surface->Info.Dirty, &Surface->Info.Dirty, &Surface->Pending);
+        RECTL_vSetEmptyRect(&Surface->Pending);
+        KeSetEvent(Surface->Manager->Event, IO_NO_INCREMENT, FALSE);
+    }
+    ExReleaseFastMutex(&DwmLock);
+}
+
+VOID FASTCALL
+DwmLayerChanged(PWND Window, DWORD Flags, BYTE Alpha, COLORREF Key, BOOL PerPixel)
+{
+    DWM_DESKTOP *Manager = DwmManager(Window);
+    DWM_SURFACE *Surface;
+    if (!Manager || !(Surface = DwmEnsure(Manager, Window)))
+        return;
+    Surface->Info.LayerFlags = Flags;
+    Surface->Info.Alpha = (Flags & LWA_ALPHA) ? Alpha : 255;
+    Surface->Info.Key = Key;
+    Surface->Info.PerPixel = PerPixel;
+    KeSetEvent(Manager->Event, IO_NO_INCREMENT, FALSE);
+}
+
+static VOID
+DwmBind(HDC Handle, PWND Window, ULONG Flags, PREGION Visible)
+{
+    PWND Root = DwmRoot(Window);
+    DWM_DESKTOP *Manager = DwmManager(Root);
+    DWM_SURFACE *Surface = Manager && ((Flags & DCX_LAYEREDWIN) ||
+                           (Root->style & (WS_VISIBLE | WS_MINIMIZE)) == WS_VISIBLE)
+                         ? DwmEnsure(Manager, Root) : NULL;
+    RECT Rect = {0};
+    PDC Dc;
+
+    /* VIS leaves redirected windows unclipped by the desktop. In particular,
+     * minimized windows can have coordinates far outside the display. Never
+     * pass those coordinates to a screen DC when no backing store exists. */
+    if (Manager && Visible)
+    {
+        if (Surface)
+            REGION_CropRegion(Visible, Visible, &Root->rcWindow);
+        else
+            REGION_SetRectRgn(Visible, 0, 0, 0, 0);
+    }
+    Dc = DC_LockDc(Handle);
+    if (!Dc)
+        return;
+    if (Window)
+        Rect = (Flags & DCX_WINDOW) ? Window->rcWindow : Window->rcClient;
+    if (Surface)
+    {
+        LONG X = Root->rcWindow.left, Y = Root->rcWindow.top;
+        if (Visible)
+            REGION_bOffsetRgn(Visible, -X, -Y);
+        RECTL_vOffsetRect(&Rect, -X, -Y);
+        if (Dc->dclevel.pSurface != Surface->Bitmap)
+            DC_vSelectSurface(Dc, Surface->Bitmap);
+        Dc->fs |= DC_REDIRECTION;
+    }
+    else if (Dc->fs & DC_REDIRECTION)
+    {
+        DC_vSelectSurface(Dc, Dc->ppdev->pSurface);
+        Dc->fs &= ~DC_REDIRECTION;
+    }
+    else
+    {
+        DC_UnlockDc(Dc);
+        return;
+    }
+    Dc->ptlDCOrig.x = Rect.left;
+    Dc->ptlDCOrig.y = Rect.top;
+    DC_vSetBrushOrigin(Dc, Dc->dclevel.ptlBrushOrigin.x, Dc->dclevel.ptlBrushOrigin.y);
+    DC_UnlockDc(Dc);
+}
+
+static VOID
+DwmRedraw(PWND Desktop)
+{
+    PREGION Region = IntSysCreateRectpRgnIndirect(&Desktop->rcWindow);
+    DceResetActiveDCEs(Desktop);
+    if (Region)
+    {
+        IntInvalidateWindows(Desktop, Region,
+                             RDW_FRAME | RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        REGION_Delete(Region);
+    }
+}
+
+static VOID
+DwmNotify(PWND Desktop)
+{
+    PWND Child;
+    for (Child = Desktop->spwndChild; Child; Child = Child->spwndNext)
+        UserPostMessage(UserHMGetHandle(Child), 0x031e /* WM_DWMCOMPOSITIONCHANGED */, 0, 0);
+}
+
+static VOID
+DwmDetach(DWM_DESKTOP *Manager)
+{
+    PWND Desktop = Manager->Desktop;
+    RemoveEntryList(&Manager->Link);
+    DwmRedraw(Desktop);
+    if (Manager->Ready)
+        DwmNotify(Desktop);
+    while (!IsListEmpty(&Manager->Surfaces))
+        DwmFreeSurface(CONTAINING_RECORD(Manager->Surfaces.Flink, DWM_SURFACE, Link));
+    ObDereferenceObject(Manager->Event);
+    ExFreePoolWithTag(Manager, USERTAG_REDIRECT);
+}
+
+static ULONG
+DwmSnapshot(DWM_DESKTOP *Manager, DWM_SCENE *Scene)
+{
+    PWND Window;
+    PLIST_ENTRY Entry;
+    ULONG Count = 0, Capacity;
+    _SEH2_TRY
+    {
+        ProbeForRead(Scene, sizeof(ULONG), sizeof(ULONG));
+        Capacity = Scene->Capacity;
+        if (!Capacity || Capacity > 65536)
+            _SEH2_YIELD(return 0;)
+        ProbeForWrite(Scene->Windows, Capacity * sizeof(DWM_SURFACE_INFO), sizeof(ULONG));
+        for (Window = Manager->Desktop->spwndChild; Window; Window = Window->spwndNext)
+            if ((Window->style & (WS_VISIBLE | WS_MINIMIZE)) == WS_VISIBLE)
+                ++Count;
+        if (Count + 1 > Capacity)
+            _SEH2_YIELD(return Count + 1;)
+        for (Entry = Manager->Surfaces.Flink; Entry != &Manager->Surfaces; Entry = Entry->Flink)
+            CONTAINING_RECORD(Entry, DWM_SURFACE, Link)->InScene = FALSE;
+        Count = 0;
+        for (Window = Manager->Desktop->spwndChild; ; Window = Window->spwndNext)
+        {
+            DWM_SURFACE *Surface;
+            DWM_SURFACE_INFO Info;
+            if (!Window)
+                Window = Manager->Desktop;
+            else if ((Window->style & (WS_VISIBLE | WS_MINIMIZE)) != WS_VISIBLE)
+                continue;
+
+            Surface = DwmEnsure(Manager, Window);
+            if (!Surface && !RECTL_bIsEmptyRect(&Window->rcWindow))
+                _SEH2_YIELD(return 0;)
+            if (Surface && !Surface->Info.Bits)
+            {
+                PVOID Base = NULL;
+                SIZE_T Size = 0;
+                LARGE_INTEGER Offset = {0};
+                if (!NT_SUCCESS(MmMapViewOfSection(Surface->Section->pvSectionObject,
+                    PsGetCurrentProcess(), &Base, 0, 0, &Offset, &Size, ViewUnmap, SEC_NO_CHANGE, PAGE_READONLY)))
+                    _SEH2_YIELD(return 0;)
+                Surface->Info.Bits = Base;
+            }
+            if (Surface)
+            {
+                ExAcquireFastMutex(&DwmLock);
+                Surface->InScene = TRUE;
+                Info = Surface->Info;
+                RECTL_vSetEmptyRect(&Surface->Info.Dirty);
+                ExReleaseFastMutex(&DwmLock);
+                Info.Bounds = Window->rcWindow;
+                Info.Client = Window->rcClient;
+                Info.Style = Window->style;
+                Info.ExStyle = Window->ExStyle;
+                Scene->Windows[Count++] = Info;
+            }
+            if (Window == Manager->Desktop)
+                break;
+        }
+        /* The compositor unmaps views absent from this snapshot. A hidden
+         * or zero-sized window must acquire a new view when it returns. */
+        for (Entry = Manager->Surfaces.Flink; Entry != &Manager->Surfaces; Entry = Entry->Flink)
+        {
+            DWM_SURFACE *Surface = CONTAINING_RECORD(Entry, DWM_SURFACE, Link);
+            if (!Surface->InScene)
+                Surface->Info.Bits = NULL;
+        }
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Count = 0;
+    }
+    _SEH2_END;
+    return Count;
+}
+
+static HDC
+DwmControl(PWND Window, HANDLE Argument, ULONG Operation)
+{
+    PTHREADINFO Thread = GetW32ThreadInfo();
+    PWND Desktop = Thread->pDeskInfo ? Thread->pDeskInfo->spwnd : NULL;
+    DWM_DESKTOP *Manager = DwmFind(Desktop);
+    PKEVENT Event;
+
+    if (Operation == DCX_DWM_QUERY)
+        return Manager && Manager->Ready ? (HDC)Manager->Server : NULL;
+    if (Operation == DCX_DWM_ATTACH)
+    {
+        if (!Desktop || Desktop != UserGetDesktopWindow() || Manager || !Window ||
+            Window->head.pti != Thread || Window->spwndParent != Desktop ||
+            _stricmp(PsGetProcessImageFileName(PsGetCurrentProcess()), "dwm.exe") ||
+            !NT_SUCCESS(ObReferenceObjectByHandle(Argument, EVENT_MODIFY_STATE,
+                        *ExEventObjectType, UserMode, (PVOID *)&Event, NULL)))
+            return NULL;
+        Manager = ExAllocatePoolWithTag(PagedPool, sizeof(*Manager), USERTAG_REDIRECT);
+        if (!Manager)
+        {
+            ObDereferenceObject(Event);
+            return NULL;
+        }
+        Manager->Desktop = Desktop;
+        Manager->Owner = Thread;
+        Manager->Server = UserHMGetHandle(Window);
+        Manager->Ready = FALSE;
+        Manager->Event = Event;
+        InitializeListHead(&Manager->Surfaces);
+        InsertTailList(&DwmDesktops, &Manager->Link);
+        DwmRedraw(Desktop);
+        KeSetEvent(Event, IO_NO_INCREMENT, FALSE);
+        return (HDC)Manager->Server;
+    }
+    if (!Manager || Manager->Owner != Thread)
+        return NULL;
+    if (Operation == DCX_DWM_READY)
+    {
+        if (!Manager->Ready)
+        {
+            Manager->Ready = TRUE;
+            DwmNotify(Desktop);
+        }
+        return (HDC)Manager->Server;
+    }
+    if (Operation == DCX_DWM_SNAPSHOT)
+        return (HDC)(ULONG_PTR)DwmSnapshot(Manager, Argument);
+    DwmDetach(Manager);
+    return (HDC)(ULONG_PTR)1;
+}
+
 /* FUNCTIONS *****************************************************************/
 
 CODE_SEG("INIT")
@@ -30,6 +464,8 @@ NTAPI
 InitDCEImpl(VOID)
 {
     InitializeListHead(&LEDce);
+    InitializeListHead(&DwmDesktops);
+    ExInitializeFastMutex(&DwmLock);
     return STATUS_SUCCESS;
 }
 
@@ -72,7 +508,11 @@ PREGION FASTCALL
 DceGetVisRgn(PWND Window, ULONG Flags, HWND hWndChild, ULONG CFlags)
 {
     PREGION Rgn;
-    Rgn = VIS_ComputeVisibleRegion( Window,
+    if ((Flags & DCX_LAYEREDWIN) && (Window->ExStyle & WS_EX_LAYERED) &&
+       UserIsDesktopWindow(Window->spwndParent) && DwmRedirected(Window))
+       return IntSysCreateRectpRgnIndirect(&Window->rcWindow);
+
+   Rgn = VIS_ComputeVisibleRegion( Window,
                                     0 == (Flags & DCX_WINDOW),
                                     0 != (Flags & DCX_CLIPCHILDREN),
                                     0 != (Flags & DCX_CLIPSIBLINGS));
@@ -264,6 +704,7 @@ noparent:
    }
 
    Dce->DCXFlags &= ~DCX_DCEDIRTY;
+   DwmBind(Dce->hDC, Window, Flags, RgnVisible);
    GdiSelectVisRgn(Dce->hDC, RgnVisible);
    /* Tell GDI driver */
    if (Window)
@@ -297,6 +738,9 @@ DceReleaseDC(DCE* dce, BOOL EndPaint)
 
    if (dce->DCXFlags & DCX_CACHE)
    {
+      /* An idle cache entry must not retain a window section. */
+      if (!IsListEmpty(&DwmDesktops))
+          DwmBind(dce->hDC, NULL, 0, NULL);
       if (!(dce->DCXFlags & DCX_NORESETATTRS))
       {
          // Clean the DC
@@ -598,7 +1042,7 @@ UserGetDCEx(PWND Wnd OPTIONAL, HANDLE ClipRegion, ULONG Flags)
 
    DceSetDrawable(Wnd, Dce->hDC, Flags, UpdateClipOrigin);
 
-   if (bUpdateVisRgn) DceUpdateVisRgn(Dce, Wnd, Flags);
+   if (bUpdateVisRgn || !IsListEmpty(&DwmDesktops)) DceUpdateVisRgn(Dce, Wnd, Flags);
 
    if (Dce->DCXFlags & DCX_CACHE)
    {
@@ -687,6 +1131,17 @@ DceFreeWindowDCE(PWND Window)
 {
   PDCE pDCE;
   PLIST_ENTRY ListEntry;
+
+  DWM_DESKTOP *Manager = DwmManager(Window);
+  if (Manager)
+  {
+      DWM_SURFACE *Surface = DwmLookup(Manager, Window);
+      if (Surface)
+          DwmFreeSurface(Surface);
+      KeSetEvent(Manager->Event, IO_NO_INCREMENT, FALSE);
+      if (Manager->Server == UserHMGetHandle(Window) || Manager->Desktop == Window)
+          DwmDetach(Manager);
+  }
 
   if (DCECount <= 0)
   {
@@ -782,7 +1237,17 @@ DceFreeThreadDCE(PTHREADINFO pti)
    PDCE pDCE;
    PLIST_ENTRY ListEntry;
 
-   ListEntry = LEDce.Flink;
+   for (ListEntry = DwmDesktops.Flink; ListEntry != &DwmDesktops; ListEntry = ListEntry->Flink)
+  {
+      DWM_DESKTOP *Manager = CONTAINING_RECORD(ListEntry, DWM_DESKTOP, Link);
+      if (Manager->Owner == pti)
+      {
+          DwmDetach(Manager);
+          break;
+      }
+  }
+
+  ListEntry = LEDce.Flink;
    while (ListEntry != &LEDce)
    {
        pDCE = CONTAINING_RECORD(ListEntry, DCE, List);
@@ -827,6 +1292,21 @@ DceResetActiveDCEs(PWND Window)
       return;
    }
 
+   if (!IsListEmpty(&DwmDesktops))
+   {
+      DWM_DESKTOP *Manager = DwmManager(Window);
+      if (Manager)
+      {
+         if (!(Window->style & WS_VISIBLE) || (Window->style & WS_MINIMIZE))
+         {
+            DWM_SURFACE *Surface = DwmLookup(Manager, Window);
+            if (Surface)
+                DwmFreeSurface(Surface);
+         }
+         KeSetEvent(Manager->Event, IO_NO_INCREMENT, FALSE);
+      }
+   }
+
    ListEntry = LEDce.Flink;
    while (ListEntry != &LEDce)
    {
@@ -857,6 +1337,12 @@ DceResetActiveDCEs(PWND Window)
             }
          }
 
+         if (!IsListEmpty(&DwmDesktops) && (pDCE->DCXFlags & DCX_CACHE) &&
+             !(pDCE->DCXFlags & DCX_DCEBUSY))
+         {
+            IntGdiSetHookFlags(pDCE->hDC, DCHF_INVALIDATEVISRGN);
+            continue;
+         }
          if (!GreIsHandleValid(pDCE->hDC) ||
              (dc = DC_LockDc(pDCE->hDC)) == NULL)
          {
@@ -866,19 +1352,20 @@ DceResetActiveDCEs(PWND Window)
          {
             if (pDCE->DCXFlags & DCX_WINDOW)
             {
-               DeltaX = CurrentWindow->rcWindow.left - dc->ptlDCOrig.x;
-               DeltaY = CurrentWindow->rcWindow.top - dc->ptlDCOrig.y;
+               DeltaX = CurrentWindow->rcWindow.left - dc->erclWindow.left;
+               DeltaY = CurrentWindow->rcWindow.top - dc->erclWindow.top;
                dc->ptlDCOrig.x = CurrentWindow->rcWindow.left;
                dc->ptlDCOrig.y = CurrentWindow->rcWindow.top;
             }
             else
             {
-               DeltaX = CurrentWindow->rcClient.left - dc->ptlDCOrig.x;
-               DeltaY = CurrentWindow->rcClient.top - dc->ptlDCOrig.y;
+               DeltaX = CurrentWindow->rcClient.left - dc->erclWindow.left;
+               DeltaY = CurrentWindow->rcClient.top - dc->erclWindow.top;
                dc->ptlDCOrig.x = CurrentWindow->rcClient.left;
                dc->ptlDCOrig.y = CurrentWindow->rcClient.top;
             }
 
+            dc->erclWindow = (pDCE->DCXFlags & DCX_WINDOW) ? CurrentWindow->rcWindow : CurrentWindow->rcClient;
             DC_vSetBrushOrigin(dc, dc->dclevel.ptlBrushOrigin.x, dc->dclevel.ptlBrushOrigin.y);
             if (NULL != dc->dclevel.prgnClip)
             {
@@ -992,7 +1479,10 @@ NtUserGetDCEx(HWND hWnd OPTIONAL, HANDLE ClipRegion, ULONG Flags)
   {
       goto Exit; // Return NULL
   }
-  Ret = UserGetDCEx(Wnd, ClipRegion, Flags);
+  if (Flags >= DCX_DWM_QUERY && Flags <= DCX_DWM_READY)
+      Ret = DwmControl(Wnd, ClipRegion, Flags);
+  else
+      Ret = UserGetDCEx(Wnd, ClipRegion, Flags & ~DCX_LAYEREDWIN);
 
 Exit:
   TRACE("Leave NtUserGetDCEx, ret=%p\n", Ret);

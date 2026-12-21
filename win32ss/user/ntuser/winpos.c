@@ -7,6 +7,7 @@
  */
 
 #include <win32k.h>
+#include "../../../base/system/dwm/channel.h"
 #include <immdev.h>
 DBG_DEFAULT_CHANNEL(UserWinpos);
 
@@ -2119,9 +2120,10 @@ co_WinPosSetWindowPos(
             REGION_Delete(CopyRgn);
             CopyRgn = NULL;
          }
-         else if ( OldWindowRect.left != NewWindowRect.left ||
+         else if (!(UserIsDesktopWindow(Window->spwndParent) && DwmRedirected(Window)) &&
+                  (OldWindowRect.left != NewWindowRect.left ||
                    OldWindowRect.top != NewWindowRect.top ||
-                  (WinPos.flags & SWP_FRAMECHANGED) )
+                   (WinPos.flags & SWP_FRAMECHANGED)))
          {
              HRGN DcRgn = NtGdiCreateRectRgn(0, 0, 0, 0);
              PREGION DcRgnObj = REGION_LockRgn(DcRgn);

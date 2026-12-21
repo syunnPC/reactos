@@ -1,0 +1,13 @@
+# Include before add_minwin_image in a desktop payload.
+if(NOT TARGET aerotheme)
+    add_executable(aerotheme WIN32 EXCLUDE_FROM_ALL ${REACTOS_SOURCE_DIR}/base/system/dwm/aerotheme.c)
+    set_module_type(aerotheme win32gui UNICODE)
+    add_importlibs(aerotheme user32 msvcrt kernel32)
+endif()
+list(APPEND system_files dwm dwmapi aerotheme aero.msstyles)
+foreach(module dwm dwmapi aerotheme)
+    list(APPEND files "reactos/system32/$<TARGET_FILE_NAME:${module}>=$<TARGET_FILE:${module}>")
+endforeach()
+list(APPEND files "reactos/Resources/Themes/Aero/aero.msstyles=$<TARGET_FILE:aero.msstyles>")
+list(APPEND registry ${CMAKE_CURRENT_LIST_DIR}/dwm.inf)
+list(REMOVE_DUPLICATES files)

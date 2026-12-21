@@ -14,10 +14,21 @@ BYTE gabMSGPmessages[UAHOWP_MAX_SIZE];
 BYTE gabDLGPmessages[UAHOWP_MAX_SIZE];
 BOOL g_bThemeHooksActive = FALSE;
 
+/* The property contains a process-heap pointer. USER can invoke the hook
+ * for a foreign window during cross-process positioning and painting. */
+static BOOL
+IsLocalWindow(HWND hwnd)
+{
+    DWORD process;
+    return GetWindowThreadProcessId(hwnd, &process) && process == GetCurrentProcessId();
+}
+
 PWND_DATA ThemeGetWndData(HWND hWnd)
 {
     PWND_DATA pwndData;
 
+    if (!IsLocalWindow(hWnd))
+        return NULL;
     pwndData = (PWND_DATA)GetPropW(hWnd, (LPCWSTR)MAKEINTATOM(atWndContext));
     if(pwndData == NULL)
     {
@@ -29,7 +40,11 @@ PWND_DATA ThemeGetWndData(HWND hWnd)
             return NULL;
         }
 
-        SetPropW( hWnd, (LPCWSTR)MAKEINTATOM(atWndContext), pwndData);
+        if (!SetPropW(hWnd, (LPCWSTR)MAKEINTATOM(atWndContext), pwndData))
+        {
+            HeapFree(GetProcessHeap(), 0, pwndData);
+            return NULL;
+        }
     }
 
     return pwndData;
@@ -38,11 +53,8 @@ PWND_DATA ThemeGetWndData(HWND hWnd)
 void ThemeDestroyWndData(HWND hWnd)
 {
     PWND_DATA pwndData;
-    DWORD ProcessId;
 
-    /*Do not destroy WND_DATA of a window that belong to another process */
-    GetWindowThreadProcessId(hWnd, &ProcessId);
-    if(ProcessId != GetCurrentProcessId())
+    if (!IsLocalWindow(hWnd))
     {
         return;
     }
@@ -80,9 +92,8 @@ void ThemeDestroyWndData(HWND hWnd)
         CloseThemeData(pwndData->hthemeScrollbar);
     }
 
+    RemovePropW(hWnd, (LPCWSTR)MAKEINTATOM(atWndContext));
     HeapFree(GetProcessHeap(), 0, pwndData);
-
-    SetPropW( hWnd, (LPCWSTR)MAKEINTATOM(atWndContext), NULL);
 }
 
 HTHEME GetNCCaptionTheme(HWND hWnd, DWORD style)
@@ -220,6 +231,9 @@ int OnPostWinPosChanged(HWND hWnd, WINDOWPOS* pWinPos)
     PWND_DATA pwndData;
     DWORD style;
 
+    if (!IsLocalWindow(hWnd))
+        return 0;
+
     /* We only proceed to change the window shape if it has a caption */
     style = GetWindowLongW(hWnd, GWL_STYLE);
     if((style & WS_CAPTION)!=WS_CAPTION)
@@ -285,7 +299,7 @@ ThemeDefWindowProcW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
 
     pwndData = (PWND_DATA)GetPropW(hWnd, (LPCWSTR)MAKEINTATOM(atWndContext));
 
-    if(!IsAppThemed() ||
+    if(!IsLocalWindow(hWnd) || !IsAppThemed() ||
        !(GetThemeAppProperties() & STAP_ALLOW_NONCLIENT) ||
        (pwndData && pwndData->HasAppDefinedRgn))
     {
@@ -309,7 +323,7 @@ ThemeDefWindowProcA(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
 
     pwndData = (PWND_DATA)GetPropW(hWnd, (LPCWSTR)MAKEINTATOM(atWndContext));
 
-    if(!IsAppThemed() ||
+    if(!IsLocalWindow(hWnd) || !IsAppThemed() ||
        !(GetThemeAppProperties() & STAP_ALLOW_NONCLIENT) ||
        (pwndData && pwndData->HasAppDefinedRgn))
     {

@@ -7,6 +7,7 @@
  */
 
 #include <win32k.h>
+#include "../../../base/system/dwm/channel.h"
 DBG_DEFAULT_CHANNEL(UserMisc);
 
 
@@ -18,6 +19,18 @@ typedef struct _LRD_PROP
    BYTE     NoUsed[2];
    DWORD    Flags;
 } LRD_PROP, *PLRD_PROP;
+
+VOID FASTCALL
+DwmReadLayer(PWND Window, DWM_SURFACE_INFO *Info)
+{
+   PLRD_PROP Layer = UserGetProp(Window, AtomLayer, TRUE);
+   if (Layer && Layer->is_Layered)
+   {
+      Info->LayerFlags = Layer->Flags;
+      Info->Alpha = (Layer->Flags & LWA_ALPHA) ? Layer->Alpha : 255;
+      Info->Key = Layer->Key;
+   }
+}
 
 BOOL FASTCALL
 GetLayeredStatus(PWND pWnd)
@@ -93,7 +106,7 @@ IntSetLayeredWindowAttributes(PWND pWnd,
       if (!was_Layered)
          co_UserRedrawWindow(pWnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME );
    }
-   // FIXME: Now set some bits to the Window DC!!!!
+   DwmLayerChanged(pWnd, dwFlags, bAlpha, crKey, FALSE);
    return TRUE;
 }
 
@@ -146,6 +159,35 @@ IntUpdateLayeredWindowI( PWND pWnd,
       Window.right  += Offset.cx;
       Window.bottom += Offset.cy;
       flags &= ~SWP_NOSIZE;
+   }
+
+   if (info->hdcSrc && UserIsDesktopWindow(Parent) && DwmRedirected(pWnd))
+   {
+      RECT Dirty = {0, 0, Window.right - Window.left, Window.bottom - Window.top};
+      POINT Source = {0};
+      HDC Target;
+      BLENDFUNCTION Blend = {AC_SRC_OVER, 0, 255, 0};
+
+      if ((info->dwFlags & ULW_ALPHA) && info->pblend)
+          Blend = *info->pblend;
+      if (info->pptSrc)
+          Source = *info->pptSrc;
+      if (info->prcDirty)
+          RECTL_bIntersectRect(&Dirty, &Dirty, info->prcDirty);
+
+      co_WinPosSetWindowPos(pWnd, 0, Window.left, Window.top, Window.right - Window.left,
+                            Window.bottom - Window.top, flags);
+      DwmLayerChanged(pWnd, info->dwFlags, Blend.SourceConstantAlpha, info->crKey,
+                      !!(Blend.AlphaFormat & AC_SRC_ALPHA));
+      /* Preserve the premultiplied source. The compositor blends it once. */
+      Target = UserGetDCEx(pWnd, NULL, DCX_WINDOW | DCX_CACHE | DCX_LAYEREDWIN);
+      if (!Target)
+          return FALSE;
+      ret = NtGdiBitBlt(Target, Dirty.left, Dirty.top, Dirty.right - Dirty.left,
+                        Dirty.bottom - Dirty.top, info->hdcSrc, Source.x + Dirty.left,
+                        Source.y + Dirty.top, SRCCOPY, CLR_INVALID, 0);
+      UserReleaseDC(pWnd, Target, FALSE);
+      return ret;
    }
 
    if (info->hdcSrc)
