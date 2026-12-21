@@ -35,14 +35,18 @@ MiCreatePebOrTeb(IN PEPROCESS Process,
     ULONG_PTR HighestAddress, RandomBase;
     ULONG AlignedSize;
     LARGE_INTEGER CurrentTime;
-#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-    SECTION_IMAGE_INFORMATION Image;
-    BOOLEAN IsWow64;
+#ifdef _WIN64
+    BOOLEAN IsWow64 = Process->Wow64Process != NULL;
 #endif
     BOOLEAN IsPeb;
 
     C_ASSERT(sizeof(TEB) != sizeof(PEB));
     IsPeb = (Size == sizeof(PEB));
+
+#ifdef _WIN64
+    if (IsWow64)
+        Size = ROUND_TO_PAGES(Size) + ROUND_TO_PAGES(IsPeb ? sizeof(PEB32) : sizeof(TEB32));
+#endif
 
     Status = PsChargeProcessNonPagedPoolQuota(Process, sizeof(MMVAD_LONG));
     if (!NT_SUCCESS(Status))
@@ -76,28 +80,13 @@ MiCreatePebOrTeb(IN PEPROCESS Process,
 
     HighestAddress = (ULONG_PTR)MM_HIGHEST_VAD_ADDRESS;
 
-#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-    IsWow64 =
-        NT_SUCCESS(MmGetImageInformation(Process->SectionObject, &Image)) && Image.Machine != IMAGE_FILE_MACHINE_NATIVE;
-
+#ifdef _WIN64
     if (IsWow64)
-    {
-        /* Make sure the structure resides in the 32-bit address space */
-        HighestAddress = MM_HIGHEST_USER_ADDRESS_WOW64;
-    }
+        HighestAddress = 0x7FFEFFFF;
 #endif
 
-    /* Check if this is a PEB creation */
     if (IsPeb)
     {
-#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-        /* If this is a WOW64 process, allocate enough space for the 32 bit PEB */
-        if (IsWow64)
-        {
-            Size = ROUND_TO_PAGES(Size) + ROUND_TO_PAGES(sizeof(PEB32));
-        }
-#endif
-
         /* Create a random value to select one page in a 64k region */
         KeQueryTickCount(&CurrentTime);
         CurrentTime.LowPart &= (_64K / PAGE_SIZE) - 1;
@@ -116,16 +105,6 @@ MiCreatePebOrTeb(IN PEPROCESS Process,
         /* Calculate the highest allowed address */
         HighestAddress = RandomBase + AlignedSize - 1;
     }
-    else
-    {
-#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-        /* If this is a WOW64 process, allocate enough space for the 32 bit TEB */
-        if (IsWow64)
-        {
-            Size = ROUND_TO_PAGES(Size) + ROUND_TO_PAGES(sizeof(TEB32));
-        }
-#endif
-    }
 
     *BaseAddress = 0;
     Status = MiInsertVadEx((PMMVAD)Vad,
@@ -140,13 +119,6 @@ MiCreatePebOrTeb(IN PEPROCESS Process,
         Status = STATUS_NO_MEMORY;
         goto FailPath;
     }
-
-#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
-    if (IsPeb && IsWow64)
-    {
-        Process->Wow64Process = UlongToPtr(1);
-    }
-#endif
 
     /* Success */
     return STATUS_SUCCESS;
@@ -171,7 +143,7 @@ MmDeleteTeb(IN PEPROCESS Process,
     /* TEB is one page */
     TebEnd = (ULONG_PTR)Teb + ROUND_TO_PAGES(sizeof(TEB)) - 1;
 
-#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
+#ifdef _WIN64
     /* If this is a WOW64 process, the TEB is followed by a TEB32 */
     if (Process->Wow64Process)
     {
@@ -712,6 +684,32 @@ MmCreatePeb(IN PEPROCESS Process,
         // Session ID
         //
         if (Process->Session) Peb->SessionId = MmGetSessionId(Process);
+
+#ifdef _WIN64
+        if (Process->Wow64Process)
+        {
+            PEB32 *Peb32 = (PEB32 *)((PUCHAR)Peb + ROUND_TO_PAGES(sizeof(*Peb)));
+
+            RtlZeroMemory(Peb32, sizeof(*Peb32));
+            Peb32->ImageBaseAddress = PtrToUlong(Peb->ImageBaseAddress);
+            Peb32->BeingDebugged = Peb->BeingDebugged;
+            Peb32->Mutant = HandleToUlong(Peb->Mutant);
+            Peb32->ImageSubsystem = Peb->ImageSubsystem;
+            Peb32->ImageSubsystemMajorVersion = Peb->ImageSubsystemMajorVersion;
+            Peb32->ImageSubsystemMinorVersion = Peb->ImageSubsystemMinorVersion;
+            Peb32->OSMajorVersion = Peb->OSMajorVersion;
+            Peb32->OSMinorVersion = Peb->OSMinorVersion;
+            Peb32->OSBuildNumber = Peb->OSBuildNumber;
+            Peb32->OSPlatformId = Peb->OSPlatformId;
+            Peb32->OSCSDVersion = Peb->OSCSDVersion;
+            Peb32->SessionId = Peb->SessionId;
+            Peb32->NumberOfProcessors = Peb->NumberOfProcessors;
+            Peb32->NtGlobalFlag = Peb->NtGlobalFlag;
+            Peb32->MaximumNumberOfHeaps = (PAGE_SIZE - sizeof(*Peb32)) / sizeof(ULONG);
+            Peb32->ProcessHeaps = PtrToUlong(Peb32 + 1);
+            Process->Wow64Process->Wow64 = Peb32;
+        }
+#endif
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
     {
@@ -952,6 +950,31 @@ MmCreateTeb(IN PEPROCESS Process,
         //
         Teb->StaticUnicodeString.MaximumLength = sizeof(Teb->StaticUnicodeBuffer);
         Teb->StaticUnicodeString.Buffer = Teb->StaticUnicodeBuffer;
+
+#ifdef _WIN64
+        if (Process->Wow64Process)
+        {
+            PTEB32 Teb32 = (PTEB32)((PUCHAR)Teb + ROUND_TO_PAGES(sizeof(*Teb)));
+
+            RtlZeroMemory(Teb32, sizeof(*Teb32));
+            Teb32->NtTib.Self = PtrToUlong(Teb32);
+            Teb32->NtTib.ExceptionList = MAXULONG;
+            if ((ULONG_PTR)Teb->NtTib.StackBase <= MAXULONG)
+            {
+                Teb32->NtTib.StackBase = PtrToUlong(Teb->NtTib.StackBase);
+                Teb32->NtTib.StackLimit = PtrToUlong(Teb->NtTib.StackLimit);
+                Teb32->DeallocationStack = PtrToUlong(Teb->DeallocationStack);
+            }
+            Teb32->ClientId.UniqueProcess = HandleToUlong(ClientId->UniqueProcess);
+            Teb32->ClientId.UniqueThread = HandleToUlong(ClientId->UniqueThread);
+            Teb32->RealClientId = Teb32->ClientId;
+            Teb32->ProcessEnvironmentBlock = PtrToUlong(Process->Wow64Process->Wow64);
+            Teb32->CurrentLocale = Teb->CurrentLocale;
+            Teb32->StaticUnicodeString.MaximumLength = sizeof(Teb32->StaticUnicodeBuffer);
+            Teb32->StaticUnicodeString.Buffer = PtrToUlong(Teb32->StaticUnicodeBuffer);
+            Teb->NtTib.ExceptionList = (PVOID)Teb32;
+        }
+#endif
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
     {

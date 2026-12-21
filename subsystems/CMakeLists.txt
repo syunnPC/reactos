@@ -1,6 +1,7 @@
 
 add_subdirectory(csr)
 add_subdirectory(elf)
+add_subdirectory(emu)
 if(ARCH STREQUAL "i386" OR ARCH STREQUAL "amd64" OR ARCH STREQUAL "arm64")
     add_subdirectory(linux)
 endif()

@@ -1,0 +1,30 @@
+if(NOT ARCH MATCHES "^(amd64|arm64|ia64|i386)$")
+    return()
+endif()
+
+spec2def(nttcg.dll nttcg.spec)
+add_library(nttcg MODULE runtime.c elf.c pe.c translate.c host.c
+    qemu/target/ia64/decoder.c qemu/target/ia64/decode/decode.c
+    ${CMAKE_CURRENT_BINARY_DIR}/nttcg.def)
+target_include_directories(nttcg PRIVATE qemu qemu/include)
+set_module_type(nttcg win32dll ENTRYPOINT 0)
+if(NOT ARCH STREQUAL "i386")
+    target_link_libraries(nttcg rtl_vista)
+endif()
+add_importlibs(nttcg ntdll)
+add_dependencies(nttcg psdk)
+
+add_executable(tcg_guest WIN32 EXCLUDE_FROM_ALL tests/guest.c)
+set_module_type(tcg_guest nativecui)
+add_importlibs(tcg_guest ntdll)
+add_dependencies(tcg_guest psdk)
+
+if(ARCH STREQUAL "i386")
+    add_executable(tcg_console WIN32 EXCLUDE_FROM_ALL tests/win32.c)
+    set_module_type(tcg_console win32cui ENTRYPOINT GuestEntry 0)
+    add_importlibs(tcg_console kernel32)
+    add_executable(tcg_gui WIN32 EXCLUDE_FROM_ALL tests/win32.c)
+    target_compile_definitions(tcg_gui PRIVATE TEST_GUI)
+    set_module_type(tcg_gui win32gui ENTRYPOINT GuestEntry 0)
+    add_importlibs(tcg_gui user32 gdi32 kernel32)
+endif()

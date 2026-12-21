@@ -21,39 +21,30 @@ RtlWow64GetProcessMachines(
 {
     NTSTATUS Status;
     ULONG_PTR Wow64Info;
+    USHORT Native = SharedUserData->ImageNumberLow;
 
-    /* Check if the caller wants the current process */
-    if (ProcessHandle == NtCurrentProcess())
+    if (Native == IMAGE_FILE_MACHINE_AMD64 ||
+        Native == IMAGE_FILE_MACHINE_ARM64 ||
+        Native == IMAGE_FILE_MACHINE_IA64)
     {
-        /* Easy: process machine is current architecture */
-        *ProcessMachine  = IMAGE_FILE_MACHINE_NATIVE;
-    }
-    else if (SharedUserData->ImageNumberLow == IMAGE_FILE_MACHINE_AMD64)
-    {
-        /* Kernel architecture is AMD64, query whether the process is WOW64 */
-        Status = NtQueryInformationProcess(ProcessHandle,
+        /* A native emulator can query its own 32-bit guest via the pseudo handle. */
+        Status = NtQueryInformationProcess(ProcessHandle ? ProcessHandle : NtCurrentProcess(),
                                            ProcessWow64Information,
                                            &Wow64Info,
                                            sizeof(Wow64Info),
                                            NULL);
         if (!NT_SUCCESS(Status))
-        {
             return Status;
-        }
 
-        *ProcessMachine = Wow64Info ? IMAGE_FILE_MACHINE_I386 : IMAGE_FILE_MACHINE_AMD64;
+        *ProcessMachine = Wow64Info ? IMAGE_FILE_MACHINE_I386 : Native;
     }
     else
     {
-        /* kernel is something else, assume no WOW64 */
-        *ProcessMachine  = IMAGE_FILE_MACHINE_NATIVE;
+        *ProcessMachine = Native;
     }
 
-    if (NativeMachine != NULL)
-    {
-        /* The kernel stores it's native architecture in this field */
-        *NativeMachine = SharedUserData->ImageNumberLow;
-    }
+    if (NativeMachine)
+        *NativeMachine = Native;
 
     return STATUS_SUCCESS;
 }

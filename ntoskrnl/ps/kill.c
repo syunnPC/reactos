@@ -385,9 +385,9 @@ PspDeleteProcess(IN PVOID ObjectBody)
     /* Dereference the Device Map */
     ObDereferenceDeviceMap(Process);
 
-#if defined(_WIN64) && defined(BUILD_WOW64_ENABLED)
+#ifdef _WIN64
     /* Check if this is a WOW64 process */
-    if (Process->Wow64Process && !IS_WOW64_PROCESS_INITIALIZING(Process))
+    if (Process->Wow64Process)
     {
         /* Free WOW64_PROCESS structure */
         ExFreePoolWithTag(Process->Wow64Process, TAG_PS_WOW64);

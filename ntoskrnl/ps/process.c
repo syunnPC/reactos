@@ -386,6 +386,9 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
     PSECURITY_DESCRIPTOR SecurityDescriptor;
     SECURITY_SUBJECT_CONTEXT SubjectContext;
     INITIAL_PEB InitialPeb;
+#ifdef _WIN64
+    BOOLEAN Wow64 = FALSE;
+#endif
     PACCESS_TOKEN CapturedToken = NULL;
 
     PAGED_CODE();
@@ -541,6 +544,11 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
         if (!NT_SUCCESS(Status))
             goto CleanupWithRef;
 
+#ifdef _WIN64
+        /* A file-only guest uses the emulator DLL as its native image section. */
+        Wow64 = (Image.Machine == IMAGE_FILE_MACHINE_I386 && Image.SubSystemType != IMAGE_SUBSYSTEM_ELF) ||
+                (UserContext && UserContext->Wow64FileOnly);
+#endif
         if (Image.SubSystemType == IMAGE_SUBSYSTEM_ELF &&
             ((!UserContext && Image.Machine != IMAGE_FILE_MACHINE_NATIVE) || !Image.TransferAddress ||
              !(Image.ImageCharacteristics & IMAGE_FILE_EXECUTABLE_IMAGE) ||
@@ -739,6 +747,25 @@ PspCreateProcess(OUT PHANDLE ProcessHandle,
 
     if (SectionHandle)
     {
+#ifdef _WIN64
+        if (Wow64)
+        {
+            SIZE_T Size = sizeof(*Process->Wow64Process);
+
+            Status = PsChargeProcessNonPagedPoolQuota(Process, Size);
+            if (!NT_SUCCESS(Status))
+                goto CleanupWithRef;
+
+            Process->Wow64Process = ExAllocatePoolWithTag(NonPagedPool, Size, TAG_PS_WOW64);
+            if (!Process->Wow64Process)
+            {
+                PsReturnProcessNonPagedPoolQuota(Process, Size);
+                Status = STATUS_NO_MEMORY;
+                goto CleanupWithRef;
+            }
+            Process->Wow64Process->Wow64 = NULL;
+        }
+#endif
         RtlZeroMemory(&InitialPeb, sizeof(INITIAL_PEB));
         InitialPeb.Mutant = (HANDLE)-1;
         Status = MmCreatePeb(Process, &InitialPeb, &Process->Peb);

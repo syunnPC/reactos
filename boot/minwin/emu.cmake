@@ -1,0 +1,13 @@
+# Include before add_minwin_image. Native images bypass ImageEmulators.
+if(NOT ARCH MATCHES "^(i386|amd64|arm64|ia64)$")
+    message(FATAL_ERROR "MinWin emulation requires an x86, AMD64, ARM64 or IA-64 host")
+endif()
+set(emu_modules nttcg)
+if(NOT ARCH STREQUAL "i386")
+    list(APPEND emu_modules wow64 wow64cpu wow64win)
+endif()
+foreach(module IN LISTS emu_modules)
+    list(APPEND system_files ${module})
+    list(APPEND files "reactos/system32/$<TARGET_FILE_NAME:${module}>=$<TARGET_FILE:${module}>")
+endforeach()
+list(APPEND registry ${CMAKE_CURRENT_LIST_DIR}/emu.inf)

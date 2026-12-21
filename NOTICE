@@ -1,0 +1,61 @@
+ReactOS third-party notices
+============================
+
+Copyright remains with the respective authors. The notices and license
+terms in individual source files and component directories apply. See
+COPYING, COPYING.LIB and CREDITS for the project licenses and credits.
+
+QEMU
+----
+
+The scalar translation code in subsystems/emu/qemu is extracted or
+adapted from https://github.com/syunnPC/qemu-system-ia64 at commit
+4d3659f325b6cd2d36fb5751dc104cdd21badcaf (4d3659f), based on QEMU
+(https://www.qemu.org/). QEMU as a whole is distributed under GNU GPL
+version 2. QEMU is a trademark of Fabrice Bellard.
+
+Paths below are relative to subsystems/emu/qemu. The original notices
+are retained in each file.
+
+* MIT, copyright 2008 Fabrice Bellard
+  include/tcg/tcg-cond.h, include/tcg/tcg-opc.h, tcg/tcg-op.c.inc
+  (from tcg/tcg-op.c), tcg/x86_64/tcg-target.c.inc.
+* GPL-2.0-or-later, copyright 2013 Huawei Technologies Duesseldorf GmbH,
+  written by Claudio Fontana
+  tcg/aarch64/tcg-target.c.inc.
+* GPL-2.0-or-later, IA-64 fork contributors
+  target/ia64/decoder.c, target/ia64/decoder.h, target/ia64/decode/decode.c,
+  target/ia64/decode/decode.h, target/ia64/decode/opcode.h,
+  target/ia64/decode/opcode.inc, target/ia64/decode/operand.h and
+  target/ia64/translate/gen-integer.c.inc (from gen-integer.c).
+* LGPL-2.1-or-later, copyright 2013 Alexander Graf
+  target/arm/tcg/translate-a64.c.inc (from translate-a64.c).
+* LGPL-2.1-or-later, copyright 2022 Red Hat, Inc., author Paolo Bonzini
+  target/i386/tcg/emit.c.inc.
+
+No BSD-licensed QEMU files are included in this selection. The NT
+runtime, fixed register storage and IA-64 host emitter are ReactOS code.
+
+Other bundled components
+------------------------
+
+* Portions of this software are copyright (C) 1996-2020 The FreeType
+  Project (https://www.freetype.org). All rights reserved. FreeType
+  2.10.4 by David Turner, Robert Wilhelm, Werner Lemberg and contributors,
+  FreeType Project License or GPL-2.0, sdk/lib/3rdparty/freetype.
+* libpng, copyright 1995-2022 The PNG Reference Library Authors,
+  Cosmin Truta, Glenn Randers-Pehrson, Andreas Dilger and Guy Eric
+  Schalnat, Group 42, Inc. PNG Reference Library License version 2
+  and earlier notices in dll/3rdparty/libpng/docs/LICENSE.
+* zlib, copyright 1995-2022 Jean-loup Gailly and Mark Adler, zlib
+  license in sdk/lib/3rdparty/zlib/LICENSE.
+* Mbed TLS, copyright The Mbed TLS Contributors, Apache-2.0 or
+  GPL-2.0-or-later as specified in dll/3rdparty/mbedtls and
+  sdk/include/reactos/libs/mbedtls.
+* Wine, copyright the Wine authors, including Alexandre Julliard,
+  LGPL-2.1-or-later where indicated in sdk/lib/3rdparty/libwine and
+  the individual Wine-derived modules. See COPYING.LIB.
+* lwIP, copyright 2001, 2002 Swedish Institute of Computer Science
+  and contributors, BSD-3-Clause in drivers/network/tcpip/lwip/COPYING.
+* libxml2, copyright 1998-2012 Daniel Veillard and contributors,
+  MIT and file-specific terms in sdk/lib/3rdparty/libxml2/COPYING.

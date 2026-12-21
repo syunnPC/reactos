@@ -776,6 +776,9 @@ PspResolveImageEmulator(
         /* A file with no SEC_IMAGE view needs a native image to establish
          * the address space. Only the normal LdrLoadDll view is executed. */
         Data->FileOnly = TRUE;
+        Data->Context.Wow64FileOnly =
+            Emulator->Startup.Info.GuestFormat == NT_EMULATOR_FORMAT_PE &&
+            Emulator->Startup.Info.GuestMachine == IMAGE_FILE_MACHINE_I386;
     }
     *Section = Emulator->Section;
     Emulator->Section = NULL;

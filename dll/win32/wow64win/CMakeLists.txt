@@ -1,0 +1,8 @@
+if(NOT ARCH MATCHES "^(amd64|arm64|ia64|i386)$")
+    return()
+endif()
+spec2def(wow64win.dll wow64win.spec)
+add_library(wow64win MODULE wow64win.c ${CMAKE_CURRENT_BINARY_DIR}/wow64win.def)
+set_module_type(wow64win win32dll ENTRYPOINT 0)
+add_importlibs(wow64win ntdll)
+add_dependencies(wow64win psdk)

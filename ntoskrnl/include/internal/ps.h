@@ -229,6 +229,7 @@ typedef struct _PSP_USER_PROCESS_CONTEXT
     SIZE_T HandleCount;
     HANDLE Token;
     UCHAR PriorityClass;
+    BOOLEAN Wow64FileOnly;
     PEPROCESS Process;
 } PSP_USER_PROCESS_CONTEXT, *PPSP_USER_PROCESS_CONTEXT;
 
