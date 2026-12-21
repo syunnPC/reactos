@@ -19,10 +19,66 @@
  */
 
 #include "framebuf.h"
+#if defined(_M_AMD64) || defined(_M_IX86)
+#include <intrin.h>
+#endif
 
 #define FRAMEBUF_HOOKS (HOOK_BITBLT | HOOK_COPYBITS | HOOK_LINETO | HOOK_PAINT | \
                         HOOK_STRETCHBLTROP | HOOK_ALPHABLEND | HOOK_TRANSPARENTBLT | \
                         HOOK_GRADIENTFILL)
+
+/* Write the aperture sequentially, without reading VRAM or touching FP state.
+ * The shadow pitch and screen pitch need not have the same alignment. */
+static __inline VOID
+IntCopyToScreen(PBYTE Dest, const BYTE *Src, SIZE_T Length)
+{
+#if defined(_M_AMD64) || defined(_M_IX86)
+   SIZE_T Count;
+
+   /* The vertical edges of a focus rectangle are one pixel wide. Don't
+    * split each aligned 32-bit pixel into four separate aperture writes. */
+   if (Length == sizeof(ULONG) && !(((ULONG_PTR)Dest | (ULONG_PTR)Src) & 3))
+   {
+      *(volatile ULONG *)Dest = *(const ULONG *)Src;
+      return;
+   }
+
+   while (Length && ((ULONG_PTR)Dest & (sizeof(ULONG_PTR) - 1)))
+   {
+      *Dest++ = *Src++;
+      --Length;
+   }
+
+   Count = Length / sizeof(ULONG_PTR);
+   if (Count)
+   {
+#ifdef _M_AMD64
+      __movsq((PULONG64)Dest, (const ULONG64 *)Src, Count);
+#else
+      __movsd((PULONG)Dest, (const ULONG *)Src, Count);
+#endif
+      Dest += Count * sizeof(ULONG_PTR);
+      Src += Count * sizeof(ULONG_PTR);
+      Length %= sizeof(ULONG_PTR);
+   }
+   while (Length--)
+      *Dest++ = *Src++;
+#else
+   /* Strict-alignment targets may use wide accesses only on aligned rows. */
+   if (!(((ULONG_PTR)Dest | (ULONG_PTR)Src) & 7))
+   {
+      while (Length >= 8)
+      {
+         *(volatile ULONG64 *)Dest = *(const ULONG64 *)Src;
+         Dest += 8;
+         Src += 8;
+         Length -= 8;
+      }
+   }
+   while (Length--)
+      *(volatile BYTE *)Dest++ = *Src++;
+#endif
+}
 
 VOID
 IntFlushRect(PPDEV ppdev, const RECTL *prcl, const CLIPOBJ *pco)
@@ -30,6 +86,7 @@ IntFlushRect(PPDEV ppdev, const RECTL *prcl, const CLIPOBJ *pco)
    SURFOBJ *pso = ppdev->pShadowSurf;
    LONG x1, x2, y1, y2, y;
    SIZE_T Offset, Length;
+   PBYTE Dest, Src;
    ULONG PixelSize = ppdev->BitsPerPixel / 8;
 
    x1 = max(0, min(prcl->left, prcl->right));
@@ -51,11 +108,20 @@ IntFlushRect(PPDEV ppdev, const RECTL *prcl, const CLIPOBJ *pco)
 
    Offset = x1 * PixelSize;
    Length = (x2 - x1) * PixelSize;
-   for (y = y1; y < y2; y++)
+   Dest = (PBYTE)ppdev->ScreenPtr + (SIZE_T)y1 * ppdev->ScreenDelta + Offset;
+   Src = (PBYTE)pso->pvScan0 + (SIZE_T)y1 * pso->lDelta + Offset;
+
+   if (Length == ppdev->ScreenDelta && Length == (ULONG)pso->lDelta)
    {
-      RtlCopyMemory((PBYTE)ppdev->ScreenPtr + (SIZE_T)y * ppdev->ScreenDelta + Offset,
-                    (PBYTE)pso->pvScan0 + (SIZE_T)y * pso->lDelta + Offset,
-                    Length);
+      IntCopyToScreen(Dest, Src, Length * (y2 - y1));
+      return;
+   }
+
+   for (y = y1; y < y2; ++y)
+   {
+      IntCopyToScreen(Dest, Src, Length);
+      Dest += ppdev->ScreenDelta;
+      Src += pso->lDelta;
    }
 }
 

@@ -182,6 +182,30 @@ KeIpiGenericCall(PKIPI_BROADCAST_WORKER Function, ULONG_PTR Argument)
 #if defined(_M_AMD64) || defined(_M_IX86)
 extern volatile LONG KiTbFlushTimeStamp;
 
+typedef struct _KI_TB_RANGE
+{
+    PVOID Base;
+    SIZE_T Count;
+    BOOLEAN KernelSpace;
+} KI_TB_RANGE;
+
+static
+VOID
+KiFlushLocalRange(_In_ const KI_TB_RANGE *Range)
+{
+    SIZE_T i;
+
+    if (Range->Count <= KE_TB_FLUSH_RANGE_LIMIT)
+    {
+        for (i = 0; i < Range->Count; ++i)
+            __invlpg((PUCHAR)Range->Base + (i << PAGE_SHIFT));
+    }
+    else if (Range->KernelSpace)
+        KeFlushCurrentTb();
+    else
+        __writecr3(__readcr3());
+}
+
 #ifdef CONFIG_SMP
 static
 VOID
@@ -189,39 +213,33 @@ NTAPI
 KiFlushTargetTb(
     _In_ PKIPI_CONTEXT Packet,
     _In_ PVOID Unused,
-    _In_ PVOID Address,
+    _In_ PVOID Argument,
     _In_ PVOID Unused2)
 {
-    __invlpg(Address);
-    KiIpiSignalPacketDone(Packet);
-}
-
-static
-VOID
-NTAPI
-KiFlushTargetEntireTb(
-    _In_ PKIPI_CONTEXT Packet,
-    _In_ PVOID Unused,
-    _In_ PVOID Unused2,
-    _In_ PVOID Unused3)
-{
-    KeFlushCurrentTb();
+    KiFlushLocalRange(Argument);
     KiIpiSignalPacketDone(Packet);
 }
 #endif
 
-static
 VOID
-KiFlushTb(
-    _In_ PVOID Address,
-    _In_ BOOLEAN Single,
-    _In_ BOOLEAN AllProcessors)
+NTAPI
+KeFlushRangeTb(
+    _In_ PVOID BaseAddress,
+    _In_ SIZE_T PageCount,
+    _In_ BOOLEAN AllProcessors,
+    _In_ BOOLEAN KernelSpace)
 {
+    KI_TB_RANGE Range = {BaseAddress, PageCount, KernelSpace};
 #ifdef CONFIG_SMP
     PKPRCB Prcb = NULL;
     KIRQL OldIrql = KeGetCurrentIrql();
     KAFFINITY Targets = 0;
+#endif
 
+    if (!PageCount)
+        return;
+
+#ifdef CONFIG_SMP
     /* A sender must remain on this CPU and be able to service incoming IPIs. */
     if (AllProcessors && KeNumberProcessors > 1 && OldIrql < IPI_LEVEL &&
         (__readeflags() & EFLAGS_INTERRUPT_MASK))
@@ -230,18 +248,22 @@ KiFlushTb(
             KeRaiseIrqlToSynchLevel();
         Prcb = KeGetCurrentPrcb();
         Targets = KeActiveProcessors & ~Prcb->SetMember;
+        if (!KernelSpace)
+        {
+            /* Publish the PTE stores before sampling the active set. A CPU
+             * joining after this snapshot loads CR3 after setting its bit. */
+            KeMemoryBarrier();
+            Targets &= PsGetCurrentProcess()->Pcb.ActiveProcessors;
+        }
         if (Targets)
-            KiIpiSendPacket(Targets, Single ? KiFlushTargetTb : KiFlushTargetEntireTb,
-                            NULL, (ULONG_PTR)Address, NULL);
+            KiIpiSendPacket(Targets, KiFlushTargetTb, NULL, (ULONG_PTR)&Range, NULL);
     }
 #endif
 
-    if (Single)
-        __invlpg(Address);
-    else
-        KeFlushCurrentTb();
+    KiFlushLocalRange(&Range);
 
 #ifdef CONFIG_SMP
+    /* The packet references our stack until the last target acknowledges. */
     if (Targets)
         KiIpiStallOnPacketTargets(Prcb);
     if (Prcb && OldIrql < SYNCH_LEVEL)
@@ -255,7 +277,7 @@ KeFlushSingleTb(
     _In_ PVOID Address,
     _In_ BOOLEAN AllProcessors)
 {
-    KiFlushTb(Address, TRUE, AllProcessors);
+    KeFlushRangeTb(Address, 1, AllProcessors, Address >= MmSystemRangeStart);
 }
 
 VOID
@@ -264,7 +286,21 @@ KeFlushEntireTb(
     _In_ BOOLEAN Invalid,
     _In_ BOOLEAN AllProcessors)
 {
-    KiFlushTb(NULL, FALSE, AllProcessors);
+    KeFlushRangeTb(NULL, KE_TB_FLUSH_RANGE_LIMIT + 1, AllProcessors, TRUE);
     InterlockedIncrement(&KiTbFlushTimeStamp);
+}
+#elif defined(_M_ARM)
+VOID
+NTAPI
+KeFlushRangeTb(
+    _In_ PVOID BaseAddress,
+    _In_ SIZE_T PageCount,
+    _In_ BOOLEAN AllProcessors,
+    _In_ BOOLEAN KernelSpace)
+{
+    UNREFERENCED_PARAMETER(BaseAddress);
+    UNREFERENCED_PARAMETER(KernelSpace);
+    if (PageCount)
+        KeFlushEntireTb(TRUE, AllProcessors);
 }
 #endif

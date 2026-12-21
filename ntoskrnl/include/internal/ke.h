@@ -836,6 +836,16 @@ VOID
 NTAPI
 KeFlushCurrentTb(VOID);
 
+/* A user range belongs to the currently attached process. */
+#define KE_TB_FLUSH_RANGE_LIMIT 32
+VOID
+NTAPI
+KeFlushRangeTb(
+    _In_ PVOID BaseAddress,
+    _In_ SIZE_T PageCount,
+    _In_ BOOLEAN AllProcessors,
+    _In_ BOOLEAN KernelSpace);
+
 BOOLEAN
 NTAPI
 KeInvalidateAllCaches(VOID);

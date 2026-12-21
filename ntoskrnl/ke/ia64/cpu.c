@@ -227,6 +227,26 @@ KiFlushLocalTb(_In_ ULONG_PTR Argument)
 
 VOID
 NTAPI
+KeFlushRangeTb(PVOID BaseAddress, SIZE_T PageCount, BOOLEAN AllProcessors, BOOLEAN KernelSpace)
+{
+    /* The physical walker must see the cleared PTEs before the purge. */
+    KeMemoryBarrier();
+    UNREFERENCED_PARAMETER(KernelSpace);
+    if (PageCount > KE_TB_FLUSH_RANGE_LIMIT)
+    {
+        KeFlushEntireTb(TRUE, AllProcessors);
+        return;
+    }
+
+    while (PageCount--)
+    {
+        KeFlushSingleTb(BaseAddress, AllProcessors);
+        BaseAddress = (PUCHAR)BaseAddress + PAGE_SIZE;
+    }
+}
+
+VOID
+NTAPI
 KeFlushEntireTb(BOOLEAN Invalid, BOOLEAN AllProcessors)
 {
     UNREFERENCED_PARAMETER(Invalid);

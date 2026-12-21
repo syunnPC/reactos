@@ -25,8 +25,22 @@
 static VOID
 IntUpdatePointer(PPDEV ppdev, const RECTL *NewRect, RECTL *prcl)
 {
-   IntFlushRect(ppdev, &ppdev->PointerRect, NULL);
-   IntFlushRect(ppdev, NewRect, NULL);
+   const RECTL *Old = &ppdev->PointerRect;
+
+   /* EngMovePointer has already restored and redrawn the shadow. Combine
+    * overlapping positions without copying the gap on a long movement. */
+   if (Old->left < NewRect->right && Old->right > NewRect->left &&
+       Old->top < NewRect->bottom && Old->bottom > NewRect->top)
+   {
+      RECTL Dirty = {min(Old->left, NewRect->left), min(Old->top, NewRect->top),
+                     max(Old->right, NewRect->right), max(Old->bottom, NewRect->bottom)};
+      IntFlushRect(ppdev, &Dirty, NULL);
+   }
+   else
+   {
+      IntFlushRect(ppdev, Old, NULL);
+      IntFlushRect(ppdev, NewRect, NULL);
+   }
    ppdev->PointerRect = *NewRect;
    if (prcl)
       *prcl = *NewRect;

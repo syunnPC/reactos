@@ -277,11 +277,12 @@ MiDeleteSystemPageableVm(IN PMMPTE PointerPte,
                          IN ULONG Flags,
                          OUT PPFN_NUMBER ValidPages)
 {
+    PMMPTE FirstPte = NULL;
     PFN_COUNT ActualPages = 0;
     PETHREAD CurrentThread = PsGetCurrentThread();
     PMMPFN Pfn1, Pfn2;
     PFN_NUMBER PageFrameIndex, PageTableIndex;
-    KIRQL OldIrql;
+    KIRQL OldIrql = PASSIVE_LEVEL;
     ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
 
     /* Lock the system working set */
@@ -310,21 +311,18 @@ MiDeleteSystemPageableVm(IN PMMPTE PointerPte,
                 PageTableIndex = Pfn1->u4.PteFrame;
                 Pfn2 = MiGetPfnEntry(PageTableIndex);
 
-                /* Lock the PFN database */
-                OldIrql = MiAcquirePfnLock();
+                if (!FirstPte)
+                {
+                    OldIrql = MiAcquirePfnLock();
+                    FirstPte = PointerPte;
+                }
 
-                /* Delete it the page */
+                MI_ERASE_PTE(PointerPte);
                 MI_SET_PFN_DELETED(Pfn1);
                 MiDecrementShareCount(Pfn1, PageFrameIndex);
 
                 /* Decrement the page table too */
                 MiDecrementShareCount(Pfn2, PageTableIndex);
-
-                /* Release the PFN database */
-                MiReleasePfnLock(OldIrql);
-
-                /* Destroy the PTE */
-                MI_ERASE_PTE(PointerPte);
             }
             else
             {
@@ -352,13 +350,20 @@ MiDeleteSystemPageableVm(IN PMMPTE PointerPte,
         /* Keep going */
         PointerPte++;
         PageCount--;
+
+        /* Retire translations before allowing PFN reuse. Stop at a page
+         * table boundary, where touching the next PTE could fault. */
+        if (FirstPte && (!PageCount || MiIsPteOnPdeBoundary(PointerPte) ||
+                         PointerPte - FirstPte == KE_TB_FLUSH_RANGE_LIMIT))
+        {
+            KeFlushRangeTb(MiPteToAddress(FirstPte), PointerPte - FirstPte, TRUE, TRUE);
+            MiReleasePfnLock(OldIrql);
+            FirstPte = NULL;
+        }
     }
 
     /* Release the working set */
     MiUnlockWorkingSet(CurrentThread, &MmSystemCacheWs);
-
-    /* Flush the entire TLB */
-    KeFlushEntireTb(TRUE, TRUE);
 
     /* Done */
     return ActualPages;
@@ -538,7 +543,7 @@ MiDeletePte(IN PMMPTE PointerPte,
     }
 
     /* Flush the TLB */
-    KeInvalidateTlbEntry(VirtualAddress);
+    KeFlushRangeTb(VirtualAddress, 1, TRUE, VirtualAddress >= MmSystemRangeStart);
 }
 
 VOID
@@ -2418,11 +2423,7 @@ MiProtectVirtualMemory(IN PEPROCESS Process,
                     MiDecrementShareCount(Pfn1, PFN_FROM_PTE(&PteContents));
                     // FIXME: remove the page from the WS
                     MI_WRITE_INVALID_PTE(PointerPte, PteContents);
-#ifdef CONFIG_SMP
-                    // FIXME: Should invalidate entry in every CPU TLB
-                    ASSERT(KeNumberProcessors == 1);
-#endif
-                    KeInvalidateTlbEntry(MiPteToAddress(PointerPte));
+                    KeFlushRangeTb(MiPteToAddress(PointerPte), 1, TRUE, FALSE);
 
                     /* We are done for this PTE */
                     MiReleasePfnLock(OldIrql);
@@ -2602,7 +2603,10 @@ MiProcessValidPteList(IN PMMPTE *ValidPteList,
     // All the PTEs have been dereferenced and made invalid, flush the TLB now
     // and then release the PFN lock
     //
-    KeFlushEntireTb(TRUE, TRUE);
+    /* The list is ordered but may contain holes. Cover the whole span. */
+    if (Count)
+        KeFlushRangeTb(MiPteToAddress(ValidPteList[0]),
+                       ValidPteList[Count - 1] - ValidPteList[0] + 1, TRUE, FALSE);
     MiReleasePfnLock(OldIrql);
 }
 

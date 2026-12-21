@@ -22,6 +22,30 @@ KdpPortLock(VOID)
     KiAcquireSpinLock(&KdpDebuggerLock);
 }
 
+#ifdef _M_AMD64
+static BOOLEAN
+KdpTryPortLock(VOID)
+{
+    /* KdPollBreakIn has interrupts disabled, even when invoked at boot
+     * below DISPATCH_LEVEL. Keep CR8 unchanged across serial port I/O. */
+    ASSERT(!(__readeflags() & EFLAGS_INTERRUPT_MASK));
+#if defined(CONFIG_SMP) || DBG
+    if (KdpDebuggerLock)
+        return FALSE;
+#endif
+#ifdef CONFIG_SMP
+    if (InterlockedBitTestAndSet((PLONG)&KdpDebuggerLock, 0))
+        return FALSE;
+#endif
+    KeMemoryBarrierWithoutFence();
+#if DBG
+    /* Match KxReleaseSpinLock's ownership check in KdpPortUnlock. */
+    KdpDebuggerLock = (KSPIN_LOCK)KeGetCurrentThread() | 1;
+#endif
+    return TRUE;
+}
+#endif
+
 VOID
 NTAPI
 KdpPortUnlock(VOID)
@@ -97,8 +121,10 @@ KdPollBreakIn(VOID)
 
             /* Try to acquire the lock */
             KeRaiseIrql(HIGH_LEVEL, &OldIrql);
-#endif
             if (KeTryToAcquireSpinLockAtDpcLevel(&KdpDebuggerLock))
+#else
+            if (KdpTryPortLock())
+#endif
             {
                 /* Now get a packet */
                 if (KdReceivePacket(PACKET_TYPE_KD_POLL_BREAKIN,

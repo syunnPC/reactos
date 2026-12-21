@@ -37,6 +37,69 @@ MI_PFN_CACHE_ATTRIBUTE MiPlatformCacheAttributes[2][MmMaximumCacheType] =
     {MiNonCached,MiCached,MiWriteCombined,MiCached,MiNonCached,MiWriteCombined},
 };
 
+#if defined(_M_IX86) || defined(_M_AMD64)
+static ULONG_PTR NTAPI
+MiFlushLegacyCache(ULONG_PTR Unused)
+{
+    UNREFERENCED_PARAMETER(Unused);
+    KeInvalidateAllCaches();
+    return 0;
+}
+
+/* A newly reserved system PTE has no live translation. For RAM changing
+ * from WB to UC/WC, flush the old cache lines through a private WB mapping
+ * before installing the new type. Never access a device BAR as normal RAM.
+ * As with MmMapIoSpace generally, the caller must own the physical range
+ * and retire conflicting mappings before requesting a different type. */
+static VOID
+MiPrepareNonCachedMapping(PMMPTE PointerPte, PFN_NUMBER Pfn, PFN_COUNT Count)
+{
+    MMPTE TempPte = ValidKernelPteLocal;
+    PMMPFN Page;
+    ULONG Offset, LineSize = 0;
+    int Info[4];
+    KIRQL OldIrql;
+    PUCHAR Address = MiPteToAddress(PointerPte);
+
+    for (; Count; --Count, ++Pfn)
+    {
+        Page = MiGetPfnEntry(Pfn);
+        if (!Page || Page->u3.e1.CacheAttribute != MiCached)
+            continue;
+
+        if (!LineSize)
+        {
+            __cpuid(Info, 1);
+            LineSize = ((Info[1] >> 8) & 0xFF) * 8;
+            if (!(Info[3] & (1 << 19)) || !LineSize)
+            {
+                KeIpiGenericCall(MiFlushLegacyCache, 0);
+                return;
+            }
+        }
+
+        /* This slot has not been published. Only this processor can use
+         * its temporary translation, so a local invalidation suffices. */
+        OldIrql = KeRaiseIrqlToDpcLevel();
+        MI_MAKE_PTE_CACHED(&TempPte);
+        MiSetPfnForValidPte(&TempPte, Pfn);
+        MI_WRITE_VALID_PTE(PointerPte, TempPte);
+        for (Offset = 0; Offset < PAGE_SIZE; Offset += LineSize)
+        {
+#ifdef _MSC_VER
+            _mm_clflush(Address + Offset);
+#else
+            __asm__ __volatile__("clflush %0" :: "m"(Address[Offset]) : "memory");
+#endif
+        }
+        KeMemoryBarrier();
+        MI_ERASE_PTE(PointerPte);
+        __invlpg(Address);
+        KeLowerIrql(OldIrql);
+    }
+}
+#endif
+
 /* PUBLIC FUNCTIONS ***********************************************************/
 
 /*
@@ -103,16 +166,14 @@ MmMapIoSpace(IN PHYSICAL_ADDRESS PhysicalAddress,
     if (!PointerPte) return NULL;
     BaseAddress = MiPteToAddress(PointerPte);
 
-    //
-    // Check if this is uncached
-    //
     if (CacheAttribute != MiCached)
     {
-        //
-        // Flush all caches
-        //
+#if defined(_M_IX86) || defined(_M_AMD64)
+        MiPrepareNonCachedMapping(PointerPte, Pfn, PageCount);
+#else
         KeFlushEntireTb(TRUE, TRUE);
         KeInvalidateAllCaches();
+#endif
     }
 
     //
@@ -160,13 +221,10 @@ MmMapIoSpace(IN PHYSICAL_ADDRESS PhysicalAddress,
             break;
     }
 
-    //
-    // Sanity check and re-flush
-    //
-    Pfn = (PFN_NUMBER)(PhysicalAddress.QuadPart >> PAGE_SHIFT);
-    ASSERT((Pfn1 == MiGetPfnEntry(Pfn)) || (Pfn1 == NULL));
+#if !defined(_M_IX86) && !defined(_M_AMD64)
     KeFlushEntireTb(TRUE, TRUE);
     KeInvalidateAllCaches();
+#endif
 
     //
     // Do the mapping
@@ -194,7 +252,6 @@ NTAPI
 MmUnmapIoSpace(IN PVOID BaseAddress,
                IN SIZE_T NumberOfBytes)
 {
-    PFN_NUMBER Pfn;
     PFN_COUNT PageCount;
     PMMPTE PointerPte;
 
@@ -208,31 +265,8 @@ MmUnmapIoSpace(IN PVOID BaseAddress,
     //
     PageCount = ADDRESS_AND_SIZE_TO_SPAN_PAGES(BaseAddress, NumberOfBytes);
 
-    //
-    // Get the PTE and PFN
-    //
+    /* Release clears and invalidates the mappings before recycling them. */
     PointerPte = MiAddressToPte(BaseAddress);
-    Pfn = MiGetPfnFromValidPte(*PointerPte);
-
-    //
-    // Is this an I/O mapping?
-    //
-    if (!MiGetPfnEntry(Pfn))
-    {
-        //
-        // Destroy the PTE
-        //
-        RtlZeroMemory(PointerPte, PageCount * sizeof(MMPTE));
-
-        //
-        // Blow the TLB
-        //
-        KeFlushEntireTb(TRUE, TRUE);
-    }
-
-    //
-    // Release the PTEs
-    //
     MiReleaseSystemPtes(PointerPte, PageCount, 0);
 }
 

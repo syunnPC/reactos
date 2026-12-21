@@ -83,10 +83,8 @@ HalpInitializeTsc(VOID)
     /* Set the calibration ISR */
     KeRegisterInterruptHandler(APIC_CLOCK_VECTOR, TscCalibrationISR);
 
-    /* Reset TSC value to 0 */
-    __writemsr(MSR_RDTSC, 0);
-
-    /* Enable the timer interrupt */
+    /* Regression uses deltas from the first sample. Resetting just the
+     * BSP's TSC would skew performance counters after thread migration. */
     HalEnableSystemInterrupt(APIC_CLOCK_VECTOR, CLOCK_LEVEL, Latched);
 
     /* Read register C, so that the next interrupt can happen */
@@ -124,7 +122,7 @@ HalpCalibrateStallExecution(VOID)
 
     HalpInitializeTsc();
 
-    KeGetPcr()->StallScaleFactor = (ULONG)(HalpCpuClockFrequency.QuadPart / 1000000);
+    KeGetPcr()->StallScaleFactor = (ULONG)((HalpCpuClockFrequency.QuadPart + 999999) / 1000000);
 }
 
 /* PUBLIC FUNCTIONS ***********************************************************/
@@ -155,16 +153,15 @@ VOID
 NTAPI
 KeStallExecutionProcessor(ULONG MicroSeconds)
 {
-    ULONG64 StartTime, EndTime;
+    ULONG64 StartTime, Cycles;
 
     /* Get the initial time */
     StartTime = __rdtsc();
 
-    /* Calculate the ending time */
-    EndTime = StartTime + KeGetPcr()->StallScaleFactor * MicroSeconds;
-
-    /* Loop until time is elapsed */
-    while (__rdtsc() < EndTime);
+    /* Widen before multiplying and tolerate a TSC wrap. */
+    Cycles = (ULONG64)KeGetPcr()->StallScaleFactor * MicroSeconds;
+    while (__rdtsc() - StartTime < Cycles)
+        YieldProcessor();
 }
 
 VOID

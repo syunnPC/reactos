@@ -1978,7 +1978,7 @@ MiFlushTbAndCapture(IN PMMVAD FoundVad,
     // Flush the TLB
     //
     ASSERT(PreviousPte.u.Hard.Valid == 1);
-    KeInvalidateTlbEntry(MiPteToAddress(PointerPte));
+    KeFlushRangeTb(MiPteToAddress(PointerPte), 1, TRUE, FALSE);
     ASSERT(PreviousPte.u.Hard.Valid == 1);
 
     if (UpdateDirty && MI_IS_PAGE_DIRTY(&PreviousPte))
@@ -2011,18 +2011,17 @@ MiRemoveMappedPtes(IN PVOID BaseAddress,
                    IN PCONTROL_AREA ControlArea,
                    IN PMMSUPPORT Ws)
 {
-    PMMPTE PointerPte, ProtoPte;//, FirstPte;
+    PMMPTE PointerPte, ProtoPte, FirstPte = NULL;
     PMMPDE PointerPde, SystemMapPde;
     PMMPFN Pfn1, Pfn2;
     MMPTE PteContents;
-    KIRQL OldIrql;
+    KIRQL OldIrql = PASSIVE_LEVEL;
     DPRINT("Removing mapped view at: 0x%p\n", BaseAddress);
 
     ASSERT(Ws == NULL);
 
     /* Get the PTE and loop each one */
     PointerPte = MiAddressToPte(BaseAddress);
-    //FirstPte = PointerPte;
     while (NumberOfPtes)
     {
         /* Check if the PTE is already valid */
@@ -2036,7 +2035,11 @@ MiRemoveMappedPtes(IN PVOID BaseAddress,
             PointerPde = MiPteToPde(PointerPte);
 
             /* Lock the PFN database and make sure this isn't a mapped file */
-            OldIrql = MiAcquirePfnLock();
+            if (!FirstPte)
+            {
+                OldIrql = MiAcquirePfnLock();
+                FirstPte = PointerPte;
+            }
             ASSERT(((Pfn1->u3.e1.PrototypePte) && (Pfn1->OriginalPte.u.Soft.Prototype)) == 0);
 
             /* Mark the page as modified accordingly */
@@ -2059,17 +2062,23 @@ MiRemoveMappedPtes(IN PVOID BaseAddress,
 #endif
             }
 
-#if defined(_M_ARM64) || defined(_M_IA64)
             MI_ERASE_PTE(PointerPte);
-#endif
             /* Dereference the PDE and the PTE */
             Pfn2 = MiGetPfnEntry(PFN_FROM_PTE(PointerPde));
             MiDecrementShareCount(Pfn2, PFN_FROM_PTE(PointerPde));
             DBG_UNREFERENCED_LOCAL_VARIABLE(Pfn2);
             MiDecrementShareCount(Pfn1, PFN_FROM_PTE(&PteContents));
 
-            /* Release the PFN lock */
-            MiReleasePfnLock(OldIrql);
+            /* Never hold the PFN lock across a fault on the next page
+             * table or prototype. Finish the purge before PFN reuse. */
+            if (NumberOfPtes == 1 || MiIsPteOnPdeBoundary(PointerPte + 1) ||
+                PointerPte - FirstPte + 1 == KE_TB_FLUSH_RANGE_LIMIT ||
+                !PointerPte[1].u.Hard.Valid)
+            {
+                KeFlushRangeTb(MiPteToAddress(FirstPte), PointerPte - FirstPte + 1, TRUE, TRUE);
+                MiReleasePfnLock(OldIrql);
+                FirstPte = NULL;
+            }
         }
         else
         {
@@ -2085,21 +2094,13 @@ MiRemoveMappedPtes(IN PVOID BaseAddress,
                 /* We don't support anything else atm */
                 ASSERT(ProtoPte->u.Long == 0);
             }
-        }
-
-        /* Valid mappings were invalidated before releasing the PFN. */
-#if defined(_M_ARM64) || defined(_M_IA64)
-        if (!PteContents.u.Hard.Valid)
-#endif
             PointerPte->u.Long = 0;
+        }
 
         /* Move to the next PTE */
         PointerPte++;
         NumberOfPtes--;
     }
-
-    /* Flush the TLB */
-    KeFlushEntireTb(TRUE, TRUE);
 
     /* Acquire the PFN lock */
     OldIrql = MiAcquirePfnLock();

@@ -62,7 +62,7 @@ MiProtectFreeNonPagedPool(IN PVOID VirtualAddress,
     } while (++PointerPte < LastPte);
 
     /* Flush the TLB */
-    KeFlushEntireTb(TRUE, TRUE);
+    KeFlushRangeTb(VirtualAddress, PageCount, TRUE, TRUE);
 }
 
 BOOLEAN
@@ -648,11 +648,7 @@ MiAllocatePoolPages(IN POOL_TYPE PoolType,
         //
         BaseVa = (PVOID)((ULONG_PTR)MmPagedPoolStart + (i << PAGE_SHIFT));
 
-        //
-        // Flush the TLB
-        //
-        KeFlushEntireTb(TRUE, TRUE);
-
+        /* MiDeleteSystemPageableVm invalidates translations at free time. */
         /* Setup a demand-zero writable PTE */
         MI_MAKE_SOFTWARE_PTE(&TempPte, MM_READWRITE);
 

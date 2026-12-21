@@ -65,23 +65,26 @@ MouseSafetyOnDrawStart(
         return FALSE;
     }
 
-    if (HazardX1 > HazardX2)
+    /* LineTo supplies its endpoints. Include the starting pixel of a
+     * descending or axis-aligned line, even when one dimension is zero. */
+    if (HazardX1 == HazardX2 && HazardY1 == HazardY2)
+        return TRUE;
+    if (HazardX1 >= HazardX2)
     {
         tmp = HazardX2;
-        HazardX2 = HazardX1;
+        HazardX2 = HazardX1 < MAXLONG ? HazardX1 + 1 : MAXLONG;
         HazardX1 = tmp;
     }
-    if (HazardY1 > HazardY2)
+    if (HazardY1 >= HazardY2)
     {
         tmp = HazardY2;
-        HazardY2 = HazardY1;
+        HazardY2 = HazardY1 < MAXLONG ? HazardY1 + 1 : MAXLONG;
         HazardY1 = tmp;
     }
 
-    if (pgp->Exclude.right >= HazardX1
-        && pgp->Exclude.left <= HazardX2
-        && pgp->Exclude.bottom >= HazardY1
-        && pgp->Exclude.top <= HazardY2)
+    /* Right and bottom are exclusive. */
+    if (pgp->Exclude.right > HazardX1 && pgp->Exclude.left < HazardX2 &&
+        pgp->Exclude.bottom > HazardY1 && pgp->Exclude.top < HazardY2)
     {
         ppdev->SafetyRemoveLevel = ppdev->SafetyRemoveCount;
         if (ppdev->flFlags & PDEV_HARDWARE_POINTER)

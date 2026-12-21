@@ -165,13 +165,15 @@ MiMapLockedPagesInUserSpace(
     ASSERT(Vad->EndingVpn >= Vad->StartingVpn);
     MiInsertVad((PMMVAD)Vad, &Process->VadRoot);
 
-    /* Check if this is uncached */
+#if !defined(_M_IX86) && !defined(_M_AMD64)
+    /* x86 maps locked RAM with its existing PFN cache attribute below. */
     if (CacheAttribute != MiCached)
     {
         /* Flush all caches */
         KeFlushEntireTb(TRUE, TRUE);
         KeInvalidateAllCaches();
     }
+#endif
 
     PointerPte = MiAddressToPte(BaseAddress);
     while (NumberOfPages != 0 &&
@@ -295,6 +297,7 @@ MiUnmapLockedPagesInUserSpace(
 {
     PEPROCESS Process = PsGetCurrentProcess();
     PETHREAD Thread = PsGetCurrentThread();
+    PVOID FirstPage = PAGE_ALIGN(BaseAddress);
     PMMVAD Vad;
     PMMPTE PointerPte;
     PMMPDE PointerPde;
@@ -360,7 +363,7 @@ MiUnmapLockedPagesInUserSpace(
         MdlPages++;
     }
 
-    KeFlushProcessTb();
+    KeFlushRangeTb(FirstPage, PointerPte - MiAddressToPte(FirstPage), TRUE, FALSE);
     MiReleasePfnLock(OldIrql);
     MiUnlockProcessWorkingSetUnsafe(Process, Thread);
     MmUnlockAddressSpace(&Process->Vm);
@@ -1829,7 +1832,7 @@ MmUnmapReservedMapping(
     RtlZeroMemory(PointerPte, PageCount * sizeof(MMPTE));
 
     // Flush the TLB
-    KeFlushEntireTb(TRUE, TRUE);
+    KeFlushRangeTb(MiPteToAddress(PointerPte), PageCount, TRUE, TRUE);
 
     // Remove flags
     Mdl->MdlFlags &= ~(MDL_MAPPED_TO_SYSTEM_VA |

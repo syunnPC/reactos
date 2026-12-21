@@ -854,6 +854,11 @@ AppCpuInit:
     /* Initialize the Processor with HAL */
     HalInitializeProcessor(Cpu, KeLoaderBlock);
 
+    /* HalInitializeProcessor resets every PCR to INITIAL_STALL_COUNT.
+     * The BSP finished calibrating the shared TSC before starting APs. */
+    if (Cpu)
+        KeGetPcr()->StallScaleFactor = CONTAINING_RECORD(KiProcessorBlock[0], KIPCR, PrcbData)->StallScaleFactor;
+
     /* Check if this is the boot CPU */
     if (!Cpu)
     {

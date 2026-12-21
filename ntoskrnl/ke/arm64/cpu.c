@@ -179,6 +179,25 @@ KiRestoreProcessorControlState(
 
 VOID
 NTAPI
+KeFlushRangeTb(PVOID BaseAddress, SIZE_T PageCount, BOOLEAN AllProcessors, BOOLEAN KernelSpace)
+{
+    /* Shared translation identifiers require architectural broadcast purges. */
+    UNREFERENCED_PARAMETER(KernelSpace);
+    if (PageCount > KE_TB_FLUSH_RANGE_LIMIT)
+    {
+        KeFlushEntireTb(TRUE, AllProcessors);
+        return;
+    }
+
+    while (PageCount--)
+    {
+        KeArm64FlushTbEntry(BaseAddress);
+        BaseAddress = (PUCHAR)BaseAddress + PAGE_SIZE;
+    }
+}
+
+VOID
+NTAPI
 KeFlushEntireTb(BOOLEAN Invalid, BOOLEAN AllProcessors)
 {
     if (AllProcessors)

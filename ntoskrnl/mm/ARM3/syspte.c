@@ -231,13 +231,6 @@ MiReserveAlignedSystemPtes(IN ULONG NumberOfPtes,
     KeReleaseQueuedSpinLock(LockQueueSystemSpaceLock, OldIrql);
 
     //
-    // Flush the TLB
-    //
-#ifndef MiUnmapPages
-    KeFlushProcessTb();
-#endif
-
-    //
     // Return the reserved PTEs
     //
     return ReturnPte;
@@ -281,11 +274,9 @@ MiReleaseSystemPtes(IN PMMPTE StartingPte,
     //
     // Zero PTEs
     //
-#ifdef MiUnmapPages
-    MiUnmapPages(StartingPte, NumberOfPtes);
-#else
     RtlZeroMemory(StartingPte, NumberOfPtes * sizeof(MMPTE));
-#endif
+    /* Finish invalidation before the allocator can publish these slots. */
+    KeFlushRangeTb(MiPteToAddress(StartingPte), NumberOfPtes, TRUE, TRUE);
 
     //
     // Acquire the System PTE lock

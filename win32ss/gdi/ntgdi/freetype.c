@@ -6609,7 +6609,7 @@ IntGetTextDisposition(
         {
             ++i;
             if (i >= Count)
-                return TRUE;
+                break;
 
             ch1 = *String++;
             if (IS_LOW_SURROGATE(ch1))
@@ -6664,6 +6664,116 @@ IntGetTextDisposition(
     return TRUE;
 }
 
+typedef struct _TEXT_MASK
+{
+    FT_BitmapGlyph Glyph;
+    RECTL Rect;
+    POINTL Origin;
+} TEXT_MASK;
+
+/* Each lookup promotes or inserts one glyph in the LRU. Drain before a
+ * cached bitmap can be evicted, or before releasing the FreeType lock. */
+#define TEXT_BATCH_LIMIT (MAX_FONT_CACHE / 2)
+
+/* Protected by g_FreeTypeLock, including the synchronous CopyBits calls.
+ * Reusing the pixels avoids allocating and freeing multiple pool pages
+ * (and shooting down their system translations) for every short string. */
+static TEXT_MASK g_TextMasks[TEXT_BATCH_LIMIT];
+static DECLSPEC_ALIGN(64) BYTE g_TextPixels[64 * 1024];
+
+static BOOL
+IntDrawTextBatch(PDC dc, TEXT_MASK *Masks, ULONG Count, RECTL *Background,
+                 XLATEOBJ *RgbToDst, XLATEOBJ *DstToRgb)
+{
+    SURFOBJ *Dest = &dc->dclevel.pSurface->SurfObj, *Output = Dest;
+    SURFACE Mask = {0};
+    PSURFACE Temp = NULL;
+    CLIPOBJ *Clip = (CLIPOBJ *)&dc->co;
+    RECTL Bounds = *Background, Local;
+    POINTL Offset = {0, 0};
+    ULONG i;
+    BOOL Result = TRUE;
+
+    ASSERT_FREETYPE_LOCK_HELD();
+    for (i = 0; i < Count; ++i)
+        RECTL_bUnionRect(&Bounds, &Bounds, &Masks[i].Rect);
+    if (RECTL_bIsEmptyRect(&Bounds))
+        return TRUE;
+
+    if (dc->dctype == DCTYPE_DIRECT)
+        MouseSafetyOnDrawStart(dc->ppdev, Bounds.left, Bounds.top, Bounds.right, Bounds.bottom);
+
+    /* Bound the scratch allocation for sparse or widely spaced glyphs.
+     * The DC device lock protects the whole read/modify/write operation. */
+    if (Dest->iType != STYPE_BITMAP && Count &&
+        (ULONGLONG)(Bounds.right - Bounds.left) * (Bounds.bottom - Bounds.top) <= 1024 * 1024)
+    {
+        Local.left = Local.top = 0;
+        Local.right = Bounds.right - Bounds.left;
+        Local.bottom = Bounds.bottom - Bounds.top;
+        /* Four bytes per pixel also covers aligned lower-depth scanlines. */
+        if (Local.right * Local.bottom <= sizeof(g_TextPixels) / 4)
+            Temp = SURFACE_AllocSurface(STYPE_BITMAP, Local.right, Local.bottom,
+                                        Dest->iBitmapFormat, BMF_TOPDOWN, 0,
+                                        sizeof(g_TextPixels), g_TextPixels);
+        else
+            Temp = SURFACE_AllocSurface(STYPE_BITMAP, Local.right, Local.bottom,
+                                        Dest->iBitmapFormat, BMF_TOPDOWN, 0, 0, NULL);
+        if (Temp && !EngCopyBits(&Temp->SurfObj, Dest, NULL, NULL, &Local, (PPOINTL)&Bounds))
+        {
+            GDIOBJ_vDeleteObject(&Temp->BaseObject);
+            Temp = NULL;
+        }
+        if (Temp)
+        {
+            Output = &Temp->SurfObj;
+            Offset.x = -Bounds.left;
+            Offset.y = -Bounds.top;
+            /* Apply the original, possibly complex, clip on copy-back. */
+            Clip = NULL;
+        }
+    }
+
+    if (!RECTL_bIsEmptyRect(Background))
+    {
+        Local = *Background;
+        RECTL_vOffsetRect(&Local, Offset.x, Offset.y);
+        Result = IntEngBitBlt(Output, NULL, NULL, Clip, NULL, &Local, NULL, NULL,
+                              &dc->eboBackground.BrushObject, &g_PointZero,
+                              ROP4_FROM_INDEX(R3_OPINDEX_PATCOPY));
+        RECTL_vSetEmptyRect(Background);
+    }
+
+    /* IntEngMaskBlt consumes this read-only bitmap synchronously. A full
+     * SURFACE supplies the engine flags without creating a GDI handle. */
+    Mask.SurfObj.iType = STYPE_BITMAP;
+    Mask.SurfObj.iBitmapFormat = BMF_8BPP;
+    Mask.SurfObj.fjBitmap = BMF_TOPDOWN;
+    for (i = 0; i < Count; ++i)
+    {
+        FT_Bitmap *Bits = &Masks[i].Glyph->bitmap;
+        Mask.SurfObj.pvScan0 = Mask.SurfObj.pvBits = Bits->buffer;
+        Mask.SurfObj.lDelta = Bits->pitch;
+        Mask.SurfObj.sizlBitmap.cx = Bits->width;
+        Mask.SurfObj.sizlBitmap.cy = Bits->rows;
+        Local = Masks[i].Rect;
+        RECTL_vOffsetRect(&Local, Offset.x, Offset.y);
+        if (!IntEngMaskBlt(Output, &Mask.SurfObj, Clip, RgbToDst, DstToRgb,
+                           &Local, &Masks[i].Origin, &dc->eboText.BrushObject, &g_PointZero))
+            Result = FALSE;
+    }
+
+    if (Temp)
+    {
+        if (!EngCopyBits(Dest, Output, (CLIPOBJ *)&dc->co, NULL, &Bounds, &g_PointZero))
+            Result = FALSE;
+        GDIOBJ_vDeleteObject(&Temp->BaseObject);
+    }
+    if (dc->dctype == DCTYPE_DIRECT)
+        MouseSafetyOnDrawEnd(dc->ppdev);
+    return Result;
+}
+
 BOOL
 APIENTRY
 IntExtTextOutW(
@@ -6684,15 +6794,18 @@ IntExtTextOutW(
      */
 
     PDC_ATTR pdcattr;
-    SURFOBJ *psoDest, *psoGlyph;
+    SURFOBJ *psoDest;
     SURFACE *psurf;
     INT glyph_index, i;
     FT_Face face;
     FT_BitmapGlyph realglyph;
     LONGLONG X64, Y64, RealXStart64, RealYStart64, DeltaX64, DeltaY64;
     ULONG previous;
-    RECTL DestRect, MaskRect;
-    HBITMAP hbmGlyph;
+    RECTL DestRect = {0}, ClipBounds, GlyphClip, Background = {0};
+    RECT Empty = {0};
+    TEXT_MASK *Masks = g_TextMasks;
+    ULONG BatchSize = 1, MaskCount = 0, Lookups = 0;
+    BOOL ExtraSafety = FALSE, HaveGlyph = FALSE;
     SIZEL glyphSize;
     FONTOBJ *FontObj;
     PFONTGDI FontGDI;
@@ -6702,7 +6815,7 @@ IntExtTextOutW(
     PMATRIX pmxWorldToDevice;
     FT_Vector delta, vecAscent64, vecDescent64, vec;
     LOGFONTW *plf;
-    BOOL use_kerning, bResult, DoBreak;
+    BOOL use_kerning, bResult;
     FONT_CACHE_ENTRY Cache;
     FT_Matrix mat;
     BOOL bNoTransform;
@@ -6728,7 +6841,9 @@ IntExtTextOutW(
                                Dx);
     }
 
-    DC_vPrepareDCsForBlit(dc, NULL, NULL, NULL);
+    /* Take the device lock now. Exclude the pointer once the exact
+     * drawing bounds are known, instead of using the entire DC. */
+    DC_vPrepareDCsForBlit(dc, &Empty, NULL, NULL);
 
     if (!dc->dclevel.pSurface)
     {
@@ -6753,11 +6868,13 @@ IntExtTextOutW(
     RealXStart64 = ((LONGLONG)Start.x + dc->ptlDCOrig.x) << 6;
     RealYStart64 = ((LONGLONG)Start.y + dc->ptlDCOrig.y) << 6;
 
-    MaskRect.left = 0;
-    MaskRect.top = 0;
-
     psurf = dc->dclevel.pSurface;
     psoDest = &psurf->SurfObj;
+    ClipBounds.left = ClipBounds.top = 0;
+    ClipBounds.right = psoDest->sizlBitmap.cx;
+    ClipBounds.bottom = psoDest->sizlBitmap.cy;
+    RECTL_bIntersectRect(&ClipBounds, &ClipBounds, &dc->co.rclBounds);
+    GlyphClip = ClipBounds;
 
     if (pdcattr->iGraphicsMode == GM_ADVANCED)
         pmxWorldToDevice = DC_pmxWorldToDevice(dc);
@@ -6778,10 +6895,9 @@ IntExtTextOutW(
 
     if (lprc && (fuOptions & ETO_OPAQUE))
     {
-        IntEngFillBox(dc,
-                      lprc->left, lprc->top,
-                      lprc->right - lprc->left, lprc->bottom - lprc->top,
-                      &dc->eboBackground.BrushObject);
+        Background = *lprc;
+        RECTL_vMakeWellOrdered(&Background);
+        RECTL_bIntersectRect(&Background, &Background, &ClipBounds);
         fuOptions &= ~ETO_OPAQUE;
     }
     else
@@ -6791,6 +6907,9 @@ IntExtTextOutW(
             fuOptions |= ETO_OPAQUE;
         }
     }
+
+    if (lprc && (fuOptions & ETO_CLIPPED))
+        RECTL_bIntersectRect(&GlyphClip, &GlyphClip, lprc);
 
     TextObj = RealizeFontInit(pdcattr->hlfntNew);
     if (TextObj == NULL)
@@ -6870,6 +6989,17 @@ IntExtTextOutW(
 
     use_kerning = FT_HAS_KERNING(face);
 
+    /* Polygon fills and decorations are emitted outside the bitmap run. */
+    if (dc->dctype == DCTYPE_DIRECT &&
+        (plf->lfUnderline || plf->lfStrikeOut ||
+         ((fuOptions & ETO_OPAQUE) &&
+          (Cache.Hashed.matTransform.xy || Cache.Hashed.matTransform.yx))))
+    {
+        MouseSafetyOnDrawStart(dc->ppdev, ClipBounds.left, ClipBounds.top,
+                               ClipBounds.right, ClipBounds.bottom);
+        ExtraSafety = TRUE;
+    }
+
     /* Calculate the text width if necessary */
     if ((fuOptions & ETO_OPAQUE) || (pdcattr->flTextAlign & (TA_CENTER | TA_RIGHT)))
     {
@@ -6902,7 +7032,12 @@ IntExtTextOutW(
             if (Cache.Hashed.matTransform.xy == 0 && Cache.Hashed.matTransform.yx == 0)
             {
                 INT CY = (vecAscent64.y - vecDescent64.y + 32) >> 6;
-                IntEngFillBox(dc, X0, Y0, DX, CY, &dc->eboBackground.BrushObject);
+                Background.left = X0;
+                Background.top = Y0;
+                Background.right = X0 + DX;
+                Background.bottom = Y0 + CY;
+                RECTL_vMakeWellOrdered(&Background);
+                RECTL_bIntersectRect(&Background, &Background, &ClipBounds);
             }
             else
             {
@@ -6933,10 +7068,20 @@ IntExtTextOutW(
     X64 = RealXStart64;
     Y64 = RealYStart64;
     previous = 0;
-    DoBreak = FALSE;
+    if (psoDest->iType != STYPE_BITMAP)
+        BatchSize = TEXT_BATCH_LIMIT;
     bResult = TRUE; /* Assume success */
     for (i = 0; i < Count; ++i)
     {
+        /* Count even clipped glyphs and spaces against the LRU limit. */
+        if (Lookups == BatchSize)
+        {
+            if (!IntDrawTextBatch(dc, Masks, MaskCount, &Background,
+                                  &exloRGB2Dst.xlo, &exloDst2RGB.xlo))
+                bResult = FALSE;
+            MaskCount = Lookups = 0;
+        }
+        ++Lookups;
         ch0 = *String++;
         if (IS_HIGH_SURROGATE(ch0))
         {
@@ -6986,89 +7131,37 @@ IntExtTextOutW(
         if ((pdcattr->flTextAlign & TA_UPDATECP) && glyphSize.cx == 0 &&
             (ch0 == L' ' || ch0 == nbsp)) // Space chars needing x-dim widths
         {
+            if (!IntDrawTextBatch(dc, Masks, MaskCount, &Background,
+                                  &exloRGB2Dst.xlo, &exloDst2RGB.xlo))
+                bResult = FALSE;
+            MaskCount = Lookups = 0;
             IntUnLockFreeType();
             /* Get the width of the space character */
             TextIntGetTextExtentPoint(dc, TextObj, L" ", 1, 0, NULL, NULL, &spaceWidth, 0);
             IntLockFreeType();
+            realglyph = IntGetRealGlyph(&Cache);
+            if (!realglyph)
+            {
+                bResult = FALSE;
+                break;
+            }
             glyphSize.cx = spaceWidth.cx;
-            realglyph->left = 0;
         }
-
-        MaskRect.right = realglyph->bitmap.width;
-        MaskRect.bottom = realglyph->bitmap.rows;
 
         DestRect.left   = ((X64 + 32) >> 6) + realglyph->left;
         DestRect.right  = DestRect.left + glyphSize.cx;
         DestRect.top    = ((Y64 + 32) >> 6) - realglyph->top;
         DestRect.bottom = DestRect.top + glyphSize.cy;
+        HaveGlyph = TRUE;
 
-        /* Check if the bitmap has any pixels */
-        if ((glyphSize.cx != 0) && (glyphSize.cy != 0))
+        if (realglyph->bitmap.width && realglyph->bitmap.rows &&
+            RECTL_bIntersectRect(&Masks[MaskCount].Rect, &DestRect, &GlyphClip))
         {
-            /*
-             * We should create the bitmap out of the loop at the biggest possible
-             * glyph size. Then use memset with 0 to clear it and sourcerect to
-             * limit the work of the transbitblt.
-             */
-            hbmGlyph = EngCreateBitmap(glyphSize, realglyph->bitmap.pitch,
-                                       BMF_8BPP, BMF_TOPDOWN,
-                                       realglyph->bitmap.buffer);
-            if (!hbmGlyph)
-            {
-                DPRINT1("WARNING: EngCreateBitmap() failed!\n");
-                bResult = FALSE;
-                break;
-            }
-
-            psoGlyph = EngLockSurface((HSURF)hbmGlyph);
-            if (!psoGlyph)
-            {
-                EngDeleteSurface((HSURF)hbmGlyph);
-                DPRINT1("WARNING: EngLockSurface() failed!\n");
-                bResult = FALSE;
-                break;
-            }
-
-            /*
-             * Use the font data as a mask to paint onto the DCs surface using a
-             * brush.
-             */
-            if (lprc && (fuOptions & ETO_CLIPPED))
-            {
-                // We do the check '>=' instead of '>' to possibly save an iteration
-                // through this loop, since it's breaking after the drawing is done,
-                // and x is always incremented.
-                if (DestRect.right >= lprc->right)
-                {
-                    DestRect.right = lprc->right;
-                    DoBreak = TRUE;
-                }
-
-                if (DestRect.bottom >= lprc->bottom)
-                {
-                    DestRect.bottom = lprc->bottom;
-                }
-            }
-
-            if (!IntEngMaskBlt(psoDest,
-                               psoGlyph,
-                               (CLIPOBJ *)&dc->co,
-                               &exloRGB2Dst.xlo,
-                               &exloDst2RGB.xlo,
-                               &DestRect,
-                               (PPOINTL)&MaskRect,
-                               &dc->eboText.BrushObject,
-                               &g_PointZero))
-            {
-                DPRINT1("Failed to MaskBlt a glyph!\n");
-            }
-
-            EngUnlockSurface(psoGlyph);
-            EngDeleteSurface((HSURF)hbmGlyph);
+            TEXT_MASK *Mask = &Masks[MaskCount++];
+            Mask->Glyph = realglyph;
+            Mask->Origin.x = Mask->Rect.left - DestRect.left;
+            Mask->Origin.y = Mask->Rect.top - DestRect.top;
         }
-
-        if (DoBreak)
-            break;
 
         if (NULL == Dx)
         {
@@ -7098,8 +7191,12 @@ IntExtTextOutW(
 
         previous = glyph_index;
     }
-    /* Don't update position if String == NULL. Fixes CORE-19721. */
-    if ((pdcattr->flTextAlign & TA_UPDATECP) && String)
+    if (!IntDrawTextBatch(dc, Masks, MaskCount, &Background,
+                          &exloRGB2Dst.xlo, &exloDst2RGB.xlo))
+        bResult = FALSE;
+
+    /* Empty runs have no final glyph position (CORE-19721). */
+    if ((pdcattr->flTextAlign & TA_UPDATECP) && HaveGlyph)
         pdcattr->ptlCurrent.x = DestRect.right - dc->ptlDCOrig.x;
 
     if (plf->lfUnderline || plf->lfStrikeOut) /* Underline or strike-out? */
@@ -7201,6 +7298,20 @@ IntExtTextOutW(
     EXLATEOBJ_vCleanup(&exloDst2RGB);
 
 Cleanup:
+    /* Explicit ETO_OPAQUE is effective even if font realization failed. */
+    if (!RECTL_bIsEmptyRect(&Background))
+    {
+        if (dc->dctype == DCTYPE_DIRECT)
+            MouseSafetyOnDrawStart(dc->ppdev, Background.left, Background.top,
+                                   Background.right, Background.bottom);
+        IntEngFillBox(dc, Background.left, Background.top,
+                      Background.right - Background.left, Background.bottom - Background.top,
+                      &dc->eboBackground.BrushObject);
+        if (dc->dctype == DCTYPE_DIRECT)
+            MouseSafetyOnDrawEnd(dc->ppdev);
+    }
+    if (ExtraSafety)
+        MouseSafetyOnDrawEnd(dc->ppdev);
     DC_vFinishBlit(dc, NULL);
 
     if (TextObj != NULL)

@@ -172,6 +172,39 @@ G6Free(_Inout_ PG6_DEVICE Device, _In_ BOOLEAN Removed)
         VideoPortFreeDeviceBase(Device, Device->Registers);
 }
 
+/* The aperture is a device BAR, but the GGTT points at previously
+ * write-back system pages. Retire the CPU's zeroing writes before the
+ * display engine takes ownership of these pages through its uncached PTEs. */
+static BOOLEAN
+G6PrepareDisplayPages(_In_ PMDL Pages)
+{
+    PUCHAR Address;
+    ULONG Offset, LineSize;
+    int Info[4];
+
+    __cpuid(Info, 1);
+    LineSize = ((Info[1] >> 8) & 0xFF) * 8;
+    if (!(Info[3] & (1 << 19)) || !LineSize)
+        return FALSE;
+
+    Address = MmMapLockedPagesSpecifyCache(Pages, KernelMode, MmCached, NULL,
+                                            FALSE, NormalPagePriority);
+    if (!Address)
+        return FALSE;
+
+    for (Offset = 0; Offset < MmGetMdlByteCount(Pages); Offset += LineSize)
+    {
+#ifdef _MSC_VER
+        _mm_clflush(Address + Offset);
+#else
+        __asm__ __volatile__("clflush %0" :: "m"(Address[Offset]) : "memory");
+#endif
+    }
+    KeMemoryBarrier();
+    MmUnmapLockedPages(Address, Pages);
+    return TRUE;
+}
+
 static BOOLEAN
 G6Allocate(_Inout_ PG6_DEVICE Device)
 {
@@ -180,7 +213,8 @@ G6Allocate(_Inout_ PG6_DEVICE Device)
     Device->Stage = L"pages";
     High.QuadPart = 0xfffffffffLL;
     Device->Pages = MmAllocatePagesForMdl(Zero, High, Zero, Device->Length);
-    if (!Device->Pages || MmGetMdlByteCount(Device->Pages) != Device->Length)
+    if (!Device->Pages || MmGetMdlByteCount(Device->Pages) != Device->Length ||
+        !G6PrepareDisplayPages(Device->Pages))
         return FALSE;
     Device->SavedPtes = ExAllocatePoolWithTag(NonPagedPool, Device->Length / PAGE_SIZE * sizeof(ULONG), G6_TAG);
     Device->Stage = L"ggtt";

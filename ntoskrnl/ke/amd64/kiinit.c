@@ -77,13 +77,6 @@ KiInitMachineDependent(VOID)
         DPRINT("MTRR support detected but not yet taken advantage of!\n");
     }
 
-    /* Check for PAT and/or MTRR support */
-    if (KeFeatureBits & KF_PAT)
-    {
-        /* FIXME: Support this */
-        DPRINT("PAT support detected but not yet taken advantage of!\n");
-    }
-
 //        /* Allocate the IOPM save area */
 //        Ki386IopmSaveArea = ExAllocatePoolWithTag(PagedPool,
 //                                                  IOPM_SIZE,
@@ -558,6 +551,11 @@ KiSystemStartup(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     }
 
     HalInitializeProcessor(Cpu, LoaderBlock);
+
+    /* HalInitializeProcessor resets every PCR to INITIAL_STALL_COUNT.
+     * The BSP finished calibrating the shared TSC before starting APs. */
+    if (Cpu)
+        KeGetPcr()->StallScaleFactor = KiInitialPcr.StallScaleFactor;
 
     if (Cpu == 0)
     {
