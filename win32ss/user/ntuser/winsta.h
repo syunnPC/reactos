@@ -11,16 +11,9 @@
 #define WSS_DYING         (16)
 #define WSS_REALSHUTDOWN  (32)
 
-// See also: https://reactos.org/wiki/Techwiki:Win32k/WINDOWSTATION
-typedef struct _WINSTATION_OBJECT
+/* One clipboard per authentication session within a window station. */
+typedef struct _USERCLIPBOARD
 {
-    DWORD dwSessionId;
-
-    LIST_ENTRY DesktopListHead;
-    PRTL_ATOM_TABLE AtomTable;
-
-    ULONG          Flags;
-    struct tagKL*  spklList;
     PTHREADINFO    ptiClipLock;
     PTHREADINFO    ptiDrawingClipboard;
     PWND           spwndClipOpen;
@@ -34,6 +27,22 @@ typedef struct _WINSTATION_OBJECT
     INT            fInDelayedRendering : 1;
 
     PWND           spwndClipboardListener;
+    LUID AuthenticationId;
+    struct _WINSTATION_OBJECT *Station;
+    struct _USERCLIPBOARD *Next;
+} USERCLIPBOARD, *PUSERCLIPBOARD;
+
+// See also: https://reactos.org/wiki/Techwiki:Win32k/WINDOWSTATION
+typedef struct _WINSTATION_OBJECT
+{
+    DWORD dwSessionId;
+
+    LIST_ENTRY DesktopListHead;
+    PRTL_ATOM_TABLE AtomTable;
+
+    ULONG          Flags;
+    struct tagKL*  spklList;
+    USERCLIPBOARD  Clipboard;
     LUID           luidEndSession;
     LUID           luidUser;
     PVOID          psidUser;
@@ -45,11 +54,11 @@ typedef struct _WINSTATION_OBJECT
 #ifndef _WIN64
 C_ASSERT(offsetof(WINSTATION_OBJECT, Flags) == 0x10);
 C_ASSERT(offsetof(WINSTATION_OBJECT, spklList) == 0x14);
-C_ASSERT(offsetof(WINSTATION_OBJECT, ptiClipLock) == 0x18);
-C_ASSERT(offsetof(WINSTATION_OBJECT, ptiDrawingClipboard) == 0x1c);
-C_ASSERT(offsetof(WINSTATION_OBJECT, spwndClipOpen) == 0x20);
-C_ASSERT(offsetof(WINSTATION_OBJECT, spwndClipViewer) == 0x24);
-C_ASSERT(offsetof(WINSTATION_OBJECT, spwndClipOwner) == 0x28);
+C_ASSERT(offsetof(WINSTATION_OBJECT, Clipboard.ptiClipLock) == 0x18);
+C_ASSERT(offsetof(WINSTATION_OBJECT, Clipboard.ptiDrawingClipboard) == 0x1c);
+C_ASSERT(offsetof(WINSTATION_OBJECT, Clipboard.spwndClipOpen) == 0x20);
+C_ASSERT(offsetof(WINSTATION_OBJECT, Clipboard.spwndClipViewer) == 0x24);
+C_ASSERT(offsetof(WINSTATION_OBJECT, Clipboard.spwndClipOwner) == 0x28);
 #endif
 
 extern WINSTATION_OBJECT *InputWindowStation;

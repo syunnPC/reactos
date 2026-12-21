@@ -24,6 +24,9 @@ C_ASSERT(sizeof(struct nts_event) == sizeof(NT_SURFACE_EVENT));
 C_ASSERT(sizeof(struct nts_rect) == sizeof(NT_SURFACE_RECT));
 C_ASSERT(sizeof(struct nts_placement) == sizeof(NT_SURFACE_PLACEMENT));
 C_ASSERT(NTS_INPUT_LOST == (int)NtSurfaceInputLost);
+C_ASSERT(NTS_CLIPBOARD_CHANGED == (int)NtSurfaceClipboardChanged);
+C_ASSERT(sizeof(struct nts_clip) == sizeof(NT_SURFACE_CLIPBOARD));
+C_ASSERT(NTS_CLIP_LIMIT == NT_SURFACE_CLIP_LIMIT);
 C_ASSERT(NTS_HOST_CURSOR == (int)NtSurfaceHostCursor);
 
 VOID
@@ -197,6 +200,83 @@ Control(LX_SURFACE *Surface, ULONG Code, PVOID Data)
     return LxError(Status);
 }
 
+static LONG
+Clipboard(LX_FILE *File, ULONG Code, PVOID Data)
+{
+    NT_SURFACE_CLIPBOARD Info;
+    NTSTATUS Status;
+    ULONG i, Bytes = 0;
+    PVOID Buffer = NULL;
+    PUCHAR Payload;
+    LONG Result;
+
+    if (!Data || (ULONG_PTR)Data > MAXULONG_PTR - sizeof(Info))
+        return -14;
+    Payload = (PUCHAR)Data + sizeof(Info);
+    if (Code == NTS_CLIP_QUERY)
+    {
+        if (!File->Surface)
+        {
+            LX_SURFACE *Surface = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*Surface));
+            if (!Surface)
+                return -12;
+            Status = NtSurfaceOpenClipboard(&Surface->Window);
+            if (NT_SUCCESS(Status))
+                Status = NtSurfaceWatchEvents(&Surface->Window, &Surface->Signal);
+            if (!NT_SUCCESS(Status))
+            {
+                NtSurfaceClose(&Surface->Window);
+                RtlFreeHeap(RtlGetProcessHeap(), 0, Surface);
+                return LxError(Status);
+            }
+            InterlockedExchangePointer((PVOID volatile *)&File->Surface, Surface);
+        }
+        Status = NtSurfaceQueryClipboard(&File->Surface->Window, &Info);
+        return NT_SUCCESS(Status) ? FileCopyOut(Data, &Info, sizeof(Info)) : LxError(Status);
+    }
+
+    if (!FileCopyIn(&Info, Data, sizeof(Info)))
+        return -14;
+    for (i = 0; i < NtSurfaceClipCount; ++i)
+    {
+        if (Info.Length[i] > NTS_CLIP_LIMIT - Bytes)
+            return -22;
+        Bytes += Info.Length[i];
+    }
+    if (Bytes)
+    {
+        Buffer = RtlAllocateHeap(RtlGetProcessHeap(), 0, Bytes);
+        if (!Buffer)
+            return -12;
+    }
+    if (Code == NTS_CLIP_SET && Bytes && !FileCopyIn(Buffer, Payload, Bytes))
+        Result = -14;
+    else
+    {
+        Status = Code == NTS_CLIP_SET ? NtSurfaceSetClipboard(&Info, Buffer)
+                                      : NtSurfaceGetClipboard(&Info, Buffer);
+        if (Status == STATUS_RETRY || Status == STATUS_DEVICE_BUSY)
+            Result = -11;
+        else if (Status == STATUS_BUFFER_TOO_SMALL)
+            Result = FileCopyOut(Data, &Info, sizeof(Info)) ? -14 : -28;
+        else if (!NT_SUCCESS(Status))
+            Result = LxError(Status);
+        else
+        {
+            Result = FileCopyOut(Data, &Info, sizeof(Info));
+            if (!Result && Code == NTS_CLIP_GET)
+            {
+                for (i = 0; i < NtSurfaceClipCount; ++i)
+                    if (Info.Length[i])
+                        Result = FileCopyOut(Payload, Buffer, Info.Length[i]);
+            }
+        }
+    }
+    if (Buffer)
+        RtlFreeHeap(RtlGetProcessHeap(), 0, Buffer);
+    return Result;
+}
+
 LONG
 LxSurfaceControl(LX_FILE *File, ULONG Code, PVOID Data)
 {
@@ -214,7 +294,10 @@ LxSurfaceControl(LX_FILE *File, ULONG Code, PVOID Data)
             Owner = LxLookup(Request.owner);
     }
     RtlEnterCriticalSection(&File->Lock);
-    Result = Code == NTS_CREATE ? Create(File, &Request, Owner) : Control(File->Surface, Code, Data);
+    if (Code == NTS_CLIP_QUERY || Code == NTS_CLIP_GET || Code == NTS_CLIP_SET)
+        Result = Clipboard(File, Code, Data);
+    else
+        Result = Code == NTS_CREATE ? Create(File, &Request, Owner) : Control(File->Surface, Code, Data);
     RtlLeaveCriticalSection(&File->Lock);
     LxRelease(Owner);
     return Result;

@@ -24,6 +24,17 @@ TestSurface(void)
     Check(!Ioctl(Window, NTS_CREATE, &Create));
     Check(Ioctl(Window, NTS_CREATE, &Create) == -16);
     Check(Ep >= 0 && !Sys(epoll_ctl, Ep, 1, Window, &Ready, 0, 0));
+    {
+        struct nts_clip Clip = {0};
+        int Result = Ioctl(Window, NTS_CLIP_QUERY, &Clip);
+        /* The native ntcomp backend has no Win32 clipboard. */
+        Check(Result == -95 || (!Result && Clip.formats < (1u << NTS_CLIP_COUNT)));
+        Clip.formats = 3;
+        Check(Ioctl(Window, NTS_CLIP_GET, &Clip) == -22);
+        Clip.length[0] = NTS_CLIP_LIMIT + 1;
+        Check(Ioctl(Window, NTS_CLIP_SET, &Clip) == -22);
+        Check(Ioctl(Window, NTS_CLIP_GET, 0) == -14);
+    }
     Check(!Ioctl(Window, NTS_BUFFER, &Layout));
     Address = Map(Window, 128 * 96 * 4, MAP_SHARED);
     Check((unsigned long)Address < (unsigned long)-4095);

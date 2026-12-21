@@ -101,7 +101,8 @@ extern "C"
         NtSurfaceScroll,
         NtSurfaceInputLost,
         NtSurfaceOutputsChanged,
-        NtSurfaceBufferReleased
+        NtSurfaceBufferReleased,
+        NtSurfaceClipboardChanged /* Code is the new sequence number. */
     } NT_SURFACE_EVENT_TYPE;
 
     typedef struct _NT_SURFACE_EVENT
@@ -113,6 +114,37 @@ extern "C"
         ULONG Code;
         LONG Value; /* Down/focused = 1, up/unfocused = 0, or signed scroll delta. */
     } NT_SURFACE_EVENT, *PNT_SURFACE_EVENT;
+
+    /* Data is packed in format order with no terminators or padding. */
+    enum
+    {
+        NtSurfaceClipText, NtSurfaceClipHtml, NtSurfaceClipPng, NtSurfaceClipUris,
+        NtSurfaceClipCount
+    };
+
+    #define NT_SURFACE_CLIP_LIMIT (64u * 1024 * 1024)
+
+    typedef struct _NT_SURFACE_CLIPBOARD
+    {
+        ULONG Generation, Formats; /* One bit per format, including empty text. */
+        ULONG Length[NtSurfaceClipCount];
+    } NT_SURFACE_CLIPBOARD;
+
+    /* Subscribe without creating a window. Use WatchEvents and GetEvent as usual. */
+    NTSTATUS NTAPI
+    NtSurfaceOpenClipboard(PNT_SURFACE Surface);
+
+    NTSTATUS NTAPI
+    NtSurfaceQueryClipboard(PNT_SURFACE Surface, NT_SURFACE_CLIPBOARD *Info);
+
+    /* Request one format from the queried generation. A short buffer returns
+     * STATUS_BUFFER_TOO_SMALL with the required length. */
+    NTSTATUS NTAPI
+    NtSurfaceGetClipboard(NT_SURFACE_CLIPBOARD *Info, PVOID Data);
+
+    /* Replace all formats at once, conditional on the queried generation. */
+    NTSTATUS NTAPI
+    NtSurfaceSetClipboard(NT_SURFACE_CLIPBOARD *Info, const VOID *Data);
 
     NTSTATUS NTAPI
     NtSurfaceOpen(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title);

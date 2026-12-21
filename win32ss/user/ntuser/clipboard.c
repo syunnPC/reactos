@@ -17,44 +17,204 @@ DBG_DEFAULT_CHANNEL(UserClipbrd);
 #define IS_DATA_DELAYED(ce)     ((ce)->hData == DATA_DELAYED)
 #define IS_DATA_SYNTHESIZED(ce) ((ce)->hData == DATA_SYNTH_USER || (ce)->hData == DATA_SYNTH_KRNL)
 
-static PWINSTATION_OBJECT FASTCALL
-IntGetWinStaForCbAccess(VOID)
+/* WinSta0 may host several simultaneous logons. Keep data and notifications
+ * together, including while a desktop is inactive or its owner has exited. */
+static PUSERCLIPBOARD
+IntGetClipboard(BOOL Create)
 {
-    HWINSTA hWinSta;
-    PWINSTATION_OBJECT pWinStaObj;
+    PWINSTATION_OBJECT Station;
+    PUSERCLIPBOARD Clip;
     NTSTATUS Status;
+    LUID Id;
 
-    hWinSta = UserGetProcessWindowStation();
-    Status = IntValidateWindowStationHandle(hWinSta, UserMode, WINSTA_ACCESSCLIPBOARD, &pWinStaObj, 0);
+    Status = GetProcessLuid(NULL, PsGetCurrentProcess(), &Id);
+    if (NT_SUCCESS(Status))
+        Status = IntValidateWindowStationHandle(UserGetProcessWindowStation(), UserMode,
+                                                WINSTA_ACCESSCLIPBOARD, &Station, 0);
     if (!NT_SUCCESS(Status))
     {
-        ERR("Cannot open winsta\n");
         SetLastNtError(Status);
         return NULL;
     }
 
-    return pWinStaObj;
+    for (Clip = &Station->Clipboard; Clip; Clip = Clip->Next)
+    {
+        if (Clip->Station && RtlEqualLuid(&Clip->AuthenticationId, &Id))
+            return Clip;
+    }
+
+    /* Creation requires the exclusive USER lock. */
+    if (Create)
+    {
+        Clip = &Station->Clipboard;
+        if (Clip->Station)
+        {
+            Clip = ExAllocatePoolWithTag(PagedPool, sizeof(*Clip), USERTAG_CLIPBOARD);
+            if (!Clip)
+            {
+                EngSetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                ObDereferenceObject(Station);
+                return NULL;
+            }
+            RtlZeroMemory(Clip, sizeof(*Clip));
+            Clip->Next = Station->Clipboard.Next;
+            Station->Clipboard.Next = Clip;
+        }
+        Clip->Station = Station;
+        Clip->AuthenticationId = Id;
+        return Clip;
+    }
+
+    ObDereferenceObject(Station);
+    return NULL;
+}
+
+static BOOL
+IntClipboardWindow(PUSERCLIPBOARD Clip, PWND Window)
+{
+    LUID Id;
+    if (Window->head.rpdesk->rpwinstaParent != Clip->Station)
+        return FALSE;
+    /* The desktop window belongs to the system desktop thread. */
+    if (Window->head.rpdesk == GetW32ThreadInfo()->rpdesk &&
+        UserHMGetHandle(Window) == Window->head.rpdesk->DesktopWindow)
+        return TRUE;
+    return NT_SUCCESS(GetProcessLuid(NULL, Window->head.pti->ppi->peProcess, &Id)) &&
+           RtlEqualLuid(&Id, &Clip->AuthenticationId);
+}
+
+static PWND *
+IntListenerLink(PUSERCLIPBOARD Clip, PWND Window)
+{
+    PWND *Link = &Clip->spwndClipboardListener;
+    while (*Link && *Link != Window)
+        Link = &(*Link)->spwndClipboardListener;
+    return Link;
+}
+
+static VOID
+IntNotifyListeners(PUSERCLIPBOARD Clip)
+{
+    PWND Window;
+
+    for (Window = Clip->spwndClipboardListener; Window; Window = Window->spwndClipboardListener)
+        UserPostMessage(UserHMGetHandle(Window), WM_CLIPBOARDUPDATE, 0, 0);
+}
+
+static BOOL
+IntChangeListener(HWND hwnd, BOOL Add)
+{
+    PUSERCLIPBOARD Clip, Other;
+    PWND Window, *Link;
+    BOOL Result = FALSE;
+
+    UserEnterExclusive();
+    Window = UserGetWindowObject(hwnd);
+    if (!Window)
+        goto Done;
+    Clip = IntGetClipboard(TRUE);
+    if (!Clip)
+        goto Done;
+    if (!IntClipboardWindow(Clip, Window))
+        EngSetLastError(ERROR_ACCESS_DENIED);
+    else
+    {
+        /* A shared desktop window can only be linked into one list. */
+        if (Add)
+        {
+            for (Other = &Clip->Station->Clipboard; Other; Other = Other->Next)
+            {
+                if (Other != Clip && *IntListenerLink(Other, Window))
+                {
+                    EngSetLastError(ERROR_ACCESS_DENIED);
+                    goto Release;
+                }
+            }
+        }
+        Link = IntListenerLink(Clip, Window);
+        if ((*Link != NULL) == Add)
+            EngSetLastError(ERROR_INVALID_PARAMETER);
+        else
+        {
+            *Link = Add ? Window : Window->spwndClipboardListener;
+            Window->spwndClipboardListener = NULL;
+            Result = TRUE;
+        }
+    }
+Release:
+    ObDereferenceObject(Clip->Station);
+Done:
+    UserLeave();
+    return Result;
+}
+
+BOOL APIENTRY
+NtUserAddClipboardFormatListener(HWND hwnd)
+{
+    return IntChangeListener(hwnd, TRUE);
+}
+
+BOOL APIENTRY
+NtUserRemoveClipboardFormatListener(HWND hwnd)
+{
+    return IntChangeListener(hwnd, FALSE);
+}
+
+BOOL APIENTRY
+NtUserGetUpdatedClipboardFormats(PUINT Formats, UINT Capacity, PUINT Count)
+{
+    PUSERCLIPBOARD Clip;
+    UINT i;
+    BOOL Result = FALSE;
+
+    UserEnterExclusive();
+    Clip = IntGetClipboard(TRUE);
+    if (Clip)
+    {
+        _SEH2_TRY
+        {
+            ProbeForWrite(Count, sizeof(UINT), sizeof(UINT));
+            *Count = Clip->cNumClipFormats;
+            if (Capacity < Clip->cNumClipFormats)
+                EngSetLastError(ERROR_INSUFFICIENT_BUFFER);
+            else
+            {
+                ProbeForWrite(Formats, Clip->cNumClipFormats * sizeof(UINT), sizeof(UINT));
+                for (i = 0; i < Clip->cNumClipFormats; ++i)
+                    Formats[i] = Clip->pClipBase[i].fmt;
+                Result = TRUE;
+            }
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+            EngSetLastError(ERROR_NOACCESS);
+        }
+        _SEH2_END;
+        ObDereferenceObject(Clip->Station);
+    }
+    UserLeave();
+    return Result;
 }
 
 /* If format exists, returns a non-null value (pointing to formated object) */
 static PCLIP FASTCALL
-IntGetFormatElement(PWINSTATION_OBJECT pWinStaObj, UINT fmt)
+IntGetFormatElement(PUSERCLIPBOARD Clip, UINT fmt)
 {
     DWORD i;
 
-    for (i = 0; i < pWinStaObj->cNumClipFormats; ++i)
+    for (i = 0; i < Clip->cNumClipFormats; ++i)
     {
-        if (pWinStaObj->pClipBase[i].fmt == fmt)
-            return &pWinStaObj->pClipBase[i];
+        if (Clip->pClipBase[i].fmt == fmt)
+            return &Clip->pClipBase[i];
     }
 
     return NULL;
 }
 
 static BOOL FASTCALL
-IntIsFormatAvailable(PWINSTATION_OBJECT pWinStaObj, UINT fmt)
+IntIsFormatAvailable(PUSERCLIPBOARD Clip, UINT fmt)
 {
-    return IntGetFormatElement(pWinStaObj, fmt) != NULL;
+    return IntGetFormatElement(Clip, fmt) != NULL;
 }
 
 static VOID FASTCALL
@@ -81,25 +241,25 @@ IntFreeElementData(PCLIP pElement)
 
 /* Adds a new format and data to the clipboard */
 static PCLIP NTAPI
-IntAddFormatedData(PWINSTATION_OBJECT pWinStaObj, UINT fmt, HANDLE hData, BOOLEAN fGlobalHandle, BOOL bEnd)
+IntAddFormatedData(PUSERCLIPBOARD Clip, UINT fmt, HANDLE hData, BOOLEAN fGlobalHandle, BOOL bEnd)
 {
     PCLIP pElement = NULL;
 
     /* Use existing entry with specified format */
     if (!bEnd)
-        pElement = IntGetFormatElement(pWinStaObj, fmt);
+        pElement = IntGetFormatElement(Clip, fmt);
 
     /* Put new entry at the end if nothing was found */
     if (!pElement)
     {
         /* Allocate bigger clipboard if needed. We could use lists but Windows uses array */
-        if (pWinStaObj->cNumClipFormats % 4 == 0)
+        if (Clip->cNumClipFormats % 4 == 0)
         {
             PCLIP pNewClip;
 
             /* Allocate new clipboard */
             pNewClip = ExAllocatePoolWithTag(PagedPool,
-                                             (pWinStaObj->cNumClipFormats + 4) * sizeof(CLIP),
+                                             (Clip->cNumClipFormats + 4) * sizeof(CLIP),
                                              USERTAG_CLIPBOARD);
             if (!pNewClip)
             {
@@ -108,20 +268,20 @@ IntAddFormatedData(PWINSTATION_OBJECT pWinStaObj, UINT fmt, HANDLE hData, BOOLEA
             }
 
             /* Copy data */
-            memcpy(pNewClip, pWinStaObj->pClipBase, pWinStaObj->cNumClipFormats * sizeof(CLIP));
+            memcpy(pNewClip, Clip->pClipBase, Clip->cNumClipFormats * sizeof(CLIP));
 
             /* Free old clipboard */
-            if (pWinStaObj->pClipBase)
-                ExFreePoolWithTag(pWinStaObj->pClipBase, USERTAG_CLIPBOARD);
+            if (Clip->pClipBase)
+                ExFreePoolWithTag(Clip->pClipBase, USERTAG_CLIPBOARD);
 
-            /* Update WinSta */
-            pWinStaObj->pClipBase = pNewClip;
+            /* Update the clipboard */
+            Clip->pClipBase = pNewClip;
         }
 
         /* New element is at the end */
-        pElement = &pWinStaObj->pClipBase[pWinStaObj->cNumClipFormats];
+        pElement = &Clip->pClipBase[Clip->cNumClipFormats];
         pElement->fmt = fmt;
-        pWinStaObj->cNumClipFormats++;
+        Clip->cNumClipFormats++;
     }
     else
         IntFreeElementData(pElement);
@@ -133,16 +293,16 @@ IntAddFormatedData(PWINSTATION_OBJECT pWinStaObj, UINT fmt, HANDLE hData, BOOLEA
 }
 
 static BOOL FASTCALL
-IntIsClipboardOpenByMe(PWINSTATION_OBJECT pWinSta)
+IntIsClipboardOpenByMe(PUSERCLIPBOARD Clip)
 {
     /* Check if the current thread has opened the clipboard */
-    return (pWinSta->ptiClipLock &&
-            pWinSta->ptiClipLock == PsGetCurrentThreadWin32Thread());
+    return (Clip->ptiClipLock &&
+            Clip->ptiClipLock == PsGetCurrentThreadWin32Thread());
 }
 
 static VOID NTAPI
 IntSynthesizeDib(
-    PWINSTATION_OBJECT pWinStaObj,
+    PUSERCLIPBOARD Clip,
     HBITMAP hbm)
 {
     HDC hdc;
@@ -200,6 +360,7 @@ IntSynthesizeDib(
     }
 
     /* Set the data size */
+    pClipboardData->AuthenticationId = Clip->AuthenticationId;
     pClipboardData->cbData = cjDataSize;
 
     /* Copy the BITMAPINFOHEADER */
@@ -217,7 +378,7 @@ IntSynthesizeDib(
                                    cjInfoSize);
 
     /* Add the clipboard data */
-    IntAddFormatedData(pWinStaObj, CF_DIB, hMem, TRUE, TRUE);
+    IntAddFormatedData(Clip, CF_DIB, hMem, TRUE, TRUE);
 
     /* Release the extra reference (UserCreateObject added 2 references) */
     UserDereferenceObject(pClipboardData);
@@ -227,7 +388,7 @@ cleanup:
 }
 
 static VOID WINAPI
-IntSynthesizeBitmap(PWINSTATION_OBJECT pWinStaObj, PCLIP pBmEl)
+IntSynthesizeBitmap(PUSERCLIPBOARD Clip, PCLIP pBmEl)
 {
     HDC hdc = NULL;
     PBITMAPINFO pBmi, pConvertedBmi = NULL;
@@ -236,9 +397,9 @@ IntSynthesizeBitmap(PWINSTATION_OBJECT pWinStaObj, PCLIP pBmEl)
     PCLIP pDibEl;
     ULONG Offset;
 
-    TRACE("IntSynthesizeBitmap(%p, %p)\n", pWinStaObj, pBmEl);
+    TRACE("IntSynthesizeBitmap(%p, %p)\n", Clip, pBmEl);
 
-    pDibEl = IntGetFormatElement(pWinStaObj, CF_DIB);
+    pDibEl = IntGetFormatElement(Clip, CF_DIB);
     ASSERT(pDibEl && !IS_DATA_SYNTHESIZED(pDibEl));
     if (!pDibEl->fGlobalHandle)
         return;
@@ -288,18 +449,18 @@ cleanup:
 }
 
 static VOID NTAPI
-IntAddSynthesizedFormats(PWINSTATION_OBJECT pWinStaObj)
+IntAddSynthesizedFormats(PUSERCLIPBOARD Clip)
 {
     BOOL bHaveText, bHaveUniText, bHaveOemText, bHaveLocale, bHaveBm, bHaveDib, bHaveMFP, bHaveEMF;
 
-    bHaveText = IntIsFormatAvailable(pWinStaObj, CF_TEXT);
-    bHaveOemText = IntIsFormatAvailable(pWinStaObj, CF_OEMTEXT);
-    bHaveUniText = IntIsFormatAvailable(pWinStaObj, CF_UNICODETEXT);
-    bHaveLocale = IntIsFormatAvailable(pWinStaObj, CF_LOCALE);
-    bHaveBm = IntIsFormatAvailable(pWinStaObj, CF_BITMAP);
-    bHaveDib = IntIsFormatAvailable(pWinStaObj, CF_DIB);
-    bHaveMFP = IntIsFormatAvailable(pWinStaObj, CF_METAFILEPICT);
-    bHaveEMF = IntIsFormatAvailable(pWinStaObj, CF_ENHMETAFILE);
+    bHaveText = IntIsFormatAvailable(Clip, CF_TEXT);
+    bHaveOemText = IntIsFormatAvailable(Clip, CF_OEMTEXT);
+    bHaveUniText = IntIsFormatAvailable(Clip, CF_UNICODETEXT);
+    bHaveLocale = IntIsFormatAvailable(Clip, CF_LOCALE);
+    bHaveBm = IntIsFormatAvailable(Clip, CF_BITMAP);
+    bHaveDib = IntIsFormatAvailable(Clip, CF_DIB);
+    bHaveMFP = IntIsFormatAvailable(Clip, CF_METAFILEPICT);
+    bHaveEMF = IntIsFormatAvailable(Clip, CF_ENHMETAFILE);
 
     /* Add CF_LOCALE format if we have CF_TEXT, CF_OEMTEXT or CF_UNICODETEXT */
     if (!bHaveLocale && (bHaveText || bHaveOemText || bHaveUniText))
@@ -311,9 +472,10 @@ IntAddSynthesizedFormats(PWINSTATION_OBJECT pWinStaObj)
                                                    sizeof(CLIPBOARDDATA) + sizeof(LCID));
         if (pMemObj)
         {
+            pMemObj->AuthenticationId = Clip->AuthenticationId;
             pMemObj->cbData = sizeof(LCID);
             *((LCID*)pMemObj->Data) = NtCurrentTeb()->CurrentLocale;
-            IntAddFormatedData(pWinStaObj, CF_LOCALE, hMem, TRUE, TRUE);
+            IntAddFormatedData(Clip, CF_LOCALE, hMem, TRUE, TRUE);
 
             /* Release the extra reference (UserCreateObject added 2 references) */
             UserDereferenceObject(pMemObj);
@@ -322,121 +484,137 @@ IntAddSynthesizedFormats(PWINSTATION_OBJECT pWinStaObj)
 
     /* Add CF_TEXT. Note: it is synthesized in user32.dll */
     if (!bHaveText && (bHaveUniText || bHaveOemText))
-        IntAddFormatedData(pWinStaObj, CF_TEXT, DATA_SYNTH_USER, FALSE, TRUE);
+        IntAddFormatedData(Clip, CF_TEXT, DATA_SYNTH_USER, FALSE, TRUE);
 
     /* Add CF_OEMTEXT. Note: it is synthesized in user32.dll */
     if (!bHaveOemText && (bHaveUniText || bHaveText))
-        IntAddFormatedData(pWinStaObj, CF_OEMTEXT, DATA_SYNTH_USER, FALSE, TRUE);
+        IntAddFormatedData(Clip, CF_OEMTEXT, DATA_SYNTH_USER, FALSE, TRUE);
 
     /* Add CF_UNICODETEXT. Note: it is synthesized in user32.dll */
     if (!bHaveUniText && (bHaveText || bHaveOemText))
-        IntAddFormatedData(pWinStaObj, CF_UNICODETEXT, DATA_SYNTH_USER, FALSE, TRUE);
+        IntAddFormatedData(Clip, CF_UNICODETEXT, DATA_SYNTH_USER, FALSE, TRUE);
 
     /* Add CF_BITMAP. Note: it is synthesized on demand */
     if (!bHaveBm && bHaveDib)
-        IntAddFormatedData(pWinStaObj, CF_BITMAP, DATA_SYNTH_KRNL, FALSE, TRUE);
+        IntAddFormatedData(Clip, CF_BITMAP, DATA_SYNTH_KRNL, FALSE, TRUE);
 
     /* Add CF_ENHMETAFILE. Note: it is synthesized in gdi32.dll */
     if (bHaveMFP && !bHaveEMF)
-        IntAddFormatedData(pWinStaObj, CF_ENHMETAFILE, DATA_SYNTH_USER, FALSE, TRUE);
+        IntAddFormatedData(Clip, CF_ENHMETAFILE, DATA_SYNTH_USER, FALSE, TRUE);
 
     /* Add CF_METAFILEPICT. Note: it is synthesized in gdi32.dll */
     if (bHaveEMF && !bHaveMFP)
-        IntAddFormatedData(pWinStaObj, CF_METAFILEPICT, DATA_SYNTH_USER, FALSE, TRUE);
+        IntAddFormatedData(Clip, CF_METAFILEPICT, DATA_SYNTH_USER, FALSE, TRUE);
 
     /* Note: We need to render the DIB or DIBV5 format as soon as possible
        because palette information may change */
     if (!bHaveDib && bHaveBm)
-        IntSynthesizeDib(pWinStaObj, IntGetFormatElement(pWinStaObj, CF_BITMAP)->hData);
+        IntSynthesizeDib(Clip, IntGetFormatElement(Clip, CF_BITMAP)->hData);
 }
 
-VOID NTAPI
-UserEmptyClipboardData(PWINSTATION_OBJECT pWinSta)
+static VOID
+IntEmptyClipboardData(PUSERCLIPBOARD Clip)
 {
     DWORD i;
     PCLIP pElement;
 
-    for (i = 0; i < pWinSta->cNumClipFormats; ++i)
+    for (i = 0; i < Clip->cNumClipFormats; ++i)
     {
-        pElement = &pWinSta->pClipBase[i];
+        pElement = &Clip->pClipBase[i];
         IntFreeElementData(pElement);
     }
 
-    if (pWinSta->pClipBase)
-        ExFreePoolWithTag(pWinSta->pClipBase, USERTAG_CLIPBOARD);
+    if (Clip->pClipBase)
+        ExFreePoolWithTag(Clip->pClipBase, USERTAG_CLIPBOARD);
 
-    pWinSta->pClipBase = NULL;
-    pWinSta->cNumClipFormats = 0;
+    Clip->pClipBase = NULL;
+    Clip->cNumClipFormats = 0;
 }
 
-/* UserClipboardRelease is called from IntSendDestroyMsg in window.c */
+VOID NTAPI
+UserEmptyClipboardData(PWINSTATION_OBJECT Station)
+{
+    PUSERCLIPBOARD Clip, Next;
+
+    for (Clip = &Station->Clipboard; Clip; Clip = Next)
+    {
+        Next = Clip->Next;
+        IntEmptyClipboardData(Clip);
+        if (Clip != &Station->Clipboard)
+            ExFreePoolWithTag(Clip, USERTAG_CLIPBOARD);
+    }
+}
+
+static VOID
+IntClipboardChanged(PUSERCLIPBOARD Clip)
+{
+    if (Clip->fClipboardChanged)
+    {
+        /* Add synthesized formats - they are rendered later */
+        IntAddSynthesizedFormats(Clip);
+
+        /* Notify viewer windows in chain */
+        Clip->fClipboardChanged = FALSE;
+        IntNotifyListeners(Clip);
+        if (Clip->spwndClipViewer)
+        {
+            TRACE("Clipboard: sending WM_DRAWCLIPBOARD to %p\n", UserHMGetHandle(Clip->spwndClipViewer));
+            // For 32-bit applications this message is sent as a notification
+            co_IntSendMessageNoWait(UserHMGetHandle(Clip->spwndClipViewer), WM_DRAWCLIPBOARD, 0, 0);
+        }
+    }
+}
+
+/* Called from IntSendDestroyMsg before WM_DESTROY. */
 VOID FASTCALL
 UserClipboardRelease(PWND pWindow)
 {
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
 
     if (!pWindow)
         return;
-
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    for (Clip = &pWindow->head.rpdesk->rpwinstaParent->Clipboard; Clip; Clip = Clip->Next)
+        if (pWindow == Clip->spwndClipOwner)
+            break;
+    if (!Clip)
         return;
 
-    co_IntSendMessage(UserHMGetHandle(pWinStaObj->spwndClipOwner), WM_RENDERALLFORMATS, 0, 0);
+    co_IntSendMessage(UserHMGetHandle(Clip->spwndClipOwner), WM_RENDERALLFORMATS, 0, 0);
 
-    /* If the window being destroyed is the current clipboard owner... */
-    if (pWindow == pWinStaObj->spwndClipOwner)
+    /* A renderer may change the owner while handling WM_RENDERALLFORMATS. */
+    if (pWindow == Clip->spwndClipOwner)
     {
         /* ... make it release the clipboard */
-        pWinStaObj->spwndClipOwner = NULL;
+        Clip->spwndClipOwner = NULL;
     }
 
-    if (pWinStaObj->fClipboardChanged)
-    {
-        /* Add synthesized formats - they are rendered later */
-        IntAddSynthesizedFormats(pWinStaObj);
-
-        /* Notify viewer windows in chain */
-        pWinStaObj->fClipboardChanged = FALSE;
-        if (pWinStaObj->spwndClipViewer)
-        {
-            TRACE("Clipboard: sending WM_DRAWCLIPBOARD to %p\n", UserHMGetHandle(pWinStaObj->spwndClipViewer));
-            // For 32-bit applications this message is sent as a notification
-            co_IntSendMessageNoWait(UserHMGetHandle(pWinStaObj->spwndClipViewer), WM_DRAWCLIPBOARD, 0, 0);
-        }
-    }
-
-    ObDereferenceObject(pWinStaObj);
+    IntClipboardChanged(Clip);
 }
 
-/* UserClipboardFreeWindow is called from co_UserFreeWindow in window.c */
+/* Destruction can run without the original caller's token or station handle. */
 VOID FASTCALL
-UserClipboardFreeWindow(PWND pWindow)
+UserClipboardFreeWindow(PWND Window)
 {
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
-        return;
-
-    if (pWindow == pWinStaObj->spwndClipOwner)
+    for (Clip = &Window->head.rpdesk->rpwinstaParent->Clipboard; Clip; Clip = Clip->Next)
     {
-        /* The owner window was destroyed */
-        pWinStaObj->spwndClipOwner = NULL;
+        PWND *Link = IntListenerLink(Clip, Window);
+        if (*Link)
+        {
+            *Link = Window->spwndClipboardListener;
+            Window->spwndClipboardListener = NULL;
+        }
+        if (Window == Clip->spwndClipOwner)
+            Clip->spwndClipOwner = NULL;
+        if (Window == Clip->spwndClipOpen)
+        {
+            Clip->spwndClipOpen = NULL;
+            Clip->ptiClipLock = NULL;
+        }
+        if (Window == Clip->spwndClipViewer)
+            Clip->spwndClipViewer = NULL;
     }
-
-    /* Check if clipboard is not locked by this window, if yes, unlock it */
-    if (pWindow == pWinStaObj->spwndClipOpen)
-    {
-        /* The window that opens the clipboard was destroyed */
-        pWinStaObj->spwndClipOpen = NULL;
-        pWinStaObj->ptiClipLock = NULL;
-    }
-    /* Remove window from window chain */
-    if (pWindow == pWinStaObj->spwndClipViewer)
-        pWinStaObj->spwndClipViewer = NULL;
-
-    ObDereferenceObject(pWinStaObj);
 }
 
 UINT APIENTRY
@@ -444,14 +622,14 @@ UserEnumClipboardFormats(UINT fmt)
 {
     UINT Ret = 0;
     PCLIP pElement;
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(FALSE);
+    if (!Clip)
         goto cleanup;
 
     /* Check if the clipboard has been opened */
-    if (!IntIsClipboardOpenByMe(pWinStaObj))
+    if (!IntIsClipboardOpenByMe(Clip))
     {
         EngSetLastError(ERROR_CLIPBOARD_NOT_OPEN);
         goto cleanup;
@@ -460,17 +638,17 @@ UserEnumClipboardFormats(UINT fmt)
     if (fmt == 0)
     {
         /* Return first format */
-        if (pWinStaObj->pClipBase)
-            Ret = pWinStaObj->pClipBase[0].fmt;
+        if (Clip->pClipBase)
+            Ret = Clip->pClipBase[0].fmt;
     }
     else
     {
         /* Return next format */
-        pElement = IntGetFormatElement(pWinStaObj, fmt);
+        pElement = IntGetFormatElement(Clip, fmt);
         if (pElement != NULL)
         {
             ++pElement;
-            if (pElement < &pWinStaObj->pClipBase[pWinStaObj->cNumClipFormats])
+            if (pElement < &Clip->pClipBase[Clip->cNumClipFormats])
             {
                 Ret = pElement->fmt;
             }
@@ -478,8 +656,8 @@ UserEnumClipboardFormats(UINT fmt)
     }
 
 cleanup:
-    if (pWinStaObj)
-        ObDereferenceObject(pWinStaObj);
+    if (Clip)
+        ObDereferenceObject(Clip->Station);
 
     return Ret;
 }
@@ -489,7 +667,7 @@ UserOpenClipboard(HWND hWnd)
 {
     PWND pWindow = NULL;
     BOOL bRet = FALSE;
-    PWINSTATION_OBJECT pWinStaObj = NULL;
+    PUSERCLIPBOARD Clip = NULL;
 
     if (hWnd)
     {
@@ -498,19 +676,25 @@ UserOpenClipboard(HWND hWnd)
             goto cleanup;
     }
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(TRUE);
+    if (!Clip)
         goto cleanup;
 
+    if (pWindow && !IntClipboardWindow(Clip, pWindow))
+    {
+        EngSetLastError(ERROR_ACCESS_DENIED);
+        goto cleanup;
+    }
+
     /* Check if we already opened the clipboard */
-    if ((pWindow == pWinStaObj->spwndClipOpen) && IntIsClipboardOpenByMe(pWinStaObj))
+    if ((pWindow == Clip->spwndClipOpen) && IntIsClipboardOpenByMe(Clip))
     {
         bRet = TRUE;
         goto cleanup;
     }
 
     /* If the clipboard was already opened by somebody else, bail out */
-    if ((pWindow != pWinStaObj->spwndClipOpen) && pWinStaObj->ptiClipLock)
+    if (Clip->ptiClipLock && (!pWindow || pWindow != Clip->spwndClipOpen))
     {
         ERR("Access denied!\n");
         EngSetLastError(ERROR_ACCESS_DENIED);
@@ -518,13 +702,13 @@ UserOpenClipboard(HWND hWnd)
     }
 
     /* Open the clipboard */
-    pWinStaObj->spwndClipOpen = pWindow;
-    pWinStaObj->ptiClipLock = PsGetCurrentThreadWin32Thread();
+    Clip->spwndClipOpen = pWindow;
+    Clip->ptiClipLock = PsGetCurrentThreadWin32Thread();
     bRet = TRUE;
 
 cleanup:
-    if (pWinStaObj)
-        ObDereferenceObject(pWinStaObj);
+    if (Clip)
+        ObDereferenceObject(Clip->Station);
 
     return bRet;
 }
@@ -545,42 +729,29 @@ BOOL NTAPI
 UserCloseClipboard(VOID)
 {
     BOOL bRet = FALSE;
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(FALSE);
+    if (!Clip)
         goto cleanup;
 
     /* Check if the clipboard has been opened */
-    if (!IntIsClipboardOpenByMe(pWinStaObj))
+    if (!IntIsClipboardOpenByMe(Clip))
     {
         EngSetLastError(ERROR_CLIPBOARD_NOT_OPEN);
         goto cleanup;
     }
 
     /* Clipboard is no longer open */
-    pWinStaObj->spwndClipOpen = NULL;
-    pWinStaObj->ptiClipLock = NULL;
+    Clip->spwndClipOpen = NULL;
+    Clip->ptiClipLock = NULL;
     bRet = TRUE;
 
-    if (pWinStaObj->fClipboardChanged)
-    {
-        /* Add synthesized formats - they are rendered later */
-        IntAddSynthesizedFormats(pWinStaObj);
-
-        /* Notify viewer windows in chain */
-        pWinStaObj->fClipboardChanged = FALSE;
-        if (pWinStaObj->spwndClipViewer)
-        {
-            TRACE("Clipboard: sending WM_DRAWCLIPBOARD to %p\n", UserHMGetHandle(pWinStaObj->spwndClipViewer));
-            // For 32-bit applications this message is sent as a notification
-            co_IntSendMessageNoWait(UserHMGetHandle(pWinStaObj->spwndClipViewer), WM_DRAWCLIPBOARD, 0, 0);
-        }
-    }
+    IntClipboardChanged(Clip);
 
 cleanup:
-    if (pWinStaObj)
-        ObDereferenceObject(pWinStaObj);
+    if (Clip)
+        ObDereferenceObject(Clip->Station);
 
     return bRet;
 }
@@ -601,18 +772,18 @@ HWND APIENTRY
 NtUserGetOpenClipboardWindow(VOID)
 {
     HWND hWnd = NULL;
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
 
     UserEnterShared();
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(FALSE);
+    if (!Clip)
         goto cleanup;
 
-    if (pWinStaObj->spwndClipOpen)
-        hWnd = UserHMGetHandle(pWinStaObj->spwndClipOpen);
+    if (Clip->spwndClipOpen)
+        hWnd = UserHMGetHandle(Clip->spwndClipOpen);
 
-    ObDereferenceObject(pWinStaObj);
+    ObDereferenceObject(Clip->Station);
 
 cleanup:
     UserLeave();
@@ -625,28 +796,32 @@ NtUserChangeClipboardChain(HWND hWndRemove, HWND hWndNewNext)
 {
     BOOL bRet = FALSE;
     PWND pWindowRemove;
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
 
     TRACE("NtUserChangeClipboardChain(%p, %p)\n", hWndRemove, hWndNewNext);
 
     UserEnterExclusive();
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(FALSE);
+    if (!Clip)
         goto cleanup;
 
     pWindowRemove = UserGetWindowObject(hWndRemove);
 
-    if (pWindowRemove && pWinStaObj->spwndClipViewer)
+    if (pWindowRemove && Clip->spwndClipViewer)
     {
-        if (pWindowRemove == pWinStaObj->spwndClipViewer)
-            pWinStaObj->spwndClipViewer = UserGetWindowObject(hWndNewNext);
+        if (pWindowRemove == Clip->spwndClipViewer)
+        {
+            PWND Next = hWndNewNext ? UserGetWindowObject(hWndNewNext) : NULL;
+            if (!Next || IntClipboardWindow(Clip, Next))
+                Clip->spwndClipViewer = Next;
+        }
 
-        if (pWinStaObj->spwndClipViewer)
-            bRet = (BOOL)co_IntSendMessage(UserHMGetHandle(pWinStaObj->spwndClipViewer), WM_CHANGECBCHAIN, (WPARAM)hWndRemove, (LPARAM)hWndNewNext);
+        if (Clip->spwndClipViewer)
+            bRet = (BOOL)co_IntSendMessage(UserHMGetHandle(Clip->spwndClipViewer), WM_CHANGECBCHAIN, (WPARAM)hWndRemove, (LPARAM)hWndNewNext);
     }
 
-    ObDereferenceObject(pWinStaObj);
+    ObDereferenceObject(Clip->Station);
 
 cleanup:
     UserLeave();
@@ -658,17 +833,17 @@ DWORD APIENTRY
 NtUserCountClipboardFormats(VOID)
 {
     DWORD cFormats = 0;
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
 
     UserEnterShared();
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(FALSE);
+    if (!Clip)
         goto cleanup;
 
-    cFormats = pWinStaObj->cNumClipFormats;
+    cFormats = Clip->cNumClipFormats;
 
-    ObDereferenceObject(pWinStaObj);
+    ObDereferenceObject(Clip->Station);
 
 cleanup:
     UserLeave();
@@ -680,40 +855,40 @@ BOOL NTAPI
 UserEmptyClipboard(VOID)
 {
     BOOL bRet = FALSE;
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(FALSE);
+    if (!Clip)
         return FALSE;
 
     /* Check if the clipboard has been opened */
-    if (!IntIsClipboardOpenByMe(pWinStaObj))
+    if (!IntIsClipboardOpenByMe(Clip))
     {
         EngSetLastError(ERROR_CLIPBOARD_NOT_OPEN);
         goto cleanup;
     }
 
-    UserEmptyClipboardData(pWinStaObj);
+    IntEmptyClipboardData(Clip);
 
-    if (pWinStaObj->spwndClipOwner)
+    if (Clip->spwndClipOwner)
     {
-        TRACE("Clipboard: WM_DESTROYCLIPBOARD to %p\n", UserHMGetHandle(pWinStaObj->spwndClipOwner));
+        TRACE("Clipboard: WM_DESTROYCLIPBOARD to %p\n", UserHMGetHandle(Clip->spwndClipOwner));
         // For 32-bit applications this message is sent as a notification
-        co_IntSendMessage(UserHMGetHandle(pWinStaObj->spwndClipOwner), WM_DESTROYCLIPBOARD, 0, 0);
+        co_IntSendMessage(UserHMGetHandle(Clip->spwndClipOwner), WM_DESTROYCLIPBOARD, 0, 0);
     }
 
-    pWinStaObj->spwndClipOwner = pWinStaObj->spwndClipOpen;
+    Clip->spwndClipOwner = Clip->spwndClipOpen;
 
-    pWinStaObj->iClipSerialNumber++;
-    pWinStaObj->iClipSequenceNumber++;
-    pWinStaObj->fClipboardChanged = TRUE;
-    pWinStaObj->fInDelayedRendering = FALSE;
+    Clip->iClipSerialNumber++;
+    Clip->iClipSequenceNumber++;
+    Clip->fClipboardChanged = TRUE;
+    Clip->fInDelayedRendering = FALSE;
 
     bRet = TRUE;
 
 cleanup:
-    if (pWinStaObj)
-        ObDereferenceObject(pWinStaObj);
+    if (Clip)
+        ObDereferenceObject(Clip->Station);
 
     return bRet;
 }
@@ -777,18 +952,18 @@ HWND APIENTRY
 NtUserGetClipboardOwner(VOID)
 {
     HWND hWnd = NULL;
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
 
     UserEnterShared();
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(FALSE);
+    if (!Clip)
         goto cleanup;
 
-    if (pWinStaObj->spwndClipOwner)
-        hWnd = UserHMGetHandle(pWinStaObj->spwndClipOwner);
+    if (Clip->spwndClipOwner)
+        hWnd = UserHMGetHandle(Clip->spwndClipOwner);
 
-    ObDereferenceObject(pWinStaObj);
+    ObDereferenceObject(Clip->Station);
 
 cleanup:
     UserLeave();
@@ -800,18 +975,18 @@ HWND APIENTRY
 NtUserGetClipboardViewer(VOID)
 {
     HWND hWnd = NULL;
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
 
     UserEnterShared();
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(FALSE);
+    if (!Clip)
         goto cleanup;
 
-    if (pWinStaObj->spwndClipViewer)
-        hWnd = UserHMGetHandle(pWinStaObj->spwndClipViewer);
+    if (Clip->spwndClipViewer)
+        hWnd = UserHMGetHandle(Clip->spwndClipViewer);
 
-    ObDereferenceObject(pWinStaObj);
+    ObDereferenceObject(Clip->Station);
 
 cleanup:
     UserLeave();
@@ -823,15 +998,15 @@ INT APIENTRY
 NtUserGetPriorityClipboardFormat(UINT *paFormatPriorityList, INT cFormats)
 {
     INT i, iRet = 0;
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
 
     UserEnterShared();
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(FALSE);
+    if (!Clip)
         goto cleanup;
 
-    if (pWinStaObj->pClipBase == NULL)
+    if (Clip->pClipBase == NULL)
     {
         iRet = 0;
     }
@@ -845,7 +1020,7 @@ NtUserGetPriorityClipboardFormat(UINT *paFormatPriorityList, INT cFormats)
 
             for (i = 0; i < cFormats; ++i)
             {
-                if (IntIsFormatAvailable(pWinStaObj, paFormatPriorityList[i]))
+                if (IntIsFormatAvailable(Clip, paFormatPriorityList[i]))
                 {
                     iRet = paFormatPriorityList[i];
                     break;
@@ -859,7 +1034,7 @@ NtUserGetPriorityClipboardFormat(UINT *paFormatPriorityList, INT cFormats)
         _SEH2_END;
     }
 
-    ObDereferenceObject(pWinStaObj);
+    ObDereferenceObject(Clip->Station);
 
 cleanup:
     UserLeave();
@@ -872,20 +1047,20 @@ BOOL APIENTRY
 NtUserIsClipboardFormatAvailable(UINT fmt)
 {
     BOOL bRet = FALSE;
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
 
     TRACE("NtUserIsClipboardFormatAvailable(%x)\n", fmt);
 
     UserEnterShared();
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(FALSE);
+    if (!Clip)
         goto cleanup;
 
-    if (IntIsFormatAvailable(pWinStaObj, fmt))
+    if (IntIsFormatAvailable(Clip, fmt))
         bRet = TRUE;
 
-    ObDereferenceObject(pWinStaObj);
+    ObDereferenceObject(Clip->Station);
 
 cleanup:
     UserLeave();
@@ -898,25 +1073,25 @@ NtUserGetClipboardData(UINT fmt, PGETCLIPBDATA pgcd)
 {
     HANDLE hRet = NULL;
     PCLIP pElement;
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
     UINT uSourceFmt = fmt;
 
     TRACE("NtUserGetClipboardData(%x, %p)\n", fmt, pgcd);
 
-    UserEnterShared();
+    UserEnterExclusive();
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(FALSE);
+    if (!Clip)
         goto cleanup;
 
     /* Check if the clipboard has been opened */
-    if (!IntIsClipboardOpenByMe(pWinStaObj))
+    if (!IntIsClipboardOpenByMe(Clip))
     {
         EngSetLastError(ERROR_CLIPBOARD_NOT_OPEN);
         goto cleanup;
     }
 
-    pElement = IntGetFormatElement(pWinStaObj, fmt);
+    pElement = IntGetFormatElement(Clip, fmt);
     if (!pElement)
         goto cleanup;
 
@@ -930,31 +1105,31 @@ NtUserGetClipboardData(UINT fmt, PGETCLIPBDATA pgcd)
             case CF_TEXT:
             case CF_OEMTEXT:
                 uSourceFmt = CF_UNICODETEXT;
-                pElement = IntGetFormatElement(pWinStaObj, uSourceFmt);
+                pElement = IntGetFormatElement(Clip, uSourceFmt);
                 if (IS_DATA_SYNTHESIZED(pElement))
                 {
                     uSourceFmt = CF_TEXT;
-                    pElement = IntGetFormatElement(pWinStaObj, uSourceFmt);
+                    pElement = IntGetFormatElement(Clip, uSourceFmt);
                 }
                 if (IS_DATA_SYNTHESIZED(pElement))
                 {
                     uSourceFmt = CF_OEMTEXT;
-                    pElement = IntGetFormatElement(pWinStaObj, uSourceFmt);
+                    pElement = IntGetFormatElement(Clip, uSourceFmt);
                 }
                 break;
 
             case CF_BITMAP:
-                IntSynthesizeBitmap(pWinStaObj, pElement);
+                IntSynthesizeBitmap(Clip, pElement);
                 break;
 
             case CF_METAFILEPICT:
                 uSourceFmt = CF_ENHMETAFILE;
-                pElement = IntGetFormatElement(pWinStaObj, uSourceFmt);
+                pElement = IntGetFormatElement(Clip, uSourceFmt);
                 break;
 
             case CF_ENHMETAFILE:
                 uSourceFmt = CF_METAFILEPICT;
-                pElement = IntGetFormatElement(pWinStaObj, uSourceFmt);
+                pElement = IntGetFormatElement(Clip, uSourceFmt);
                 break;
 
             default:
@@ -962,15 +1137,15 @@ NtUserGetClipboardData(UINT fmt, PGETCLIPBDATA pgcd)
         }
     }
 
-    if (pElement && IS_DATA_DELAYED(pElement) && pWinStaObj->spwndClipOwner)
+    if (pElement && IS_DATA_DELAYED(pElement) && Clip->spwndClipOwner)
     {
         /* Send WM_RENDERFORMAT message */
-        pWinStaObj->fInDelayedRendering = TRUE;
-        co_IntSendMessage(UserHMGetHandle(pWinStaObj->spwndClipOwner), WM_RENDERFORMAT, (WPARAM)uSourceFmt, 0);
-        pWinStaObj->fInDelayedRendering = FALSE;
+        Clip->fInDelayedRendering = TRUE;
+        co_IntSendMessage(UserHMGetHandle(Clip->spwndClipOwner), WM_RENDERFORMAT, (WPARAM)uSourceFmt, 0);
+        Clip->fInDelayedRendering = FALSE;
 
         /* Data should be in clipboard now */
-        pElement = IntGetFormatElement(pWinStaObj, uSourceFmt);
+        pElement = IntGetFormatElement(Clip, uSourceFmt);
     }
 
     if (!pElement || IS_DATA_DELAYED(pElement))
@@ -987,7 +1162,7 @@ NtUserGetClipboardData(UINT fmt, PGETCLIPBDATA pgcd)
         {
             PCLIP pLocaleEl;
 
-            pLocaleEl = IntGetFormatElement(pWinStaObj, CF_LOCALE);
+            pLocaleEl = IntGetFormatElement(Clip, CF_LOCALE);
             if (pLocaleEl && !IS_DATA_DELAYED(pLocaleEl))
                 pgcd->hLocale = pLocaleEl->hData;
         }
@@ -995,7 +1170,7 @@ NtUserGetClipboardData(UINT fmt, PGETCLIPBDATA pgcd)
         {
             PCLIP pPaletteEl;
 
-            pPaletteEl = IntGetFormatElement(pWinStaObj, CF_PALETTE);
+            pPaletteEl = IntGetFormatElement(Clip, CF_PALETTE);
             if (pPaletteEl && !IS_DATA_DELAYED(pPaletteEl))
                 pgcd->hPalette = pPaletteEl->hData;
         }
@@ -1009,8 +1184,8 @@ NtUserGetClipboardData(UINT fmt, PGETCLIPBDATA pgcd)
     _SEH2_END;
 
 cleanup:
-    if (pWinStaObj)
-        ObDereferenceObject(pWinStaObj);
+    if (Clip)
+        ObDereferenceObject(Clip->Station);
 
     UserLeave();
 
@@ -1023,49 +1198,41 @@ HANDLE NTAPI
 UserSetClipboardData(UINT fmt, HANDLE hData, PSETCLIPBDATA scd)
 {
     HANDLE hRet = NULL;
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(FALSE);
+    if (!Clip)
         goto cleanup;
 
-    if (!fmt || !pWinStaObj->ptiClipLock)
+    if (!fmt || (!IntIsClipboardOpenByMe(Clip) && !Clip->fInDelayedRendering))
     {
         ERR("Access denied!\n");
         EngSetLastError(ERROR_CLIPBOARD_NOT_OPEN);
         goto cleanup;
     }
 
-    if (scd->fIncSerialNumber)
-        pWinStaObj->iClipSerialNumber++;
-
-    /* Is it a delayed rendering? */
-    if (hData)
+    if (hData && scd->fGlobalHandle)
     {
-        /* Is it a bitmap? */
-        if (fmt == CF_BITMAP)
+        PCLIPBOARDDATA Data = UserGetObject(gHandleTable, hData, TYPE_CLIPDATA);
+        if (!Data || !RtlEqualLuid(&Data->AuthenticationId, &Clip->AuthenticationId))
         {
-            /* Make bitmap public */
-            GreSetObjectOwner(hData, GDI_OBJ_HMGR_PUBLIC);
+            EngSetLastError(ERROR_INVALID_HANDLE);
+            goto cleanup;
         }
-
-        /* Save data in the clipboard */
-        IntAddFormatedData(pWinStaObj, fmt, hData, scd->fGlobalHandle, FALSE);
-        TRACE("hData stored\n");
-
-        /* If the serial number was increased, increase also the sequence number */
-        if (scd->fIncSerialNumber)
-            pWinStaObj->iClipSequenceNumber++;
-
-        pWinStaObj->fClipboardChanged = TRUE;
-
-        /* Note: Synthesized formats are added in NtUserCloseClipboard */
     }
-    else
+
+    if (!IntAddFormatedData(Clip, fmt, hData, scd->fGlobalHandle, FALSE))
+        goto cleanup;
+    if (hData && fmt == CF_BITMAP)
+        GreSetObjectOwner(hData, GDI_OBJ_HMGR_PUBLIC);
+
+    /* A synthesized representation is not a new clipboard selection. */
+    if (scd->fIncSerialNumber)
     {
-        /* This is a delayed rendering */
-        IntAddFormatedData(pWinStaObj, fmt, DATA_DELAYED, FALSE, FALSE);
-        TRACE("SetClipboardData delayed format: %u\n", fmt);
+        Clip->iClipSerialNumber++;
+        if (hData)
+            Clip->iClipSequenceNumber++;
+        Clip->fClipboardChanged = TRUE;
     }
 
     /* Return hData on success */
@@ -1074,8 +1241,8 @@ UserSetClipboardData(UINT fmt, HANDLE hData, PSETCLIPBDATA scd)
 cleanup:
     TRACE("NtUserSetClipboardData returns: %p\n", hRet);
 
-    if (pWinStaObj)
-        ObDereferenceObject(pWinStaObj);
+    if (Clip)
+        ObDereferenceObject(Clip->Station);
 
     return hRet;
 }
@@ -1114,13 +1281,13 @@ HWND APIENTRY
 NtUserSetClipboardViewer(HWND hWndNewViewer)
 {
     HWND hWndNext = NULL;
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
     PWND pWindow;
 
     UserEnterExclusive();
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(TRUE);
+    if (!Clip)
         goto cleanup;
 
     pWindow = UserGetWindowObject(hWndNewViewer);
@@ -1130,26 +1297,31 @@ NtUserSetClipboardViewer(HWND hWndNewViewer)
         goto cleanup;
     }
 
+    if (!IntClipboardWindow(Clip, pWindow))
+    {
+        EngSetLastError(ERROR_ACCESS_DENIED);
+        goto cleanup;
+    }
+
     /* Return previous viewer. New viever window should
        send messages to rest of the chain */
-    if (pWinStaObj->spwndClipViewer)
-        hWndNext = UserHMGetHandle(pWinStaObj->spwndClipViewer);
+    if (Clip->spwndClipViewer)
+        hWndNext = UserHMGetHandle(Clip->spwndClipViewer);
 
     /* Set new viewer window */
-    pWinStaObj->spwndClipViewer = pWindow;
+    Clip->spwndClipViewer = pWindow;
 
     /* Notify viewer windows in chain */
-    pWinStaObj->fClipboardChanged = FALSE;
-    if (pWinStaObj->spwndClipViewer)
+    if (Clip->spwndClipViewer)
     {
-        TRACE("Clipboard: sending WM_DRAWCLIPBOARD to %p\n", UserHMGetHandle(pWinStaObj->spwndClipViewer));
+        TRACE("Clipboard: sending WM_DRAWCLIPBOARD to %p\n", UserHMGetHandle(Clip->spwndClipViewer));
         // For 32-bit applications this message is sent as a notification
-        co_IntSendMessageNoWait(UserHMGetHandle(pWinStaObj->spwndClipViewer), WM_DRAWCLIPBOARD, 0, 0);
+        co_IntSendMessageNoWait(UserHMGetHandle(Clip->spwndClipViewer), WM_DRAWCLIPBOARD, 0, 0);
     }
 
 cleanup:
-    if (pWinStaObj)
-        ObDereferenceObject(pWinStaObj);
+    if (Clip)
+        ObDereferenceObject(Clip->Station);
 
     UserLeave();
 
@@ -1164,18 +1336,18 @@ DWORD APIENTRY
 NtUserGetClipboardSequenceNumber(VOID)
 {
     DWORD dwRet = 0;
-    PWINSTATION_OBJECT pWinStaObj;
+    PUSERCLIPBOARD Clip;
 
     UserEnterShared();
 
-    pWinStaObj = IntGetWinStaForCbAccess();
-    if (!pWinStaObj)
+    Clip = IntGetClipboard(FALSE);
+    if (!Clip)
         goto cleanup;
 
     /* Get windowstation sequence number */
-    dwRet = (DWORD)pWinStaObj->iClipSequenceNumber;
+    dwRet = (DWORD)Clip->iClipSequenceNumber;
 
-    ObDereferenceObject(pWinStaObj);
+    ObDereferenceObject(Clip->Station);
 
 cleanup:
     UserLeave();
@@ -1191,14 +1363,20 @@ NtUserConvertMemHandle(
     HANDLE hMem = NULL;
     PCLIPBOARDDATA pMemObj;
     NTSTATUS Status = STATUS_SUCCESS;
+    LUID Id;
 
     UserEnterExclusive();
+
+    if (!NT_SUCCESS(GetProcessLuid(NULL, PsGetCurrentProcess(), &Id)) ||
+        cbData > MAXULONG - sizeof(CLIPBOARDDATA))
+        goto cleanup;
 
     /* Create Clipboard data object */
     pMemObj = UserCreateObject(gHandleTable, NULL, NULL, &hMem, TYPE_CLIPDATA, sizeof(CLIPBOARDDATA) + cbData);
     if (!pMemObj)
         goto cleanup;
 
+    pMemObj->AuthenticationId = Id;
     pMemObj->cbData = cbData;
 
     /* Copy data */
@@ -1238,12 +1416,14 @@ NtUserCreateLocalMemHandle(
 {
     PCLIPBOARDDATA pMemObj;
     NTSTATUS Status = STATUS_SUCCESS;
+    LUID Id;
 
     UserEnterShared();
 
     /* Get Clipboard data object */
     pMemObj = (PCLIPBOARDDATA)UserGetObject(gHandleTable, hMem, TYPE_CLIPDATA);
-    if (!pMemObj)
+    if (!pMemObj || !NT_SUCCESS(GetProcessLuid(NULL, PsGetCurrentProcess(), &Id)) ||
+        !RtlEqualLuid(&Id, &pMemObj->AuthenticationId))
     {
         Status = STATUS_INVALID_HANDLE;
         goto cleanup;

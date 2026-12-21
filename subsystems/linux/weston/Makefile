@@ -9,7 +9,7 @@ CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-parameter
 MODULEDIR ?= /usr/lib/$(shell $(CC) -print-multiarch)/weston
 
 $(MODULE): ntseamless_shell.c ntsurface_abi.h
-	$(CC) -std=gnu11 -fPIC -shared -Wl,-z,defs $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
+	$(CC) -std=gnu11 -pthread -fPIC -shared -Wl,-z,defs $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
 
 .PHONY: install
 install: $(MODULE)

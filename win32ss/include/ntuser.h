@@ -282,6 +282,7 @@ typedef struct tagHOOK
 typedef struct tagCLIPBOARDDATA
 {
     HEAD head;
+    LUID AuthenticationId;
     DWORD cbData;
     BYTE Data[0];
 } CLIPBOARDDATA, *PCLIPBOARDDATA;
@@ -1824,6 +1825,16 @@ BOOL
 NTAPI
 NtUserClipCursor(
     RECT *lpRect);
+
+BOOL
+NTAPI
+NtUserAddClipboardFormatListener(HWND hwnd);
+
+BOOL NTAPI
+NtUserRemoveClipboardFormatListener(HWND hwnd);
+
+BOOL NTAPI
+NtUserGetUpdatedClipboardFormats(PUINT Formats, UINT Capacity, PUINT Count);
 
 BOOL
 NTAPI

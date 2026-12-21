@@ -41,7 +41,11 @@ typedef enum _SURFACE_OPERATION
     SurfaceGetWindowOutput,
     SurfaceFullscreenOnOutput,
     SurfaceSubmitNotify,
-    SurfaceWatchEvents
+    SurfaceWatchEvents,
+    SurfaceOpenClipboard,
+    SurfaceQueryClipboard,
+    SurfaceGetClipboard,
+    SurfaceSetClipboard
 } SURFACE_OPERATION;
 
 typedef struct _SURFACE_MESSAGE
@@ -75,8 +79,27 @@ typedef struct _SURFACE_MESSAGE
         NT_SURFACE_RECT Damage;
         NT_SURFACE_EVENT Event;
         LUID Watch;
+        NT_SURFACE_CLIPBOARD Clipboard;
     } Data;
 } SURFACE_MESSAGE, *PSURFACE_MESSAGE;
+
+static __inline BOOLEAN
+SurfaceClipboardSize(const NT_SURFACE_CLIPBOARD *Info, BOOLEAN Set, PULONG Size)
+{
+    ULONG i, Bytes = 0;
+    if (Info->Formats >= (1u << NtSurfaceClipCount) ||
+        (!Set && (!Info->Formats || (Info->Formats & (Info->Formats - 1)))))
+        return FALSE;
+    for (i = 0; i < NtSurfaceClipCount; ++i)
+    {
+        if ((Info->Length[i] && !(Info->Formats & (1u << i))) ||
+            Info->Length[i] > NT_SURFACE_CLIP_LIMIT - Bytes)
+            return FALSE;
+        Bytes += Info->Length[i];
+    }
+    *Size = Bytes;
+    return TRUE;
+}
 
 static __inline VOID
 SurfacePortName(PUNICODE_STRING Name, PWSTR Buffer)

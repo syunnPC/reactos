@@ -676,3 +676,6 @@
 @ stdcall NtGdiUMPDEngFreeUserMem(ptr)
 @ stdcall NtGdiDrawStream(ptr long ptr)
 
+@ stdcall NtUserAddClipboardFormatListener(ptr)
+@ stdcall NtUserRemoveClipboardFormatListener(ptr)
+@ stdcall NtUserGetUpdatedClipboardFormats(ptr long ptr)

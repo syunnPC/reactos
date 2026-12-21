@@ -11,6 +11,21 @@
 #define NTS_GET_PLACEMENT 0x4e05
 #define NTS_MOVE_RESIZE   0x4e06
 #define NTS_ACTION        0x4e07
+#define NTS_CLIP_QUERY    0x4e08
+#define NTS_CLIP_GET      0x4e09
+#define NTS_CLIP_SET      0x4e0a
+
+#define NTS_CLIP_LIMIT (64u * 1024 * 1024)
+enum nts_clip_format { NTS_TEXT_UTF8, NTS_HTML, NTS_PNG, NTS_URIS, NTS_CLIP_COUNT };
+
+/* QUERY subscribes the fd to clipboard events, even without a window.
+ * GET takes one bit and a capacity, returning the required length on ENOSPC.
+ * SET replaces the whole selection. Bytes follow this header in bit order.
+ * Both transfers require the generation from QUERY and return EAGAIN if stale. */
+struct nts_clip
+{
+    unsigned generation, formats, length[NTS_CLIP_COUNT];
+};
 
 #define NTS_FRAMELESS 1
 #define NTS_POPUP     2
@@ -60,7 +75,8 @@ enum nts_action
 enum nts_event_type
 {
     NTS_CLOSE = 1, NTS_RESIZE, NTS_FOCUS, NTS_KEY, NTS_TEXT, NTS_MOTION,
-    NTS_BUTTON, NTS_SCROLL, NTS_INPUT_LOST, NTS_OUTPUTS_CHANGED
+    NTS_BUTTON, NTS_SCROLL, NTS_INPUT_LOST, NTS_OUTPUTS_CHANGED,
+    NTS_BUFFER_RELEASED, NTS_CLIPBOARD_CHANGED
 };
 
 struct nts_event

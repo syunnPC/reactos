@@ -4,7 +4,12 @@
  * PURPOSE:     Present Weston headless Pixman views in native windows
  */
 
+#define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <stdio.h>
@@ -42,6 +47,543 @@ void notify_keyboard_focus_out(struct weston_seat *);
 typedef int (*READ_PIXELS)(struct weston_output *, const struct pixel_format_info *, void *,
                            uint32_t, uint32_t, uint32_t, uint32_t);
 
+static const char *const Mime[NTS_CLIP_COUNT] = {
+    "text/plain;charset=utf-8", "text/html", "image/png", "text/uri-list"
+};
+
+typedef struct _CLIPBOARD CLIPBOARD;
+
+typedef struct
+{
+    struct wl_list Link;
+    struct wl_event_source *Event;
+    struct wl_event_source *Retry;
+    int Fd;
+    unsigned Offset, Size;
+    struct nts_clip Info;
+    unsigned char Bytes[];
+} CLIP_JOB;
+
+typedef struct
+{
+    CLIPBOARD *Clipboard;
+    struct wl_event_source *Event;
+    int Fd;
+    unsigned char *Data;
+    unsigned Size, Capacity;
+} CLIP_READER;
+
+typedef struct
+{
+    struct weston_data_source Source;
+    CLIPBOARD *Clipboard;
+    struct nts_clip Info;
+} CLIP_OFFER;
+
+struct _CLIPBOARD
+{
+    struct weston_seat *Seat;
+    struct wl_event_loop *Loop;
+    struct wl_listener Selection;
+    struct wl_event_source *Ready;
+    struct wl_list Writers;
+    CLIP_OFFER *Offer;
+    CLIP_READER Readers[NTS_CLIP_COUNT];
+    unsigned Formats, Pending, Size, Generation;
+    bool Publishing;
+    pthread_t Worker;
+    int Requests[2], Replies[2];
+};
+
+static void
+FreeJob(CLIP_JOB *Job)
+{
+    if (Job->Retry)
+        wl_event_source_remove(Job->Retry);
+    if (Job->Event)
+    {
+        wl_event_source_remove(Job->Event);
+        wl_list_remove(&Job->Link);
+    }
+    if (Job->Fd >= 0)
+        close(Job->Fd);
+    free(Job);
+}
+
+static bool
+QueueJob(int Fd, CLIP_JOB *Job)
+{
+    ssize_t Result;
+    do
+        Result = write(Fd, &Job, sizeof(Job));
+    while (Result < 0 && errno == EINTR);
+    if (Result == sizeof(Job))
+        return true;
+    FreeJob(Job);
+    return false;
+}
+
+static CLIP_JOB *
+NextJob(int Fd)
+{
+    CLIP_JOB *Job;
+    ssize_t Result;
+    do
+        Result = read(Fd, &Job, sizeof(Job));
+    while (Result < 0 && errno == EINTR);
+    return Result == sizeof(Job) ? Job : NULL;
+}
+
+/* The worker owns the device. A slow renderer in another Windows process
+ * must never hold up compositor dispatch. Only the main thread uses Weston. */
+static void
+QuerySelection(CLIPBOARD *Clip, int Device, unsigned *Generation, bool Initial)
+{
+    CLIP_JOB *Job = calloc(1, sizeof(*Job));
+    if (!Job)
+        return;
+    Job->Fd = -1;
+    if (ioctl(Device, NTS_CLIP_QUERY, &Job->Info) < 0 || (!Initial && *Generation == Job->Info.generation))
+    {
+        free(Job);
+        return;
+    }
+    unsigned Current = Job->Info.generation;
+    if (QueueJob(Clip->Replies[1], Job))
+        *Generation = Current;
+}
+
+static void
+FetchSelection(CLIPBOARD *Clip, int Device, CLIP_JOB *Job)
+{
+    unsigned Size = 0;
+    if (ioctl(Device, NTS_CLIP_GET, &Job->Info) >= 0 || errno != ENOSPC)
+        goto Done;
+    for (unsigned i = 0; i < NTS_CLIP_COUNT; ++i)
+        Size += Job->Info.length[i];
+    if (!Size || Size > NTS_CLIP_LIMIT)
+        goto Done;
+    CLIP_JOB *Resized = realloc(Job, sizeof(*Job) + Size);
+    if (!Resized)
+        goto Done;
+    Job = Resized;
+    Job->Size = Size;
+    if (ioctl(Device, NTS_CLIP_GET, &Job->Info) >= 0)
+    {
+        QueueJob(Clip->Replies[1], Job);
+        return;
+    }
+Done:
+    FreeJob(Job);
+}
+
+static void *
+ClipboardWorker(void *Data)
+{
+    CLIPBOARD *Clip = Data;
+    int Device = open("/dev/ntsurface", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    struct pollfd Poll[] = {{Clip->Requests[0], POLLIN, 0}, {Device, POLLIN, 0}};
+    unsigned Generation = 0, External;
+
+    if (Device < 0)
+        return NULL;
+    QuerySelection(Clip, Device, &Generation, true);
+    External = Generation;
+    for (;;)
+    {
+        if (poll(Poll, 2, -1) < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if ((Poll[0].revents | Poll[1].revents) & (POLLHUP | POLLERR | POLLNVAL))
+            break;
+        if (Poll[1].revents & POLLIN)
+        {
+            struct nts_event Events[32];
+            if (read(Device, Events, sizeof(Events)) > 0)
+            {
+                unsigned Previous = Generation;
+                QuerySelection(Clip, Device, &Generation, false);
+                if (Previous != Generation)
+                    External = Generation;
+            }
+        }
+        if (Poll[0].revents & POLLIN)
+        {
+            CLIP_JOB *Job = NextJob(Clip->Requests[0]);
+            if (!Job)
+                continue;
+            if (Job->Fd >= 0)
+                FetchSelection(Clip, Device, Job);
+            else if (Job->Info.generation != External)
+                free(Job);
+            else
+            {
+                Job->Info.generation = Generation;
+                if (ioctl(Device, NTS_CLIP_SET, &Job->Info) == 0)
+                    Generation = Job->Info.generation;
+                else
+                {
+                    QuerySelection(Clip, Device, &Generation, false);
+                    External = Generation;
+                }
+                free(Job);
+            }
+        }
+    }
+    close(Device);
+    return NULL;
+}
+
+static int
+WritePipe(int Fd, uint32_t Mask, void *Data)
+{
+    CLIP_JOB *Job = Data;
+    while (!(Mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)))
+    {
+        /* An outstanding large read can consume the entire NPFS quota.
+         * Attempt nonblocking writes first, waiting for space only on EAGAIN. */
+        unsigned Remaining = Job->Size - Job->Offset;
+        ssize_t Count = write(Fd, Job->Bytes + Job->Offset, Remaining > PIPE_BUF ? PIPE_BUF : Remaining);
+        if (Count < 0 && errno == EINTR)
+            continue;
+        if (Count < 0 && errno == EAGAIN)
+        {
+            /* A pending read that replaces a full queue can leave the
+             * reported free quota at zero without a writable edge. */
+            if (Job->Retry)
+                wl_event_source_timer_update(Job->Retry, 50);
+            return 0;
+        }
+        if (Count <= 0 || (Job->Offset += Count) == Job->Size)
+            break;
+    }
+    FreeJob(Job);
+    return 0;
+}
+
+static int
+RetryWrite(void *Data)
+{
+    CLIP_JOB *Job = Data;
+    return WritePipe(Job->Fd, 0, Job);
+}
+
+static void
+SendSelection(struct weston_data_source *Source, const char *Type, int Fd)
+{
+    CLIP_OFFER *Offer = wl_container_of(Source, Offer, Source);
+    CLIPBOARD *Clip = Offer->Clipboard;
+
+    for (unsigned i = 0; i < NTS_CLIP_COUNT; ++i)
+    {
+        if (!(Offer->Info.formats & (1u << i)) || strcmp(Type, Mime[i]))
+            continue;
+        CLIP_JOB *Job = calloc(1, sizeof(*Job));
+        if (!Job)
+            break;
+        Job->Fd = Fd;
+        Job->Info.generation = Offer->Info.generation;
+        Job->Info.formats = 1u << i;
+        QueueJob(Clip->Requests[1], Job);
+        return;
+    }
+    close(Fd);
+}
+
+static void
+AcceptSelection(struct weston_data_source *Source, uint32_t Serial, const char *Type)
+{
+    Source->accepted = Type != NULL;
+}
+
+static void
+CancelSelection(struct weston_data_source *Source)
+{
+    /* Weston still has its destroy listener linked here. SelectionChanged
+     * releases the old source once Weston has detached from it. */
+}
+
+static void
+FreeOffer(CLIP_OFFER *Offer)
+{
+    wl_signal_emit(&Offer->Source.destroy_signal, &Offer->Source);
+    wl_array_release(&Offer->Source.mime_types);
+    free(Offer);
+}
+
+static void
+CancelReaders(CLIPBOARD *Clip)
+{
+    for (unsigned i = 0; i < NTS_CLIP_COUNT; ++i)
+    {
+        CLIP_READER *Reader = &Clip->Readers[i];
+        if (Reader->Event)
+        {
+            wl_event_source_remove(Reader->Event);
+            close(Reader->Fd);
+        }
+        free(Reader->Data);
+        *Reader = (CLIP_READER){0};
+    }
+    Clip->Formats = Clip->Size = Clip->Pending = 0;
+}
+
+static void
+CommitSelection(CLIPBOARD *Clip)
+{
+    CLIP_JOB *Job = calloc(1, sizeof(*Job) + Clip->Size);
+    unsigned Offset = 0;
+    if (Job)
+    {
+        Job->Fd = -1;
+        Job->Info.generation = Clip->Generation;
+        Job->Info.formats = Clip->Formats;
+        for (unsigned i = 0; i < NTS_CLIP_COUNT; ++i)
+        {
+            CLIP_READER *Reader = &Clip->Readers[i];
+            Job->Info.length[i] = Reader->Size;
+            if (Reader->Size)
+                memcpy(Job->Bytes + Offset, Reader->Data, Reader->Size);
+            Offset += Reader->Size;
+        }
+        QueueJob(Clip->Requests[1], Job);
+    }
+    CancelReaders(Clip);
+}
+
+static int
+ReadPipe(int Fd, uint32_t Mask, void *Data)
+{
+    CLIP_READER *Reader = Data;
+    CLIPBOARD *Clip = Reader->Clipboard;
+    unsigned char Buffer[16384];
+    ssize_t Count = read(Fd, Buffer, sizeof(Buffer));
+
+    if (Count < 0 && (errno == EINTR || errno == EAGAIN))
+        return 0;
+    if (Count < 0 || (Mask & WL_EVENT_ERROR) || Count > NTS_CLIP_LIMIT - Clip->Size)
+        goto Failure;
+    if (!Count)
+    {
+        wl_event_source_remove(Reader->Event);
+        Reader->Event = NULL;
+        close(Fd);
+        if (!--Clip->Pending)
+            CommitSelection(Clip);
+        return 0;
+    }
+    if (Reader->Size + Count > Reader->Capacity)
+    {
+        unsigned Capacity = Reader->Capacity ? 2 * Reader->Capacity : sizeof(Buffer);
+        void *Bytes = realloc(Reader->Data, Capacity);
+        if (!Bytes)
+            goto Failure;
+        Reader->Capacity = Capacity;
+        Reader->Data = Bytes;
+    }
+    memcpy(Reader->Data + Reader->Size, Buffer, Count);
+    Reader->Size += Count;
+    Clip->Size += Count;
+    return 0;
+
+Failure:
+    CancelReaders(Clip);
+    return 0;
+}
+
+static void
+SelectionChanged(struct wl_listener *Listener, void *Data)
+{
+    CLIPBOARD *Clip = wl_container_of(Listener, Clip, Selection);
+    struct weston_data_source *Source = Clip->Seat->selection_data_source;
+
+    if (Clip->Offer && Source != &Clip->Offer->Source)
+    {
+        FreeOffer(Clip->Offer);
+        Clip->Offer = NULL;
+    }
+    if (Clip->Publishing || Clip->Offer)
+        return;
+    CancelReaders(Clip);
+    /* A compositor-owned fallback can replay a client's first MIME type
+     * after it exits. The complete selection already lives in Windows. */
+    if (Source && !Source->resource)
+        return;
+    if (!Source || !Source->mime_types.size)
+    {
+        CommitSelection(Clip);
+        return;
+    }
+    for (unsigned i = 0; i < NTS_CLIP_COUNT; ++i)
+    {
+        const char **Type, *Match = NULL;
+        CLIP_READER *Reader = &Clip->Readers[i];
+        int Pipe[2];
+
+        wl_array_for_each(Type, &Source->mime_types)
+        {
+            if (!strcmp(*Type, Mime[i]))
+            {
+                Match = *Type;
+                break;
+            }
+            if (i == NTS_TEXT_UTF8 && !strcmp(*Type, "text/plain"))
+                Match = *Type;
+        }
+        if (!Match)
+            continue;
+        if (pipe2(Pipe, O_CLOEXEC) < 0)
+            goto Failure;
+        Reader->Clipboard = Clip;
+        Reader->Fd = Pipe[0];
+        if (fcntl(Pipe[0], F_SETFL, O_NONBLOCK) < 0 ||
+            !(Reader->Event = wl_event_loop_add_fd(Clip->Loop, Pipe[0], WL_EVENT_READABLE, ReadPipe, Reader)))
+        {
+            close(Pipe[0]);
+            close(Pipe[1]);
+            goto Failure;
+        }
+        ++Clip->Pending;
+        Clip->Formats |= 1u << i;
+        Source->send(Source, Match, Pipe[1]);
+    }
+    return;
+
+Failure:
+    CancelReaders(Clip);
+}
+
+static void
+PublishSelection(CLIPBOARD *Clip, struct nts_clip Info)
+{
+    struct wl_display *Display = Clip->Seat->compositor->wl_display;
+    CLIP_OFFER *Offer = calloc(1, sizeof(*Offer));
+    if (!Offer)
+        return;
+    Offer->Clipboard = Clip;
+    Offer->Info = Info;
+    Offer->Source.accept = AcceptSelection;
+    Offer->Source.send = SendSelection;
+    Offer->Source.cancel = CancelSelection;
+    wl_signal_init(&Offer->Source.destroy_signal);
+    wl_array_init(&Offer->Source.mime_types);
+    for (unsigned i = 0; i < NTS_CLIP_COUNT; ++i)
+    {
+        if (!(Info.formats & (1u << i)))
+            continue;
+        const char **Type = wl_array_add(&Offer->Source.mime_types, sizeof(*Type));
+        if (!Type)
+        {
+            FreeOffer(Offer);
+            return;
+        }
+        *Type = Mime[i];
+    }
+    CancelReaders(Clip);
+    Clip->Generation = Info.generation;
+    Clip->Publishing = true;
+    /* An empty offer first drops Weston's cached previous selection. */
+    weston_seat_set_selection(Clip->Seat, &Offer->Source, wl_display_next_serial(Display));
+    if (Clip->Seat->selection_data_source == &Offer->Source)
+    {
+        Clip->Offer = Offer;
+        if (!Info.formats)
+            weston_seat_set_selection(Clip->Seat, NULL, wl_display_next_serial(Display));
+    }
+    else
+        FreeOffer(Offer);
+    Clip->Publishing = false;
+}
+
+static int
+ClipboardReady(int Fd, uint32_t Mask, void *Data)
+{
+    CLIPBOARD *Clip = Data;
+    CLIP_JOB *Job;
+
+    while ((Job = NextJob(Fd)))
+    {
+        if (Job->Fd < 0)
+            PublishSelection(Clip, Job->Info);
+        else if (Clip->Offer && Clip->Generation == Job->Info.generation &&
+                 fcntl(Job->Fd, F_SETFL, O_NONBLOCK) == 0 &&
+                 (Job->Event = wl_event_loop_add_fd(Clip->Loop, Job->Fd, WL_EVENT_WRITABLE, WritePipe, Job)))
+        {
+            wl_list_insert(&Clip->Writers, &Job->Link);
+            Job->Retry = wl_event_loop_add_timer(Clip->Loop, RetryWrite, Job);
+            WritePipe(Job->Fd, 0, Job);
+            continue;
+        }
+        FreeJob(Job);
+    }
+    return 0;
+}
+
+static CLIPBOARD *
+StartClipboard(struct weston_seat *Seat)
+{
+    CLIPBOARD *Clip = calloc(1, sizeof(*Clip));
+    if (!Clip)
+        return NULL;
+    Clip->Seat = Seat;
+    Clip->Loop = wl_display_get_event_loop(Seat->compositor->wl_display);
+    wl_list_init(&Clip->Writers);
+    if (pipe2(Clip->Requests, O_NONBLOCK | O_CLOEXEC) < 0)
+        goto Failure;
+    if (pipe2(Clip->Replies, O_NONBLOCK | O_CLOEXEC) < 0)
+        goto CloseRequests;
+    Clip->Ready = wl_event_loop_add_fd(Clip->Loop, Clip->Replies[0], WL_EVENT_READABLE, ClipboardReady, Clip);
+    if (!Clip->Ready || pthread_create(&Clip->Worker, NULL, ClipboardWorker, Clip))
+    {
+        if (Clip->Ready)
+            wl_event_source_remove(Clip->Ready);
+        close(Clip->Replies[0]);
+        close(Clip->Replies[1]);
+        goto CloseRequests;
+    }
+    Clip->Selection.notify = SelectionChanged;
+    wl_signal_add(&Seat->selection_signal, &Clip->Selection);
+    return Clip;
+
+CloseRequests:
+    close(Clip->Requests[0]);
+    close(Clip->Requests[1]);
+Failure:
+    free(Clip);
+    return NULL;
+}
+
+static void
+StopClipboard(CLIPBOARD *Clip)
+{
+    CLIP_JOB *Job, *Next;
+    if (!Clip)
+        return;
+    wl_list_remove(&Clip->Selection.link);
+    wl_event_source_remove(Clip->Ready);
+    CancelReaders(Clip);
+    if (Clip->Offer)
+    {
+        weston_seat_set_selection(Clip->Seat, NULL, wl_display_next_serial(Clip->Seat->compositor->wl_display));
+        FreeOffer(Clip->Offer);
+    }
+    close(Clip->Requests[1]);
+    pthread_join(Clip->Worker, NULL);
+    while ((Job = NextJob(Clip->Requests[0])))
+        FreeJob(Job);
+    while ((Job = NextJob(Clip->Replies[0])))
+        FreeJob(Job);
+    close(Clip->Requests[0]);
+    close(Clip->Replies[0]);
+    close(Clip->Replies[1]);
+    wl_list_for_each_safe(Job, Next, &Clip->Writers, Link)
+        FreeJob(Job);
+    free(Clip);
+}
+
 typedef struct _WINDOW WINDOW;
 typedef struct
 {
@@ -50,6 +592,7 @@ typedef struct
     struct weston_layer Layer, Background;
     struct weston_curtain *Matte;
     struct weston_seat Seat;
+    CLIPBOARD *Clipboard;
     struct weston_output *Output;
     struct wl_listener Frame, Destroy;
     struct wl_list Windows;
@@ -615,6 +1158,7 @@ Destroy(struct wl_listener *Listener, void *Data)
     SHELL *Shell = wl_container_of(Listener, Shell, Destroy);
     WINDOW *Window;
 
+    StopClipboard(Shell->Clipboard);
     wl_list_remove(&Shell->Destroy.link);
     wl_list_remove(&Shell->Frame.link);
     while (!wl_list_empty(&Shell->Windows))
@@ -673,5 +1217,11 @@ wet_shell_init(struct weston_compositor *Compositor, int *Argc, char *Argv[])
     if (weston_seat_init_pointer(&Shell->Seat) < 0 || weston_seat_init_keyboard(&Shell->Seat, NULL) < 0)
         return -1;
     Shell->Desktop = weston_desktop_create(Compositor, &DesktopApi, Shell);
-    return Shell->Desktop ? 0 : -1;
+    if (!Shell->Desktop)
+        return -1;
+    signal(SIGPIPE, SIG_IGN);
+    Shell->Clipboard = StartClipboard(&Shell->Seat);
+    if (!Shell->Clipboard)
+        weston_log("ntseamless: clipboard initialization failed\n");
+    return 0;
 }

@@ -21,6 +21,80 @@ HANDLE WINAPI GdiCreateLocalEnhMetaFile(HANDLE);
 HANDLE WINAPI GdiCreateLocalMetaFilePict(HANDLE);
 
 
+/* USER returns a kernel handle for global formats. Keep one local copy per
+ * format across repeated reads and retire it on the next selection. */
+typedef struct _LOCAL_CLIP
+{
+    struct _LOCAL_CLIP *Next;
+    UINT Format;
+    HANDLE Kernel, Local;
+} LOCAL_CLIP;
+
+static RTL_SRWLOCK ClipLock = RTL_SRWLOCK_INIT;
+static LOCAL_CLIP *LocalClips;
+static DWORD LocalSequence;
+
+static VOID
+ClearLocalClips(DWORD Sequence)
+{
+    LOCAL_CLIP *Entry;
+
+    RtlAcquireSRWLockExclusive(&ClipLock);
+    if (Sequence != LocalSequence)
+    {
+        while ((Entry = LocalClips))
+        {
+            LocalClips = Entry->Next;
+            GlobalFree(Entry->Local);
+            RtlFreeHeap(RtlGetProcessHeap(), 0, Entry);
+        }
+        LocalSequence = Sequence;
+    }
+    RtlReleaseSRWLockExclusive(&ClipLock);
+}
+
+static HANDLE
+LocalClip(UINT Format, HANDLE Kernel, HANDLE Local)
+{
+    LOCAL_CLIP *Entry;
+    HANDLE Result = NULL;
+    DWORD Sequence = NtUserGetClipboardSequenceNumber();
+
+    RtlAcquireSRWLockExclusive(&ClipLock);
+    for (Entry = LocalClips; Entry; Entry = Entry->Next)
+        if (Entry->Format == Format)
+            break;
+    if (Local)
+    {
+        LOCAL_CLIP *Other;
+
+        if (!Entry)
+        {
+            Entry = RtlAllocateHeap(RtlGetProcessHeap(), 0, sizeof(*Entry));
+            if (!Entry)
+                goto Done;
+            Entry->Next = LocalClips;
+            Entry->Format = Format;
+            LocalClips = Entry;
+        }
+        else if (Entry->Local != Local)
+            GlobalFree(Entry->Local);
+        /* The same HGLOBAL can be published under more than one format.
+         * Keep a single owner and fetch other representations on demand. */
+        for (Other = LocalClips; Other; Other = Other->Next)
+            if (Other != Entry && Other->Local == Local)
+                Other->Local = NULL;
+        Entry->Kernel = Kernel;
+        Entry->Local = Local;
+        LocalSequence = Sequence;
+    }
+    if (Entry && Entry->Kernel == Kernel && Sequence == LocalSequence)
+        Result = Entry->Local;
+Done:
+    RtlReleaseSRWLockExclusive(&ClipLock);
+    return Result;
+}
+
 /*
  * @implemented
  */
@@ -28,7 +102,19 @@ BOOL
 WINAPI
 OpenClipboard(HWND hWndNewOwner)
 {
-    return NtUserOpenClipboard(hWndNewOwner, 0);
+    if (!NtUserOpenClipboard(hWndNewOwner, 0))
+        return FALSE;
+    ClearLocalClips(NtUserGetClipboardSequenceNumber());
+    return TRUE;
+}
+
+BOOL WINAPI
+User32EmptyClipboard(VOID)
+{
+    if (!NtUserEmptyClipboard())
+        return FALSE;
+    ClearLocalClips(NtUserGetClipboardSequenceNumber());
+    return TRUE;
 }
 
 /*
@@ -197,7 +283,7 @@ HANDLE
 WINAPI
 GetClipboardData(UINT uFormat)
 {
-    HANDLE hData = NULL;
+    HANDLE hData = NULL, Kernel = NULL;
     PVOID pData = NULL;
     DWORD cbData = 0;
     GETCLIPBDATA gcd;
@@ -220,10 +306,21 @@ GetClipboardData(UINT uFormat)
     {
         HANDLE hGlobal;
 
-        NtUserCreateLocalMemHandle(hData, NULL, 0, &cbData);
+        Kernel = hData;
+        if (gcd.uFmtRet == uFormat && (hGlobal = LocalClip(uFormat, Kernel, NULL)))
+            return hGlobal;
+
+        if (!NT_SUCCESS(NtUserCreateLocalMemHandle(hData, NULL, 0, &cbData)))
+            return NULL;
         hGlobal = GlobalAlloc(GMEM_DDESHARE | GMEM_MOVEABLE, cbData);
+        if (!hGlobal)
+            return NULL;
         pData = GlobalLock(hGlobal);
-        NtUserCreateLocalMemHandle(hData, pData, cbData, NULL);
+        if (!pData || !NT_SUCCESS(NtUserCreateLocalMemHandle(hData, pData, cbData, NULL)))
+        {
+            GlobalFree(hGlobal);
+            return NULL;
+        }
         hData = hGlobal;
     }
 
@@ -278,7 +375,7 @@ GetClipboardData(UINT uFormat)
 
             scd.fGlobalHandle = TRUE;
             hMem = NtUserConvertMemHandle(pData, GlobalSize(hData));
-            NtUserSetClipboardData(uFormat, hMem, &scd);
+            Kernel = NtUserSetClipboardData(uFormat, hMem, &scd);
         }
         else if (hData)
             NtUserSetClipboardData(uFormat, hData, &scd);
@@ -286,7 +383,11 @@ GetClipboardData(UINT uFormat)
 
     /* Unlock global handle */
     if (pData)
+    {
         GlobalUnlock(hData);
+        if (Kernel)
+            LocalClip(uFormat, Kernel, hData);
+    }
 
     return hData;
 }
@@ -302,7 +403,7 @@ SetClipboardData(UINT uFormat, HANDLE hMem)
     HANDLE hGlobal;
     LPVOID pMem;
     HANDLE hRet = NULL, hTemp;
-    SETCLIPBDATA scd = {FALSE, FALSE};
+    SETCLIPBDATA scd = {FALSE, TRUE};
 
     /* Check if this is a delayed rendering */
     if (hMem == NULL)
@@ -344,7 +445,6 @@ SetClipboardData(UINT uFormat, HANDLE hMem)
 
                 /* Unlock memory */
                 GlobalUnlock(hMem);
-                /* FIXME: free hMem when CloseClipboard is called */
 
                 if (hGlobal)
                 {
@@ -355,8 +455,11 @@ SetClipboardData(UINT uFormat, HANDLE hMem)
 
                 /* On success NtUserSetClipboardData returns pMem
                    however caller expects us to return hMem */
-                if (hRet == hGlobal)
+                if (hGlobal && hRet == hGlobal)
+                {
+                    LocalClip(uFormat, hGlobal, hMem);
                     hRet = hMem;
+                }
             }
             else
                 SetLastError(ERROR_INVALID_HANDLE);
@@ -375,28 +478,26 @@ SetClipboardData(UINT uFormat, HANDLE hMem)
 }
 
 /*
- * @unimplemented
+ * @implemented
  */
 BOOL
 WINAPI
 AddClipboardFormatListener(HWND hwnd)
 {
-    UNIMPLEMENTED;
-    return FALSE;
+    return NtUserAddClipboardFormatListener(hwnd);
 }
 /*
- * @unimplemented
+ * @implemented
  */
 BOOL
 WINAPI
 RemoveClipboardFormatListener(HWND hwnd)
 {
-    UNIMPLEMENTED;
-    return FALSE;
+    return NtUserRemoveClipboardFormatListener(hwnd);
 }
 
 /*
- * @unimplemented
+ * @implemented
  */
 BOOL
 WINAPI
@@ -404,6 +505,5 @@ GetUpdatedClipboardFormats(PUINT lpuiFormats,
                            UINT cFormats,
                            PUINT pcFormatsOut)
 {
-    UNIMPLEMENTED;
-    return FALSE;
+    return NtUserGetUpdatedClipboardFormats(lpuiFormats, cFormats, pcFormatsOut);
 }

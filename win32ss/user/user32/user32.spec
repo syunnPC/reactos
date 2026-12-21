@@ -1,6 +1,6 @@
 ; Functions exported by Win 2K3 SP2
 @ stdcall ActivateKeyboardLayout(long long) NtUserActivateKeyboardLayout
-@ stdcall -version=0x600+ AddClipboardFormatListener(ptr)
+@ stdcall AddClipboardFormatListener(ptr)
 @ stdcall AdjustWindowRect(ptr long long)
 @ stdcall AdjustWindowRectEx(ptr long long long)
 @ stdcall -version=0xA00+ AdjustWindowRectExForDpi(ptr long long long long)
@@ -203,7 +203,7 @@
 @ stdcall DrawTextExW(long wstr long ptr long ptr)
 @ stdcall DrawTextW(long wstr long ptr long)
 @ stdcall EditWndProc(long long long long) EditWndProcA
-@ stdcall EmptyClipboard() NtUserEmptyClipboard
+@ stdcall EmptyClipboard() User32EmptyClipboard
 @ stdcall EnableMenuItem(long long long)
 @ stdcall EnableScrollBar(long long long)
 @ stdcall EnableWindow(long long)
@@ -398,6 +398,7 @@
 @ stdcall GetTitleBarInfo(long ptr) NtUserGetTitleBarInfo
 @ stdcall GetTopWindow(long)
 @ stdcall -version=0x601+ GetTouchInputInfo(long long ptr long)
+@ stdcall GetUpdatedClipboardFormats(ptr long ptr)
 @ stdcall GetUpdateRect(long ptr long)
 @ stdcall GetUpdateRgn(long long long)
 @ stdcall GetUserObjectInformationA(long long ptr long ptr)
@@ -622,7 +623,7 @@
 @ stdcall RegisterWindowMessageW(wstr)
 @ stdcall ReleaseCapture()
 @ stdcall ReleaseDC(long long)
-@ stdcall -version=0x600+ RemoveClipboardFormatListener(long)
+@ stdcall RemoveClipboardFormatListener(ptr)
 @ stdcall RemoveMenu(long long long) NtUserRemoveMenu
 @ stdcall RemovePropA(long str)
 @ stdcall RemovePropW(long wstr)

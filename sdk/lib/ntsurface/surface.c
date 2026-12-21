@@ -107,6 +107,81 @@ SurfaceMap(PHANDLE Port, SIZE_T Bytes, PVOID *Base)
     return Status;
 }
 
+NTSTATUS NTAPI
+NtSurfaceOpenClipboard(PNT_SURFACE Surface)
+{
+    SURFACE_MESSAGE Message = {0};
+    NTSTATUS Status;
+
+    RtlZeroMemory(Surface, sizeof(*Surface));
+    Status = SurfaceConnect(&Surface->Port, NULL);
+    if (NT_SUCCESS(Status))
+    {
+        Status = SurfaceCall(Surface->Port, &Message, SurfaceOpenClipboard);
+        if (!NT_SUCCESS(Status))
+            NtSurfaceClose(Surface);
+    }
+    return Status;
+}
+
+NTSTATUS NTAPI
+NtSurfaceQueryClipboard(PNT_SURFACE Surface, NT_SURFACE_CLIPBOARD *Info)
+{
+    SURFACE_MESSAGE Message = {0};
+    NTSTATUS Status = SurfaceCall(Surface->Port, &Message, SurfaceQueryClipboard);
+
+    if (NT_SUCCESS(Status))
+        *Info = Message.Data.Clipboard;
+    return Status;
+}
+
+static NTSTATUS
+TransferClipboard(NT_SURFACE_CLIPBOARD *Info, PVOID Data, BOOLEAN Set)
+{
+    SURFACE_MESSAGE Message = {0};
+    HANDLE Port;
+    PVOID Base;
+    ULONG Bytes, Returned;
+    NTSTATUS Status;
+
+    if (!SurfaceClipboardSize(Info, Set, &Bytes) || (Bytes && !Data))
+        return STATUS_INVALID_PARAMETER;
+    Status = SurfaceMap(&Port, Bytes, &Base);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Message.Data.Clipboard = *Info;
+    if (Set && Bytes)
+        RtlCopyMemory(Base, Data, Bytes);
+    Status = SurfaceCall(Port, &Message, Set ? SurfaceSetClipboard : SurfaceGetClipboard);
+    if (NT_SUCCESS(Status) || Status == STATUS_BUFFER_TOO_SMALL)
+    {
+        if (Info->Formats != Message.Data.Clipboard.Formats ||
+            !SurfaceClipboardSize(&Message.Data.Clipboard, Set, &Returned) ||
+            (NT_SUCCESS(Status) && Returned > Bytes))
+            Status = STATUS_INVALID_MESSAGE;
+        else
+        {
+            *Info = Message.Data.Clipboard;
+            if (!Set && NT_SUCCESS(Status) && Returned)
+                RtlCopyMemory(Data, Base, Returned);
+        }
+    }
+    NtClose(Port);
+    return Status;
+}
+
+NTSTATUS NTAPI
+NtSurfaceGetClipboard(NT_SURFACE_CLIPBOARD *Info, PVOID Data)
+{
+    return TransferClipboard(Info, Data, FALSE);
+}
+
+NTSTATUS NTAPI
+NtSurfaceSetClipboard(NT_SURFACE_CLIPBOARD *Info, const VOID *Data)
+{
+    return TransferClipboard(Info, (PVOID)Data, TRUE);
+}
+
 static NTSTATUS
 OpenWindow(PNT_SURFACE Surface, ULONG Width, ULONG Height, PCWSTR Title, BOOLEAN WithPixels, PNT_SURFACE Owner)
 {

@@ -27,6 +27,14 @@ list(APPEND SOURCE
 add_library(libpng MODULE ${SOURCE} ${CMAKE_CURRENT_BINARY_DIR}/libpng.def)
 target_include_directories(libpng PUBLIC ${REACTOS_SOURCE_DIR}/sdk/include/reactos/libs/libpng)
 
+# The bundled sources omit the optional ARM NEON filter implementation.
+if(ARCH STREQUAL "arm64")
+    target_compile_definitions(libpng PRIVATE PNG_ARM_NEON_OPT=0)
+elseif(ARCH STREQUAL "ia64")
+    # The IA-64 PE linker takes exports from the generated module definition.
+    target_compile_definitions(libpng PRIVATE PNG_IMPEXP=)
+endif()
+
 set_module_type(libpng win32dll)
 target_link_libraries(libpng zlib ${PSEH_LIB})
 add_importlibs(libpng msvcrt kernel32 ntdll)
