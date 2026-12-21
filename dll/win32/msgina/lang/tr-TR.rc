@@ -230,6 +230,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "Şifre Değiştirme"
     IDS_NONMATCHINGPASSWORDS "Yazıdığınız şifreler birbiriyle uyuşmuyor. İki metin kutusunda da aynı şifreyi yazınız."
     IDS_PASSWORDCHANGED "Şifreniz değiştirildi."
+    IDS_SWITCHUSER "Kullanıcı değiştir"
     IDS_LOGONTITLE "Oturum Açma İletisi"
     IDS_LOGONWRONGUSERORPWD "Sistem oturumunuzu açamadı. Kullanıcı adınızın ve etki alanının doğru olduğundan emin olunuz, sonra şifrenizi yeniden yazınız. Şifrelerdeki harfler, büyük-küçük harflere dikkat edilerek yazılmalıdır."
     IDS_LOGONUSERDISABLED "Hesabınız devre dışı bırakıldı. Lütfen sistem yöneticinizle görüşünüz."

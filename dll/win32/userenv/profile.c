@@ -997,6 +997,12 @@ CreateUserProfileExW(
                 return FALSE;
             }
         }
+
+        if (i == 1000)
+        {
+            SetLastError(ERROR_ALREADY_EXISTS);
+            return FALSE;
+        }
     }
 
     /* Copy default user directory */
@@ -1080,6 +1086,16 @@ CreateUserProfileExW(
     StringCbCopyW(szBuffer, sizeof(szBuffer), szUserProfilePath);
     StringCbCatW(szBuffer, sizeof(szBuffer), L"\\ntuser.dat");
 
+    /* Copies from a CD retain the read-only attribute. RegLoadKey needs write access. */
+    dwType = GetFileAttributesW(szBuffer);
+    if (dwType != INVALID_FILE_ATTRIBUTES && (dwType & FILE_ATTRIBUTE_READONLY) &&
+        !SetFileAttributesW(szBuffer, dwType & ~FILE_ATTRIBUTE_READONLY))
+    {
+        Error = GetLastError();
+        bRet = FALSE;
+        goto done;
+    }
+
     /* Acquire restore privilege */
     if (!AcquireRemoveRestorePrivilege(TRUE))
     {
@@ -1102,7 +1118,7 @@ CreateUserProfileExW(
     }
 
     /* Initialize user hive */
-    if (!CreateUserHive(SidString, szUserProfilePath))
+    if (!CreateUserHive(SidString, szUserProfilePath, pSid))
     {
         Error = GetLastError();
         DPRINT1("Error: %lu\n", Error);
@@ -2031,23 +2047,21 @@ LoadUserProfileW(
         }
         else
         {
-            /* Build a default user profile path */
-            dwLength = _countof(szUserHivePath);
-            if (!GetProfilesDirectoryW(szUserHivePath, &dwLength))
+            /* A name may have been changed or assigned to a different SID. */
+            dwLength = ARRAYSIZE(szUserHivePath);
+            if (!GetUserProfileDirectoryW(hToken, szUserHivePath, &dwLength))
             {
-                DPRINT1("GetProfilesDirectoryW() failed (Error %ld)\n", GetLastError());
-                goto cleanup;
+                if (GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND)
+                    goto cleanup;
+                szUserHivePath[0] = UNICODE_NULL;
             }
-            StringCbCatW(szUserHivePath, sizeof(szUserHivePath), L"\\");
-            StringCbCatW(szUserHivePath, sizeof(szUserHivePath), lpProfileInfo->lpUserName);
         }
 
-        /* Create user hive name */
-        StringCbCatW(szUserHivePath, sizeof(szUserHivePath), L"\\ntuser.dat");
-        DPRINT("szUserHivePath: %S\n", szUserHivePath);
+        if (szUserHivePath[0] &&
+            FAILED(StringCbCatW(szUserHivePath, sizeof(szUserHivePath), L"\\ntuser.dat")))
+            goto cleanup;
 
-        /* Create user profile directory if needed */
-        if (GetFileAttributesW(szUserHivePath) == INVALID_FILE_ATTRIBUTES)
+        if (!szUserHivePath[0] || GetFileAttributesW(szUserHivePath) == INVALID_FILE_ATTRIBUTES)
         {
             /* Get user sid */
             if (GetTokenInformation(hToken, TokenUser, NULL, 0, &dwLength) ||
@@ -2072,13 +2086,13 @@ LoadUserProfileW(
             }
 
             /* Create profile */
-            ret = CreateUserProfileW(UserSid->User.Sid, lpProfileInfo->lpUserName);
-            if (!ret)
+            if (!CreateUserProfileExW(UserSid->User.Sid, lpProfileInfo->lpUserName, NULL,
+                                      szUserHivePath, ARRAYSIZE(szUserHivePath), FALSE) ||
+                FAILED(StringCbCatW(szUserHivePath, sizeof(szUserHivePath), L"\\ntuser.dat")))
             {
-                DPRINT1("CreateUserProfileW() failed\n");
+                DPRINT1("Cannot create local profile (Error %lu)\n", GetLastError());
                 goto cleanup;
             }
-            ret = FALSE;
         }
 
         /* Acquire restore privilege */

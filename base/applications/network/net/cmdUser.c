@@ -65,25 +65,21 @@ NET_API_STATUS
 EnumerateUsers(VOID)
 {
     PUSER_INFO_0 pBuffer = NULL;
-    PSERVER_INFO_100 pServer = NULL;
+    WCHAR ComputerName[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD NameLength = ARRAYSIZE(ComputerName);
     DWORD dwRead = 0, dwTotal = 0;
     DWORD i;
     DWORD ResumeHandle = 0;
     NET_API_STATUS Status;
 
-    Status = NetServerGetInfo(NULL,
-                              100,
-                              (LPBYTE*)&pServer);
-    if (Status != NERR_Success)
-        return Status;
+    if (!GetComputerNameW(ComputerName, &NameLength))
+        return GetLastError();
 
     ConPuts(StdOut, L"\n");
-    PrintMessageStringV(4410, pServer->sv100_name);
+    PrintMessageStringV(4410, ComputerName);
     ConPuts(StdOut, L"\n");
     PrintPadding(L'-', 79);
     ConPuts(StdOut, L"\n");
-
-    NetApiBufferFree(pServer);
 
     do
     {

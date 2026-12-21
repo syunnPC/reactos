@@ -597,6 +597,9 @@ done:
     if (Sd != NULL)
         RtlFreeHeap(RtlGetProcessHeap(), 0, Sd);
 
+    if (NT_SUCCESS(Status))
+        SampUpdateUnixId(UserSid, FALSE);
+
     if (UserSid != NULL)
         RtlFreeHeap(RtlGetProcessHeap(), 0, UserSid);
 
@@ -648,7 +651,7 @@ SampSetupCreateDomain(IN HANDLE hServerKey,
     FixedData.LockoutDuration.QuadPart = -(30LL * 60LL * TICKS_PER_SECOND);                   /* 30 minutes */
     FixedData.LockoutObservationWindow.QuadPart = -(30LL * 60LL * TICKS_PER_SECOND);          /* 30 minutes */
     FixedData.ModifiedCountAtLastPromotion.QuadPart = 0;
-    FixedData.NextRid = 1000;
+    FixedData.NextRid = SampLiveSetup && !bBuiltinDomain ? 1002 : 1000;
     FixedData.PasswordProperties = 0;
     FixedData.MinPasswordLength = 0;
     FixedData.PasswordHistoryLength = 0;
@@ -883,6 +886,50 @@ SampGetAccountDomainInfo(PPOLICY_ACCOUNT_DOMAIN_INFO *AccountDomainInfo)
     return Status;
 }
 
+
+static NTSTATUS
+SampSetupLivePrivileges(VOID)
+{
+    static const struct
+    {
+        PCWSTR Trustee;
+        PCWSTR Privilege;
+    } Assignments[] =
+    {
+#include "privileges.inc"
+    };
+    LSA_OBJECT_ATTRIBUTES Attributes = {0};
+    LSA_UNICODE_STRING Privilege;
+    LSA_HANDLE Policy;
+    NTSTATUS Status;
+    PSID Sid;
+    ULONG i;
+
+    Status = LsaOpenPolicy(NULL, &Attributes, POLICY_CREATE_ACCOUNT | POLICY_LOOKUP_NAMES,
+                           &Policy);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    for (i = 0; i < ARRAYSIZE(Assignments); ++i)
+    {
+        if (!ConvertStringSidToSidW(Assignments[i].Trustee, &Sid))
+        {
+            Status = STATUS_INVALID_SID;
+            break;
+        }
+        RtlInitUnicodeString(&Privilege, Assignments[i].Privilege);
+        Status = LsaAddAccountRights(Policy, Sid, &Privilege, 1);
+        LocalFree(Sid);
+        if (!NT_SUCCESS(Status))
+        {
+            ERR("Failed to assign %S to %S (Status 0x%08lx)\n",
+                Assignments[i].Privilege, Assignments[i].Trustee, Status);
+            break;
+        }
+    }
+    LsaClose(Policy);
+    return Status;
+}
 
 BOOL
 SampInitializeSAM(VOID)
@@ -1125,10 +1172,17 @@ SampInitializeSAM(VOID)
                               DOMAIN_ALIAS_RID_USERS,
                               pAuthenticatedUserSid);
 
+    if (SampLiveSetup &&
+        (!AccountDomainInfo->DomainName.Length || !NT_SUCCESS(SampSetupLivePrivileges())))
+    {
+        bResult = FALSE;
+        goto done;
+    }
+
     /* Create the Account domain */
     Status = SampSetupCreateDomain(hServerKey,
                                    L"Account",
-                                   L"",
+                                   SampLiveSetup ? AccountDomainInfo->DomainName.Buffer : L"",
                                    AccountDomainInfo->DomainSid,
                                    FALSE,
                                    &hAccountDomainKey);
@@ -1162,6 +1216,19 @@ SampInitializeSAM(VOID)
     SampSetupAddMemberToGroup(hAccountDomainKey,
                               DOMAIN_GROUP_RID_USERS,
                               DOMAIN_USER_RID_ADMIN);
+
+    if (SampLiveSetup)
+    {
+        Status = SampSetupCreateUserAccount(hAccountDomainKey, L"User", L"",
+                                            AccountDomainInfo->DomainSid, 1001,
+                                            USER_DONT_EXPIRE_PASSWORD | USER_NORMAL_ACCOUNT);
+        if (!NT_SUCCESS(Status) ||
+            !NT_SUCCESS(SampSetupAddMemberToGroup(hAccountDomainKey, DOMAIN_GROUP_RID_USERS, 1001)))
+        {
+            bResult = FALSE;
+            goto done;
+        }
+    }
 
     /* Create the Guest user */
     SampLoadString(hInstance, IDS_USER_GUEST_NAME, szName, 80);

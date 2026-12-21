@@ -4110,14 +4110,14 @@ NtUserSetWindowWord(HWND hWnd, INT Index, WORD NewValue)
          }
    }
 
-   if ((ULONG)Index > (Window->cbwndExtra - sizeof(WORD)))
+   if ((ULONG)Index + sizeof(WORD) > (ULONG)Window->cbwndExtra)
    {
       EngSetLastError(ERROR_INVALID_INDEX);
       goto Exit; // Return 0
    }
 
-   OldValue = *((WORD *)((PCHAR)(Window + 1) + Index));
-   *((WORD *)((PCHAR)(Window + 1) + Index)) = NewValue;
+   OldValue = ReadUnalignedU16((PWORD)((PCHAR)(Window + 1) + Index));
+   WriteUnalignedU16((PWORD)((PCHAR)(Window + 1) + Index), NewValue);
 
    Ret = OldValue;
 

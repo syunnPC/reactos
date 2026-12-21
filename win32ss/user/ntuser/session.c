@@ -79,6 +79,7 @@ UserInitializeSession(VOID)
     Session->KeyboardEvent = &Session->VirtualKeyboard;
     InitializeListHead(&Session->SentMessages);
     InitializeListHead(&Session->DceList);
+    InitializeListHead(&Session->DwmDesktopList);
     InitializeListHead(&Session->TimerList);
     Status = PsSetWin32SessionData(Session, UserDeleteSession);
     if (!NT_SUCCESS(Status))

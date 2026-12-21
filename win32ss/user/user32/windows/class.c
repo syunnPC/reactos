@@ -650,19 +650,18 @@ IntGetWndProc(PWND pWnd, BOOL Ansi)
 }
 
 static ULONG_PTR FASTCALL
-IntGetClassLongA(PWND Wnd, PCLS Class, int nIndex)
+IntGetClassLongA(PWND Wnd, PCLS Class, int nIndex, UINT Size)
 {
     ULONG_PTR Ret = 0;
 
     if (nIndex >= 0)
     {
-        if (nIndex + sizeof(ULONG_PTR) < nIndex ||
-            nIndex + sizeof(ULONG_PTR) > Class->cbclsExtra)
+        if ((UINT)nIndex + Size > (UINT)Class->cbclsExtra)
         {
             SetLastError(ERROR_INVALID_PARAMETER);
         }
         else
-            Ret = *(PULONG_PTR)((ULONG_PTR)(Class + 1) + nIndex);
+            RtlCopyMemory(&Ret, (PCHAR)(Class + 1) + nIndex, Size);
     }
     else
     {
@@ -725,19 +724,18 @@ IntGetClassLongA(PWND Wnd, PCLS Class, int nIndex)
 }
 
 static ULONG_PTR FASTCALL
-IntGetClassLongW(PWND Wnd, PCLS Class, int nIndex)
+IntGetClassLongW(PWND Wnd, PCLS Class, int nIndex, UINT Size)
 {
     ULONG_PTR Ret = 0;
 
     if (nIndex >= 0)
     {
-        if (nIndex + sizeof(ULONG_PTR) < nIndex ||
-            nIndex + sizeof(ULONG_PTR) > Class->cbclsExtra)
+        if ((UINT)nIndex + Size > (UINT)Class->cbclsExtra)
         {
             SetLastError(ERROR_INVALID_PARAMETER);
         }
         else
-            Ret = *(PULONG_PTR)((ULONG_PTR)(Class + 1) + nIndex);
+            RtlCopyMemory(&Ret, (PCHAR)(Class + 1) + nIndex, Size);
     }
     else
     {
@@ -833,11 +831,11 @@ GetClassLongA(HWND hWnd, int nIndex)
                     break;
 
                 default:
-                    Ret = IntGetClassLongA(Wnd, Class, nIndex);
+                    Ret = IntGetClassLongA(Wnd, Class, nIndex, sizeof(DWORD));
                     break;
             }
 #else
-            Ret = IntGetClassLongA(Wnd, Class, nIndex);
+            Ret = IntGetClassLongA(Wnd, Class, nIndex, sizeof(DWORD));
 #endif
         }
         else
@@ -889,11 +887,11 @@ GetClassLongW(HWND hWnd, int nIndex)
                     break;
 
                 default:
-                    Ret = IntGetClassLongW(Wnd, Class, nIndex);
+                    Ret = IntGetClassLongW(Wnd, Class, nIndex, sizeof(DWORD));
                     break;
             }
 #else
-            Ret = IntGetClassLongW(Wnd, Class, nIndex);
+            Ret = IntGetClassLongW(Wnd, Class, nIndex, sizeof(DWORD));
 #endif
         }
         else
@@ -934,7 +932,7 @@ GetClassLongPtrA(HWND hWnd,
         Class = DesktopPtrToUser(Wnd->pcls);
         if (Class != NULL)
         {
-            Ret = IntGetClassLongA(Wnd, Class, nIndex);
+            Ret = IntGetClassLongA(Wnd, Class, nIndex, sizeof(ULONG_PTR));
         }
         else
         {
@@ -973,7 +971,7 @@ GetClassLongPtrW(HWND hWnd,
         Class = DesktopPtrToUser(Wnd->pcls);
         if (Class != NULL)
         {
-            Ret = IntGetClassLongW(Wnd, Class, nIndex);
+            Ret = IntGetClassLongW(Wnd, Class, nIndex, sizeof(ULONG_PTR));
         }
         else
         {
@@ -1069,7 +1067,7 @@ GetClassWord(
     class = DesktopPtrToUser(Wnd->pcls);
     if (class == NULL) return 0;
 
-    if (offset <= class->cbclsExtra - sizeof(WORD))
+    if ((UINT)offset + sizeof(WORD) <= (UINT)class->cbclsExtra)
         memcpy( &retvalue, (char *)(class + 1) + offset, sizeof(retvalue) );
     else
         SetLastError( ERROR_INVALID_INDEX );
@@ -1112,7 +1110,8 @@ LONG_PTR IntGetWindowLong( HWND hwnd, INT offset, UINT size, BOOL unicode )
             SetLastError( ERROR_INVALID_INDEX );
             return 0;
         }
-        retvalue = *((LONG_PTR *)((PCHAR)(wndPtr + 1) + offset));
+        /* Extra window bytes need not be aligned, even for pointer values. */
+        RtlCopyMemory(&retvalue, (PCHAR)(wndPtr + 1) + offset, size);
 
         /* WINE: special case for dialog window procedure */
         //if ((offset == DWLP_DLGPROC) && (size == sizeof(LONG_PTR)) && (wndPtr->flags & WIN_ISDIALOG))

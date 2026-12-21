@@ -228,6 +228,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "Ubah Kata Sandi"
     IDS_NONMATCHINGPASSWORDS "Kata sandi yang anda masukkan tidak sesuai. Ketikkan kata sandi yang sesuai pada kedua kotak."
     IDS_PASSWORDCHANGED "Kata sandi telah diubah."
+    IDS_SWITCHUSER "Ganti pengguna"
     IDS_LOGONTITLE "Pesan masuk"
     IDS_LOGONWRONGUSERORPWD "Anda tidak bisa masuk ke sistem. Pastikan Nama pengguna dan domain anda benar, kemudian ketik lagi kat sandi. Huruf yang terdapat pada kata sandi harus benar."
     IDS_LOGONUSERDISABLED "Akun anda telah ditutup. Mohon lihat administrator sistem anda."

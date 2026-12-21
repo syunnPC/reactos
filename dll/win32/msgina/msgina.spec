@@ -40,6 +40,7 @@
 @ stdcall WlxLoggedOnSAS(ptr long ptr)
 @ stdcall WlxLoggedOutSAS(ptr long ptr ptr ptr ptr ptr ptr)
 @ stdcall WlxLogoff(ptr)
+@ stdcall WlxReconnectUser(ptr ptr)
 @ stdcall WlxNegotiate(long ptr)
 @ stdcall WlxNetworkProviderLoad(ptr ptr)
 @ stdcall -stub WlxReconnectNotify(long)

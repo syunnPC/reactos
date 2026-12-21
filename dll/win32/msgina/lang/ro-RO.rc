@@ -237,6 +237,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "Modificare parolă"
     IDS_NONMATCHINGPASSWORDS "Parolele tastate nu corespund. Tastați aceiași parolă în ambele câmpuri de intrpducere."
     IDS_PASSWORDCHANGED "Parola dumneavoastră a fost modificată."
+    IDS_SWITCHUSER "Schimbă utilizatorul"
     IDS_LOGONTITLE "Mesaj de Log on"
     IDS_LOGONWRONGUSERORPWD "Sistemul nu vă poate autentifica. Asigurați-vă că numele și domeniul sunt corecte apoi tastați din nou parola. În parolă este făcută distincție între majuscule și minuscule."
     IDS_LOGONUSERDISABLED "Contul dumneavoastră a fost dezactivat. Contactați administratorul de sistem."

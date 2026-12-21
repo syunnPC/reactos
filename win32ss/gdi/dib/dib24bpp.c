@@ -17,19 +17,33 @@
 #define DEC_OR_INC(var, decTrue, amount) \
     ((var) = (decTrue) ? ((var) - (amount)) : ((var) + (amount)))
 
+/* Adjacent BGR pixels alternate between even and odd addresses. */
+static inline ULONG
+DIB_24BPP_Read(const BYTE *Pixel)
+{
+  return Pixel[0] | (Pixel[1] << 8) | (Pixel[2] << 16);
+}
+
+static inline VOID
+DIB_24BPP_Write(BYTE *Pixel, ULONG Color)
+{
+  Pixel[0] = (BYTE)Color;
+  Pixel[1] = (BYTE)(Color >> 8);
+  Pixel[2] = (BYTE)(Color >> 16);
+}
+
 VOID
 DIB_24BPP_PutPixel(SURFOBJ *SurfObj, LONG x, LONG y, ULONG c)
 {
   PBYTE addr = (PBYTE)SurfObj->pvScan0 + (y * SurfObj->lDelta) + (x << 1) + x;
-  *(PUSHORT)(addr) = c & 0xFFFF;
-  *(addr + 2) = (c >> 16) & 0xFF;
+  DIB_24BPP_Write(addr, c);
 }
 
 ULONG
 DIB_24BPP_GetPixel(SURFOBJ *SurfObj, LONG x, LONG y)
 {
   PBYTE addr = (PBYTE)SurfObj->pvScan0 + y * SurfObj->lDelta + (x << 1) + x;
-  return *(PUSHORT)(addr) + (*(addr + 2) << 16);
+  return DIB_24BPP_Read(addr);
 }
 
 
@@ -43,8 +57,7 @@ DIB_24BPP_VLine(SURFOBJ *SurfObj, LONG x, LONG y1, LONG y2, ULONG c)
   c &= 0xFFFFFF;
   while(y1++ < y2)
   {
-    *(PUSHORT)(addr) = c & 0xFFFF;
-    *(addr + 2) = (BYTE)(c >> 16);
+    DIB_24BPP_Write(addr, c);
 
     addr += lDelta;
   }
@@ -147,9 +160,8 @@ DIB_24BPP_BitBltSrcCopy(PBLTINFO BltInfo)
         {
           xColor = XLATEOBJ_iXlate(BltInfo->XlateSourceToDest,
               (*SourceLine_4BPP & altnotmask[f1]) >> (4 * (1 - f1)));
-          *DestLine++ = xColor & 0xff;
-          *(PWORD)DestLine = (WORD)(xColor >> 8);
-          DestLine += 2;
+          DIB_24BPP_Write(DestLine, xColor);
+          DestLine += 3;
           if(f1 == 1) {
             DEC_OR_INC(SourceLine_4BPP, bLeftToRight, 1);
             f1 = 0;
@@ -193,8 +205,7 @@ DIB_24BPP_BitBltSrcCopy(PBLTINFO BltInfo)
         for (i = BltInfo->DestRect.left; i < BltInfo->DestRect.right; i++)
         {
           xColor = XLATEOBJ_iXlate(BltInfo->XlateSourceToDest, *SourceBits);
-          *DestBits = xColor & 0xff;
-          *(PWORD)(DestBits + 1) = (WORD)(xColor >> 8);
+          DIB_24BPP_Write(DestBits, xColor);
           DEC_OR_INC(SourceBits, bLeftToRight, 1);
           DestBits += 3;
         }
@@ -231,9 +242,8 @@ DIB_24BPP_BitBltSrcCopy(PBLTINFO BltInfo)
         for (i=BltInfo->DestRect.left; i<BltInfo->DestRect.right; i++)
         {
           xColor = XLATEOBJ_iXlate(BltInfo->XlateSourceToDest, *SourceLine_16BPP);
-          *DestLine++ = xColor & 0xff;
-          *(PWORD)DestLine = (WORD)(xColor >> 8);
-          DestLine += 2;
+          DIB_24BPP_Write(DestLine, xColor);
+          DestLine += 3;
           DEC_OR_INC(SourceLine_16BPP, bLeftToRight, 1);
         }
         if (bTopToBottom)
@@ -462,8 +472,7 @@ DIB_24BPP_BitBltSrcCopy(PBLTINFO BltInfo)
         for (i = BltInfo->DestRect.left; i < BltInfo->DestRect.right; i++)
         {
           xColor = XLATEOBJ_iXlate(BltInfo->XlateSourceToDest, *((PDWORD) SourceBits));
-          *DestBits = xColor & 0xff;
-          *(PWORD)(DestBits + 1) = (WORD)(xColor >> 8);
+          DIB_24BPP_Write(DestBits, xColor);
           DEC_OR_INC(SourceBits, bLeftToRight, 4);
           DestBits += 3;
         }
@@ -523,7 +532,7 @@ DIB_24BPP_BitBlt(PBLTINFO BltInfo)
 
       for (DestX = BltInfo->DestRect.left; DestX < BltInfo->DestRect.right; DestX++, DestBits += 3, SourceX++)
       {
-         Dest = *((PUSHORT)DestBits) + (*(DestBits + 2) << 16);
+         Dest = DIB_24BPP_Read(DestBits);
 
          if (UsesSource)
          {
@@ -536,8 +545,7 @@ DIB_24BPP_BitBlt(PBLTINFO BltInfo)
          }
 
          Dest = DIB_DoRop(BltInfo->Rop4, Dest, Source, Pattern) & 0xFFFFFF;
-         *(PUSHORT)(DestBits) = Dest & 0xFFFF;
-         *(DestBits + 2) = (BYTE)(Dest >> 16);
+         DIB_24BPP_Write(DestBits, Dest);
       }
 
       SourceY++;
@@ -579,10 +587,8 @@ DIB_24BPP_ColorFill(SURFOBJ* DestSurface, RECTL* DestRect, ULONG color)
       /* For small fills, don't bother doing anything fancy */
       while (Count--)
         {
-          *(PUSHORT)(addr) = color;
-          addr += 2;
-          *(addr) = color >> 16;
-          addr += 1;
+          DIB_24BPP_Write(addr, color);
+          addr += 3;
         }
     }
     else
@@ -590,10 +596,8 @@ DIB_24BPP_ColorFill(SURFOBJ* DestSurface, RECTL* DestRect, ULONG color)
       /* Align to 4-byte address */
       while (0 != ((ULONG_PTR) addr & 0x3))
       {
-        *(PUSHORT)(addr) = color;
-        addr += 2;
-        *(addr) = color >> 16;
-        addr += 1;
+        DIB_24BPP_Write(addr, color);
+        addr += 3;
         Count--;
       }
       /* If the color we need to fill with is 0ABC, then the final mem pattern
@@ -639,10 +643,8 @@ DIB_24BPP_ColorFill(SURFOBJ* DestSurface, RECTL* DestRect, ULONG color)
       Count = Count & 0x03;
       while (0 != Count--)
       {
-        *(PUSHORT)(addr) = color;
-        addr += 2;
-        *(addr) = color >> 16;
-        addr += 1;
+        DIB_24BPP_Write(addr, color);
+        addr += 3;
       }
     }
   }
@@ -693,8 +695,7 @@ DIB_24BPP_TransparentBlt(SURFOBJ *DestSurf, SURFOBJ *SourceSurf,
         if(Source != iTransColor)
         {
           Dest = XLATEOBJ_iXlate(ColorTranslation, Source) & 0xFFFFFF;
-           *(PUSHORT)(DestBits) = Dest & 0xFFFF;
-           *(DestBits + 2) = (BYTE)(Dest >> 16);
+          DIB_24BPP_Write(DestBits, Dest);
         }
       }
     }

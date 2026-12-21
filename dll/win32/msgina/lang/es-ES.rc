@@ -237,6 +237,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "Cambiar contraseña"
     IDS_NONMATCHINGPASSWORDS "Las contraseñas introducidas no coinciden. Escriba la misma contraseña en ambos campos de texto."
     IDS_PASSWORDCHANGED "La contraseña se ha cambiado correctamente."
+    IDS_SWITCHUSER "Cambiar de usuario"
     IDS_LOGONTITLE "Mensaje de inicio de sesión"
     IDS_LOGONWRONGUSERORPWD "El sistema no pudo iniciar sesión. Asegúrese de que su usuario y dominio son correctos y pruebe de nuevo. Las contraseñas distinguen entre mayúsculas y minúsculas."
     IDS_LOGONUSERDISABLED "La cuenta ha sido desactivada. Contacte con su Administrador del Sistema."

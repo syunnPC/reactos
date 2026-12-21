@@ -121,6 +121,10 @@ extern ENCRYPTED_NT_OWF_PASSWORD EmptyNtHash;
 extern ENCRYPTED_LM_OWF_PASSWORD EmptyLmHash;
 extern RTL_RESOURCE SampResource;
 extern NT_PRODUCT_TYPE SampProductType;
+extern BOOLEAN SampLiveSetup;
+
+VOID
+SampUpdateUnixId(_In_ PSID Sid, _In_ BOOLEAN Remove);
 
 
 /* alias.c */

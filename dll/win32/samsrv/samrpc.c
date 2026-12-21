@@ -2377,8 +2377,9 @@ SamrCreateUserInDomain(IN SAMPR_HANDLE DomainHandle,
     }
 
     /* Increment the NextRid attribute */
-    ulRid = FixedDomainData.NextRid;
-    FixedDomainData.NextRid++;
+    if (SampLiveSetup && FixedDomainData.NextRid == 65534)
+        FixedDomainData.NextRid++; /* Reserved for the Unix guest mapping */
+    ulRid = FixedDomainData.NextRid++;
 
     TRACE("RID: %lx\n", ulRid);
 
@@ -2679,6 +2680,7 @@ SamrCreateUserInDomain(IN SAMPR_HANDLE DomainHandle,
 
     if (NT_SUCCESS(Status))
     {
+        SampUpdateUnixId(UserSid, FALSE);
         *UserHandle = (SAMPR_HANDLE)UserObject;
         *RelativeId = ulRid;
     }
@@ -5487,6 +5489,7 @@ SamrDeleteUser(IN OUT SAMPR_HANDLE *UserHandle)
 {
     PSAM_DB_OBJECT UserObject;
     NTSTATUS Status;
+    PSID UserSid = NULL;
 
     TRACE("SamrDeleteUser(%p)\n", UserHandle);
 
@@ -5528,8 +5531,16 @@ SamrDeleteUser(IN OUT SAMPR_HANDLE *UserHandle)
         goto done;
     }
 
-    /* Delete the user from the database */
+    /* The object is released on successful deletion. */
+    if (SampLiveSetup)
+        SampCreateAccountSid(UserObject->ParentObject, UserObject->RelativeId, &UserSid);
     Status = SampDeleteAccountDbObject(UserObject);
+    if (UserSid)
+    {
+        if (NT_SUCCESS(Status))
+            SampUpdateUnixId(UserSid, TRUE);
+        RtlFreeHeap(RtlGetProcessHeap(), 0, UserSid);
+    }
     if (!NT_SUCCESS(Status))
     {
         TRACE("SampDeleteAccountDbObject() failed (Status 0x%08lx)\n", Status);
@@ -8916,8 +8927,9 @@ SamrCreateUser2InDomain(IN SAMPR_HANDLE DomainHandle,
     }
 
     /* Increment the NextRid attribute */
-    ulRid = FixedDomainData.NextRid;
-    FixedDomainData.NextRid++;
+    if (SampLiveSetup && FixedDomainData.NextRid == 65534)
+        FixedDomainData.NextRid++; /* Reserved for the Unix guest mapping */
+    ulRid = FixedDomainData.NextRid++;
 
     TRACE("RID: %lx\n", ulRid);
 
@@ -9218,6 +9230,7 @@ SamrCreateUser2InDomain(IN SAMPR_HANDLE DomainHandle,
 
     if (NT_SUCCESS(Status))
     {
+        SampUpdateUnixId(UserSid, FALSE);
         *UserHandle = (SAMPR_HANDLE)UserObject;
         *RelativeId = ulRid;
         *GrantedAccess = UserObject->Access;

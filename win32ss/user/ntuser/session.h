@@ -11,6 +11,7 @@ typedef struct _USER_SESSION
     PUSER_HANDLE_TABLE Handles;
     PVOID ReferencesSection;
     LIST_ENTRY DceList;
+    LIST_ENTRY DwmDesktopList;
     INT DceCount;
     PEPROCESS CsrProcess;
     PVOID ApiPort;

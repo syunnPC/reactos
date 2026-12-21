@@ -1,0 +1,8 @@
+[AddReg]
+HKLM,"SYSTEM\CurrentControlSet\Services\TermService","DisplayName",0,"Terminal Services"
+HKLM,"SYSTEM\CurrentControlSet\Services\TermService","ImagePath",0x00020000,"%SystemRoot%\system32\termsrv.exe"
+HKLM,"SYSTEM\CurrentControlSet\Services\TermService","Type",0x00010001,0x10
+HKLM,"SYSTEM\CurrentControlSet\Services\TermService","Start",0x00010001,2
+HKLM,"SYSTEM\CurrentControlSet\Services\TermService","ErrorControl",0x00010001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\TermService","ObjectName",0,"LocalSystem"
+HKLM,"SYSTEM\CurrentControlSet\Services\TermService","DependOnService",0x00010000,"SamSs","Tcpip","Afd"

@@ -1,0 +1,2 @@
+[AddReg]
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Run","MinWin DHCP",0,"mwdhcp.exe"

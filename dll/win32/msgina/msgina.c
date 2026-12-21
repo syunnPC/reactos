@@ -1055,9 +1055,16 @@ WlxLogoff(
     /* Delete the password */
     SecureZeroMemory(pgContext->Password, sizeof(pgContext->Password));
 
-    /* Close the user token */
-    CloseHandle(pgContext->UserToken);
+    /* WlxLoggedOutSAS transferred ownership of this handle to Winlogon. */
     pgContext->UserToken = NULL;
+}
+
+/* Winlogon authenticated the same SID and restored the original logon. */
+VOID WINAPI
+WlxReconnectUser(PVOID Context, HANDLE Token)
+{
+    PGINA_CONTEXT Gina = Context;
+    Gina->UserToken = Token;
 }
 
 

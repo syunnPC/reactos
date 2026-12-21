@@ -135,7 +135,7 @@ BOOL ILGetDisplayNameExW(LPSHELLFOLDER psf, LPCITEMIDLIST pidl, LPWSTR path, DWO
         break;
     }
 
-    if (!*(const WORD*)pidl || type == ILGDN_FORPARSING)
+    if (!pidl->mkid.cb || type == ILGDN_FORPARSING)
     {
         ret = IShellFolder_GetDisplayNameOf(lsf, pidl, flag, &strret);
         if (SUCCEEDED(ret))
@@ -545,7 +545,11 @@ BOOL _ILHACKCompareSimpleIds(LPCITEMIDLIST pidltemp1, LPCITEMIDLIST pidltemp2)
     }
     else if (pDataW1 || pDataW2)
     {
-        if (!pDataW1 || !pDataW2 || wcsicmp(pDataW1->wszName, pDataW2->wszName))
+        WCHAR Name1[MAX_PATH], Name2[MAX_PATH];
+        if (!pDataW1 || !pDataW2 ||
+            _ILSimpleGetTextW(pidltemp1, Name1, ARRAYSIZE(Name1)) >= ARRAYSIZE(Name1) ||
+            _ILSimpleGetTextW(pidltemp2, Name2, ARRAYSIZE(Name2)) >= ARRAYSIZE(Name2) ||
+            wcsicmp(Name1, Name2))
             return FALSE;
     }
     else if (_ILIsFolder(pidltemp1) || _ILIsFolder(pidltemp2))
@@ -2190,6 +2194,28 @@ BOOL _ILIsPidlSimple(LPCITEMIDLIST pidl)
  *    ### 3. section getting values from pidls ###
  */
 
+/* Item offsets within a compound PIDL need not be WCHAR-aligned. */
+static DWORD CopyItemNameW(LPCITEMIDLIST pidl, const void *name, LPWSTR dest, UINT capacity)
+{
+    const BYTE *src = name, *end = (const BYTE *)pidl + pidl->mkid.cb;
+    DWORD length = 0;
+    WCHAR ch;
+
+    while (src + sizeof(ch) <= end)
+    {
+        memcpy(&ch, src, sizeof(ch));
+        if (!ch)
+            break;
+        if (dest && length + 1 < capacity)
+            dest[length] = ch;
+        ++length;
+        src += sizeof(ch);
+    }
+    if (dest && capacity)
+        dest[min(length, capacity - 1)] = 0;
+    return length;
+}
+
 /**************************************************************************
  *  _ILSimpleGetTextW
  *
@@ -2205,8 +2231,7 @@ DWORD _ILSimpleGetTextW (LPCITEMIDLIST pidl, LPWSTR szOut, UINT uOutSize)
     TRACE("(%p %p %x)\n",pidl,szOut,uOutSize);
 
     if (pFileStructW) {
-        lstrcpynW(szOut, pFileStructW->wszName, uOutSize);
-        dwReturn = lstrlenW(pFileStructW->wszName);
+        dwReturn = CopyItemNameW(pidl, pFileStructW->wszName, szOut, uOutSize);
     } else {
         GUID const * riid;
         WCHAR szTemp[MAX_PATH];
@@ -2234,10 +2259,7 @@ DWORD _ILSimpleGetTextW (LPCITEMIDLIST pidl, LPWSTR szOut, UINT uOutSize)
         else if (( szSrcW = _ILGetTextPointerW(pidl) ))
         {
             /* unicode filesystem */
-            if (szOut)
-                lstrcpynW(szOut, szSrcW, uOutSize);
-
-            dwReturn = lstrlenW(szSrcW);
+            dwReturn = CopyItemNameW(pidl, szSrcW, szOut, uOutSize);
         }
         else if (( szSrc = _ILGetTextPointer(pidl) ))
         {
@@ -2456,7 +2478,10 @@ FileStructW* _ILGetFileStructW(LPCITEMIDLIST pidl) {
     if (!_ILIsFolderOrFile(pidl))
         return NULL;
 
-    cbOffset = *(const WORD *)((const BYTE *)pidl + pidl->mkid.cb - sizeof(WORD));
+    if (pidl->mkid.cb < sizeof(cbOffset) + sizeof(FileStructW))
+        return NULL;
+
+    memcpy(&cbOffset, (const BYTE *)pidl + pidl->mkid.cb - sizeof(cbOffset), sizeof(cbOffset));
     pFileStructW = (FileStructW*)((LPBYTE)pidl + cbOffset);
 
     /* Currently I don't see a fool prove way to figure out if a pidl is for sure of WinXP

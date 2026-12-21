@@ -165,7 +165,7 @@ function(add_minwin_image target)
         list(APPEND hives ${image_dir}/${hive})
         list(APPEND files "reactos/system32/config/${hive}=${image_dir}/${hive}")
     endforeach()
-    if("mwdesk" IN_LIST ARGN)
+    if("mwdesk" IN_LIST ARGN OR "winlogon" IN_LIST ARGN)
         list(APPEND files "Users/Default/NTUSER.DAT=${image_dir}/default")
     endif()
     add_custom_command(

@@ -37,6 +37,7 @@
 #include "winbase.h"
 #include "winerror.h"
 
+#include <unaligned.h>
 #include "ndr_misc.h"
 #include "rpcndr.h"
 #include "ndrtypes.h"
@@ -461,7 +462,7 @@ static void NdrFree(MIDL_STUB_MESSAGE *pStubMsg, unsigned char *Pointer)
 
 static inline BOOL IsConformanceOrVariancePresent(PFORMAT_STRING pFormat)
 {
-    return (*(const ULONG *)pFormat != -1);
+    return (ReadUnalignedU32((const ULONG *)pFormat) != -1);
 }
 
 static inline PFORMAT_STRING SkipConformance(const PMIDL_STUB_MESSAGE pStubMsg, const PFORMAT_STRING pFormat)
@@ -5405,7 +5406,7 @@ unsigned char *  WINAPI NdrVaryingArrayMarshall(PMIDL_STUB_MESSAGE pStubMsg,
     {
         pFormat += 2;
         pFormat += sizeof(DWORD);
-        elements = *(const DWORD*)pFormat;
+        elements = ReadUnalignedU32((const ULONG *)pFormat);
         pFormat += sizeof(DWORD);
     }
 
@@ -5470,9 +5471,9 @@ unsigned char *  WINAPI NdrVaryingArrayUnmarshall(PMIDL_STUB_MESSAGE pStubMsg,
     else
     {
         pFormat += 2;
-        size = *(const DWORD*)pFormat;
+        size = ReadUnalignedU32((const ULONG *)pFormat);
         pFormat += sizeof(DWORD);
-        elements = *(const DWORD*)pFormat;
+        elements = ReadUnalignedU32((const ULONG *)pFormat);
         pFormat += sizeof(DWORD);
     }
 
@@ -5533,7 +5534,7 @@ void WINAPI NdrVaryingArrayBufferSize(PMIDL_STUB_MESSAGE pStubMsg,
     {
         pFormat += 2;
         pFormat += sizeof(DWORD);
-        elements = *(const DWORD*)pFormat;
+        elements = ReadUnalignedU32((const ULONG *)pFormat);
         pFormat += sizeof(DWORD);
     }
 
@@ -5589,9 +5590,9 @@ ULONG WINAPI NdrVaryingArrayMemorySize(PMIDL_STUB_MESSAGE pStubMsg,
     else
     {
         pFormat += 2;
-        size = *(const DWORD*)pFormat;
+        size = ReadUnalignedU32((const ULONG *)pFormat);
         pFormat += sizeof(DWORD);
-        elements = *(const DWORD*)pFormat;
+        elements = ReadUnalignedU32((const ULONG *)pFormat);
         pFormat += sizeof(DWORD);
     }
 
@@ -5640,7 +5641,7 @@ void WINAPI NdrVaryingArrayFree(PMIDL_STUB_MESSAGE pStubMsg,
     {
         pFormat += 2;
         pFormat += sizeof(DWORD);
-        elements = *(const DWORD*)pFormat;
+        elements = ReadUnalignedU32((const ULONG *)pFormat);
         pFormat += sizeof(DWORD);
     }
 
@@ -5691,7 +5692,7 @@ static PFORMAT_STRING get_arm_offset_from_union_arm_selector(PMIDL_STUB_MESSAGE 
     pFormat += 2;
     for(arm = 0; arm < num_arms; arm++)
     {
-        if(discriminant == *(const ULONG*)pFormat)
+        if(discriminant == ReadUnalignedU32((const ULONG *)pFormat))
         {
             pFormat += 4;
             break;

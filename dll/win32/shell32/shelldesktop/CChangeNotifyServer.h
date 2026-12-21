@@ -62,7 +62,8 @@ typedef struct DELITICKET
     /* followed by pidl1 and pidl2 */
 } DELITICKET, *LPDELITICKET;
 
-/* registration entry */
+/* SHLockShared returns the payload immediately after a DWORD length. */
+#include <pshpack4.h>
 typedef struct REGENTRY
 {
     DWORD dwMagic;      /* same as REGENTRY_MAGIC */
@@ -77,6 +78,7 @@ typedef struct REGENTRY
     UINT ibPidl;        /* offset to the PIDL */
     /* followed by a PIDL */
 } REGENTRY, *LPREGENTRY;
+#include <poppack.h>
 
 /* handbag */
 typedef struct HANDBAG

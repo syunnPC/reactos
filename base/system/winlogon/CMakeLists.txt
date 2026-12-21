@@ -7,6 +7,7 @@ add_rpc_files(server ${REACTOS_SOURCE_DIR}/sdk/include/reactos/idl/winreg.idl)
 
 list(APPEND SOURCE
     environment.c
+    live.c
     notify.c
     rpcserver.c
     sas.c
@@ -20,7 +21,11 @@ list(APPEND SOURCE
     ${CMAKE_CURRENT_BINARY_DIR}/winreg_s.c)
 
 add_rc_deps(winlogon.rc ${CMAKE_CURRENT_SOURCE_DIR}/res/winlogon.ico)
-add_executable(winlogon ${SOURCE} winlogon.rc)
+set(rosapps ${REACTOS_SOURCE_DIR}/modules/rosapps)
+add_executable(winlogon ${SOURCE} winlogon.rc
+    ${REACTOS_SOURCE_DIR}/boot/minwin/desktop/volume.c
+    ${rosapps}/lib/vfdlib/vfdfat.c)
+target_include_directories(winlogon PRIVATE ${rosapps}/include/vfd ${REACTOS_SOURCE_DIR}/boot/minwin/desktop)
 target_link_libraries(winlogon wine ${PSEH_LIB})
 set_module_type(winlogon win32gui)
 add_importlibs(winlogon user32 advapi32 userenv secur32 rpcrt4 mpr msvcrt kernel32 ntdll)

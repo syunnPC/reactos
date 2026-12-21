@@ -53,10 +53,42 @@ CopyKey(HKEY hDstKey,
 }
 
 
+static DWORD
+ProtectHive(HKEY Key, PSECURITY_DESCRIPTOR Descriptor)
+{
+    WCHAR Name[256];
+    HKEY Child;
+    DWORD i, Error;
+
+    Error = RegSetKeySecurity(Key, DACL_SECURITY_INFORMATION, Descriptor);
+    if (Error)
+        return Error;
+    for (i = 0; ; ++i)
+    {
+        Error = RegEnumKeyW(Key, i, Name, ARRAYSIZE(Name));
+        if (Error == ERROR_NO_MORE_ITEMS)
+            return ERROR_SUCCESS;
+        if (Error)
+            return Error;
+        Error = RegOpenKeyExW(Key, Name, 0, WRITE_DAC | KEY_ENUMERATE_SUB_KEYS, &Child);
+        if (Error)
+            return Error;
+        Error = ProtectHive(Child, Descriptor);
+        RegCloseKey(Child);
+        if (Error)
+            return Error;
+    }
+}
+
 BOOL
 CreateUserHive(LPCWSTR lpKeyName,
-               LPCWSTR lpProfilePath)
+               LPCWSTR lpProfilePath,
+               PSID UserSid)
 {
+    SID SystemSid = {SID_REVISION, 1, {SECURITY_NT_AUTHORITY}, {SECURITY_LOCAL_SYSTEM_RID}};
+    SECURITY_DESCRIPTOR Descriptor;
+    DWORD Buffer[(sizeof(ACL) + 2 * (sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE)) / sizeof(DWORD)];
+    PACL Acl = (PACL)Buffer;
     HKEY hDefaultKey = NULL;
     HKEY hUserKey = NULL;
     LONG Error;
@@ -94,6 +126,22 @@ CreateUserHive(LPCWSTR lpKeyName,
     if (!UpdateUsersShellFolderSettings(lpProfilePath,
                                         hUserKey))
     {
+        goto Cleanup;
+    }
+
+    /* The template is owned by SYSTEM. Give the user access even with a
+     * filtered token and propagate the private DACL to existing subkeys. */
+    if (!InitializeSecurityDescriptor(&Descriptor, SECURITY_DESCRIPTOR_REVISION) ||
+        !InitializeAcl(Acl, sizeof(Buffer), ACL_REVISION) ||
+        !AddAccessAllowedAceEx(Acl, ACL_REVISION, CONTAINER_INHERIT_ACE, KEY_ALL_ACCESS, &SystemSid) ||
+        !AddAccessAllowedAceEx(Acl, ACL_REVISION, CONTAINER_INHERIT_ACE, KEY_ALL_ACCESS, UserSid) ||
+        !SetSecurityDescriptorDacl(&Descriptor, TRUE, Acl, FALSE))
+        goto Cleanup;
+
+    Error = ProtectHive(hUserKey, &Descriptor);
+    if (Error != ERROR_SUCCESS)
+    {
+        SetLastError(Error);
         goto Cleanup;
     }
 

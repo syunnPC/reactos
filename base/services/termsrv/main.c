@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "termsrv.h"
 #include <tlhelp32.h>
+#include <winsvc.h>
 #include <bcrypt.h>
 #include <reactos/subsys/sm/smmsg.h>
 
@@ -17,6 +18,29 @@ static STATION Stations[TS_MAX_SESSIONS - 1];
 static CRITICAL_SECTION Lock;
 static HANDLE SmPort, MonitorPort;
 static volatile LONG Clients;
+static SERVICE_STATUS_HANDLE ServiceHandle;
+static SERVICE_STATUS ServiceStatus = {SERVICE_WIN32_OWN_PROCESS, SERVICE_START_PENDING};
+static HANDLE StopEvent;
+
+static VOID WINAPI
+ServiceControl(DWORD Code)
+{
+    if (Code == SERVICE_CONTROL_STOP || Code == SERVICE_CONTROL_SHUTDOWN)
+        SetEvent(StopEvent);
+    else if (Code == SERVICE_CONTROL_INTERROGATE)
+        SetServiceStatus(ServiceHandle, &ServiceStatus);
+}
+
+static VOID
+ReportRunning(VOID)
+{
+    if (!ServiceHandle)
+        return;
+    ServiceStatus.dwCurrentState = SERVICE_RUNNING;
+    ServiceStatus.dwWaitHint = 0;
+    ServiceStatus.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    SetServiceStatus(ServiceHandle, &ServiceStatus);
+}
 
 static void
 ConsoleInfo(TS_SESSION_INFO *Info)
@@ -79,7 +103,7 @@ static void DestroyStation(STATION *Station)
         CloseHandle(pipe);
     }
     if (id) SmStopCsr(SmPort, id);
-    if (Station->Info.ShellPid)
+    if (MonitorPort && Station->Info.ShellPid)
     {
         /* Final token references can outlive the SMSS stop reply. */
         DWORD delay;
@@ -292,7 +316,7 @@ NewStation(CONNECTION *Connection)
     SECURITY security;
     WCHAR name[96], command[MAX_PATH + 128];
     UNICODE_STRING line;
-    HANDLE server, worker, process, monitor;
+    HANDLE server, worker, process, monitor = NULL;
     DWORD i, id = 0, mode = PIPE_WAIT, random[4];
     STATION *s = NULL;
     SESSION_REQUEST request = {SessionInit};
@@ -342,7 +366,7 @@ NewStation(CONNECTION *Connection)
 
     process = OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, HandleToUlong(worker));
     if (!process) return FALSE;
-    if (!DuplicateHandle(GetCurrentProcess(), MonitorPort, process, &monitor, 0, FALSE, DUPLICATE_SAME_ACCESS))
+    if (MonitorPort && !DuplicateHandle(GetCurrentProcess(), MonitorPort, process, &monitor, 0, FALSE, DUPLICATE_SAME_ACCESS))
     {
         CloseHandle(process);
         return FALSE;
@@ -542,7 +566,15 @@ RunServer(void)
     InitializeCriticalSection(&Lock);
     if (!StartControl()) return GetLastError();
     RegGetValueW(HKEY_LOCAL_MACHINE, TS_KEY_PATH, L"fDenyTSConnections", RRF_RT_REG_DWORD, NULL, &deny, &size);
-    if (deny) Sleep(INFINITE);
+    if (deny)
+    {
+        ReportRunning();
+        if (StopEvent)
+            WaitForSingleObject(StopEvent, INFINITE);
+        else
+            Sleep(INFINITE);
+        return ERROR_SUCCESS;
+    }
     RegGetValueW(HKEY_LOCAL_MACHINE, TS_TCP_PATH, L"PortNumber", RRF_RT_REG_DWORD, NULL, &port, &size);
     if (!port || port > 65535 || !InitIdentity() || WSAStartup(MAKEWORD(2,2), &data))
         return ERROR_NOT_READY;
@@ -556,8 +588,24 @@ RunServer(void)
         listen(listener, SOMAXCONN))
         return WSAGetLastError();
     DbgPrint("termsrv: listening on TCP %lu\n", port);
-    while ((client = accept(listener, NULL, NULL)) != INVALID_SOCKET)
+    ReportRunning();
+    while (!StopEvent || WaitForSingleObject(StopEvent, 0) == WAIT_TIMEOUT)
     {
+        struct timeval timeoutValue = {1, 0};
+        fd_set readSet;
+        int ready;
+
+        FD_ZERO(&readSet);
+        FD_SET(listener, &readSet);
+        ready = select(0, &readSet, NULL, NULL, &timeoutValue);
+        if (ready == SOCKET_ERROR)
+            break;
+        if (!ready)
+            continue;
+        client = accept(listener, NULL, NULL);
+        if (client == INVALID_SOCKET)
+            break;
+
         if (InterlockedIncrement(&Clients) > TS_MAX_SESSIONS ||
             !(connection = LocalAlloc(LPTR, sizeof(*connection))))
         {
@@ -578,12 +626,63 @@ RunServer(void)
             LocalFree(connection);
         }
     }
+    if (StopEvent && WaitForSingleObject(StopEvent, 0) == WAIT_OBJECT_0)
+    {
+        DWORD i;
+        ServiceStatus.dwCurrentState = SERVICE_STOP_PENDING;
+        ServiceStatus.dwControlsAccepted = 0;
+        ServiceStatus.dwWaitHint = 30000;
+        SetServiceStatus(ServiceHandle, &ServiceStatus);
+        closesocket(listener);
+        EnterCriticalSection(&Lock);
+        for (i = 0; i < ARRAYSIZE(Stations); ++i)
+        {
+            STATION *s = &Stations[i];
+            if (!s->InUse || s->Stopping)
+                continue;
+            s->Stopping = TRUE;
+            if (s->Connection)
+                shutdown(s->Connection->Socket, SD_BOTH);
+            else
+                DestroyStation(s);
+        }
+        LeaveCriticalSection(&Lock);
+        for (i = 0; Clients && i < 200; ++i)
+            Sleep(100);
+        return ERROR_SUCCESS;
+    }
+    timeout = WSAGetLastError();
     closesocket(listener);
-    return WSAGetLastError();
+    return timeout;
+}
+
+static VOID WINAPI
+ServiceMain(DWORD Count, PWSTR *Arguments)
+{
+    StopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!StopEvent)
+        return;
+    ServiceHandle = RegisterServiceCtrlHandlerW(L"TermService", ServiceControl);
+    if (ServiceHandle)
+    {
+        ServiceStatus.dwWaitHint = 30000;
+        SetServiceStatus(ServiceHandle, &ServiceStatus);
+        ServiceStatus.dwWin32ExitCode = RunServer();
+        ServiceStatus.dwCurrentState = SERVICE_STOPPED;
+        ServiceStatus.dwControlsAccepted = 0;
+        ServiceStatus.dwWaitHint = 0;
+        SetServiceStatus(ServiceHandle, &ServiceStatus);
+    }
+    CloseHandle(StopEvent);
 }
 
 int wmain(int argc, WCHAR **argv)
 {
+    if (argc == 1)
+    {
+        SERVICE_TABLE_ENTRYW Table[] = {{L"TermService", ServiceMain}, {NULL, NULL}};
+        return StartServiceCtrlDispatcherW(Table) ? ERROR_SUCCESS : GetLastError();
+    }
     if (argc == 3 && !wcscmp(argv[1], L"--worker"))
         return SessionWorker(argv[2]);
     if (argc == 2 && !wcscmp(argv[1], L"--clipboard"))
@@ -591,7 +690,7 @@ int wmain(int argc, WCHAR **argv)
     if (argc == 3 && !wcscmp(argv[1], L"--srm-port"))
     {
         MonitorPort = (HANDLE)(ULONG_PTR)wcstoul(argv[2], NULL, 16);
-        return RunServer();
+        return MonitorPort ? RunServer() : ERROR_INVALID_HANDLE;
     }
     return ERROR_INVALID_PARAMETER;
 }

@@ -236,6 +236,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "Zmeniť heslo"
     IDS_NONMATCHINGPASSWORDS "Heslá, ktoré ste zadali, sa nezhodujú. Zadajte rovnaké heslo do oboch polí."
     IDS_PASSWORDCHANGED "Vaše heslo bolo zmenené."
+    IDS_SWITCHUSER "Prepnúť používateľa"
     IDS_LOGONTITLE "Správa pri prihlásení"
     IDS_LOGONWRONGUSERORPWD "Systém vás nemohol prihlásiť. Uistite sa, že vaše používateľské meno a doména sú správne, a napíšte veše heslo znova. V heslách sa rozlišujú malé a veľké písmená."
     IDS_LOGONUSERDISABLED "Váš účet bol zablokovaný. Kontaktujte prosím správcu vášho systému."

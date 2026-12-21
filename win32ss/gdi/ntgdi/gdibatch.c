@@ -513,7 +513,7 @@ NtGdiFlushUserBatch(VOID)
            // Process Gdi Batch!
            Size = GdiFlushUserBatch(pDC, (PGDIBATCHHDR) pHdr);
            if (!Size) break;
-           pHdr += Size;
+           pHdr += GDI_BATCH_ALIGN(Size);
        }
 
        if (pDC)

@@ -47,7 +47,7 @@ typedef struct _DWM_SURFACE
     BOOL InScene;
 } DWM_SURFACE;
 
-static LIST_ENTRY DwmDesktops;
+#define DwmDesktops (UserSession()->DwmDesktopList)
 static FAST_MUTEX DwmLock;
 LPSTR NTAPI PsGetProcessImageFileName(PEPROCESS Process);
 
@@ -464,7 +464,6 @@ NTAPI
 InitDCEImpl(VOID)
 {
     InitializeListHead(&LEDce);
-    InitializeListHead(&DwmDesktops);
     ExInitializeFastMutex(&DwmLock);
     return STATUS_SUCCESS;
 }

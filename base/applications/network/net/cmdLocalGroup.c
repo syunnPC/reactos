@@ -25,26 +25,22 @@ NET_API_STATUS
 EnumerateLocalGroups(VOID)
 {
     PLOCALGROUP_INFO_0 pBuffer = NULL;
-    PSERVER_INFO_100 pServer = NULL;
+    WCHAR ComputerName[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD NameLength = ARRAYSIZE(ComputerName);
     DWORD dwRead = 0, dwTotal = 0;
     DWORD i;
     DWORD_PTR ResumeHandle = 0;
     NET_API_STATUS Status;
 
 
-    Status = NetServerGetInfo(NULL,
-                              100,
-                              (LPBYTE*)&pServer);
-    if (Status != NERR_Success)
-        return Status;
+    if (!GetComputerNameW(ComputerName, &NameLength))
+        return GetLastError();
 
     ConPuts(StdOut, L"\n");
-    PrintMessageStringV(4405, pServer->sv100_name);
+    PrintMessageStringV(4405, ComputerName);
     ConPuts(StdOut, L"\n");
     PrintPadding(L'-', 79);
     ConPuts(StdOut, L"\n");
-
-    NetApiBufferFree(pServer);
 
     Status = NetLocalGroupEnum(NULL,
                                0,
@@ -79,7 +75,8 @@ DisplayLocalGroup(LPWSTR lpGroupName)
 {
     PLOCALGROUP_INFO_1 pGroupInfo = NULL;
     PLOCALGROUP_MEMBERS_INFO_3 pMembers = NULL;
-    PSERVER_INFO_100 pServer = NULL;
+    WCHAR ComputerName[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD NameLength = ARRAYSIZE(ComputerName);
     LPWSTR *pNames = NULL;
     DWORD dwRead = 0;
     DWORD dwTotal = 0;
@@ -107,11 +104,11 @@ DisplayLocalGroup(LPWSTR lpGroupName)
     if (Status != NERR_Success)
         goto done;
 
-    Status = NetServerGetInfo(NULL,
-                              100,
-                              (LPBYTE*)&pServer);
-    if (Status != NERR_Success)
+    if (!GetComputerNameW(ComputerName, &NameLength))
+    {
+        Status = GetLastError();
         goto done;
+    }
 
     pNames = RtlAllocateHeap(RtlGetProcessHeap(),
                              HEAP_ZERO_MEMORY,
@@ -122,10 +119,11 @@ DisplayLocalGroup(LPWSTR lpGroupName)
         goto done;
     }
 
-    len = wcslen(pServer->sv100_name);
+    len = wcslen(ComputerName);
     for (i = 0; i < dwRead; i++)
     {
-         if (!wcsncmp(pMembers[i].lgrmi3_domainandname, pServer->sv100_name, len))
+         if (!_wcsnicmp(pMembers[i].lgrmi3_domainandname, ComputerName, len) &&
+             pMembers[i].lgrmi3_domainandname[len] == L'\\')
              pNames[i] = &pMembers[i].lgrmi3_domainandname[len + 1];
          else
              pNames[i] = pMembers[i].lgrmi3_domainandname;
@@ -154,9 +152,6 @@ DisplayLocalGroup(LPWSTR lpGroupName)
 done:
     if (pNames != NULL)
         RtlFreeHeap(RtlGetProcessHeap(), 0, pNames);
-
-    if (pServer != NULL)
-        NetApiBufferFree(pServer);
 
     if (pMembers != NULL)
         NetApiBufferFree(pMembers);

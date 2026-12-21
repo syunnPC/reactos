@@ -1165,7 +1165,8 @@ Quit:
 BOOL
 AllowDesktopAccessToUser(
     _In_ HDESK Desktop,
-    _In_ PSID LogonSid)
+    _In_ PSID LogonSid,
+    _In_ BOOL Private)
 {
     BOOL Success = FALSE;
     SECURITY_DESCRIPTOR AbsoluteSd;
@@ -1274,8 +1275,8 @@ AllowDesktopAccessToUser(
         goto Quit;
     }
 
-    /* Third ACE -- Give full desktop access to interactive logon users */
-    if (!AddAccessAllowedAceEx(Dacl,
+    /* A disconnected desktop must remain private to its logon SID. */
+    if (!Private && !AddAccessAllowedAceEx(Dacl,
                                ACL_REVISION,
                                0,
                                DESKTOP_ALL,
@@ -1440,6 +1441,9 @@ AllowAccessOnSession(
         }
     }
 
+    if (Index == TokenGroup->GroupCount)
+        goto Quit;
+
     /* Allow window station access to this user within this session */
     if (!AllowWinstaAccessToUser(Session->InteractiveWindowStation, LogonSid))
     {
@@ -1448,7 +1452,8 @@ AllowAccessOnSession(
     }
 
     /* Allow application desktop access to this user within this session */
-    if (!AllowDesktopAccessToUser(Session->ApplicationDesktop, LogonSid))
+    if (!AllowDesktopAccessToUser(Session->ApplicationDesktop, LogonSid,
+                                  Session->ReconnectUser != NULL))
     {
         ERR("AllowAccessOnSession(): Failed to allow application desktop access to the logon user!\n");
         goto Quit;

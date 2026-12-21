@@ -43,6 +43,8 @@ HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{44ABFE32-91
 HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{44ABFE32-9171-4A6E-A712-5280A59020D1}","SubnetMask",0x10000,"0.0.0.0"
 HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{44ABFE32-9171-4A6E-A712-5280A59020D1}","DefaultGateway",0x10000,"0.0.0.0"
 
+HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp","ErrorControl",0x10001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp","ObjectName",0,"LocalSystem"
 HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp","Type",0x10001,0x20
 HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp","Start",0x10001,2
 HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp","DependOnService",0x10000,"Tcpip","Afd"
@@ -50,4 +52,3 @@ HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp","ImagePath",0x20000,"%SystemRoot%\
 HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp\Parameters","ServiceDll",0x20000,"%SystemRoot%\system32\dhcpcsvc.dll"
 HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp\Parameters\Options",,0x10
 HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp\Configurations",,0x10
-HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Run","MinWin DHCP",0,"mwdhcp.exe"

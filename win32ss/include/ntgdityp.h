@@ -453,6 +453,10 @@ typedef struct _CFONT
 } CFONT, *PCFONT;
 
 /* GDI Batch structures. */
+/* Variable-length text can end on a WCHAR boundary. The next command
+ * may contain a pointer-sized GDI handle. */
+#define GDI_BATCH_ALIGN(Size) (((Size) + sizeof(ULONG_PTR) - 1) & ~(sizeof(ULONG_PTR) - 1))
+
 typedef struct _GDIBATCHHDR
 {
   SHORT Size;

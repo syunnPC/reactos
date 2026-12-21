@@ -129,7 +129,8 @@ AppendSystemPostfix(LPWSTR lpName,
 /* registry.c */
 BOOL
 CreateUserHive(LPCWSTR lpKeyName,
-               LPCWSTR lpProfilePath);
+               LPCWSTR lpProfilePath,
+               PSID UserSid);
 
 /* setup.c */
 BOOL

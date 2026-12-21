@@ -27,6 +27,7 @@ ENCRYPTED_NT_OWF_PASSWORD EmptyNtHash;
 ENCRYPTED_LM_OWF_PASSWORD EmptyLmHash;
 RTL_RESOURCE SampResource;
 NT_PRODUCT_TYPE SampProductType;
+BOOLEAN SampLiveSetup;
 
 
 /* FUNCTIONS *****************************************************************/
@@ -103,6 +104,9 @@ SamIInitialize(VOID)
 {
     NTSTATUS Status = STATUS_SUCCESS;
 
+    DWORD Initialize, Size = sizeof(Initialize);
+    HANDLE Server;
+
     TRACE("SamIInitialize() called\n");
 
     Status = RtlGetNtProductType(&SampProductType);
@@ -113,7 +117,23 @@ SamIInitialize(VOID)
     if (!NT_SUCCESS(Status))
         return Status;
 
-    if (SampIsSetupRunning())
+    /* A live image has no second-stage setup. Only provision a blank hive. */
+    SampLiveSetup = RegGetValueW(HKEY_LOCAL_MACHINE,
+                                 L"SYSTEM\\CurrentControlSet\\Control\\Lsa",
+                                 L"InitializeSam", RRF_RT_REG_DWORD, NULL,
+                                 &Initialize, &Size) == ERROR_SUCCESS && Initialize == 1;
+    if (SampLiveSetup)
+    {
+        Status = SampRegOpenKey(NULL, L"\\Registry\\Machine\\SAM\\SAM", KEY_READ, &Server);
+        if (NT_SUCCESS(Status))
+            SampRegCloseKey(&Server);
+        else if (Status == STATUS_OBJECT_NAME_NOT_FOUND)
+            Status = SampInitializeRegistry();
+
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    else if (SampIsSetupRunning())
     {
         Status = SampInitializeRegistry();
         if (!NT_SUCCESS(Status))
@@ -144,9 +164,7 @@ SampInitializeRegistry(VOID)
 {
     TRACE("SampInitializeRegistry() called\n");
 
-    SampInitializeSAM();
-
-    return STATUS_SUCCESS;
+    return SampInitializeSAM() ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
 

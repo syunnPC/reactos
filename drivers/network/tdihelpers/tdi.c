@@ -270,7 +270,6 @@ NTSTATUS TdiOpenConnectionEndpointFile(
  */
 {
     PFILE_FULL_EA_INFORMATION EaInfo;
-    PVOID *ContextArea;
     NTSTATUS Status;
     ULONG EaLength;
 
@@ -294,9 +293,8 @@ NTSTATUS TdiOpenConnectionEndpointFile(
                   TdiConnectionContext,
                   TDI_CONNECTION_CONTEXT_LENGTH);
     EaInfo->EaValueLength = sizeof(PVOID);
-    ContextArea = (PVOID*)(EaInfo->EaName + TDI_CONNECTION_CONTEXT_LENGTH + 1); /* 0-terminated */
-    /* FIXME: Allocate context area */
-    *ContextArea = NULL;
+    /* The zeroed EA already contains a null connection context. Its value
+     * follows the terminated name and need not be pointer-aligned. */
     Status = TdiOpenDevice(DeviceName,
                            EaLength,
                            EaInfo,

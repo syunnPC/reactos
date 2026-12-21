@@ -236,6 +236,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "Změnit heslo"
     IDS_NONMATCHINGPASSWORDS "Zadaná hesla se neshodují. V obou polích musí být zadáno stejné heslo."
     IDS_PASSWORDCHANGED "Heslo bylo změněno."
+    IDS_SWITCHUSER "Přepnout uživatele"
     IDS_LOGONTITLE "Zpráva o přihlášení"
     IDS_LOGONWRONGUSERORPWD "Systém nemohl provést přihlášení. Zkontrolujte, že uživatelské jméno a název domény jsou správně, poté znovu zadejte heslo. V heslech se rozlišuje mezi velkými a malými písmeny."
     IDS_LOGONUSERDISABLED "Tento účet byl vypnut. Prosím kontaktujte administrátora tohoto systému."

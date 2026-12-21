@@ -2,14 +2,17 @@
 # image helper adds dependencies for all entries in drivers and system_files.
 set(net_drivers ndis e1000 tdi tcpip afd)
 set(net_modules ws2_32 msafd mswsock wshtcpip dnsapi iphlpapi dhcpcsvc
-    ping ipconfig netstat arp tracert route nslookup mwdhcp)
+    ping ipconfig netstat arp tracert route nslookup)
 if(TARGET ws2help)
     list(APPEND net_modules ws2help)
 endif()
 
-# MinWin has no SCM. Run the normal DHCP client loop under Explorer, with
-# the same adapter discovery, RPC server and lease handling as the service.
-if(NOT TARGET mwdhcp)
+# Only standalone profiles need the DHCP launcher.
+if(NOT MINWIN_FEATURE_SERVICES)
+    list(APPEND net_modules mwdhcp)
+    list(APPEND registry ${CMAKE_CURRENT_LIST_DIR}/desktop/dhcp.inf)
+endif()
+if(NOT MINWIN_FEATURE_SERVICES AND NOT TARGET mwdhcp)
     set(dhcp_src ${REACTOS_SOURCE_DIR}/base/services/dhcpcsvc)
     set(dhcp_bin ${REACTOS_BINARY_DIR}/base/services/dhcpcsvc)
     file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/mwdhcp.c CONTENT [=[

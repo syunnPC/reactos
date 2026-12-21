@@ -445,7 +445,7 @@ GdiAllocBatchCommand(
 
     /* Check if the buffer is full */
     if ((pTeb->GdiBatchCount >= GDI_BatchLimit) ||
-        ((pTeb->GdiTebBatch.Offset + cjSize) > GDIBATCHBUFSIZE))
+        ((GDI_BATCH_ALIGN(pTeb->GdiTebBatch.Offset) + cjSize) > GDIBATCHBUFSIZE))
     {
         /* Call win32k, the kernel will call NtGdiFlushUserBatch to flush
            the current batch */
@@ -458,7 +458,8 @@ GdiAllocBatchCommand(
         }
     }
 
-    /* Get the head of the entry */
+    /* Keep the command layout in sync with NtGdiFlushUserBatch. */
+    pTeb->GdiTebBatch.Offset = GDI_BATCH_ALIGN(pTeb->GdiTebBatch.Offset);
     pHdr = (PVOID)((PUCHAR)pTeb->GdiTebBatch.Buffer + pTeb->GdiTebBatch.Offset);
 
     /* Update Offset and batch count */

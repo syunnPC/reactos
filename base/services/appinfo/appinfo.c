@@ -104,7 +104,8 @@ static DWORD
 Dispatch(APPINFO_CLIENT *Client)
 {
     AUTHORIZATION Auth = {0};
-    WCHAR Name[128], Domain[128];
+    WCHAR Name[128], Domain[128], DesktopName[80] = L"WinSta0\\", Expected[64];
+    PWSTR DesktopPart = DesktopName + ARRAYSIZE(L"WinSta0\\") - 1;
     DWORD Size = ARRAYSIZE(Name), DomainSize = ARRAYSIZE(Domain), Error = ERROR_ACCESS_DENIED;
     SID_NAME_USE Use;
     static HWINSTA Station;
@@ -128,7 +129,26 @@ Dispatch(APPINFO_CLIENT *Client)
         }
         Station = Interactive;
     }
-    Desktop = OpenDesktopW(L"Default", 0, FALSE, MAXIMUM_ALLOWED);
+    /* Do not display another logon's elevation request on the active desktop. */
+    if (!ImpersonateLoggedOnUser(Client->Token))
+        return ERROR_ACCESS_DENIED;
+    Desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!RevertToSelf())
+        ExitProcess(ERROR_CANNOT_IMPERSONATE);
+    if (!Desktop)
+        return ERROR_ACCESS_DENIED;
+
+    _swprintf(Expected, L"User-%08lx%08lx", Client->Statistics.AuthenticationId.HighPart,
+              Client->Statistics.AuthenticationId.LowPart);
+    if (!GetUserObjectInformationW(Desktop, UOI_NAME, DesktopPart,
+                                   sizeof(DesktopName) - (DesktopPart - DesktopName) * sizeof(WCHAR), &Returned) ||
+        (_wcsicmp(DesktopPart, L"Default") && _wcsicmp(DesktopPart, Expected)))
+    {
+        CloseDesktop(Desktop);
+        return ERROR_ACCESS_DENIED;
+    }
+    CloseDesktop(Desktop);
+    Desktop = OpenDesktopW(DesktopPart, 0, FALSE, MAXIMUM_ALLOWED);
     Secure = OpenDesktopW(L"Winlogon", 0, FALSE, MAXIMUM_ALLOWED);
 
     if (Desktop && Secure &&
@@ -136,7 +156,7 @@ Dispatch(APPINFO_CLIENT *Client)
     {
         if (Client->Type == TokenElevationTypeLimited)
             Auth.Logon = Client->Token;
-        Error = AppInfoLaunch(Client, Secure, Desktop, L"WinSta0\\Default", Name, NULL, Authorize, &Auth);
+        Error = AppInfoLaunch(Client, Secure, Desktop, DesktopName, Name, NULL, Authorize, &Auth);
     }
     if (Auth.Environment)
         DestroyEnvironmentBlock(Auth.Environment);

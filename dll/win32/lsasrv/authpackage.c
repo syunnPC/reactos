@@ -1741,7 +1741,20 @@ LsapLogonUser(PLSA_API_MSG RequestMsg,
             goto done;
         if (FullToken)
         {
-            Status = LsapRetainPrimaryToken(&RequestMsg->LogonUser.Reply.LogonId, FullToken);
+            LSA_TOKEN_INFORMATION_V1 Limited = {0};
+
+            /* Administrators is deny-only on the filtered token. Objects
+             * created by its processes must be accessible to this user. */
+            Limited.Owner.Owner = TokenInfo1->User.User.Sid;
+            Status = LsapAddTokenDefaultDacl(&Limited, LsaTokenInformationV1);
+            if (NT_SUCCESS(Status))
+            {
+                Status = NtSetInformationToken(TokenHandle, TokenDefaultDacl,
+                                               &Limited.DefaultDacl, sizeof(Limited.DefaultDacl));
+                DispatchTable.FreeLsaHeap(Limited.DefaultDacl.DefaultDacl);
+            }
+            if (NT_SUCCESS(Status))
+                Status = LsapRetainPrimaryToken(&RequestMsg->LogonUser.Reply.LogonId, FullToken);
             if (!NT_SUCCESS(Status))
             {
                 NtClose(FullToken);

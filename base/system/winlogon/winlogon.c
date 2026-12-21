@@ -468,7 +468,7 @@ WinMain(
 
     /* The remote registry endpoint, SCM and LSASS are machine-wide. */
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &SessionId) ||
-        (SessionId == 0 && (!StartRpcServer() || !StartSystemServices())) ||
+        (SessionId == 0 && (!InitializeLiveProfiles() || !StartRpcServer() || !StartSystemServices())) ||
         !WaitForLsass())
     {
         ERR("WL: Could not initialize system services (error %lu)\n", GetLastError());

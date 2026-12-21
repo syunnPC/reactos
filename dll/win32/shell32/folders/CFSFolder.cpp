@@ -23,15 +23,8 @@ static BOOL ItemIsFolder(PCUITEMID_CHILD pidl)
 
 static LPCWSTR GetItemFileName(PCUITEMID_CHILD pidl, LPWSTR Buf, UINT cchMax)
 {
-    FileStructW* pDataW = _ILGetFileStructW(pidl);
-    if (pDataW)
-        return pDataW->wszName;
-    LPPIDLDATA pdata = _ILGetDataPointer(pidl);
-    if (_ILGetFSType(pidl) & PT_FS_UNICODE_FLAG)
-        return (LPWSTR)pdata->u.file.szNames;
-    if (_ILSimpleGetTextW(pidl, Buf, cchMax))
-        return Buf;
-    return NULL;
+    DWORD Length = _ILSimpleGetTextW(pidl, Buf, cchMax);
+    return Length && Length < cchMax ? Buf : NULL;
 }
 
 static BOOL IsRealItem(const ITEMIDLIST &idl)

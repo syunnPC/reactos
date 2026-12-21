@@ -1529,14 +1529,20 @@ ElfWriteRecord(
     // if (LogFile->Header.EndOffset + sizeof(RecBuf) > LogFile->Header.MaxSize)
     if (WriteOffset < LogFile->Header.EndOffset)
     {
-        /* Pad all the space from LogFile->Header.EndOffset to LogFile->Header.MaxSize */
+        ULONG Padding[sizeof(EVENTLOGRECORD) / sizeof(ULONG)];
+        ULONG i;
+
+        /* A record header cannot straddle the end of the file. */
         WrittenLength = ROUND_DOWN(LogFile->Header.MaxSize - LogFile->Header.EndOffset, sizeof(ULONG));
-        RtlFillMemoryUlong(&RecBuf, WrittenLength, 0x00000027);
+        if (WrittenLength > sizeof(Padding))
+            return STATUS_EVENTLOG_FILE_CORRUPT;
+        for (i = 0; i < WrittenLength / sizeof(ULONG); ++i)
+            Padding[i] = 0x00000027;
 
         FileOffset.QuadPart = LogFile->Header.EndOffset;
         Status = LogFile->FileWrite(LogFile,
                                     &FileOffset,
-                                    &RecBuf,
+                                    Padding,
                                     WrittenLength,
                                     &WrittenLength);
         if (!NT_SUCCESS(Status))

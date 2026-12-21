@@ -63,6 +63,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(winlogon);
 
 #include "resource.h"
 
+BOOL InitializeLiveProfiles(VOID);
+
 typedef BOOL (WINAPI * PFWLXNEGOTIATE)  (DWORD, DWORD *);
 typedef BOOL (WINAPI * PFWLXINITIALIZE) (LPWSTR, HANDLE, PVOID, PVOID, PVOID *);
 typedef VOID (WINAPI * PFWLXDISPLAYSASNOTICE) (PVOID);
@@ -230,6 +232,9 @@ typedef struct _WLSESSION
     PWSTR UserName;
     PWSTR Domain;
     HDESK ApplicationDesktop;
+    WCHAR ApplicationDesktopName[64];
+    VOID (WINAPI *ReconnectUser)(PVOID, HANDLE);
+    HANDLE ScreenSaverThread;
     HDESK WinlogonDesktop;
     HDESK ScreenSaverDesktop;
     LUID LogonId;
@@ -378,7 +383,8 @@ AllowWinstaAccessToUser(
 BOOL
 AllowDesktopAccessToUser(
     _In_ HDESK Desktop,
-    _In_ PSID LogonSid);
+    _In_ PSID LogonSid,
+    _In_ BOOL Private);
 
 BOOL
 AllowAccessOnSession(

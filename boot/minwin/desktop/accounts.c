@@ -281,7 +281,7 @@ InitializeAccounts(VOID)
         !NT_SUCCESS(RtlAdjustPrivilege(SE_CREATE_TOKEN_PRIVILEGE, TRUE, FALSE, &Old)) ||
         !NT_SUCCESS(RtlAdjustPrivilege(SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, TRUE, FALSE, &Old)) ||
         !NT_SUCCESS(RtlAdjustPrivilege(SE_INCREASE_QUOTA_PRIVILEGE, TRUE, FALSE, &Old)) ||
-        !ConnectMonitor() || !InitializeProfiles() ||
+        !ConnectMonitor() || !InitializeStandaloneProfiles() ||
         !NT_SUCCESS(BCryptOpenAlgorithmProvider(&Sha256, BCRYPT_SHA256_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG)))
         return FALSE;
     if (!SecurityFor(&Security, NULL, 0, 0) ||

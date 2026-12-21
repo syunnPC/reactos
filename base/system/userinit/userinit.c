@@ -550,6 +550,15 @@ wWinMain(IN HINSTANCE hInst,
     hInstance = hInst;
 
     bIsLiveCD = IsMiniNT();
+    if (bIsLiveCD)
+    {
+        DWORD LiveProfiles, Size = sizeof(LiveProfiles);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE,
+                         L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+                         L"LiveProfiles", RRF_RT_REG_DWORD, NULL, &LiveProfiles, &Size) == ERROR_SUCCESS &&
+            LiveProfiles == 1)
+            bIsLiveCD = FALSE;
+    }
 
 Restart:
     SetUserSettings();

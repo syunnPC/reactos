@@ -1,0 +1,2 @@
+[AddReg]
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Run","Surface Manager",0,"mwsurf.exe"

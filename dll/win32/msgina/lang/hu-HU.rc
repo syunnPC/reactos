@@ -229,6 +229,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "Jelszó megváltoztatása"
     IDS_NONMATCHINGPASSWORDS "A megadott jelszavak nem egyeznek. Mindkét szövegmezőbe ugyanazt a jelszót írja."
     IDS_PASSWORDCHANGED "A jelszava megváltozott."
+    IDS_SWITCHUSER "Felhasználóváltás"
     IDS_LOGONTITLE "Bejelentkezési üzenet."
     IDS_LOGONWRONGUSERORPWD "A rendszer nem tudta beléptetni. Ellenőrizze a felhasználónevet és a tartományt, majd adja meg újra a jelszavát. A kis- és nagybetűk meg vannak különböztetve a jelszavakban."
     IDS_LOGONUSERDISABLED "A fiókját letiltották. Kérjük keresse fel a rendszergazdát."

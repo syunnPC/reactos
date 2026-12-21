@@ -237,6 +237,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "Cambia password"
     IDS_NONMATCHINGPASSWORDS "Le password che hai digitato non corrispondono. Digita la stessa password in entrambe le caselle di testo."
     IDS_PASSWORDCHANGED "La tua password è stata cambiata."
+    IDS_SWITCHUSER "Cambia utente"
     IDS_LOGONTITLE "Messaggio di accesso"
     IDS_LOGONWRONGUSERORPWD "il sistema non ha potuto eseguire l'accesso. Si assicuri che nome utente e dominio sono corretti, allora digita nuovamente la password. Le lettere nella password devono essere digitate differenziando le minuscole dalle maiuscole."
     IDS_LOGONUSERDISABLED "Il tuo account è stato disattivato. Per favore contatti l'amministratore di sistema."

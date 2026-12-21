@@ -71,7 +71,7 @@ DWORD ChangeAccount(REQUEST *Request, PSID Caller, BOOL Admin);
 DWORD Authenticate(PCWSTR Name, PCWSTR Password, ACCOUNT *Account);
 BOOL CreateLogonToken(SESSION *Session);
 NTSTATUS DeleteLogon(PLUID Logon);
-BOOL InitializeProfiles(VOID);
+BOOL InitializeStandaloneProfiles(VOID);
 BOOL PrepareProfile(SESSION *Session);
 VOID ReleaseProfile(PLUID Logon);
 HWND InitializeLogon(VOID);

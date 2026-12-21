@@ -245,10 +245,15 @@ InitializeScreenSaver(
                                      Session,
                                      0,
                                      NULL);
-    if (ScreenSaverThread)
-        CloseHandle(ScreenSaverThread);
-    else
-        ERR("WL: Unable to start screen saver thread\n");
+    if (!ScreenSaverThread)
+    {
+        CloseHandle(Session->hEndOfScreenSaverThread);
+        CloseHandle(Session->hScreenSaverParametersChanged);
+        Session->hEndOfScreenSaverThread = NULL;
+        Session->hScreenSaverParametersChanged = NULL;
+        return FALSE;
+    }
+    Session->ScreenSaverThread = ScreenSaverThread;
 
     return TRUE;
 }

@@ -74,7 +74,9 @@ ShowLogon(PCWSTR Name)
     SendMessageW(Combo, CB_RESETCONTENT, 0, 0);
     if (!GetComputerNameW(Computer, &Size))
         wcscpy(Computer, L"MINWIN");
-    if (!ListAccounts(&Users))
+    if (!GetMonitorPort())
+        SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)Computer);
+    else if (!ListAccounts(&Users))
     {
         for (i = 0; i < Users.Count; ++i)
         {

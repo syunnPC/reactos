@@ -76,7 +76,7 @@ StartTaskManager(
 
     ret = Session->Gina.Functions.WlxStartApplication(
         Session->Gina.Context,
-        L"Default",
+        Session->ApplicationDesktopName,
         lpEnvironment,
         L"taskmgr.exe");
 
@@ -106,7 +106,7 @@ StartUserShell(
 
     ret = Session->Gina.Functions.WlxActivateUserShell(
                 Session->Gina.Context,
-                L"Default",
+                Session->ApplicationDesktopName,
                 NULL, /* FIXME */
                 lpEnvironment);
 
@@ -566,12 +566,159 @@ FreeWlxMprInfo(
     }
 }
 
+/* The SAS thread owns the list. Only a new successful interactive logon
+ * with the original account SID may reclaim a disconnected desktop. */
+typedef struct _DISCONNECTED_USER
+{
+    struct _DISCONNECTED_USER *Next;
+    HANDLE Token, Profile;
+    HDESK Desktop;
+    WCHAR DesktopName[64];
+    PWSTR UserName, Domain;
+    LUID LogonId;
+    LARGE_INTEGER LastLogon;
+    BYTE User[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+} DISCONNECTED_USER;
+
+static DISCONNECTED_USER *DisconnectedUsers;
+
+static VOID
+StopScreenSaverThread(PWLSESSION Session)
+{
+    if (!Session->ScreenSaverThread)
+        return;
+
+    SetEvent(Session->hEndOfScreenSaverThread);
+    WaitForSingleObject(Session->ScreenSaverThread, INFINITE);
+    CloseHandle(Session->ScreenSaverThread);
+    Session->ScreenSaverThread = NULL;
+    Session->hEndOfScreenSaverThread = NULL;
+    Session->hScreenSaverParametersChanged = NULL;
+    Session->hUserActivity = NULL;
+    Session->hEndOfScreenSaver = NULL;
+}
+
+static BOOL
+DisconnectUser(PWLSESSION Session)
+{
+    DISCONNECTED_USER *User;
+    DWORD Size;
+
+    User = LocalAlloc(LPTR, sizeof(*User));
+    if (!User)
+        return FALSE;
+
+    if (!GetTokenInformation(Session->UserToken, TokenUser, User->User,
+                             sizeof(User->User), &Size) ||
+        !SwitchDesktop(Session->WinlogonDesktop))
+    {
+        LocalFree(User);
+        return FALSE;
+    }
+
+    StopScreenSaverThread(Session);
+    CallNotificationDlls(Session, LockHandler);
+    User->Token = Session->UserToken;
+    User->Profile = Session->hProfileInfo;
+    User->UserName = Session->UserName;
+    User->Domain = Session->Domain;
+    User->LogonId = Session->LogonId;
+    User->LastLogon = Session->LastLogon;
+    User->Desktop = Session->ApplicationDesktop;
+    wcscpy(User->DesktopName, Session->ApplicationDesktopName);
+    User->Next = DisconnectedUsers;
+    DisconnectedUsers = User;
+
+    Session->Gina.Functions.WlxLogoff(Session->Gina.Context);
+    Session->ApplicationDesktop = NULL;
+    Session->UserToken = Session->hProfileInfo = NULL;
+    Session->UserName = Session->Domain = NULL;
+    Session->LogonId = LuidNone;
+    Session->LogonState = STATE_LOGGED_OFF;
+    SetWindowStationUser(Session->InteractiveWindowStation, &LuidNone, NULL, 0);
+    UpdatePerUserSystemParameters(0, FALSE);
+    Session->Gina.Functions.WlxDisplaySASNotice(Session->Gina.Context);
+    return TRUE;
+}
+
+static BOOL
+SelectUserDesktop(PWLSESSION Session, PBOOL Reconnected)
+{
+    DISCONNECTED_USER **Link, *User;
+    BYTE Buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    SECURITY_ATTRIBUTES Attributes = {sizeof(Attributes)};
+    DWORD Size;
+
+    if (!GetTokenInformation(Session->UserToken, TokenUser, Buffer, sizeof(Buffer), &Size))
+        return FALSE;
+
+    for (Link = &DisconnectedUsers; *Link; Link = &(*Link)->Next)
+    {
+        WLSESSION Restored;
+
+        User = *Link;
+        if (!EqualSid(((PTOKEN_USER)Buffer)->User.Sid, ((PTOKEN_USER)User->User)->User.Sid))
+            continue;
+
+        /* Keep the disconnected session intact if desktop access cannot be restored. */
+        Restored = *Session;
+        Restored.UserToken = User->Token;
+        Restored.ApplicationDesktop = User->Desktop;
+        Restored.LogonId = User->LogonId;
+        if (!AllowAccessOnSession(&Restored))
+            return FALSE;
+
+        *Link = User->Next;
+        CloseHandle(Session->UserToken);
+        Session->UserToken = User->Token;
+        Session->ReconnectUser(Session->Gina.Context, User->Token);
+        Session->hProfileInfo = User->Profile;
+        Session->UserName = User->UserName;
+        Session->Domain = User->Domain;
+        Session->LogonId = User->LogonId;
+        Session->LastLogon = User->LastLogon;
+        if (Session->ApplicationDesktop)
+            CloseDesktop(Session->ApplicationDesktop);
+        Session->ApplicationDesktop = User->Desktop;
+        wcscpy(Session->ApplicationDesktopName, User->DesktopName);
+        LocalFree(User);
+        *Reconnected = TRUE;
+        return TRUE;
+    }
+
+    if (Session->ApplicationDesktop)
+        return TRUE;
+
+    if (!CreateApplicationDesktopSecurity(&Attributes.lpSecurityDescriptor))
+        return FALSE;
+    StringCchPrintfW(Session->ApplicationDesktopName, ARRAYSIZE(Session->ApplicationDesktopName),
+                     L"User-%08lx%08lx", Session->LogonId.HighPart, Session->LogonId.LowPart);
+    Session->ApplicationDesktop = CreateDesktopW(Session->ApplicationDesktopName, NULL, NULL,
+                                                0, MAXIMUM_ALLOWED, &Attributes);
+    RtlFreeHeap(RtlGetProcessHeap(), 0, Attributes.lpSecurityDescriptor);
+    return Session->ApplicationDesktop != NULL;
+}
+
 static
 BOOL
 HandleLogon(
     IN OUT PWLSESSION Session)
 {
     BOOL ret = FALSE;
+    BOOL Reconnected = FALSE;
+
+    if (Session->ReconnectUser && !SelectUserDesktop(Session, &Reconnected))
+        goto cleanup;
+
+    if (Reconnected)
+    {
+        UpdatePerUserSystemParameters(0, TRUE);
+        SetDefaultLanguage(Session);
+        InitializeScreenSaver(Session);
+        CallNotificationDlls(Session, UnlockHandler);
+        ret = TRUE;
+        goto cleanup;
+    }
 
     /* Loading personal settings */
     DisplayStatusMessage(Session, Session->WinlogonDesktop, IDS_LOADINGYOURPERSONALSETTINGS);
@@ -1046,8 +1193,16 @@ HandleLogoff(
     CallNotificationDlls(Session, LogoffHandler);
     RemoveStatusMessage(Session);
 
+    StopScreenSaverThread(Session);
+
     /* The remaining Logoff steps run on the Winlogon desktop */
     SwitchDesktop(Session->WinlogonDesktop);
+
+    if (Session->ReconnectUser && _wcsicmp(Session->ApplicationDesktopName, L"Default"))
+    {
+        CloseDesktop(Session->ApplicationDesktop);
+        Session->ApplicationDesktop = NULL;
+    }
 
     PlayLogoffShutdownSound(Session, WLX_SHUTTINGDOWN(wlxAction));
 
@@ -1140,8 +1295,7 @@ UninitializeSAS(
         DestroyWindow(Session->SASWindow);
         Session->SASWindow = NULL;
     }
-    if (Session->hEndOfScreenSaverThread)
-        SetEvent(Session->hEndOfScreenSaverThread);
+    StopScreenSaverThread(Session);
     UnregisterClassW(WINLOGON_SAS_CLASS, hAppInstance);
 }
 
@@ -1219,6 +1373,14 @@ DoGenericAction(
                     Session->LogonState = STATE_LOGGED_OFF;
                     Session->Gina.Functions.WlxDisplaySASNotice(Session->Gina.Context);
                 }
+            }
+            break;
+        case WLX_SAS_ACTION_SWITCH_CONSOLE:
+            if (Session->LogonState == STATE_LOGGED_ON_SAS &&
+                (!Session->ReconnectUser || !DisconnectUser(Session)))
+            {
+                SwitchDesktop(Session->ApplicationDesktop);
+                Session->LogonState = STATE_LOGGED_ON;
             }
             break;
         case WLX_SAS_ACTION_NONE: /* 0x02 */
@@ -1363,6 +1525,8 @@ DispatchSAS(
                     Session->LogonState = STATE_LOGGED_ON_SAS;
                     SwitchDesktop(Session->WinlogonDesktop);
                     wlxAction = (DWORD)Session->Gina.Functions.WlxLoggedOnSAS(Session->Gina.Context, dwSasType, NULL);
+                    if (wlxAction == WLX_SAS_ACTION_PWD_CHANGED)
+                        wlxAction = WLX_SAS_ACTION_NONE;
                     if ((wlxAction == WLX_SAS_ACTION_NONE) ||
                         (wlxAction == WLX_SAS_ACTION_TASKLIST))
                     {

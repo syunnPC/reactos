@@ -230,6 +230,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "パスワードの変更"
     IDS_NONMATCHINGPASSWORDS "パスワードが合致しません。両方のテキストボックスに同じパスワードを入力して下さい。"
     IDS_PASSWORDCHANGED "パスワードは変更されました。"
+    IDS_SWITCHUSER "ユーザーの切り替え(&U)"
     IDS_LOGONTITLE "ログオン メッセージ"
     IDS_LOGONWRONGUSERORPWD "あなたはログオンできませんでした。ユーザー名とドメインが正しいか確認し、パスワードをもう一度入力して下さい。文字は大文字小文字に注意して下さい。"
     IDS_LOGONUSERDISABLED "あなたのアカウントは無効化されました。システム管理者に問い合わせて下さい。"

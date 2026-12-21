@@ -228,6 +228,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "Changer le mot de passe"
     IDS_NONMATCHINGPASSWORDS "Les mots de passe ne correspondent pas. Entrez le même mot de passe dans les deux zones de texte."
     IDS_PASSWORDCHANGED "Votre mot de passe a été changé."
+    IDS_SWITCHUSER "Changer d’utilisateur"
     IDS_LOGONTITLE "Connexion"
     IDS_LOGONWRONGUSERORPWD "Le système ne peut vous connecter. Vérifiez vos noms d'utilisateur et de domaine. Entrez à nouveau votre mot de passe en respectant les majuscules."
     IDS_LOGONUSERDISABLED "Votre compte est désactivé. Voyez votre administrateur système."

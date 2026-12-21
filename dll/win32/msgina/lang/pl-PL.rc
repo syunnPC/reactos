@@ -239,6 +239,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "Zmień hasło"
     IDS_NONMATCHINGPASSWORDS "Wpisane hasła nie są zgodne. Wpisz takie same hasła w obu polach."
     IDS_PASSWORDCHANGED "Twoje hasło zostało zmienione."
+    IDS_SWITCHUSER "Przełącz użytkownika"
     IDS_LOGONTITLE "Logowanie - wiadomość"
     IDS_LOGONWRONGUSERORPWD "Logowanie w systemie nie jest możliwe. Upewnij się, że nazwa użytkownika i domena jest poprawna, a następnie wpisz ponownie hasło. Wielkość liter w haśle ma znaczenie."
     IDS_LOGONUSERDISABLED "Twoje konto zostało wyłączone. Skontaktuj się z administratorem systemu."

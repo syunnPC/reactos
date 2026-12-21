@@ -229,6 +229,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "Alterar Palavra-passe"
     IDS_NONMATCHINGPASSWORDS "As palavras-passe não coincidem. Digite a mesma palavra-passe nas duas caixas de texto."
     IDS_PASSWORDCHANGED "A sua palavra-passe foi alterada."
+    IDS_SWITCHUSER "Mudar de utilizador"
     IDS_LOGONTITLE "Mensagem de início de sessão"
     IDS_LOGONWRONGUSERORPWD "O sistema não pôde iniciar sessão. Verifique se o seu nome de utilizador e domínio estão correctos e digite a palavra-passe novamente. Verifique as letras maiúsculas e minúsculas usando o caso correcto."
     IDS_LOGONUSERDISABLED "A sua conta foi desactivada. Por favor, consulte o administrador do sistema."

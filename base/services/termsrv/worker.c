@@ -3,6 +3,9 @@
  */
 #include "termsrv.h"
 #include <undocuser.h>
+#include <userenv.h>
+#include <ntsecapi.h>
+#include <ntstatus.h>
 #include "resource.h"
 
 /* Share the MinWin account implementation, without creating a second SRM listener. */
@@ -13,6 +16,8 @@ BOOL WINAPI LockWindowStation(HWINSTA);
 VOID ShowCredentials(VOID);
 
 static SESSION Desktop;
+static PROFILEINFOW Profile;
+static BYTE TokenUserBuffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
 static HWINSTA Station;
 static HANDLE Control, BeginLogon, ClipRead, ClipWrite;
 static volatile LONG PendingRid, ShellPid;
@@ -38,11 +43,15 @@ OpenAccounts(HANDLE MonitorPort)
     DWORD type, size = sizeof(Machine);
     BOOLEAN old;
     Monitor = MonitorPort;
-    return Monitor && NT_SUCCESS(RtlAdjustPrivilege(SE_CREATE_TOKEN_PRIVILEGE, TRUE, FALSE, &old)) &&
+    if (!Monitor)
+        return NT_SUCCESS(RtlAdjustPrivilege(SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, TRUE, FALSE, &old)) &&
+               NT_SUCCESS(RtlAdjustPrivilege(SE_INCREASE_QUOTA_PRIVILEGE, TRUE, FALSE, &old)) &&
+               NT_SUCCESS(RtlAdjustPrivilege(SE_TCB_PRIVILEGE, TRUE, FALSE, &old));
+    return NT_SUCCESS(RtlAdjustPrivilege(SE_CREATE_TOKEN_PRIVILEGE, TRUE, FALSE, &old)) &&
            NT_SUCCESS(RtlAdjustPrivilege(SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, TRUE, FALSE, &old)) &&
            NT_SUCCESS(RtlAdjustPrivilege(SE_INCREASE_QUOTA_PRIVILEGE, TRUE, FALSE, &old)) &&
            NT_SUCCESS(RtlAdjustPrivilege(SE_TCB_PRIVILEGE, TRUE, FALSE, &old)) &&
-           InitializeProfiles() &&
+           InitializeStandaloneProfiles() &&
            NT_SUCCESS(BCryptOpenAlgorithmProvider(&Sha256, BCRYPT_SHA256_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG)) &&
            !RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ReactOS\\MinWin\\Accounts", 0, KEY_READ, &Accounts) &&
            !RegQueryValueExW(Accounts, L"@Machine", NULL, &type, (PBYTE)Machine, &size) &&
@@ -105,12 +114,134 @@ StartClipboard(void)
     if (output) CloseHandle(output);
 }
 
+static BOOL
+HasRemoteLogonRight(HANDLE Token, PSID Sid)
+{
+    static const WCHAR *Rights[] =
+    {
+        SE_DENY_REMOTE_INTERACTIVE_LOGON_NAME,
+        SE_REMOTE_INTERACTIVE_LOGON_NAME
+    };
+    LSA_OBJECT_ATTRIBUTES Attributes = {0};
+    PLSA_ENUMERATION_INFORMATION Accounts;
+    LSA_UNICODE_STRING Right;
+    LSA_HANDLE Policy;
+    PTOKEN_GROUPS Groups;
+    TOKEN_ELEVATION_TYPE Type;
+    NTSTATUS Status;
+    DWORD Size, i, j, k, Count;
+    BOOL Allowed = FALSE;
+
+    if (!GetTokenInformation(Token, TokenElevationType, &Type, sizeof(Type), &Size))
+        return FALSE;
+
+    GetTokenInformation(Token, TokenGroups, NULL, 0, &Size);
+    Groups = LocalAlloc(LPTR, Size);
+    if (!Groups)
+        return FALSE;
+    if (!GetTokenInformation(Token, TokenGroups, Groups, Size, &Size) ||
+        !NT_SUCCESS(LsaOpenPolicy(NULL, &Attributes, POLICY_LOOKUP_NAMES | POLICY_VIEW_LOCAL_INFORMATION,
+                                  &Policy)))
+    {
+        LocalFree(Groups);
+        return FALSE;
+    }
+
+    for (i = 0; i < ARRAYSIZE(Rights); ++i)
+    {
+        BOOL Match = FALSE;
+
+        RtlInitUnicodeString(&Right, Rights[i]);
+        Status = LsaEnumerateAccountsWithUserRight(Policy, &Right, (PVOID *)&Accounts, &Count);
+        if (Status == STATUS_NO_MORE_ENTRIES)
+            continue;
+        if (!NT_SUCCESS(Status))
+            break;
+
+        for (j = 0; !Match && j < Count; ++j)
+        {
+            Match = EqualSid(Accounts[j].Sid, Sid);
+            for (k = 0; !Match && k < Groups->GroupCount; ++k)
+            {
+                PSID_AND_ATTRIBUTES Group = &Groups->Groups[k];
+
+                if (!EqualSid(Accounts[j].Sid, Group->Sid))
+                    continue;
+                /* Evaluate logon rights before UAC filters the administrator SID. */
+                Match = (Group->Attributes & SE_GROUP_ENABLED) ||
+                        ((Group->Attributes & SE_GROUP_USE_FOR_DENY_ONLY) &&
+                         (i == 0 || (Type == TokenElevationTypeLimited &&
+                                     IsWellKnownSid(Group->Sid, WinBuiltinAdministratorsSid))));
+            }
+        }
+        LsaFreeMemory(Accounts);
+        if (Match)
+        {
+            Allowed = (i != 0);
+            break;
+        }
+    }
+    LsaClose(Policy);
+    LocalFree(Groups);
+    return Allowed;
+}
+
+static BOOL
+LogonAccount(PCWSTR Name, PCWSTR Password, ACCOUNT *Account)
+{
+    TOKEN_STATISTICS Statistics;
+    DWORD Size;
+    PSID Sid;
+
+    if (Monitor)
+        return Authenticate(Name, Password, Account) == ERROR_SUCCESS;
+
+    if (!LogonUserW((PWSTR)Name, L".", (PWSTR)Password, LOGON32_LOGON_INTERACTIVE,
+                    LOGON32_PROVIDER_DEFAULT, &Desktop.Token))
+        return FALSE;
+
+    if (GetTokenInformation(Desktop.Token, TokenUser, TokenUserBuffer, sizeof(TokenUserBuffer), &Size) &&
+        GetTokenInformation(Desktop.Token, TokenStatistics, &Statistics, sizeof(Statistics), &Size))
+    {
+        Sid = ((PTOKEN_USER)TokenUserBuffer)->User.Sid;
+        if (IsValidSid(Sid) && *GetSidSubAuthorityCount(Sid) == 5 &&
+            *GetSidSubAuthority(Sid, 0) == SECURITY_NT_NON_UNIQUE &&
+            *GetSidSubAuthority(Sid, 4) != DOMAIN_USER_RID_GUEST &&
+            HasRemoteLogonRight(Desktop.Token, Sid) &&
+            AccountName(Sid, Account->Name))
+        {
+            Account->Rid = *GetSidSubAuthority(Sid, 4);
+            Desktop.Logon = Statistics.AuthenticationId;
+            Desktop.Sid = Sid;
+            return TRUE;
+        }
+    }
+    CloseHandle(Desktop.Token);
+    Desktop.Token = NULL;
+    return FALSE;
+}
+
+static BOOL
+LoadDesktopProfile(VOID)
+{
+    DWORD Size = ARRAYSIZE(Desktop.Profile);
+    if (Monitor)
+        return PrepareProfile(&Desktop);
+
+    Profile.dwSize = sizeof(Profile);
+    Profile.dwFlags = PI_NOUI;
+    Profile.lpUserName = Desktop.Account.Name;
+    return LoadUserProfileW(Desktop.Token, &Profile) &&
+           GetUserProfileDirectoryW(Desktop.Token, Desktop.Profile, &Size) &&
+           CreateEnvironmentBlock((PVOID *)&Desktop.Environment, Desktop.Token, FALSE);
+}
+
 DWORD SignIn(PCWSTR Name, PCWSTR Password)
 {
-    ACCOUNT account;
+    ACCOUNT account = {0};
     SECURITY security;
     DWORD pid, id = NtCurrentPeb()->SessionId;
-    if (ShellPid || !Password[0] || Authenticate(Name, Password, &account))
+    if (ShellPid || !Password[0] || !LogonAccount(Name, Password, &account))
     {
         Sleep(500);
         return ERROR_LOGON_FAILURE;
@@ -120,7 +251,7 @@ DWORD SignIn(PCWSTR Name, PCWSTR Password)
     InterlockedExchange(&PendingRid, account.Rid);
     if (WaitForSingleObject(BeginLogon, 30000) != WAIT_OBJECT_0)
         ExitProcess(ERROR_TIMEOUT);
-    if (!CreateLogonToken(&Desktop))
+    if (Monitor && !CreateLogonToken(&Desktop))
     {
         DbgPrint("termsrv: token creation failed %lu\n", GetLastError());
         ExitProcess(ERROR_LOGON_FAILURE);
@@ -130,7 +261,7 @@ DWORD SignIn(PCWSTR Name, PCWSTR Password)
         DbgPrint("termsrv: token session assignment failed %lu\n", GetLastError());
         ExitProcess(ERROR_LOGON_FAILURE);
     }
-    if (!PrepareProfile(&Desktop) || !SecurityFor(&security, Desktop.Sid, GENERIC_ALL, 0))
+    if (!LoadDesktopProfile() || !SecurityFor(&security, Desktop.Sid, GENERIC_ALL, 0))
     {
         DbgPrint("termsrv: profile setup failed %lu\n", GetLastError());
         ExitProcess(ERROR_LOGON_FAILURE);
@@ -331,6 +462,12 @@ ServeDesktop(void *Context)
                 break;
         }
     }
+    if (Profile.hProfile)
+    {
+        if (Desktop.Job)
+            TerminateJobObject(Desktop.Job, 0);
+        UnloadUserProfile(Desktop.Token, Profile.hProfile);
+    }
     ExitProcess(0);
     return 0;
 }
@@ -400,6 +537,15 @@ BOOL AccountName(PSID Sid, PWSTR Name)
     RESPONSE accounts;
     PSID candidate;
     DWORD i;
+    if (!Monitor)
+    {
+        WCHAR domain[64];
+        DWORD domainSize = ARRAYSIZE(domain), nameSize = ARRAYSIZE(Desktop.Account.Name);
+        SID_NAME_USE use;
+
+        return LookupAccountSidW(NULL, Sid, Name, &nameSize, domain, &domainSize, &use) &&
+               use == SidTypeUser;
+    }
     if (ListAccounts(&accounts)) return FALSE;
     for (i = 0; i < accounts.Count; ++i)
     {

@@ -14,6 +14,9 @@ list(APPEND PCH_SKIP_SOURCE
     dimmedwindow.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/msgina_stubs.c)
 
+file(GLOB msgina_rc_deps ${CMAKE_CURRENT_SOURCE_DIR}/lang/*.rc)
+add_rc_deps(msgina.rc ${msgina_rc_deps} ${CMAKE_CURRENT_SOURCE_DIR}/resource.h)
+
 add_library(msgina MODULE
     ${SOURCE}
     ${PCH_SKIP_SOURCE}

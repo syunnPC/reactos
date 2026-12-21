@@ -236,6 +236,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "更改密碼"
     IDS_NONMATCHINGPASSWORDS "您輸入的密碼不相符。請在這兩個文字框中輸入相同的密碼。"
     IDS_PASSWORDCHANGED "您的密碼已更改。"
+    IDS_SWITCHUSER "切換使用者(&U)"
     IDS_LOGONTITLE "登入訊息"
     IDS_LOGONWRONGUSERORPWD "系統無法讓您登入。請確保您的使用者名稱及網域無誤，然後再次輸入您的密碼。在密碼中的字母必須使用正確的大小寫。"
     IDS_LOGONUSERDISABLED "您的帳戶已被停用。請聯絡您的系統管理員。"

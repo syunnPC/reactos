@@ -313,17 +313,35 @@ LsapCreateDatabaseObjects(VOID)
                            NULL,
                            0);
 
-    /* Set the Account Domain Name attribute */
-    LsapSetObjectAttribute(PolicyObject,
-                           L"PolAcDmN",
-                           NULL,
-                           0);
+    /* Setup normally supplies the computer name after creating the policy. */
+    {
+        LSAPR_POLICY_ACCOUNT_DOM_INFO Domain = {0};
+        WCHAR Name[MAX_COMPUTERNAME_LENGTH + 1];
+        DWORD Size = sizeof(ULONG), Initialize;
 
-    /* Set the Account Domain SID attribute */
-    LsapSetObjectAttribute(PolicyObject,
-                           L"PolAcDmS",
-                           AccountDomainSid,
-                           RtlLengthSid(AccountDomainSid));
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Lsa",
+                         L"InitializeSam", RRF_RT_REG_DWORD, NULL, &Initialize, &Size) == ERROR_SUCCESS &&
+            Initialize == 1)
+        {
+            Size = ARRAYSIZE(Name);
+            if (!GetComputerNameW(Name, &Size))
+            {
+                Status = STATUS_INVALID_COMPUTER_NAME;
+                goto done;
+            }
+            RtlInitUnicodeString((PUNICODE_STRING)&Domain.DomainName, Name);
+            Domain.Sid = AccountDomainSid;
+            Status = LsarSetAccountDomain(PolicyObject, &Domain);
+            if (!NT_SUCCESS(Status))
+                goto done;
+        }
+        else
+        {
+            LsapSetObjectAttribute(PolicyObject, L"PolAcDmN", NULL, 0);
+            LsapSetObjectAttribute(PolicyObject, L"PolAcDmS", AccountDomainSid,
+                                   RtlLengthSid(AccountDomainSid));
+        }
+    }
 
     /* Set the default quota limits attribute */
     LsapSetObjectAttribute(PolicyObject,

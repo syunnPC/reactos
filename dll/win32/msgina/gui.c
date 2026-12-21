@@ -933,7 +933,7 @@ OnChangePassword(
 
     TRACE("Result: %x\n", res);
 
-    return FALSE;
+    return res == TRUE;
 }
 
 
@@ -1056,6 +1056,36 @@ SecurityDialogProc(
             SetWelcomeText(hwndDlg);
 
             OnInitSecurityDlg(hwndDlg, (PGINA_CONTEXT)lParam);
+            {
+                DWORD AllowSwitch, Size = sizeof(AllowSwitch);
+                if (RegGetValueW(HKEY_LOCAL_MACHINE,
+                                 L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+                                 L"AllowSwitchUser", RRF_RT_REG_DWORD, NULL,
+                                 &AllowSwitch, &Size) == ERROR_SUCCESS && AllowSwitch)
+                {
+                    HWND Button, Lock = GetDlgItem(hwndDlg, IDC_SECURITY_LOCK);
+                    RECT Dialog, Bounds, SecondRow;
+                    WCHAR Caption[64];
+                    INT Step;
+
+                    if (!LoadStringW(pgContext->hDllInstance, IDS_SWITCHUSER, Caption, ARRAYSIZE(Caption)))
+                        return TRUE;
+                    GetWindowRect(hwndDlg, &Dialog);
+                    GetWindowRect(Lock, &Bounds);
+                    MapWindowPoints(NULL, hwndDlg, (POINT *)&Bounds, 2);
+                    GetWindowRect(GetDlgItem(hwndDlg, IDC_SECURITY_CHANGEPWD), &SecondRow);
+                    MapWindowPoints(NULL, hwndDlg, (POINT *)&SecondRow, 2);
+                    Step = SecondRow.top - Bounds.top;
+                    SetWindowPos(hwndDlg, NULL, 0, 0, Dialog.right - Dialog.left,
+                                 Dialog.bottom - Dialog.top + Step,
+                                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    Button = CreateWindowW(L"BUTTON", Caption, WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                           Bounds.left, SecondRow.top + Step,
+                                           Bounds.right - Bounds.left, Bounds.bottom - Bounds.top, hwndDlg,
+                                           (HMENU)IDC_SECURITY_SWITCH, pgContext->hDllInstance, NULL);
+                    SendMessageW(Button, WM_SETFONT, SendMessageW(Lock, WM_GETFONT, 0, 0), TRUE);
+                }
+            }
             return TRUE;
         }
         case WM_DRAWITEM:
@@ -1071,6 +1101,9 @@ SecurityDialogProc(
         {
             switch (LOWORD(wParam))
             {
+                case IDC_SECURITY_SWITCH:
+                    EndDialog(hwndDlg, WLX_SAS_ACTION_SWITCH_CONSOLE);
+                    return TRUE;
                 case IDC_SECURITY_LOCK:
                     EndDialog(hwndDlg, WLX_SAS_ACTION_LOCK_WKSTA);
                     return TRUE;
@@ -1178,6 +1211,8 @@ DoLogon(
     LPWSTR UserName = NULL;
     LPWSTR Password = NULL;
     LPWSTR Domain = NULL;
+    GINA_CONTEXT Change;
+    PWSTR ProfilePassword = NULL;
     BOOL result = FALSE;
     NTSTATUS Status, SubStatus = STATUS_SUCCESS;
 
@@ -1191,6 +1226,12 @@ DoLogon(
         goto done;
 
     SetDlgItemTextW(hwndDlg, IDC_LOGON_PASSWORD, L"");
+    if (wcslen(UserName) >= ARRAYSIZE(pgContext->UserName) ||
+        wcslen(Domain) >= ARRAYSIZE(pgContext->DomainName) ||
+        wcslen(Password) >= ARRAYSIZE(pgContext->Password))
+        goto done;
+
+    ProfilePassword = Password;
     Status = DoLoginTasks(pgContext, UserName, Domain, Password, &SubStatus);
     if (Status == STATUS_LOGON_FAILURE)
     {
@@ -1244,14 +1285,16 @@ DoLogon(
                                    IDS_PASSWORDEXPIRED);
             }
 
-            if (!OnChangePassword(hwndDlg, pgContext))
+            /* The last successful logon may belong to another user. */
+            Change = *pgContext;
+            wcscpy(Change.UserName, UserName);
+            wcscpy(Change.DomainName, Domain);
+            wcscpy(Change.Password, Password);
+            if (!OnChangePassword(hwndDlg, &Change))
                 goto done;
 
-            Status = DoLoginTasks(pgContext,
-                                  pgContext->UserName,
-                                  pgContext->DomainName,
-                                  pgContext->Password,
-                                  &SubStatus);
+            ProfilePassword = Change.Password;
+            Status = DoLoginTasks(pgContext, UserName, Domain, ProfilePassword, &SubStatus);
             if (!NT_SUCCESS(Status))
             {
                 TRACE("Login after password change failed! (Status 0x%08lx)\n", Status);
@@ -1301,18 +1344,19 @@ DoLogon(
         goto done;
     }
 
-    if (!CreateProfile(pgContext, UserName, Domain, Password))
+    if (!CreateProfile(pgContext, UserName, Domain, ProfilePassword))
     {
         ERR("Failed to create the profile!\n");
         goto done;
     }
 
     SecureZeroMemory(pgContext->Password, sizeof(pgContext->Password));
-    wcscpy(pgContext->Password, Password);
+    wcscpy(pgContext->Password, ProfilePassword);
 
     result = TRUE;
 
 done:
+    SecureZeroMemory(Change.Password, sizeof(Change.Password));
     pgContext->bAutoAdminLogon = FALSE;
 
     if (UserName != NULL)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-if(NOT ARCH MATCHES "^(amd64|i386|arm64)$")
+if(NOT ARCH MATCHES "^(amd64|i386|arm64|ia64)$")
     return()
 endif()
 
@@ -30,13 +30,13 @@ add_dependencies(termsrv_tls psdk)
 set(logon_dir ${REACTOS_SOURCE_DIR}/boot/minwin/desktop)
 set(rosapps ${REACTOS_SOURCE_DIR}/modules/rosapps)
 add_executable(termsrv main.c transport.c standard.c rdp.c worker.c
-    ${logon_dir}/mwlogon.c ${logon_dir}/mwlogon.rc ${logon_dir}/userprof.c
+    ${logon_dir}/mwlogon.c ${logon_dir}/mwlogon.rc ${logon_dir}/userprof.c ${logon_dir}/volume.c
     ${rosapps}/lib/vfdlib/vfdfat.c)
 target_include_directories(termsrv PRIVATE ${logon_dir} ${rosapps}/include/vfd
     ${REACTOS_SOURCE_DIR}/dll/win32/msgina ${REACTOS_SOURCE_DIR}/win32ss/drivers/displays/rdpdisp)
 set_module_type(termsrv win32gui UNICODE ENTRYPOINT wmainCRTStartup)
 target_link_libraries(termsrv termsrv_tls smlib)
-add_importlibs(termsrv ws2_32 advapi32 bcrypt user32 gdi32 msvcrt kernel32 ntdll)
+add_importlibs(termsrv ws2_32 advapi32 userenv bcrypt user32 gdi32 msvcrt kernel32 ntdll)
 add_dependencies(termsrv psdk)
 add_cd_file(TARGET termsrv DESTINATION reactos/system32 FOR all)
 

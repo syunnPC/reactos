@@ -28,3 +28,8 @@
         builtin_define("_M_IA64=1"); \
         builtin_define("_IA64_"); \
     } while (0)
+
+/* Windows COM slots hold a pointer to a function descriptor. The IA-64
+   ELF ABI normally places the entry point and GP directly in the slot. */
+#undef TARGET_VTABLE_USES_DESCRIPTORS
+#define TARGET_VTABLE_USES_DESCRIPTORS 0

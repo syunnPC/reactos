@@ -23,25 +23,21 @@ NET_API_STATUS
 EnumerateGroups(VOID)
 {
     PGROUP_INFO_0 pBuffer = NULL;
-    PSERVER_INFO_100 pServer = NULL;
+    WCHAR ComputerName[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD NameLength = ARRAYSIZE(ComputerName);
     DWORD dwRead = 0, dwTotal = 0;
     DWORD i;
     DWORD_PTR ResumeHandle = 0;
     NET_API_STATUS Status;
 
-    Status = NetServerGetInfo(NULL,
-                              100,
-                              (LPBYTE*)&pServer);
-    if (Status != NERR_Success)
-        return Status;
+    if (!GetComputerNameW(ComputerName, &NameLength))
+        return GetLastError();
 
     ConPuts(StdOut, L"\n");
-    PrintMessageStringV(4400, pServer->sv100_name);
+    PrintMessageStringV(4400, ComputerName);
     ConPuts(StdOut, L"\n");
     PrintPadding(L'-', 79);
     ConPuts(StdOut, L"\n");
-
-    NetApiBufferFree(pServer);
 
     Status = NetGroupEnum(NULL,
                           0,

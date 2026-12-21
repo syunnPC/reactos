@@ -610,7 +610,7 @@ typedef DIRENT *PDIRENT;
                 (((INDEX) & 1) ? ((ENTRY) << 4) | (TmpFatEntry & 0xf)  \
                                : (ENTRY) | (TmpFatEntry & 0xf000));    \
                                                                        \
-    *((UNALIGNED UCHAR2 *)((PUCHAR)(FAT) + (INDEX) * 3 / 2)) = *((UNALIGNED UCHAR2 *)(&TmpFatEntry)); \
+    CopyUchar2((PUCHAR)(FAT) + (INDEX) * 3 / 2, &TmpFatEntry);          \
 }
 
 //

@@ -237,6 +237,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "更改密码"
     IDS_NONMATCHINGPASSWORDS "您键入的密码不匹配。在这两个文本框中键入相同的密码。"
     IDS_PASSWORDCHANGED "您的密码已更改。"
+    IDS_SWITCHUSER "切换用户(&U)"
     IDS_LOGONTITLE "登录消息"
     IDS_LOGONWRONGUSERORPWD "系统不能让您登录。请确认您的用户名和域是否正确，然后再次输入密码。密码是区分大小写的，必须输入正确。"
     IDS_LOGONUSERDISABLED "您的帐户已被禁用。请咨询您的系统管理员。"

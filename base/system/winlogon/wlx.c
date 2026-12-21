@@ -930,11 +930,19 @@ BOOL
 GinaInit(
     IN OUT PWLSESSION Session)
 {
-    DWORD GinaDllVersion;
+    DWORD GinaDllVersion, AllowSwitch, Size = sizeof(AllowSwitch);
 
     if (!LoadGina(&Session->Gina.Functions, &GinaDllVersion, &Session->Gina.hDllInstance))
         return FALSE;
 
+    if (RegGetValueW(HKEY_LOCAL_MACHINE,
+                     L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+                     L"AllowSwitchUser", RRF_RT_REG_DWORD, NULL, &AllowSwitch, &Size) == ERROR_SUCCESS &&
+        AllowSwitch)
+    {
+        Session->ReconnectUser = (VOID (WINAPI *)(PVOID, HANDLE))
+            GetProcAddress(Session->Gina.hDllInstance, "WlxReconnectUser");
+    }
     Session->Gina.Context = NULL;
     Session->Gina.Version = GinaDllVersion;
     Session->Gina.UseCtrlAltDelete = FALSE;
@@ -1027,8 +1035,9 @@ CreateWindowStationAndDesktops(
     /*
      * Create the application desktop
      */
+    wcscpy(Session->ApplicationDesktopName, L"Default");
     Session->ApplicationDesktop = CreateDesktopW(
-        L"Default",
+        Session->ApplicationDesktopName,
         NULL,
         NULL,
         0, /* FIXME: Add DF_ALLOWOTHERACCOUNTHOOK flag? */

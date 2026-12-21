@@ -1,4 +1,4 @@
-if(NOT ARCH MATCHES "^(amd64|i386|arm64)$")
+if(NOT ARCH MATCHES "^(amd64|i386|arm64|ia64)$")
     return()
 endif()
 
@@ -30,7 +30,7 @@ target_include_directories(mwuser PRIVATE ${REACTOS_SOURCE_DIR}/dll/win32/msgina
 add_importlibs(mwuser advapi32 msvcrt kernel32)
 add_dependencies(mwuser psdk)
 
-add_executable(mwdesk WIN32 EXCLUDE_FROM_ALL mwdesk.c accounts.c ${REACTOS_SOURCE_DIR}/base/services/appinfo/broker.c userprof.c mwlogon.c mwlogon.rc
+add_executable(mwdesk WIN32 EXCLUDE_FROM_ALL mwdesk.c accounts.c ${REACTOS_SOURCE_DIR}/base/services/appinfo/broker.c userprof.c volume.c mwlogon.c mwlogon.rc
     ${rosapps}/lib/vfdlib/vfdfat.c)
 target_include_directories(mwdesk PRIVATE ${rosapps}/include/vfd ${REACTOS_SOURCE_DIR}/dll/win32/msgina)
 set_module_type(mwdesk win32gui UNICODE ENTRYPOINT SessionMain 0)
@@ -39,7 +39,7 @@ add_importlibs(mwdesk user32 gdi32 advapi32 bcrypt msvcrt kernel32 ntdll)
 add_dependencies(mwdesk psdk)
 
 set(desktop
-    mwdesk mwuser consent appinfo rosbrand whoami mbedtls taskmgr calc notepad cmd
+    consent appinfo rosbrand whoami mbedtls taskmgr calc notepad cmd
     rshell browseui shdocvw shell32 shlwapi shcore comctl32 comdlg32
     ole32 oleaut32 combase coml2 kernelbase_ros uxtheme setupapi
     psapi mpr winspool winmm userenv netapi32 secur32 crypt32
@@ -80,6 +80,9 @@ endfunction()
 add_desktop_link("Switch User" mwuser CMDLINE_ARGS switch)
 add_desktop_link("Lock" mwuser CMDLINE_ARGS lock)
 add_desktop_link("Log Off" mwuser CMDLINE_ARGS logoff)
+add_desktop_link("Local Users and Groups" control CMDLINE_ARGS usrmgr.cpl)
+add_desktop_link("Lock Workstation" rundll32 CMDLINE_ARGS "user32.dll,LockWorkStation")
+add_desktop_link("Sign Out" shutdown CMDLINE_ARGS "/l")
 add_desktop_link("Command Prompt" cmd)
 add_desktop_link("Task Manager" taskmgr)
 add_desktop_link("Notepad" notepad)
@@ -92,7 +95,7 @@ if(TARGET lxapp)
     add_desktop_link("Weston Flower" lxapp CMDLINE_ARGS weston-flower)
     add_desktop_link("Weston Simple SHM" lxapp CMDLINE_ARGS weston-simple-shm)
 endif()
-foreach(folder "Users/Default/Documents" "Users/Default/Start Menu/Programs/Startup"
+foreach(folder "Users/Default/AppData/Local/Temp" "Users/Default/AppData/Roaming" "Users/Default/Documents" "Users/Default/Start Menu/Programs/Startup"
                "Users/Public/Desktop" "ProgramData/Start Menu/Programs/Startup")
     list(APPEND files "${folder}=${boot_dir}/empty")
 endforeach()
@@ -102,22 +105,77 @@ set(bootdata ${REACTOS_SOURCE_DIR}/boot/bootdata)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${bootdata}/hivecls.inf ${bootdata}/hivedef.inf)
 file(STRINGS ${bootdata}/hivecls.inf classes
-    REGEX [[^HKCR,"(Folder|Directory|Drive|[.](exe|txt|lnk)|exefile|txtfile|lnkfile)(\\|")]])
+    REGEX [[^HKCR,"(Folder|Directory|Drive|cplfile|[.](cpl|exe|txt|lnk)|exefile|txtfile|lnkfile)(\\|")]])
 file(READ ${bootdata}/hivedef.inf defaults)
 string(REPLACE "\\\n" "" defaults "${defaults}")
 string(REGEX MATCHALL "HKCU, *\"Control Panel\\\\Desktop\\\\WindowMetrics\"[^\n]+" metrics "${defaults}")
+string(REGEX MATCHALL "HKCU, *\"Control Panel\\\\(Appearance|Current|Colors)[^\n]*" appearance "${defaults}")
+list(JOIN appearance "\n" appearance)
+file(STRINGS ${bootdata}/hivedef.inf scheme_names REGEX "^DESKTOP_SCHEME_[0-9]+=")
+foreach(entry IN LISTS scheme_names)
+    if(entry MATCHES [[^([^=]+)="(.*)"$]])
+        string(REPLACE "%${CMAKE_MATCH_1}%" "${CMAKE_MATCH_2}" appearance "${appearance}")
+    endif()
+endforeach()
+file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/appearance.inf CONTENT "[AddReg]\n${appearance}\n")
+list(FILTER classes EXCLUDE REGEX "%CPLFILE_OPENWITH%")
 list(JOIN classes "\n" classes)
 list(JOIN metrics "\n" metrics)
 file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/defaults.inf CONTENT "[AddReg]\n${classes}\n${metrics}\n")
 list(APPEND registry ${CMAKE_CURRENT_BINARY_DIR}/defaults.inf ${CMAKE_CURRENT_SOURCE_DIR}/desktop.inf)
 list(APPEND desktop explorer vfddrv minwin_desktop_links)
+# Import SCM definitions from the installation hives, with just the installed
+# services in the svchost groups. Display strings are localized by setup.
+set(service_data "[AddReg]")
+foreach(entry IN LISTS entries)
+    if(entry MATCHES [[\\Control\\Lsa"]] OR
+       entry MATCHES [[\\Services\\(EventLog|Rpcss|PlugPlay|DcomLaunch|SamSs|Appinfo)(\\|")]])
+        if(NOT entry MATCHES [[,"(DisplayName|Description)",[^,]+,%]])
+            string(APPEND service_data "${entry}")
+        endif()
+    endif()
+endforeach()
+file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/services.inf CONTENT "${service_data}\n")
+
+macro(add_desktop_stack)
+    if(MINWIN_FEATURE_SERVICES)
+        set(stack winlogon msgina userinit services lsass lsasrv samsrv msv1_0
+            svchost rpcss dcomlaunch eventlog umpnpmgr net netmsg usrmgr control
+            rundll32 shutdown reg sc ntmarta themeui desk sysdm ncpa timedate
+            intl main appwiz powercfg mmsys inetcpl access hdwwiz console w32time gdiplus)
+        list(APPEND registry ${REACTOS_BINARY_DIR}/boot/minwin/desktop/services.inf
+            ${REACTOS_BINARY_DIR}/boot/minwin/desktop/appearance.inf
+            ${REACTOS_SOURCE_DIR}/boot/minwin/desktop/logon.inf)
+        list(FILTER files EXCLUDE REGEX "/(Switch User|Lock|Log Off)[.]lnk=")
+        if(MINWIN_FEATURE_TERMSRV)
+            list(APPEND registry ${REACTOS_SOURCE_DIR}/boot/minwin/desktop/termsrv.inf)
+        endif()
+        if(MINWIN_FEATURE_SEAMLESS)
+            list(APPEND registry ${REACTOS_SOURCE_DIR}/boot/minwin/desktop/surface.inf)
+        endif()
+    else()
+        set(stack mwdesk mwuser)
+        list(FILTER files EXCLUDE REGEX "/(Local Users and Groups|Lock Workstation|Sign Out)[.]lnk=")
+    endif()
+    foreach(module IN LISTS stack)
+        list(APPEND files "reactos/system32/$<TARGET_FILE_NAME:${module}>=$<TARGET_FILE:${module}>")
+    endforeach()
+    list(APPEND modules ${stack})
+endmacro()
+
 function(add_desktop_image)
+    set(MINWIN_FEATURE_SERVICES ON)
+    set(MINWIN_FEATURE_TERMSRV ON)
+    set(MINWIN_FEATURE_SEAMLESS ON)
+    set(extra_boot_options " /PERSIST")
+    add_desktop_stack()
     include(../net.cmake)
     include(../dwm.cmake)
     include(../termsrv.cmake)
     include(../emu.cmake)
     list(APPEND system_files snmpapi)
     list(APPEND files "reactos/system32/$<TARGET_FILE_NAME:snmpapi>=$<TARGET_FILE:snmpapi>")
-    add_minwin_image(minwin_desktop ${windows} ${display_drivers} ${desktop})
+    list(REMOVE_DUPLICATES files)
+    add_minwin_image(minwin_desktop ${modules} ${windows} ${display_drivers} ${desktop})
 endfunction()
 add_desktop_image()

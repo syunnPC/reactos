@@ -35,11 +35,11 @@
 extern "C" {
 #endif /* defined(__cplusplus) */
 
-/* Except for specific structs, this header is byte packed */
-#include <pshpack1.h>
-
 #include <shtypes.h>
 #include <shobjidl.h>
+
+/* Except for specific structs, this header is byte packed */
+#include <pshpack1.h>
 
 #include <pshpack8.h>
 
@@ -678,6 +678,9 @@ typedef struct
 #define FCIDM_TOOLBAR      (FCIDM_BROWSERFIRST + 0)
 #define FCIDM_STATUS       (FCIDM_BROWSERFIRST + 1)
 
+/* COM interface subobjects must keep their vtable pointers aligned. */
+#include <pshpack8.h>
+
 #define INTERFACE IShellDetails
 DECLARE_INTERFACE_(IShellDetails, IUnknown)
 {
@@ -916,8 +919,6 @@ DECLARE_INTERFACE_(IShellFolderViewCB,IUnknown)
  * IShellFolderView interface
  */
 
-#include <pshpack8.h>
-
 typedef struct _ITEMSPACING
 {
     int cxSmall;
@@ -925,8 +926,6 @@ typedef struct _ITEMSPACING
     int cxLarge;
     int cyLarge;
 } ITEMSPACING;
-
-#include <poppack.h>
 
 #define INTERFACE IShellFolderView
 DEFINE_GUID(IID_IShellFolderView,0x37a378c0,0xf82d,0x11ce,0xae,0x65,0x08,0x00,0x2b,0x2e,0x12,0x62);
@@ -1093,6 +1092,8 @@ DECLARE_INTERFACE_(IDeskBarClient,IOleWindow)
 #define IDeskBarClient_GetSize(p,a,b)              (p)->lpVtbl->GetSize(p,a,b)
 #endif
 
+#include <poppack.h>
+
 #define DBC_GS_IDEAL    0
 #define DBC_GS_SIZEDOWN 1
 
@@ -1177,7 +1178,9 @@ typedef const COMPONENT *LPCCOMPONENT;
 #pragma push_macro("AddDesktopItem")
 #undef AddDesktopItem
 
-/* IDeskBarClient interface */
+#include <pshpack8.h>
+
+/* IActiveDesktop interface */
 #define INTERFACE IActiveDesktop
 DECLARE_INTERFACE_(IActiveDesktop, IUnknown)
 {
@@ -1208,6 +1211,8 @@ DECLARE_INTERFACE_(IActiveDesktop, IUnknown)
     STDMETHOD(GetDesktopItemBySource)(THIS_ PCWSTR pwszSource, LPCOMPONENT pcomp, DWORD dwReserved) PURE;
 };
 #undef INTERFACE
+
+#include <poppack.h>
 
 #pragma pop_macro("AddDesktopItem")
 

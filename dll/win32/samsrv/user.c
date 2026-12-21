@@ -416,6 +416,12 @@ SampRemoveUserFromDomainAliases(
                             L"Members",
                             KEY_READ | KEY_WRITE,
                             &AliasesMembersKeyHandle);
+    /* Domains with no alias memberships have no reverse index yet. */
+    if (Status == STATUS_OBJECT_NAME_NOT_FOUND)
+    {
+        Status = STATUS_SUCCESS;
+        goto done;
+    }
     if (!NT_SUCCESS(Status))
     {
         ERR("Failed to open the Members key (Status %08lX)\n", Status);
@@ -432,7 +438,7 @@ SampRemoveUserFromDomainAliases(
         Index = 0;
         for (;;)
         {
-            NameLength = sizeof(UserIdBuffer);
+            NameLength = ARRAYSIZE(UserIdBuffer);
             Status = SampRegEnumerateValue(UserSidKeyHandle,
                                         Index,
                                         UserIdBuffer,
@@ -464,21 +470,24 @@ SampRemoveUserFromDomainAliases(
                     Status = SampRegDeleteValue(UserIdMembersKeyHandle,
                                                 UserSidString);
                     SampRegCloseKey(&UserIdMembersKeyHandle);
-
-                    if (!NT_SUCCESS(Status))
-                        break;
                 }
 
                 SampRegCloseKey(&UserIdKeyHandle);
             }
 
+            if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_NOT_FOUND)
+                break;
             Index++;
         }
 
         SampRegCloseKey(&UserSidKeyHandle);
+        if (!NT_SUCCESS(Status))
+            goto done;
     }
     else
     {
+        if (Status != STATUS_OBJECT_NAME_NOT_FOUND)
+            goto done;
         TRACE("No key for the user SID (%S) here!\n", UserSidString);
         Status = STATUS_SUCCESS;
         goto done;
@@ -525,7 +534,11 @@ SampRemoveUserFromAllAliases(
         return Status;
     }
 
-    ConvertSidToStringSidW(UserSid, &UserSidString);
+    if (!ConvertSidToStringSidW(UserSid, &UserSidString))
+    {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto done;
+    }
     TRACE("User SID: %S\n", UserSidString);
 
     Status = SampRegOpenKey(NULL, //SamKeyHandle,
@@ -547,7 +560,8 @@ SampRemoveUserFromAllAliases(
                                         DomainKeyName);
         if (!NT_SUCCESS(Status))
         {
-            Status = STATUS_SUCCESS;
+            if (Status == STATUS_NO_MORE_ENTRIES)
+                Status = STATUS_SUCCESS;
             break;
         }
 
@@ -564,10 +578,9 @@ SampRemoveUserFromAllAliases(
                                                      UserObject,
                                                      UserSidString);
             SampRegCloseKey(&DomainKeyHandle);
-
-            if (!NT_SUCCESS(Status))
-                break;
         }
+        if (!NT_SUCCESS(Status))
+            break;
 
         DomainEnumIndex++;
     }
@@ -916,6 +929,46 @@ done:
         midl_user_free(RawBuffer);
 
     return Status;
+}
+
+/* Keep the RTL Unix mapping keyed by SID, independent of account renames. */
+VOID
+SampUpdateUnixId(_In_ PSID Sid, _In_ BOOLEAN Remove)
+{
+    static PCWSTR const Paths[] =
+    {
+        L"SOFTWARE\\ReactOS\\Unix\\Uid",
+        L"SOFTWARE\\ReactOS\\Unix\\Gid"
+    };
+    UNICODE_STRING Name;
+    DWORD Id, i;
+    HKEY Key;
+    LONG Error;
+
+    if (!SampLiveSetup || !NT_SUCCESS(RtlConvertSidToUnicodeString(&Name, Sid, TRUE)))
+        return;
+
+    Id = *RtlSubAuthoritySid(Sid, *RtlSubAuthorityCountSid(Sid) - 1);
+    if (Id == DOMAIN_USER_RID_ADMIN)
+        Id = 1000;
+    else if (Id == DOMAIN_USER_RID_GUEST)
+        Id = 65534;
+
+    for (i = 0; i < ARRAYSIZE(Paths); ++i)
+    {
+        Error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, Paths[i], 0, KEY_SET_VALUE, &Key);
+        if (Error == ERROR_SUCCESS)
+        {
+            if (Remove)
+                Error = RegDeleteValueW(Key, Name.Buffer);
+            else
+                Error = RegSetValueExW(Key, Name.Buffer, 0, REG_DWORD, (PBYTE)&Id, sizeof(Id));
+            RegCloseKey(Key);
+        }
+        if (Error != ERROR_SUCCESS)
+            WARN("Failed to update Unix ID for %wZ (error %ld)\n", &Name, Error);
+    }
+    RtlFreeUnicodeString(&Name);
 }
 
 /* EOF */

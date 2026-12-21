@@ -243,7 +243,9 @@ NTSTATUS TiCreateFileObject(
             return STATUS_INVALID_PARAMETER;
         }
 
-        ClientContext = *((PVOID*)(EaInfo->EaName + EaInfo->EaNameLength));
+        /* The EA value immediately follows the terminated name. */
+        RtlCopyMemory(&ClientContext, EaInfo->EaName + EaInfo->EaNameLength + 1,
+                      sizeof(ClientContext));
 
         /* Open connection endpoint file object */
 

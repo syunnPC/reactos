@@ -684,6 +684,22 @@ CreateEnvironmentBlock(OUT LPVOID *lpEnvironment,
     if (GetUserProfileDirectoryW(hToken, Buffer, &Length))
     {
         DWORD MinLen = 2;
+        WCHAR Root[4];
+        DWORD RootSize = sizeof(Root);
+
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE", L"PersistRoot", RRF_RT_REG_SZ,
+                         NULL, Root, &RootSize) == ERROR_SUCCESS &&
+            RootSize == sizeof(Root) && !_wcsnicmp(Buffer, Root, 3) &&
+            SUCCEEDED(StringCchPrintfW(szValue, ARRAYSIZE(szValue), L"/mnt/%c%s/LinuxHome",
+                                      RtlDowncaseUnicodeChar(Buffer[0]), Buffer + 2)))
+        {
+            PWSTR Cursor;
+            for (Cursor = szValue; *Cursor; ++Cursor)
+                if (*Cursor == L'\\')
+                    *Cursor = L'/';
+            SetUserEnvironmentVariable(Environment, L"REACTOS_PERSIST_ROOT", Root, FALSE);
+            SetUserEnvironmentVariable(Environment, L"HOME", szValue, FALSE);
+        }
 
         SetUserEnvironmentVariable(Environment,
                                    L"USERPROFILE",

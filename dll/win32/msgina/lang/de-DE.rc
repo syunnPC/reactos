@@ -239,6 +239,7 @@ BEGIN
     IDS_CHANGEPWDTITLE "Passwort ändern"
     IDS_NONMATCHINGPASSWORDS "Die eingegebenen Passworte stimmen nicht überein. Geben Sie das neue Passwort in beide Textfelder ein."
     IDS_PASSWORDCHANGED "Ihr Passwort wurde geändert."
+    IDS_SWITCHUSER "Benutzer wechseln"
     IDS_LOGONTITLE "Anmeldemeldung"
     IDS_LOGONWRONGUSERORPWD "Sie konnten nicht angemeldet werden. Prüfen Sie Benutzername und Domäne, und geben Sie das Passwort erneut ein. Bei Passworten wird Groß- und Kleinschreibung unterschieden."
     IDS_LOGONUSERDISABLED "Ihr Konto wurde deaktiviert. Bitte wenden Sie sich an Ihren Systemadministrator."
