@@ -1,0 +1,49 @@
+[Version]
+Signature = "$Windows NT$"
+
+[AddReg]
+; Schannel TLS/SSL SSP registration
+HKLM,"SYSTEM\CurrentControlSet\Control\SecurityProviders","SecurityProviders",0x00000000,"schannel.dll"
+HKLM,"SYSTEM\CurrentControlSet\Control\SecurityProviders\SaslProfiles",,0x00000012
+HKLM,"SOFTWARE\Microsoft\Rpc\SecurityService","14",0x00000000,"schannel.dll"
+
+; RSA/AES/SChannel CryptoAPI CSP registration (rsaenh.dll)
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Base Cryptographic Provider v1.0","Image Path",0x00000000,"rsaenh.dll"
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Base Cryptographic Provider v1.0","Signature",0x00000001,0xde,0xad,0xbe,0xef
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Base Cryptographic Provider v1.0","Type",0x00010001,1
+
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Enhanced Cryptographic Provider v1.0","Image Path",0x00000000,"rsaenh.dll"
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Enhanced Cryptographic Provider v1.0","Signature",0x00000001,0xde,0xad,0xbe,0xef
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Enhanced Cryptographic Provider v1.0","Type",0x00010001,1
+
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Enhanced RSA and AES Cryptographic Provider","Image Path",0x00000000,"rsaenh.dll"
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Enhanced RSA and AES Cryptographic Provider","Signature",0x00000001,0xde,0xad,0xbe,0xef
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Enhanced RSA and AES Cryptographic Provider","Type",0x00010001,24
+
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Enhanced RSA and AES Cryptographic Provider (Prototype)","Image Path",0x00000000,"rsaenh.dll"
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Enhanced RSA and AES Cryptographic Provider (Prototype)","Signature",0x00000001,0xde,0xad,0xbe,0xef
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Enhanced RSA and AES Cryptographic Provider (Prototype)","Type",0x00010001,24
+
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft RSA SChannel Cryptographic Provider","Image Path",0x00000000,"rsaenh.dll"
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft RSA SChannel Cryptographic Provider","Signature",0x00000001,0xde,0xad,0xbe,0xef
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft RSA SChannel Cryptographic Provider","Type",0x00010001,12
+
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Strong Cryptographic Provider","Image Path",0x00000000,"rsaenh.dll"
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Strong Cryptographic Provider","Signature",0x00000001,0xde,0xad,0xbe,0xef
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider\Microsoft Strong Cryptographic Provider","Type",0x00010001,1
+
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider Types\Type 001","Name",0x00000000,"Microsoft Enhanced Cryptographic Provider v1.0"
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider Types\Type 001","TypeName",0x00000000,"RSA Full (Signature and Key Exchange)"
+
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider Types\Type 012","Name",0x00000000,"Microsoft RSA SChannel Cryptographic Provider"
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider Types\Type 012","TypeName",0x00000000,"RSA SChannel"
+
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider Types\Type 024","Name",0x00000000,"Microsoft Enhanced RSA and AES Cryptographic Provider"
+HKLM,"SOFTWARE\Microsoft\Cryptography\Defaults\Provider Types\Type 024","TypeName",0x00000000,"RSA Full and AES"
+
+; Ensure system certificate store keys exist for read-only non-admin access
+HKLM,"SOFTWARE\Microsoft\SystemCertificates\Root\Certificates",,0x00000012
+HKLM,"SOFTWARE\Microsoft\SystemCertificates\AuthRoot\Certificates",,0x00000012
+HKLM,"SOFTWARE\Microsoft\SystemCertificates\CA\Certificates",,0x00000012
+HKLM,"SOFTWARE\Microsoft\SystemCertificates\My\Certificates",,0x00000012
+HKLM,"SOFTWARE\Microsoft\SystemCertificates\Trust\Certificates",,0x00000012

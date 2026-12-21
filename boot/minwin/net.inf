@@ -52,3 +52,10 @@ HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp","ImagePath",0x20000,"%SystemRoot%\
 HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp\Parameters","ServiceDll",0x20000,"%SystemRoot%\system32\dhcpcsvc.dll"
 HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp\Parameters\Options",,0x10
 HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp\Configurations",,0x10
+HKLM,"SYSTEM\CurrentControlSet\Services\Dnscache","ErrorControl",0x10001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\Dnscache","ObjectName",0,"LocalSystem"
+HKLM,"SYSTEM\CurrentControlSet\Services\Dnscache","Type",0x10001,0x20
+HKLM,"SYSTEM\CurrentControlSet\Services\Dnscache","Start",0x10001,2
+HKLM,"SYSTEM\CurrentControlSet\Services\Dnscache","DependOnService",0x10000,"Tcpip","Afd","RpcSs"
+HKLM,"SYSTEM\CurrentControlSet\Services\Dnscache","ImagePath",0x20000,"%SystemRoot%\system32\svchost.exe -k NetworkService"
+HKLM,"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters","ServiceDll",0x20000,"%SystemRoot%\system32\dnsrslvr.dll"

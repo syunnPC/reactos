@@ -534,6 +534,10 @@ DnsQuery_W(LPCWSTR Name,
     {
         Status = RpcExceptionCode();
         DPRINT("Exception returned %lu\n", Status);
+        if (Status == RPC_S_SERVER_UNAVAILABLE || Status == EPT_S_NOT_REGISTERED)
+        {
+            Status = Query_Main(Name, Type, Options, QueryResultSet);
+        }
     }
     RpcEndExcept;
 

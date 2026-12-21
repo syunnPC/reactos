@@ -185,15 +185,16 @@ add_subdirectory(win32ss/printing/base/winspool EXCLUDE_FROM_ALL)
 target_include_directories(winspool PRIVATE win32ss/printing/include)
 foreach(module
         advpack bcrypt browseui combase comctl32 comdlg32 coml2 crypt32 cryptnet
-        cryptui dbghelp devmgr dnsapi fmifs gdiplus ieframe imagehlp iphlpapi kernelbase
-        lsasrv mlang mpr msafd msgina msi msimg32 msv1_0 mswsock netapi32 newdev
-        ole32 oleaut32 powrprof propsys samlib samsrv secur32 setupapi shcore
-        shdocvw shell32 shlwapi snmpapi urlmon userenv uxtheme windowscodecs
-        wininet winmm wintrust wshtcpip)
+        cryptui dbghelp devmgr dnsapi fmifs gdiplus ieframe imagehlp iphlpapi jsproxy
+        kernelbase lsasrv mlang mpr msafd msgina msi msimg32 msv1_0 mswsock netapi32
+        newdev ole32 oleaut32 powrprof propsys rsaenh samlib samsrv schannel secur32
+        setupapi shcore shdocvw shell32 shlwapi snmpapi urlmon userenv uxtheme
+        windowscodecs winhttp wininet winmm wintrust wshtcpip)
     add_subdirectory(dll/win32/${module} EXCLUDE_FROM_ALL)
 endforeach()
 
 add_subdirectory(base/services/dhcpcsvc EXCLUDE_FROM_ALL)
+add_subdirectory(base/services/dnsrslvr EXCLUDE_FROM_ALL)
 add_subdirectory(base/services/rpcss EXCLUDE_FROM_ALL)
 add_subdirectory(base/system/lsass EXCLUDE_FROM_ALL)
 add_subdirectory(base/system/services EXCLUDE_FROM_ALL)

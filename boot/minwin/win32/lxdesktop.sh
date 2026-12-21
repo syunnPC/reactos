@@ -6,6 +6,10 @@ export XCOMPOSEFILE=/usr/share/X11/locale/en_US.UTF-8/Compose
 export LIBSEAT_BACKEND=builtin SEATD_VTBOUND=0 LX_DRM_BACKEND=hosted
 export XKB_CONFIG_ROOT=/usr/share/X11/xkb FONTCONFIG_PATH=/etc/fonts
 export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu/weston
+if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
+    export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    export SSL_CERT_DIR=/etc/ssl/certs
+fi
 uid=$(/bin/busybox id -u) || exit 1
 export XDG_RUNTIME_DIR=/run/user/$uid
 case "$REACTOS_PERSIST_ROOT:$HOME" in

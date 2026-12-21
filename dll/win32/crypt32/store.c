@@ -575,29 +575,84 @@ static WINECRYPT_CERTSTORE *CRYPT_SysOpenStoreW(HCRYPTPROV hCryptProv,
 
         if (regStore)
         {
+            HCERTSTORE lmRootStore = NULL;
+
             store = CertOpenStore(CERT_STORE_PROV_COLLECTION, 0, 0,
              CERT_STORE_CREATE_NEW_FLAG, NULL);
-            CertAddStoreToCollection(store, regStore,
-             dwFlags & CERT_STORE_READONLY_FLAG ? 0 :
-             CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG, 0);
-            CertCloseStore(regStore, 0);
-            /* CERT_SYSTEM_STORE_CURRENT_USER returns both the HKCU and HKLM
-             * stores.
-             */
-            if ((dwFlags & CERT_SYSTEM_STORE_LOCATION_MASK) ==
-             CERT_SYSTEM_STORE_CURRENT_USER)
+            if (store)
             {
-                dwFlags &= ~CERT_SYSTEM_STORE_CURRENT_USER;
-                dwFlags |= CERT_SYSTEM_STORE_LOCAL_MACHINE;
-                regStore = CertOpenStore(CERT_STORE_PROV_SYSTEM_REGISTRY_W, 0,
-                 0, dwFlags, pvPara);
-                if (regStore)
+                CertAddStoreToCollection(store, regStore,
+                 dwFlags & CERT_STORE_READONLY_FLAG ? 0 :
+                 CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG, 0);
+                if ((dwFlags & CERT_SYSTEM_STORE_LOCATION_MASK) ==
+                    CERT_SYSTEM_STORE_LOCAL_MACHINE)
                 {
-                    CertAddStoreToCollection(store, regStore,
-                     dwFlags & CERT_STORE_READONLY_FLAG ? 0 :
-                     CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG, 0);
-                    CertCloseStore(regStore, 0);
+                    lmRootStore = regStore;
                 }
+                else
+                {
+                    CertCloseStore(regStore, 0);
+                    regStore = NULL;
+                }
+                /* CERT_SYSTEM_STORE_CURRENT_USER returns both the HKCU and HKLM
+                 * stores.
+                 */
+                if ((dwFlags & CERT_SYSTEM_STORE_LOCATION_MASK) ==
+                 CERT_SYSTEM_STORE_CURRENT_USER)
+                {
+                    DWORD lmFlags = (dwFlags & ~CERT_SYSTEM_STORE_CURRENT_USER) |
+                                    CERT_SYSTEM_STORE_LOCAL_MACHINE;
+                    HCERTSTORE lmStore;
+
+                    lmStore = CertOpenStore(CERT_STORE_PROV_SYSTEM_REGISTRY_W, 0,
+                     0, lmFlags, pvPara);
+                    if (!lmStore && !(lmFlags & CERT_STORE_READONLY_FLAG))
+                    {
+                        lmFlags |= CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG;
+                        lmStore = CertOpenStore(CERT_STORE_PROV_SYSTEM_REGISTRY_W, 0,
+                         0, lmFlags, pvPara);
+                    }
+                    if (lmStore)
+                    {
+                        CertAddStoreToCollection(store, lmStore,
+                         lmFlags & CERT_STORE_READONLY_FLAG ? 0 :
+                         CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG, 0);
+                        lmRootStore = lmStore;
+                    }
+                }
+                if (!lstrcmpiW(pvPara, L"Root") &&
+                    ((dwFlags & CERT_SYSTEM_STORE_LOCATION_MASK) == CERT_SYSTEM_STORE_CURRENT_USER ||
+                     (dwFlags & CERT_SYSTEM_STORE_LOCATION_MASK) == CERT_SYSTEM_STORE_LOCAL_MACHINE))
+                {
+                    PCCERT_CONTEXT existing = NULL;
+
+                    if (lmRootStore)
+                        existing = CertEnumCertificatesInStore(lmRootStore, NULL);
+                    if (existing)
+                    {
+                        CertFreeCertificateContext(existing);
+                    }
+                    else
+                    {
+                        HCERTSTORE authRoot = CertOpenStore(
+                            CERT_STORE_PROV_SYSTEM_REGISTRY_W, 0, 0,
+                            CERT_SYSTEM_STORE_LOCAL_MACHINE |
+                            CERT_STORE_READONLY_FLAG |
+                            CERT_STORE_OPEN_EXISTING_FLAG,
+                            L"AuthRoot");
+                        if (authRoot)
+                        {
+                            CertAddStoreToCollection(store, authRoot, 0, 0);
+                            CertCloseStore(authRoot, 0);
+                        }
+                    }
+                }
+                if (lmRootStore)
+                    CertCloseStore(lmRootStore, 0);
+            }
+            else
+            {
+                CertCloseStore(regStore, 0);
             }
             /* System store doesn't need crypto provider, so close it */
             if (hCryptProv && !(dwFlags & CERT_STORE_NO_CRYPT_RELEASE_FLAG))

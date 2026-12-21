@@ -30,7 +30,7 @@ typedef struct
 {
     INET_ADDRESS Peer;
     ULONG Type, Error, Events;
-    LONG Reuse, KeepAlive, NoDelay, SendSize, RecvSize;
+    LONG Reuse, KeepAlive, NoDelay, RecvErr, SendSize, RecvSize;
     BOOLEAN Bound, Listening, Connecting, Connected, ReadClosed, WriteClosed, CloseSeen;
 } INET_STATE;
 
@@ -551,7 +551,9 @@ Option(LX_FILE *File, BOOLEAN Set, ULONG Level, ULONG Name, PVOID User, ULONG_PT
     ULONG Size;
     LONG Value, *Target = NULL;
 
-    if (Level == 6 && Name == 1 && State->Type == LX_STREAM)
+    if (Level == 0 && Name == 11)
+        Target = &State->RecvErr;
+    else if (Level == 6 && Name == 1 && State->Type == LX_STREAM)
         Target = &State->NoDelay;
     else if (Level == 1)
     {
@@ -730,6 +732,8 @@ LxInetMessage(LX_FILE *File, LX_MESSAGE *Message, ULONG Flags, BOOLEAN Write, PU
         return 0;
     if (Flags & 1)
         return -95;
+    if (!Write && (Flags & 0x2000))
+        return -11;
     if (!Udp)
     {
         if (State->Connecting)

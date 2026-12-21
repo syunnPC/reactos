@@ -42,8 +42,8 @@ set(desktop
     consent appinfo rosbrand whoami mbedtls taskmgr calc notepad cmd
     rshell browseui shdocvw shell32 shlwapi shcore comctl32 comdlg32
     ole32 oleaut32 combase coml2 kernelbase_ros uxtheme setupapi
-    psapi mpr winspool winmm userenv netapi32 secur32 crypt32
-    wininet normaliz bcrypt iphlpapi dhcpcsvc
+    psapi mpr winspool winmm userenv netapi32 secur32 schannel rsaenh
+    crypt32 wininet winhttp jsproxy normaliz bcrypt iphlpapi dhcpcsvc
     msimg32 samlib powrprof fmifs devmgr newdev cryptnet cryptui
     wintrust imagehlp dbghelp ieframe mlang urlmon advpack propsys
     windowscodecs libpng libjpeg libtiff)
@@ -122,7 +122,11 @@ list(FILTER classes EXCLUDE REGEX "%CPLFILE_OPENWITH%")
 list(JOIN classes "\n" classes)
 list(JOIN metrics "\n" metrics)
 file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/defaults.inf CONTENT "[AddReg]\n${classes}\n${metrics}\n")
-list(APPEND registry ${CMAKE_CURRENT_BINARY_DIR}/defaults.inf ${CMAKE_CURRENT_SOURCE_DIR}/desktop.inf)
+list(APPEND registry
+    ${CMAKE_CURRENT_BINARY_DIR}/defaults.inf
+    ${CMAKE_CURRENT_SOURCE_DIR}/desktop.inf
+    ${CMAKE_CURRENT_SOURCE_DIR}/https.inf
+    ${bootdata}/caroots.inf)
 list(APPEND desktop explorer vfddrv minwin_desktop_links)
 # Import SCM definitions from the installation hives, with just the installed
 # services in the svchost groups. Display strings are localized by setup.

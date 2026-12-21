@@ -59,3 +59,6 @@ Other bundled components
   and contributors, BSD-3-Clause in drivers/network/tcpip/lwip/COPYING.
 * libxml2, copyright 1998-2012 Daniel Veillard and contributors,
   MIT and file-specific terms in sdk/lib/3rdparty/libxml2/COPYING.
+* Mozilla NSS root CA certificate data, copyright Mozilla Contributors,
+  MPL-2.0, imported into boot/bootdata/caroots.inf via
+  sdk/tools/update_caroots.py from Mozilla NSS certdata.txt.

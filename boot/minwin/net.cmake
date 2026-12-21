@@ -1,7 +1,7 @@
 # Include immediately before add_minwin_image in a Win32 image. The existing
 # image helper adds dependencies for all entries in drivers and system_files.
 set(net_drivers ndis e1000 tdi tcpip afd)
-set(net_modules ws2_32 msafd mswsock wshtcpip dnsapi iphlpapi dhcpcsvc
+set(net_modules ws2_32 msafd mswsock wshtcpip dnsapi dnsrslvr iphlpapi dhcpcsvc
     ping ipconfig netstat arp tracert route nslookup)
 if(TARGET ws2help)
     list(APPEND net_modules ws2help)
