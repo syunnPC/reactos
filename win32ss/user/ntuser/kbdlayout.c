@@ -19,11 +19,6 @@
 
 DBG_DEFAULT_CHANNEL(UserKbdLayout);
 
-PKL gspklBaseLayout = NULL; /* FIXME: Please move this to pWinSta->spklList */
-PKBDFILE gpkfList = NULL;
-DWORD gSystemFS = 0;
-UINT gSystemCPCharSet = 0;
-HKL ghKLSentToShell = NULL;
 
 /* PRIVATE FUNCTIONS ******************************************************/
 

@@ -6,7 +6,9 @@ typedef struct _USER_REFERENCE_ENTRY
    PVOID obj;
 } USER_REFERENCE_ENTRY, *PUSER_REFERENCE_ENTRY;
 
-extern PUSER_HANDLE_TABLE gHandleTable;
+PUSER_HANDLE_TABLE *UserSessionHandles(VOID);
+#define gHandleTable (*UserSessionHandles())
+
 VOID FASTCALL UserReferenceObject(PVOID obj);
 PVOID FASTCALL UserReferenceObjectByHandle(HANDLE handle, HANDLE_TYPE type);
 BOOL FASTCALL UserDereferenceObject(PVOID obj);

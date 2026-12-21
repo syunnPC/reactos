@@ -12,6 +12,9 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(msv1_0);
 
+/* The PSDK enum in this tree ends at Unlock. */
+#define RemoteInteractive ((SECURITY_LOGON_TYPE)10)
+
 typedef struct _LOGON_LIST_ENTRY
 {
     LIST_ENTRY ListEntry;
@@ -1614,6 +1617,7 @@ LsaApLogonUserEx2(IN PLSA_CLIENT_REQUEST ClientRequest,
 
     /* Parameters validation */
     if (LogonType == Interactive ||
+        LogonType == RemoteInteractive ||
         LogonType == Batch ||
         LogonType == Service)
     {
@@ -1821,7 +1825,8 @@ LsaApLogonUserEx2(IN PLSA_CLIENT_REQUEST ClientRequest,
         RtlReleaseResource(&LogonListResource);
     }
 
-    if (LogonType == Interactive || LogonType == Batch || LogonType == Service)
+    if (LogonType == Interactive || LogonType == RemoteInteractive ||
+        LogonType == Batch || LogonType == Service)
     {
         /* Build and fill the interactive profile buffer */
         Status = BuildInteractiveProfileBuffer(ClientRequest,

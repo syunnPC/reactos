@@ -145,11 +145,6 @@ enum
 /* GLOBALS *******************************************************************/
 
 /* Per session handle table globals */
-static PVOID gpvGdiHdlTblSection = NULL;
-PENTRY gpentHmgr;
-PULONG gpaulRefCount;
-volatile ULONG gulFirstFree;
-volatile ULONG gulFirstUnused;
 static PPAGED_LOOKASIDE_LIST gpaLookasideList;
 
 static VOID NTAPI GDIOBJ_vCleanup(PVOID ObjectBody);
@@ -253,14 +248,12 @@ InitLookasideList(UCHAR objt, ULONG cjSize)
                                    0);
 }
 
-CODE_SEG("INIT")
 NTSTATUS
 NTAPI
 InitGdiHandleTable(void)
 {
     NTSTATUS status;
     LARGE_INTEGER liSize;
-    PVOID pvSection;
     SIZE_T cjViewSize = 0;
 
     /* Create a section for the shared handle table */
@@ -287,11 +280,12 @@ InitGdiHandleTable(void)
     {
         DPRINT1("INITGDI: Failed to map handle table section\n");
         ObDereferenceObject(gpvGdiHdlTblSection);
+        gpvGdiHdlTblSection = NULL;
         return status;
     }
 
     /* Allocate memory for the reference counter table */
-    gpaulRefCount = EngAllocSectionMem(&pvSection,
+    gpaulRefCount = EngAllocSectionMem(&UserSession()->ReferencesSection,
                                      FL_ZERO_MEMORY,
                                      GDI_HANDLE_COUNT * sizeof(ULONG),
                                      'frHG');
@@ -299,6 +293,7 @@ InitGdiHandleTable(void)
     {
         DPRINT1("INITGDI: Failed to allocate reference table.\n");
         ObDereferenceObject(gpvGdiHdlTblSection);
+        gpvGdiHdlTblSection = NULL;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -306,6 +301,10 @@ InitGdiHandleTable(void)
     gulFirstUnused = RESERVE_ENTRIES_COUNT;
 
     GdiHandleTable = (PVOID)gpentHmgr;
+
+    /* The allocator is shared by all sessions. */
+    if (gpaLookasideList)
+        return STATUS_SUCCESS;
 
     /* Initialize the lookaside lists */
     gpaLookasideList = ExAllocatePoolWithTag(NonPagedPool,
@@ -1443,7 +1442,6 @@ NtGdiDeleteClientObj(
 
 
 
-PGDI_HANDLE_TABLE GdiHandleTable = NULL;
 
 PGDIOBJ NTAPI
 GDIOBJ_ShareLockObj(HGDIOBJ hObj, DWORD ExpectedType)

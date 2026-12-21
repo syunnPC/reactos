@@ -553,7 +553,7 @@ BaseInitializeStaticServerData(IN PCSR_SERVER_DLL LoadedServerDll)
     /* Create the BNO directory */
     InitializeObjectAttributes(&ObjectAttributes,
                                &BnoString,
-                               OBJ_OPENIF | OBJ_PERMANENT | OBJ_CASE_INSENSITIVE,
+                               OBJ_OPENIF | (SessionId ? 0 : OBJ_PERMANENT) | OBJ_CASE_INSENSITIVE,
                                NULL,
                                BnoSd);
     Status = NtCreateDirectoryObject(&BaseSrvNamedObjectDirectory,
@@ -590,7 +590,7 @@ BaseInitializeStaticServerData(IN PCSR_SERVER_DLL LoadedServerDll)
         RtlInitUnicodeString(&SymlinkName, L"\\BaseNamedObjects");
         InitializeObjectAttributes(&ObjectAttributes,
                                    &DirectoryName,
-                                   OBJ_OPENIF | OBJ_PERMANENT | OBJ_CASE_INSENSITIVE,
+                                   OBJ_OPENIF | (SessionId ? 0 : OBJ_PERMANENT) | OBJ_CASE_INSENSITIVE,
                                    BaseSrvNamedObjectDirectory,
                                    BnoSd);
         Status = NtCreateSymbolicLinkObject(&SymHandle,
@@ -601,10 +601,9 @@ BaseInitializeStaticServerData(IN PCSR_SERVER_DLL LoadedServerDll)
 
         /* Make local point back to \Sessions\x\BNO */
         RtlInitUnicodeString(&DirectoryName, L"Local");
-        ASSERT(SessionId == 0);
         InitializeObjectAttributes(&ObjectAttributes,
                                    &DirectoryName,
-                                   OBJ_OPENIF | OBJ_PERMANENT | OBJ_CASE_INSENSITIVE,
+                                   OBJ_OPENIF | (SessionId ? 0 : OBJ_PERMANENT) | OBJ_CASE_INSENSITIVE,
                                    BaseSrvNamedObjectDirectory,
                                    BnoSd);
         Status = NtCreateSymbolicLinkObject(&SymHandle,
@@ -618,7 +617,7 @@ BaseInitializeStaticServerData(IN PCSR_SERVER_DLL LoadedServerDll)
         RtlInitUnicodeString(&SymlinkName, L"\\Sessions\\BNOLINKS");
         InitializeObjectAttributes(&ObjectAttributes,
                                    &DirectoryName,
-                                   OBJ_OPENIF | OBJ_PERMANENT | OBJ_CASE_INSENSITIVE,
+                                   OBJ_OPENIF | (SessionId ? 0 : OBJ_PERMANENT) | OBJ_CASE_INSENSITIVE,
                                    BaseSrvNamedObjectDirectory,
                                    BnoSd);
         Status = NtCreateSymbolicLinkObject(&SymHandle,
@@ -633,7 +632,7 @@ BaseInitializeStaticServerData(IN PCSR_SERVER_DLL LoadedServerDll)
         ASSERT(NT_SUCCESS(Status));
         InitializeObjectAttributes(&ObjectAttributes,
                                    &DirectoryName,
-                                   OBJ_OPENIF | OBJ_PERMANENT | OBJ_CASE_INSENSITIVE,
+                                   OBJ_OPENIF | (SessionId ? 0 : OBJ_PERMANENT) | OBJ_CASE_INSENSITIVE,
                                    BaseSrvNamedObjectDirectory,
                                    BnoSd);
         Status = NtCreateDirectoryObject(&BaseSrvRestrictedObjectDirectory,

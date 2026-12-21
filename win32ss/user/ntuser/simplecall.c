@@ -12,7 +12,6 @@
 DBG_DEFAULT_CHANNEL(UserMisc);
 
 /* Registered logon process ID */
-HANDLE gpidLogon = 0;
 
 BOOL FASTCALL
 co_IntRegisterLogonProcess(HANDLE ProcessId, BOOL Register)

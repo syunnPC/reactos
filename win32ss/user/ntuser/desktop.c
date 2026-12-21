@@ -48,13 +48,7 @@ DWORD gdwDesktopSectionSize = 3 * 1024;  // 3 MB (Windows 2003 style)
 DWORD gdwNOIOSectionSize    = 128;
 DWORD gdwWinlogonSectionSize = 128;
 
-PDESKTOP gpdeskInputDesktop = NULL;     ///< Currently active desktop.
-HDC ScreenDeviceContext = NULL;
-PTHREADINFO gptiDesktopThread = NULL;
 HCURSOR gDesktopCursor = NULL;
-PKEVENT gpDesktopThreadStartedEvent = NULL;
-PKEVENT gpDesktopSwitchEvent = NULL;    ///< WinSta0_DesktopSwitch legacy (NT 3.5+) event.
-HANDLE ghDesktopSwitchEvent = NULL;     ///< WinSta0_DesktopSwitch handle in the CSRSS process.
 
 /* OBJECT CALLBACKS **********************************************************/
 
@@ -270,7 +264,6 @@ IntDesktopObjectClose(
 
 /* PRIVATE FUNCTIONS **********************************************************/
 
-CODE_SEG("INIT")
 NTSTATUS
 NTAPI
 InitDesktopImpl(VOID)

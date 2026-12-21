@@ -109,6 +109,7 @@ ExpRaiseHardError(IN NTSTATUS ErrorStatus,
     UCHAR Buffer[PORT_MAXIMUM_MESSAGE_LENGTH];
     PHARDERROR_MSG Message = (PHARDERROR_MSG)Buffer;
     HANDLE PortHandle;
+    PWIN32_SESSION Session = PsGetCurrentProcessSessionId() ? MmGetWin32Session() : NULL;
     KPROCESSOR_MODE PreviousMode = KeGetPreviousMode();
 
     PAGED_CODE();
@@ -168,8 +169,7 @@ ExpRaiseHardError(IN NTSTATUS ErrorStatus,
         }
         else
         {
-            /* Use our default system port */
-            PortHandle = ExpDefaultErrorPort;
+            PortHandle = Session ? Session->HardErrorPort : ExpDefaultErrorPort;
         }
     }
     else
@@ -210,6 +210,13 @@ ExpRaiseHardError(IN NTSTATUS ErrorStatus,
     if (PortHandle == NULL)
     {
         /* Just return to caller */
+        *Response = ResponseReturnToCaller;
+        return STATUS_SUCCESS;
+    }
+
+    /* A session server must never wait for a reply from itself. */
+    if (Session && Process == Session->HardErrorProcess)
+    {
         *Response = ResponseReturnToCaller;
         return STATUS_SUCCESS;
     }
@@ -721,9 +728,7 @@ NtRaiseHardError(IN NTSTATUS ErrorStatus,
  * @name NtSetDefaultHardErrorPort
  * @implemented
  *
- * NtSetDefaultHardErrorPort is typically called only once. After the call,
- * the kernel sets a BOOLEAN flag named ExReadyForErrors to TRUE, and all other
- * attempts to change the default port fail with STATUS_UNSUCCESSFUL error code.
+ * Each session registers once. Only the console controls system readiness.
  * See: http://undocumented.ntinternals.net/UserMode/Undocumented%20Functions/Error/NtSetDefaultHardErrorPort.html
  *      https://web.archive.org/web/20070716133753/http://www.windowsitlibrary.com/Content/356/08/2.html
  *
@@ -740,7 +745,11 @@ NTAPI
 NtSetDefaultHardErrorPort(IN HANDLE PortHandle)
 {
     KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
-    NTSTATUS Status = STATUS_UNSUCCESSFUL;
+    PWIN32_SESSION Session = NULL;
+    PEPROCESS Process = PsGetCurrentProcess();
+    PEPROCESS *Owner = &ExpDefaultErrorPortProcess;
+    PVOID Port;
+    NTSTATUS Status;
 
     PAGED_CODE();
 
@@ -752,28 +761,35 @@ NtSetDefaultHardErrorPort(IN HANDLE PortHandle)
         return STATUS_PRIVILEGE_NOT_HELD;
     }
 
-    /* Only called once during bootup, make sure we weren't called yet */
-    if (!ExReadyForErrors)
+    if (PsGetCurrentProcessSessionId())
     {
-        /* Reference the hard-error port */
-        Status = ObReferenceObjectByHandle(PortHandle,
-                                           0,
-                                           LpcPortObjectType,
-                                           PreviousMode,
-                                           (PVOID*)&ExpDefaultErrorPort,
-                                           NULL);
-        if (NT_SUCCESS(Status))
-        {
-            /* Keep also a reference to the process handling the hard errors */
-            ExpDefaultErrorPortProcess = PsGetCurrentProcess();
-            ObReferenceObject(ExpDefaultErrorPortProcess);
-            ExReadyForErrors = TRUE;
-            Status = STATUS_SUCCESS;
-        }
+        Session = MmGetWin32Session();
+        if (!Session)
+            return STATUS_BAD_LOGON_SESSION_STATE;
+        Owner = &Session->HardErrorProcess;
     }
 
-    /* Return status to caller */
-    return Status;
+    Status = ObReferenceObjectByHandle(PortHandle, 0, LpcPortObjectType,
+                                       PreviousMode, &Port, NULL);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    ObReferenceObject(Process);
+    if (InterlockedCompareExchangePointer((PVOID *)Owner, Process, NULL))
+    {
+        ObDereferenceObject(Process);
+        ObDereferenceObject(Port);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    if (Session)
+        InterlockedExchangePointer(&Session->HardErrorPort, Port);
+    else
+    {
+        InterlockedExchangePointer(&ExpDefaultErrorPort, Port);
+        ExReadyForErrors = TRUE;
+    }
+    return STATUS_SUCCESS;
 }
 
 VOID

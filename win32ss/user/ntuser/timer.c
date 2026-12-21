@@ -13,8 +13,6 @@ DBG_DEFAULT_CHANNEL(UserTimer);
 
 /* GLOBALS *******************************************************************/
 
-static LIST_ENTRY TimersListHead;
-static LONG TimeLast = 0;
 
 /* Windows 2000 has room for 32768 window-less timers */
 /* These values give timer IDs [256,32767], same as on Windows */

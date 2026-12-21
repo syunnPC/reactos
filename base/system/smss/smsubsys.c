@@ -459,7 +459,8 @@ SmpLoadRequiredSubsystems(ULONG MuSessionId, PHANDLE ProcessId)
     ULONG Flags;
 
     *ProcessId = NULL;
-    if (!SmpMinWin || SmpWindowsRequired)
+    /* Subsequent sessions inherit the registered Win32k entry points. */
+    if (!MuSessionId && (!SmpMinWin || SmpWindowsRequired))
     {
         for (Entry = SmpSubSystemList.Flink; Entry != &SmpSubSystemList; Entry = Entry->Flink)
         {

@@ -575,7 +575,7 @@ CsrParseServerCommandLine(IN ULONG ArgumentCount,
         DPRINT1("CSRSS: CsrCreateSessionObjectDirectory failed (%lx)\n",
                 Status);
 
-        /* It's not fatal if the session ID isn't zero */
+        /* A remote session cannot share the console directories. */
         if (SessionId != 0) return Status;
         ASSERT(NT_SUCCESS(Status));
     }
@@ -593,25 +593,48 @@ CsrParseServerCommandLine(IN ULONG ArgumentCount,
         /* Check for Object Directory */
         if (_stricmp(ParameterName, "ObjectDirectory") == 0)
         {
-            /* Check if a session ID is specified */
-            if (SessionId != 0)
-            {
-                DPRINT1("Sessions not yet implemented\n");
-                ASSERT(SessionId);
-            }
+            if (!ParameterValue || *ParameterValue != '\\')
+                return STATUS_INVALID_PARAMETER;
 
-            /* Initialize the directory name */
             RtlInitAnsiString(&AnsiString, ParameterValue);
-            Status = RtlAnsiStringToUnicodeString(&CsrDirectoryName,
-                                                  &AnsiString,
-                                                  TRUE);
-            ASSERT(NT_SUCCESS(Status) || SessionId != 0);
+            if (SessionId)
+            {
+                WCHAR Prefix[32];
+                UNICODE_STRING Name;
+                ULONG Size;
+
+                _swprintf(Prefix, L"%ws\\%lu", SESSION_ROOT, SessionId);
+                Status = RtlAnsiStringToUnicodeString(&Name, &AnsiString, TRUE);
+                if (!NT_SUCCESS(Status)) return Status;
+
+                Size = (wcslen(Prefix) + 1) * sizeof(WCHAR) + Name.Length;
+                if (Size > MAXUSHORT)
+                {
+                    RtlFreeUnicodeString(&Name);
+                    return STATUS_NAME_TOO_LONG;
+                }
+                CsrDirectoryName.Buffer = RtlAllocateHeap(CsrHeap, 0, Size);
+                if (!CsrDirectoryName.Buffer)
+                {
+                    RtlFreeUnicodeString(&Name);
+                    return STATUS_NO_MEMORY;
+                }
+                CsrDirectoryName.MaximumLength = (USHORT)Size;
+                CsrDirectoryName.Length = 0;
+                RtlAppendUnicodeToString(&CsrDirectoryName, Prefix);
+                Status = RtlAppendUnicodeStringToString(&CsrDirectoryName, &Name);
+                RtlFreeUnicodeString(&Name);
+            }
+            else
+            {
+                Status = RtlAnsiStringToUnicodeString(&CsrDirectoryName, &AnsiString, TRUE);
+            }
             if (!NT_SUCCESS(Status)) return Status;
 
             /* Create it */
             InitializeObjectAttributes(&ObjectAttributes,
                                        &CsrDirectoryName,
-                                       OBJ_OPENIF | OBJ_CASE_INSENSITIVE | OBJ_PERMANENT,
+                                       OBJ_OPENIF | OBJ_CASE_INSENSITIVE | (SessionId ? 0 : OBJ_PERMANENT),
                                        NULL,
                                        NULL);
             Status = NtCreateDirectoryObject(&CsrObjectDirectory,

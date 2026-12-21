@@ -22,7 +22,8 @@ ScratchDrive(VOID)
     HANDLE Device;
     PBYTE Buffer;
     DWORD Used, Bytes;
-    CHAR Letter;
+    CHAR Letter, Current;
+    VFD_IMAGE_INFO Existing;
 
     if (Mounted)
         return Mounted;
@@ -37,6 +38,18 @@ ScratchDrive(VOID)
                          NULL, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, NULL);
     if (Device == INVALID_HANDLE_VALUE)
         return 0;
+    /* MinWin logon processes share the live image. Never reopen or format
+     * a mounted device. Only reuse the RAM image created by MinWin. */
+    if (DeviceIoControl(Device, IOCTL_VFD_QUERY_LINK, NULL, 0, &Current, sizeof(Current), &Bytes, NULL) &&
+        Bytes == sizeof(Current) && Current >= 'D' && Current <= 'Z' &&
+        DeviceIoControl(Device, IOCTL_VFD_QUERY_IMAGE, NULL, 0, &Existing, sizeof(Existing), &Bytes, NULL) &&
+        Bytes >= sizeof(Existing) && Existing.DiskType == Image.DiskType &&
+        Existing.MediaType == Image.MediaType && Existing.ImageSize == Image.ImageSize && !Existing.NameLength)
+    {
+        CloseHandle(Device);
+        Mounted = Current;
+        return Mounted;
+    }
     Buffer = VirtualAlloc(NULL, Image.ImageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (Buffer && !FormatBufferFat(Buffer, 5760) &&
         DeviceIoControl(Device, IOCTL_VFD_OPEN_IMAGE, &Image, sizeof(Image), NULL, 0, &Bytes, NULL) &&

@@ -55,14 +55,7 @@ typedef struct _DESKTOP
 #define DT_GWL_PROCESSID 0
 #define DT_GWL_THREADID  4
 
-extern PDESKTOP gpdeskInputDesktop;
 extern PCLS DesktopWindowClass;
-extern HDC ScreenDeviceContext;
-extern PTHREADINFO gptiForeground;
-extern PTHREADINFO gptiDesktopThread;
-extern PKEVENT gpDesktopThreadStartedEvent;
-extern PKEVENT gpDesktopSwitchEvent;
-extern HANDLE ghDesktopSwitchEvent;
 
 typedef struct _SHELL_HOOK_WINDOW
 {
@@ -70,7 +63,6 @@ typedef struct _SHELL_HOOK_WINDOW
   HWND hWnd;
 } SHELL_HOOK_WINDOW, *PSHELL_HOOK_WINDOW;
 
-CODE_SEG("INIT")
 NTSTATUS
 NTAPI
 InitDesktopImpl(VOID);

@@ -25,10 +25,7 @@ NTSTATUS GdiProcessDestroy(PEPROCESS Process);
 NTSTATUS GdiThreadCreate(PETHREAD Thread);
 NTSTATUS GdiThreadDestroy(PETHREAD Thread);
 
-PSERVERINFO gpsi = NULL; // Global User Server Information.
 
-PPROCESSINFO ppiScrnSaver;
-PPROCESSINFO gppiList = NULL;
 
 extern ULONG_PTR Win32kSSDT[];
 extern UCHAR Win32kSSPT[];
@@ -366,7 +363,9 @@ Win32kProcessCallback(PEPROCESS Process,
 
     if (Initialize)
     {
-        Status = InitProcessCallback(Process);
+        Status = UserInitializeSession();
+        if (NT_SUCCESS(Status))
+            Status = InitProcessCallback(Process);
     }
     else
     {
@@ -994,36 +993,8 @@ NTSTATUS
 InitWin32k(VOID)
 {
     NTSTATUS Status;
-    PVOID GlobalUserHeapBase = NULL;
-
-    /* Create the global USER heap */
-    GlobalUserHeap =
-        UserCreateHeap(&GlobalUserHeapSection, &GlobalUserHeapBase, 1 * 1024 * 1024); /* FIXME: 1 MB for now... */
-    if (GlobalUserHeap == NULL)
-    {
-        DPRINT1("Failed to initialize the global heap!\n");
-        return STATUS_UNSUCCESSFUL;
-    }
-
-    /* Init the global user lock */
     ExInitializeResourceLite(&UserLock);
-
-    /* Lock while we use the heap (UserHeapAlloc asserts on this) */
-    UserEnterExclusive();
-
-    /* Allocate global server info structure */
-    gpsi = UserHeapAlloc(sizeof(*gpsi));
-    UserLeave();
-    if (!gpsi)
-    {
-        DPRINT1("Failed allocate server info structure!\n");
-        return STATUS_UNSUCCESSFUL;
-    }
-
-    RtlZeroMemory(gpsi, sizeof(*gpsi));
-    DPRINT("Global Server Data -> %p\n", gpsi);
-
-    NT_ROF(InitGdiHandleTable());
+    USERLOCK_AND_ROF(UserInitializeSession());
     NT_ROF(InitPaletteImpl());
 
     /* Create stock objects, ie. precreated objects commonly

@@ -127,7 +127,7 @@ LogFontW2A(LPLOGFONTA pA, CONST LOGFONTW *pW)
 int WINAPI
 RealGetSystemMetrics(int nIndex)
 {
-  //FIXME("Global Server Data -> %x\n",gpsi);
+  if (nIndex == SM_REMOTESESSION) return NtCurrentPeb()->SessionId != 0;
   if (nIndex < 0 || nIndex >= SM_CMETRICS) return 0;
   return gpsi->aiSysMet[nIndex];
 }

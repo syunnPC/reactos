@@ -17,8 +17,6 @@
 #include <csr/csr.h>
 #include <win/winmsg.h>
 
-extern PEPROCESS gpepCSRSS;
-extern PVOID CsrApiPort;
 
 VOID InitCsrProcess(VOID /*IN PEPROCESS CsrProcess*/);
 VOID ResetCsrProcess(VOID);

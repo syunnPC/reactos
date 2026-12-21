@@ -578,6 +578,10 @@ typedef struct _WIN32_SESSION
     KSERVICE_TABLE_DESCRIPTOR ServiceTable[SSDT_MAX_ENTRIES];
     WIN32_CALLOUTS_FPNS Callouts;
     BOOLEAN Initialized;
+    PVOID UserData;
+    VOID (NTAPI *FreeUserData)(PVOID);
+    PVOID HardErrorPort;
+    PEPROCESS HardErrorProcess;
 } WIN32_SESSION, *PWIN32_SESSION;
 
 PWIN32_SESSION

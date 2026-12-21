@@ -17,10 +17,10 @@ static PPAGED_LOOKASIDE_LIST pgMessageLookasideList;
 static PPAGED_LOOKASIDE_LIST pgSendMsgLookasideList;
 INT PostMsgCount = 0;
 INT SendMsgCount = 0;
-PUSER_MESSAGE_QUEUE gpqCursor;
-ULONG_PTR gdwMouseMoveExtraInfo = 0;
-DWORD gdwMouseMoveTimeStamp = 0;
-LIST_ENTRY usmList;
+
+#define gpqCursor              (UserSession()->CursorQueue)
+#define gdwMouseMoveExtraInfo  (UserSession()->MouseMoveExtraInfo)
+#define gdwMouseMoveTimeStamp  (UserSession()->MouseMoveTimeStamp)
 
 /* FUNCTIONS *****************************************************************/
 
@@ -51,8 +51,6 @@ MsqInitializeImpl(VOID)
                                   sizeof(USER_SENT_MESSAGE),
                                   TAG_USRMSG,
                                   16);
-
-   InitializeListHead(&usmList);
 
    return(STATUS_SUCCESS);
 }

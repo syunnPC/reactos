@@ -10,13 +10,6 @@
 #include <immdev.h>
 DBG_DEFAULT_CHANNEL(UserFocus);
 
-PUSER_MESSAGE_QUEUE gpqForeground = NULL;
-PUSER_MESSAGE_QUEUE gpqForegroundPrev = NULL;
-PTHREADINFO gptiForeground = NULL;
-PPROCESSINFO gppiLockSFW = NULL;
-ULONG guSFWLockCount = 0; // Rule #8, No menus are active. So should be zero.
-PTHREADINFO ptiLastInput = NULL;
-HWND ghwndOldFullscreen = NULL;
 
 /*
  * Check locking of a process or one or more menus are active.

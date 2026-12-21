@@ -12,21 +12,6 @@
 #include <win32k.h>
 DBG_DEFAULT_CHANNEL(UserWinsta);
 
-/* GLOBALS *******************************************************************/
-
-/*
- * The currently active window station. This is the
- * only one interactive window station on the system.
- */
-PWINSTATION_OBJECT InputWindowStation = NULL;
-
-/* Winlogon SAS window */
-HWND hwndSAS = NULL;
-
-/* Full path to WindowStations directory */
-UNICODE_STRING gustrWindowStationsDir;
-HANDLE ghWinStaDir;
-
 /* INITIALIZATION FUNCTIONS ****************************************************/
 
 CODE_SEG("INIT")
@@ -269,6 +254,12 @@ IntValidateWindowStationHandle(
                                        (PVOID*)Object,
                                        pObjectHandleInfo);
 
+    if (NT_SUCCESS(Status) && (*Object)->dwSessionId != PsGetCurrentProcessSessionId())
+    {
+        ObDereferenceObject(*Object);
+        *Object = NULL;
+        Status = STATUS_ACCESS_DENIED;
+    }
     if (!NT_SUCCESS(Status))
         SetLastNtError(Status);
 
@@ -284,7 +275,7 @@ co_IntInitializeDesktopGraphics(VOID)
     LONG lRet;
 
     lRet = PDEVOBJ_lChangeDisplaySettings(NULL, NULL, NULL, &gpmdev, TRUE);
-    if (lRet != DISP_CHANGE_SUCCESSFUL && !gbBaseVideo)
+    if (lRet != DISP_CHANGE_SUCCESSFUL && !gbBaseVideo && !UserSession()->Id)
     {
         ERR("Failed to initialize graphics, switching to base video\n");
         gbBaseVideo = TRUE;
@@ -362,6 +353,9 @@ co_IntInitializeDesktopGraphics(VOID)
     pdesk = IntGetActiveDesktop();
     ASSERT(pdesk);
     co_IntShowDesktop(pdesk, gpsi->aiSysMet[SM_CXSCREEN], gpsi->aiSysMet[SM_CYSCREEN], TRUE);
+
+    if (UserSession()->Id)
+        return TRUE;
 
     /* HACK: display wallpaper on all secondary displays */
     {

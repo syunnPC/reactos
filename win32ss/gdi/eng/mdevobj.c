@@ -11,7 +11,6 @@
 #include <debug.h>
 DBG_DEFAULT_CHANNEL(EngMDev);
 
-PMDEVOBJ gpmdev = NULL; /* FIXME: should be stored in gpDispInfo->pmdev */
 
 VOID
 MDEVOBJ_vEnable(

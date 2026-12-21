@@ -17,6 +17,47 @@
 
 extern EX_PUSH_LOCK KiServiceTableLock;
 
+/* The image and its entry points are shared. The MM session owns the data. */
+static WIN32_SESSION PspWin32Registration;
+
+VOID
+NTAPI
+PspInitializeWin32Session(PWIN32_SESSION Session)
+{
+    if (!ReadBooleanAcquire(&PspWin32Registration.Initialized))
+        return;
+
+    RtlCopyMemory(Session->ServiceTable, PspWin32Registration.ServiceTable,
+                  sizeof(Session->ServiceTable));
+    Session->Callouts = PspWin32Registration.Callouts;
+    WriteBooleanRelease(&Session->Initialized, TRUE);
+}
+
+PVOID
+NTAPI
+PsGetWin32SessionData(VOID)
+{
+    PWIN32_SESSION Session = MmGetWin32Session();
+    return Session ? Session->UserData : NULL;
+}
+
+/* Serialized by the Win32k USER lock during first process initialization. */
+NTSTATUS
+NTAPI
+PsSetWin32SessionData(PVOID Data, VOID (NTAPI *Cleanup)(PVOID))
+{
+    PWIN32_SESSION Session = MmGetWin32Session();
+
+    if (!Session || !Data || !Cleanup)
+        return STATUS_INVALID_PARAMETER;
+    if (Session->UserData)
+        return STATUS_ALREADY_COMMITTED;
+
+    Session->FreeUserData = Cleanup;
+    Session->UserData = Data;
+    return STATUS_SUCCESS;
+}
+
 /* PRIVATE FUNCTIONS *********************************************************/
 
 NTSTATUS
@@ -120,6 +161,13 @@ PsEstablishWin32Callouts(IN PWIN32_CALLOUTS_FPNS CalloutData)
     if (Session->ServiceTable[WIN32K_SERVICE_INDEX].Base && !Session->Initialized)
     {
         Session->Callouts = *CalloutData;
+        if (!PspWin32Registration.Initialized)
+        {
+            RtlCopyMemory(PspWin32Registration.ServiceTable, Session->ServiceTable,
+                          sizeof(Session->ServiceTable));
+            PspWin32Registration.Callouts = *CalloutData;
+            WriteBooleanRelease(&PspWin32Registration.Initialized, TRUE);
+        }
 
         /* Publish the service table and the callouts together. */
         WriteBooleanRelease(&Session->Initialized, TRUE);

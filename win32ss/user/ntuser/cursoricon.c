@@ -22,14 +22,12 @@
 #include <win32k.h>
 DBG_DEFAULT_CHANNEL(UserIcon);
 
-SYSTEM_CURSORINFO gSysCursorInfo;
 
-PCURICON_OBJECT gcurFirst = NULL; // After all is done, this should be WINLOGO!
 
 //
 //   System Cursors
 //
-SYSTEMCURICO gasyscur[] = {
+static const SYSTEMCURICO DefaultCursors[] = {
     {OCR_NORMAL,     NULL},
     {OCR_IBEAM,      NULL},
     {OCR_WAIT,       NULL},
@@ -51,7 +49,7 @@ SYSTEMCURICO gasyscur[] = {
 //
 //   System Icons
 //
-SYSTEMCURICO gasysico[] = {
+static const SYSTEMCURICO DefaultIcons[] = {
     {OIC_SAMPLE, NULL},
     {OIC_HAND,   NULL},
     {OIC_QUES,   NULL},
@@ -63,6 +61,10 @@ SYSTEMCURICO gasysico[] = {
 BOOL
 InitCursorImpl(VOID)
 {
+    C_ASSERT(sizeof(gasyscur) == sizeof(DefaultCursors));
+    C_ASSERT(sizeof(gasysico) == sizeof(DefaultIcons));
+    RtlCopyMemory(gasyscur, DefaultCursors, sizeof(DefaultCursors));
+    RtlCopyMemory(gasysico, DefaultIcons, sizeof(DefaultIcons));
     gSysCursorInfo.Enabled = FALSE;
     gSysCursorInfo.ButtonsDown = 0;
     gSysCursorInfo.bClipped = FALSE;

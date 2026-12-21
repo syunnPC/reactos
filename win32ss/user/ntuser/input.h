@@ -36,7 +36,6 @@ typedef struct _ATTACHINFO
   PTHREADINFO pti2;
 } ATTACHINFO, *PATTACHINFO;
 
-extern PATTACHINFO gpai;
 
 /* Input devices */
 typedef struct _MOUSE_DEVICE_INFO
@@ -83,7 +82,7 @@ typedef struct _INPUT_DEVICE_INFO
 #define LP_DO_NOT_CARE_BIT (1<<25) // For GetKeyNameText
 
 /* General */
-CODE_SEG("INIT") NTSTATUS NTAPI InitInputImpl(VOID);
+NTSTATUS NTAPI InitInputImpl(VOID);
 CODE_SEG("INIT") NTSTATUS NTAPI InitRawInputImpl(VOID);
 VOID NTAPI RawInputThreadMain(VOID);
 BOOL FASTCALL IntBlockInput(PTHREADINFO W32Thread, BOOL BlockIt);
@@ -134,14 +133,8 @@ UINT FASTCALL IntImmProcessKey(
     _In_ LPARAM lParam);
 VOID FASTCALL IntFreeImeHotKeys(VOID);
 
-extern DWORD gSystemFS;
-extern UINT gSystemCPCharSet; 
 #define KBD_UPDATE_LEDS      0x1
 #define KBD_UPDATE_TYPEMATIC 0x2
-extern LONG gKeyboardFlags;
-extern PKEVENT gKeyboardUpdatesEvent;
-extern PTHREADINFO ptiRawInput;
-extern BYTE gafAsyncKeyState[256 * 2 / 8]; // 2 bits per key
 extern PINPUT_DEVICE_INFO gpInputDeviceInfo;
 extern PERESOURCE gpDeviceInfoListMutex;
 
@@ -173,6 +166,5 @@ ReleaseDeviceInfoListMutex(VOID)
                                                               ((ks)[GET_KS_BYTE(vk)] | GET_KS_LOCK_BIT(vk)) : \
                                                               ((ks)[GET_KS_BYTE(vk)] & ~GET_KS_LOCK_BIT(vk)))
 
-extern PKL gspklBaseLayout;
 extern KEYBOARD_INDICATOR_PARAMETERS gIndicators;
 extern KEYBOARD_ATTRIBUTES gKeyboardInfo;

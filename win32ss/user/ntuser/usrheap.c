@@ -22,8 +22,6 @@
 #define NDEBUG
 #include <debug.h>
 
-HANDLE GlobalUserHeap = NULL;
-PVOID GlobalUserHeapSection = NULL;
 
 
 _Function_class_(RTL_HEAP_COMMIT_ROUTINE)

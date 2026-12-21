@@ -26,7 +26,6 @@ typedef struct _GDI_HANDLE_TABLE
 
 } GDI_HANDLE_TABLE, *PGDI_HANDLE_TABLE;
 
-extern PGDI_HANDLE_TABLE GdiHandleTable;
 
 typedef PVOID PGDIOBJ;
 
@@ -73,7 +72,6 @@ enum _GDIOBJLAGS
     GDIOBJFLAG_IGNORELOCK = 0x02
 };
 
-CODE_SEG("INIT")
 NTSTATUS
 NTAPI
 InitGdiHandleTable(VOID);

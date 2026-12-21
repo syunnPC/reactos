@@ -12,9 +12,6 @@
 //#define NDEBUG
 //#include <debug.h>
 
-extern PENTRY gpentHmgr;
-extern PULONG gpaulRefCount;
-extern ULONG gulFirstUnused;
 
 
 static const char * gpszObjectTypes[] =

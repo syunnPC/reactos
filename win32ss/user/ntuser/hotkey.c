@@ -35,8 +35,6 @@ DBG_DEFAULT_CHANNEL(UserHotkey);
 // HOT_KEY hkShiftF12 = {NULL, 1,    MOD_SHIFT, VK_F12, IDHK_SHIFTF12, &hkF12};
 // HOT_KEY hkWinKey =   {NULL, 1,    MOD_WIN,   0,      IDHK_WINKEY,   &hkShiftF12};
 
-PHOT_KEY gphkFirst = NULL;
-UINT gfsModOnlyCandidate;
 
 /* FUNCTIONS *****************************************************************/
 

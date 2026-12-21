@@ -12,7 +12,7 @@
 #include <debug.h>
 DBG_DEFAULT_CHANNEL(EngPDev);
 
-static PPDEVOBJ gppdevList = NULL;
+#define gppdevList (UserSession()->DeviceList)
 static HSEMAPHORE ghsemPDEV;
 
 BOOL
@@ -603,7 +603,7 @@ PDEVOBJ_Create(
     SURFACE_ShareUnlockSurface(pSurface);
 
     /* Enable DirectDraw */
-    if (!PDEVOBJ_bEnableDirectDraw(ppdev))
+    if (!UserSession()->Id && !PDEVOBJ_bEnableDirectDraw(ppdev))
     {
         ERR("Failed to enable DirectDraw\n");
         PDEVOBJ_vRelease(ppdev);
@@ -839,6 +839,20 @@ EngpGetPDEV(
     return ppdev;
 }
 
+/* A display driver may only import Win32k. Enforce caller authorization
+ * here, before the primary surface can be exported through ExtEscape. */
+static ULONG APIENTRY
+PDEVOBJ_RemoteEscape(SURFOBJ *Surface, ULONG Escape, ULONG InSize, PVOID In,
+                     ULONG OutSize, PVOID Out)
+{
+    PPDEVOBJ Device = (PPDEVOBJ)Surface->hdev;
+    if (gpidLogon != PsGetCurrentProcessId() ||
+        !SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_TCB_PRIVILEGE), UserMode) ||
+        !Device || !Device->pldev->pfn.Escape)
+        return 0;
+    return Device->pldev->pfn.Escape(Surface, Escape, InSize, In, OutSize, Out);
+}
+
 LONG
 PDEVOBJ_lChangeDisplaySettings(
     _In_opt_ PUNICODE_STRING pustrDeviceName,
@@ -852,6 +866,47 @@ PDEVOBJ_lChangeDisplaySettings(
     PDEVMODEW pdm = NULL;
     ULONG lRet = DISP_CHANGE_SUCCESSFUL;
     ULONG i, j;
+
+    if (UserSession()->Id)
+    {
+        PUSER_SESSION Session = UserSession();
+        DEVMODEW Mode = {0};
+        PPDEVOBJ Device;
+
+        if (pmdevOld || pustrDeviceName || RequestedMode)
+            return DISP_CHANGE_BADMODE;
+        if (Session->Display)
+        {
+            *ppmdevNew = Session->Display;
+            return DISP_CHANGE_SUCCESSFUL;
+        }
+
+        pmdev = ExAllocatePoolZero(PagedPool, sizeof(MDEVOBJ) + sizeof(MDEVDISPLAY), GDITAG_MDEV);
+        if (!pmdev)
+            return DISP_CHANGE_FAILED;
+        wcscpy(Session->VirtualDevice.szWinDeviceName, L"\\\\.\\DISPLAY1");
+        Session->VirtualDevice.pwszDescription = L"RDP Display";
+        Session->VirtualDevice.StateFlags = DISPLAY_DEVICE_PRIMARY_DEVICE;
+        Session->VirtualDevice.ProtocolType = 2;
+        wcscpy(Mode.dmDeviceName, L"rdpdisp");
+        Mode.dmSize = sizeof(Mode);
+        Mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+        Mode.dmBitsPerPel = 32;
+        Mode.dmDisplayFrequency = 60;
+        Mode.dmPelsWidth = Session->Resolution.cx;
+        Mode.dmPelsHeight = Session->Resolution.cy;
+        Device = PDEVOBJ_Create(&Session->VirtualDevice, &Mode, 0, LDEV_DEVICE_DISPLAY);
+        if (!Device)
+        {
+            ExFreePoolWithTag(pmdev, GDITAG_MDEV);
+            return DISP_CHANGE_FAILED;
+        }
+        Device->pfn.Escape = PDEVOBJ_RemoteEscape;
+        pmdev->cDev = 1;
+        pmdev->dev[0].ppdev = pmdev->ppdevGlobal = Device;
+        *ppmdevNew = pmdev;
+        return DISP_CHANGE_SUCCESSFUL;
+    }
 
     TRACE("PDEVOBJ_lChangeDisplaySettings('%wZ' '%dx%dx%d (%d Hz)' %p %p)\n",
         pustrDeviceName,

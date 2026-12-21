@@ -26,17 +26,10 @@ RITReadApc(
 
 /* GLOBALS *******************************************************************/
 
-PTHREADINFO ptiRawInput;
-PKTIMER MasterTimer = NULL;
-PATTACHINFO gpai = NULL;
-INT paiCount = 0;
-LONG gKeyboardFlags;
-PKEVENT gKeyboardUpdatesEvent;
 PINPUT_DEVICE_INFO gpInputDeviceInfo = NULL;
 PERESOURCE gpDeviceInfoListMutex = NULL;
 
 static DWORD gNumberOfKeyboards = 0;
-static DWORD LastInputTick = 0;
 static PKEVENT gDeviceListChangedEvent;
 
 /* FUNCTIONS *****************************************************************/
@@ -502,6 +495,22 @@ RawInputThreadMain(VOID)
     UNICODE_STRING LegacyMouseName = RTL_CONSTANT_STRING(L"\\Device\\PointerClass0");
     UNICODE_STRING LegacyKeyboardName = RTL_CONSTANT_STRING(L"\\Device\\KeyboardClass0");
 
+    /* Remote input arrives through SendInput in the session's logon worker.
+     * Only the console RIT may open the physical class devices. */
+    if (UserSession()->Id)
+    {
+        ptiRawInput = GetW32ThreadInfo();
+        ptiRawInput->TIF_flags |= TIF_SYSTEMTHREAD;
+        ptiRawInput->pClientInfo->dwTIFlags = ptiRawInput->TIF_flags;
+        UserEnterExclusive();
+        StartTheTimers();
+        UserLeave();
+        while (KeWaitForSingleObject(MasterTimer, UserRequest, UserMode, TRUE, NULL) == STATUS_SUCCESS)
+            ProcessTimers();
+        ptiRawInput = NULL;
+        return;
+    }
+
     gDeviceListChangedEvent = ExAllocatePoolWithTag(NonPagedPool, sizeof(*gDeviceListChangedEvent), USERTAG_PNP);
     ASSERT(gDeviceListChangedEvent);
     KeInitializeEvent(gDeviceListChangedEvent, SynchronizationEvent, FALSE);
@@ -620,7 +629,6 @@ RawInputThreadMain(VOID)
  *
  * Inits input implementation
  */
-CODE_SEG("INIT")
 NTSTATUS
 NTAPI
 InitInputImpl(VOID)

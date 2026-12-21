@@ -61,10 +61,6 @@ C_ASSERT(offsetof(WINSTATION_OBJECT, Clipboard.spwndClipViewer) == 0x24);
 C_ASSERT(offsetof(WINSTATION_OBJECT, Clipboard.spwndClipOwner) == 0x28);
 #endif
 
-extern WINSTATION_OBJECT *InputWindowStation;
-extern HANDLE gpidLogon;
-extern HWND hwndSAS;
-extern UNICODE_STRING gustrWindowStationsDir;
 
 CODE_SEG("INIT")
 NTSTATUS

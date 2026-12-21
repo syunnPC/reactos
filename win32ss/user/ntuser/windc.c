@@ -15,8 +15,8 @@ DBG_DEFAULT_CHANNEL(UserDce);
 /* NOTE: I think we should store this per window station (including GDI objects) */
 /* Answer: No, use the DCE pMonitor to compare with! */
 
-static LIST_ENTRY LEDce;
-static INT DCECount = 0; // Count of DCE in system.
+#define LEDce (UserSession()->DceList)
+#define DCECount (UserSession()->DceCount)
 
 #define DCX_CACHECOMPAREMASK (DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN | \
                               DCX_NORESETATTRS | DCX_LOCKWINDOWUPDATE | \
@@ -478,7 +478,11 @@ DceCreateDisplayDC(VOID)
   UNICODE_STRING DriverName = RTL_CONSTANT_STRING(L"DISPLAY");
 
   if (!co_IntGraphicsCheck(TRUE))
+  {
+    if (UserSession()->Id)
+      return NULL;
     KeBugCheckEx(VIDEO_DRIVER_INIT_FAILURE, 0, 0, 0, USER_VERSION);
+  }
 
   return IntGdiCreateDC(&DriverName, NULL, NULL, NULL, FALSE);
 }

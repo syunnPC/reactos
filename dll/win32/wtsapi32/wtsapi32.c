@@ -21,6 +21,7 @@
 #define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
+#include "winnls.h"
 #include "wine/winternl.h"
 #include "wtsapi32.h"
 #include "wine/debug.h"
@@ -28,9 +29,64 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(wtsapi);
 
-#ifdef __REACTOS__ /* FIXME: Inspect */
-#define GetCurrentProcessToken() ((HANDLE)~(ULONG_PTR)3)
-#endif
+#include "../../../base/services/termsrv/control.h"
+
+static BOOL
+request_sessions(HANDLE server, DWORD command, DWORD id, BOOL wait, TS_REPLY *reply)
+{
+    TS_REQUEST request = {TS_PROTOCOL_VERSION, command, id, wait};
+    DWORD size, error, i;
+    HANDLE pipe;
+    BOOL success;
+
+    if (server != WTS_CURRENT_SERVER_HANDLE)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (id == WTS_CURRENT_SESSION)
+        request.SessionId = NtCurrentTeb()->Peb->SessionId;
+
+    pipe = CreateFileW(TS_CONTROL_PIPE, GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES,
+                       0, NULL, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+    if (pipe == INVALID_HANDLE_VALUE)
+        return FALSE;
+    success = WriteFile(pipe, &request, sizeof(request), &size, NULL) && size == sizeof(request) &&
+              ReadFile(pipe, reply, sizeof(*reply), &size, NULL);
+    error = GetLastError();
+    CloseHandle(pipe);
+    if (!success)
+    {
+        SetLastError(error);
+        return FALSE;
+    }
+    if (size < FIELD_OFFSET(TS_REPLY, Sessions) || reply->Version != TS_PROTOCOL_VERSION ||
+        reply->Count > TS_MAX_SESSIONS ||
+        size != FIELD_OFFSET(TS_REPLY, Sessions) + reply->Count * sizeof(TS_SESSION_INFO))
+    {
+        SetLastError(ERROR_INVALID_DATA);
+        return FALSE;
+    }
+    if (reply->Error)
+    {
+        SetLastError(reply->Error);
+        return FALSE;
+    }
+    if (command != TsEnumerate && (reply->Count != 1 || reply->Sessions[0].Id != request.SessionId))
+    {
+        SetLastError(ERROR_INVALID_DATA);
+        return FALSE;
+    }
+    for (i = 0; i < reply->Count; ++i)
+    {
+        TS_SESSION_INFO *info = &reply->Sessions[i];
+        info->User[ARRAYSIZE(info->User) - 1] = 0;
+        info->Station[ARRAYSIZE(info->Station) - 1] = 0;
+        info->Client[ARRAYSIZE(info->Client) - 1] = 0;
+        info->Domain[ARRAYSIZE(info->Domain) - 1] = 0;
+    }
+    return TRUE;
+}
 
 /************************************************************
  *                WTSCloseServer  (WTSAPI32.@)
@@ -63,8 +119,8 @@ BOOL WINAPI WTSConnectSessionW(ULONG LogonId, ULONG TargetLogonId, PWSTR pPasswo
  */
 BOOL WINAPI WTSDisconnectSession(HANDLE hServer, DWORD SessionId, BOOL bWait)
 {
-    FIXME("Stub %p 0x%08x %d\n", hServer, SessionId, bWait);
-    return TRUE;
+    TS_REPLY reply;
+    return request_sessions(hServer, TsDisconnect, SessionId, bWait, &reply);
 }
 
 /************************************************************
@@ -247,16 +303,42 @@ BOOL WINAPI WTSEnumerateSessionsExA(HANDLE server, DWORD *level, DWORD filter, W
 BOOL WINAPI WTSEnumerateSessionsA(HANDLE hServer, DWORD Reserved, DWORD Version,
     PWTS_SESSION_INFOA* ppSessionInfo, DWORD* pCount)
 {
-    static int once;
+    TS_REPLY reply;
+    PWTS_SESSION_INFOA sessions;
+    CHAR *names;
+    DWORD i;
 
-    if (!once++) FIXME("Stub %p 0x%08x 0x%08x %p %p\n", hServer, Reserved, Version,
-          ppSessionInfo, pCount);
-
-    if (!ppSessionInfo || !pCount) return FALSE;
-
-    *pCount = 0;
+    if (!ppSessionInfo || !pCount || Reserved || Version != 1)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     *ppSessionInfo = NULL;
-
+    *pCount = 0;
+    if (!request_sessions(hServer, TsEnumerate, 0, TRUE, &reply))
+        return FALSE;
+    sessions = heap_alloc_zero(reply.Count * (sizeof(*sessions) + sizeof(reply.Sessions[0].Station)));
+    if (!sessions)
+    {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    names = (CHAR *)(sessions + reply.Count);
+    for (i = 0; i < reply.Count; ++i)
+    {
+        sessions[i].SessionId = reply.Sessions[i].Id;
+        sessions[i].State = reply.Sessions[i].State;
+        sessions[i].pWinStationName = names;
+        if (!WideCharToMultiByte(CP_ACP, 0, reply.Sessions[i].Station, -1, names,
+                                 sizeof(reply.Sessions[i].Station), NULL, NULL))
+        {
+            heap_free(sessions);
+            return FALSE;
+        }
+        names += sizeof(reply.Sessions[i].Station);
+    }
+    *ppSessionInfo = sessions;
+    *pCount = reply.Count;
     return TRUE;
 }
 
@@ -266,14 +348,37 @@ BOOL WINAPI WTSEnumerateSessionsA(HANDLE hServer, DWORD Reserved, DWORD Version,
 BOOL WINAPI WTSEnumerateSessionsW(HANDLE hServer, DWORD Reserved, DWORD Version,
     PWTS_SESSION_INFOW* ppSessionInfo, DWORD* pCount)
 {
-    FIXME("Stub %p 0x%08x 0x%08x %p %p\n", hServer, Reserved, Version,
-          ppSessionInfo, pCount);
+    TS_REPLY reply;
+    PWTS_SESSION_INFOW sessions;
+    WCHAR *names;
+    DWORD i;
 
-    if (!ppSessionInfo || !pCount) return FALSE;
-
-    *pCount = 0;
+    if (!ppSessionInfo || !pCount || Reserved || Version != 1)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     *ppSessionInfo = NULL;
-
+    *pCount = 0;
+    if (!request_sessions(hServer, TsEnumerate, 0, TRUE, &reply))
+        return FALSE;
+    sessions = heap_alloc_zero(reply.Count * (sizeof(*sessions) + sizeof(reply.Sessions[0].Station)));
+    if (!sessions)
+    {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    names = (WCHAR *)(sessions + reply.Count);
+    for (i = 0; i < reply.Count; ++i)
+    {
+        sessions[i].SessionId = reply.Sessions[i].Id;
+        sessions[i].State = reply.Sessions[i].State;
+        sessions[i].pWinStationName = names;
+        lstrcpyW(names, reply.Sessions[i].Station);
+        names += ARRAYSIZE(reply.Sessions[i].Station);
+    }
+    *ppSessionInfo = sessions;
+    *pCount = reply.Count;
     return TRUE;
 }
 
@@ -311,9 +416,8 @@ BOOL WINAPI WTSFreeMemoryExW(WTS_TYPE_CLASS type, void *ptr, ULONG nmemb)
  */
 BOOL WINAPI WTSLogoffSession(HANDLE hserver, DWORD session_id, BOOL bwait)
 {
-    FIXME("(%p, 0x%x, %d): stub\n", hserver, session_id, bwait);
-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
-    return FALSE;
+    TS_REPLY reply;
+    return request_sessions(hserver, TsLogoff, session_id, bwait, &reply);
 }
 
 
@@ -447,139 +551,76 @@ BOOL WINAPI WTSQuerySessionInformationW(
     LPWSTR* Buffer,
     DWORD* BytesReturned)
 {
-#ifdef __REACTOS__
-    if (!BytesReturned || !Buffer)
+    TS_REPLY reply;
+    TS_SESSION_INFO *info = reply.Sessions;
+    const void *data;
+    DWORD size = 0;
+    WORD protocol;
+
+    if (!Buffer || !BytesReturned)
     {
         SetLastError(ERROR_INVALID_USER_BUFFER);
         return FALSE;
     }
-
-#if (NTDDI_VERSION >= NTDDI_WS08)
-    if (WTSInfoClass > WTSIsRemoteSession)
-#else
-    if (WTSInfoClass > WTSClientProtocolType)
-#endif
+    *Buffer = NULL;
+    *BytesReturned = 0;
+    if (!request_sessions(hServer, TsQuery, SessionId, TRUE, &reply))
     {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        /* Keep local process queries available on installations without Terminal Services. */
+        if (hServer || (GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND) ||
+            (SessionId != WTS_CURRENT_SESSION && SessionId != NtCurrentTeb()->Peb->SessionId))
+            return FALSE;
+        memset(info, 0, sizeof(*info));
+        info->Id = NtCurrentTeb()->Peb->SessionId;
+        if (WTSInfoClass == WTSUserName)
+        {
+            DWORD count = ARRAYSIZE(info->User);
+            if (!GetUserNameW(info->User, &count))
+                return FALSE;
+        }
+        else if (WTSInfoClass != WTSSessionId && WTSInfoClass != WTSConnectState &&
+                 WTSInfoClass != WTSClientProtocolType)
+            return FALSE;
     }
 
     switch (WTSInfoClass)
     {
         case WTSSessionId:
-        {
-            const DWORD size = sizeof(ULONG);
-            ULONG* output = heap_alloc_zero(size);
-            if (!output)
-            {
-                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-                return FALSE;
-            }
-
-            *output = NtCurrentTeb()->Peb->SessionId;
-            *Buffer = (LPWSTR)output;
-            *BytesReturned = size;
-            return TRUE;
-        }
-
-        case WTSUserName:
-        {
-            WCHAR* username;
-            DWORD count = 0;
-
-            GetUserNameW(NULL, &count);
-            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER)
-                return FALSE;
-            username = heap_alloc(count * sizeof(WCHAR));
-            if (!username)
-            {
-                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-                return FALSE;
-            }
-
-            GetUserNameW(username, &count);
-            *Buffer = username;
-            *BytesReturned = count * sizeof(WCHAR);
-            return TRUE;
-        }
-
+            data = &info->Id;
+            size = sizeof(info->Id);
+            break;
         case WTSConnectState:
-        {
-            const DWORD size = sizeof(DWORD);
-            WCHAR* output = heap_alloc_zero(size);
-            if (!output)
-            {
-                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-                return FALSE;
-            }
-
-            *Buffer = output;
-            *BytesReturned = size;
-            return TRUE;
-        }
-
+            data = &info->State;
+            size = sizeof(info->State);
+            break;
         case WTSClientProtocolType:
-        {
-            const DWORD size = sizeof(WORD);
-            WCHAR* output = heap_alloc_zero(size);
-            if (!output)
-            {
-                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-                return FALSE;
-            }
-
-            *Buffer = output;
-            *BytesReturned = size;
-            return TRUE;
-        }
-
-#if (NTDDI_VERSION >= NTDDI_WS08)
-        case WTSIdleTime:
-        case WTSLogonTime:
-        case WTSIncomingBytes:
-        case WTSOutgoingBytes:
-        case WTSIncomingFrames:
-        case WTSOutgoingFrames:
-        {
+            protocol = info->Id ? 2 : 0;
+            data = &protocol;
+            size = sizeof(protocol);
+            break;
+        case WTSClientDisplay:
+            data = &info->Width;
+            size = 3 * sizeof(DWORD);
+            break;
+        case WTSUserName: data = info->User; break;
+        case WTSDomainName: data = info->Domain; break;
+        case WTSWinStationName: data = info->Station; break;
+        case WTSClientName: data = info->Client; break;
+        default:
             SetLastError(ERROR_NOT_SUPPORTED);
             return FALSE;
-        }
-#endif /* (NTDDI_VERSION >= NTDDI_WS08) */
-
-        default:
-        {
-            if (BytesReturned)
-                *BytesReturned = 0;
-
-            break;
-        }
     }
-
-    /* FIXME: Forward request to winsta.dll::WinStationQueryInformationW */
-    FIXME("Stub %p 0x%08x %d %p %p\n", hServer, SessionId, WTSInfoClass,
-        Buffer, BytesReturned);
-
-    return FALSE;
-#else
-    /* FIXME: Forward request to winsta.dll::WinStationQueryInformationW */
-    FIXME("Stub %p 0x%08x %d %p %p\n", hServer, SessionId, WTSInfoClass,
-        Buffer, BytesReturned);
-
-    if (WTSInfoClass == WTSUserName)
+    if (!size)
+        size = (lstrlenW(data) + 1) * sizeof(WCHAR);
+    *Buffer = heap_alloc(size);
+    if (!*Buffer)
     {
-        WCHAR *username;
-        DWORD count = 0;
-
-        GetUserNameW(NULL, &count);
-        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return FALSE;
-        if (!(username = heap_alloc(count * sizeof(WCHAR)))) return FALSE;
-        GetUserNameW(username, &count);
-        *Buffer = username;
-        *BytesReturned = count * sizeof(WCHAR);
-        return TRUE;
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
-    return FALSE;
-#endif
+    memcpy(*Buffer, data, size);
+    *BytesReturned = size;
+    return TRUE;
 }
 
 /************************************************************
@@ -587,17 +628,46 @@ BOOL WINAPI WTSQuerySessionInformationW(
  */
 BOOL WINAPI WTSQueryUserToken(ULONG session_id, PHANDLE token)
 {
-    FIXME("%u %p semi-stub!\n", session_id, token);
+    TS_REPLY reply;
+    HANDLE process, primary;
+    TOKEN_STATISTICS stats;
+    DWORD size, id, error;
+    BOOL success;
 
     if (!token)
     {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-
-    return DuplicateHandle(GetCurrentProcess(), GetCurrentProcessToken(),
-                           GetCurrentProcess(), token,
-                           0, FALSE, DUPLICATE_SAME_ACCESS);
+    *token = NULL;
+    if (!request_sessions(NULL, TsQueryToken, session_id, TRUE, &reply))
+        return FALSE;
+    process = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, reply.Sessions[0].ShellPid);
+    if (!process)
+        return FALSE;
+    success = OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &primary);
+    error = GetLastError();
+    CloseHandle(process);
+    if (!success)
+    {
+        SetLastError(error);
+        return FALSE;
+    }
+    success = GetTokenInformation(primary, TokenStatistics, &stats, sizeof(stats), &size) &&
+              GetTokenInformation(primary, TokenSessionId, &id, sizeof(id), &size);
+    if (success && (id != reply.Sessions[0].Id ||
+                    memcmp(&stats.AuthenticationId, &reply.Sessions[0].Logon, sizeof(LUID))))
+    {
+        SetLastError(ERROR_NO_TOKEN);
+        success = FALSE;
+    }
+    if (success)
+        success = DuplicateTokenEx(primary, MAXIMUM_ALLOWED, NULL, SecurityImpersonation, TokenPrimary, token);
+    error = GetLastError();
+    CloseHandle(primary);
+    if (!success)
+        SetLastError(error);
+    return success;
 }
 
 /************************************************************

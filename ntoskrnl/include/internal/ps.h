@@ -583,6 +583,8 @@ VOID
 NTAPI
 ApphelpCacheShutdown(VOID);
 
+VOID NTAPI PspInitializeWin32Session(PWIN32_SESSION Session);
+
 FORCEINLINE
 PWIN32_SESSION
 PsGetWin32Session(VOID)

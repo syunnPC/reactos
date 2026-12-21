@@ -14,8 +14,10 @@ typedef struct _W32HEAP_USER_MAPPING
 */
 
 /* User heap */
-extern HANDLE GlobalUserHeap;
-extern PVOID GlobalUserHeapSection;
+HANDLE *UserSessionHeap(VOID);
+PVOID *UserSessionHeapSection(VOID);
+#define GlobalUserHeap (*UserSessionHeap())
+#define GlobalUserHeapSection (*UserSessionHeapSection())
 
 PWIN32HEAP
 UserCreateHeap(OUT PVOID *SectionObject,

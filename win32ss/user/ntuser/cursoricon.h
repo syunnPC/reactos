@@ -99,9 +99,6 @@ typedef struct {
     PCURICON_OBJECT handle;
 } SYSTEMCURICO;
 
-extern SYSTEMCURICO gasysico[];
-extern SYSTEMCURICO gasyscur[];
-
 #define ROIC_SAMPLE 0
 #define ROIC_HAND 1
 #define ROIC_QUES 2

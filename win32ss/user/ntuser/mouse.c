@@ -10,8 +10,6 @@
 #include <win32k.h>
 DBG_DEFAULT_CHANNEL(UserInput);
 
-MOUSEMOVEPOINT gMouseHistoryOfMoves[64];
-INT gcMouseHistoryOfMoves = 0;
 
 /*
  * UserGetMouseButtonsState

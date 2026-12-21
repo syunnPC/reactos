@@ -194,7 +194,6 @@ typedef union _SPIBUFFER
 #endif
 } SPIBUFFER;
 
-extern SPIVALUES gspv;
 extern BOOL g_PaintDesktopVersion;
 
 BOOL InitSysParams();

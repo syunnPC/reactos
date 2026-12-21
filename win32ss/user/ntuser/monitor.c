@@ -16,7 +16,6 @@ DBG_DEFAULT_CHANNEL(UserMonitor);
 /* GLOBALS *******************************************************************/
 
 /* List of monitors */
-static PMONITOR gMonitorList = NULL;
 
 /* PRIVATE FUNCTIONS **********************************************************/
 

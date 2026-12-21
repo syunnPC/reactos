@@ -49,7 +49,6 @@ static const COLORREF SysColors[] =
 };
 
 // System Bitmap DC
-HDC hSystemBM;
 
 /*  GDI stock objects */
 
@@ -97,7 +96,6 @@ static LOGFONTW DefaultGuiFont =
       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, /*DEFAULT_QUALITY*/ PROOF_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"MS Shell Dlg"
     };
 
-HGDIOBJ StockObjects[NB_STOCK_OBJECTS];
 
 static
 HPEN
@@ -270,7 +268,20 @@ CreateStockObjects(void)
 
     CreateStockFonts();
 
-    StockObjects[DEFAULT_PALETTE] = (HGDIOBJ)gppalDefault->BaseObject.hHmgr;
+    if (UserSession()->Id)
+    {
+        extern const PALETTEENTRY g_sysPalTemplate[];
+        PPALETTE Palette = PALETTE_AllocPalWithHandle(PAL_INDEXED, 20, g_sysPalTemplate, 0, 0, 0);
+        if (Palette)
+        {
+            StockObjects[DEFAULT_PALETTE] = Palette->BaseObject.hHmgr;
+            PALETTE_UnlockPalette(Palette);
+        }
+    }
+    else
+    {
+        StockObjects[DEFAULT_PALETTE] = gppalDefault->BaseObject.hHmgr;
+    }
 
     for (Object = 0; Object < NB_STOCK_OBJECTS; Object++)
     {

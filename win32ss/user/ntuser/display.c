@@ -10,7 +10,6 @@
 DBG_DEFAULT_CHANNEL(UserDisplay);
 
 BOOL gbBaseVideo = FALSE;
-static PPROCESSINFO gpFullscreen = NULL;
 
 static const PWCHAR KEY_VIDEO = L"\\Registry\\Machine\\HARDWARE\\DEVICEMAP\\VIDEO";
 
@@ -986,7 +985,7 @@ NtUserChangeDisplaySettings(
 {
     WCHAR awcDevice[CCHDEVICENAME];
     UNICODE_STRING ustrDevice;
-    DEVMODEW dmLocal;
+    DEVMODEW dmLocal = {0};
     LONG lRet;
 
     /* Check arguments */
@@ -1073,8 +1072,25 @@ NtUserChangeDisplaySettings(
     /* Acquire global USER lock */
     UserEnterExclusive();
 
-    /* Call internal function */
-    lRet = UserChangeDisplaySettings(pustrDevice, lpDevMode, dwflags, NULL);
+    if (UserSession()->Id)
+    {
+        /* The logon worker sets the initial mode before its first screen DC. */
+        lRet = DISP_CHANGE_BADMODE;
+        if (lpDevMode && !pustrDevice && !gpmdev && gpidLogon == PsGetCurrentProcessId() &&
+            (dmLocal.dmFields & (DM_PELSWIDTH | DM_PELSHEIGHT)) == (DM_PELSWIDTH | DM_PELSHEIGHT) &&
+            dmLocal.dmPelsWidth >= 320 && dmLocal.dmPelsWidth <= 4096 &&
+            dmLocal.dmPelsHeight >= 200 && dmLocal.dmPelsHeight <= 2160)
+        {
+            if (!(dwflags & CDS_TEST))
+            {
+                UserSession()->Resolution.cx = dmLocal.dmPelsWidth;
+                UserSession()->Resolution.cy = dmLocal.dmPelsHeight;
+            }
+            lRet = DISP_CHANGE_SUCCESSFUL;
+        }
+    }
+    else
+        lRet = UserChangeDisplaySettings(pustrDevice, lpDevMode, dwflags, NULL);
 
     /* Release lock */
     UserLeave();

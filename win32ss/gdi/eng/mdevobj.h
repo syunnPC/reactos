@@ -19,7 +19,6 @@ typedef struct _MDEVOBJ
 
 /* Globals ********************************************************************/
 
-extern PMDEVOBJ gpmdev; /* FIXME: should be stored in gpDispInfo->pmdev */
 
 /* Function prototypes ********************************************************/
 

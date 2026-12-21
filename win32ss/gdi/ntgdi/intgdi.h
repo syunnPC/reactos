@@ -11,7 +11,6 @@
 
 /* Brush functions */
 
-extern HDC hSystemBM;
 extern HSEMAPHORE hsemDriverMgmt;
 
 /* Line functions */

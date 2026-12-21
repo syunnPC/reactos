@@ -10,7 +10,6 @@
 DBG_DEFAULT_CHANNEL(UserObj);
 
 //int usedHandles=0;
-PUSER_HANDLE_TABLE gHandleTable = NULL;
 
 /* Forward declarations */
 _Success_(return!=NULL)

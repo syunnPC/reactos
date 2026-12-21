@@ -10,6 +10,19 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(winsta);
 
+static VOID
+GetStationDirectory(PUNICODE_STRING Name, PWSTR Buffer)
+{
+    ULONG SessionId = NtCurrentPeb()->SessionId;
+    if (SessionId)
+    {
+        _swprintf(Buffer, L"\\Sessions\\%lu\\Windows\\WindowStations", SessionId);
+        RtlInitUnicodeString(Name, Buffer);
+    }
+    else
+        RtlInitUnicodeString(Name, L"\\Windows\\WindowStations");
+}
+
 /*
  * @implemented
  */
@@ -60,10 +73,12 @@ CreateWindowStationW(
     NTSTATUS Status;
     HWINSTA hWinSta;
     UNICODE_STRING WindowStationName;
-    // FIXME: We should cache a per-session directory (see ntuser\winsta.c!UserCreateWinstaDirectory).
-    UNICODE_STRING WindowStationsDir = RTL_CONSTANT_STRING(L"\\Windows\\WindowStations");
+    WCHAR Directory[64];
+    UNICODE_STRING WindowStationsDir;
     OBJECT_ATTRIBUTES ObjectAttributes;
     HANDLE hWindowStationsDir;
+
+    GetStationDirectory(&WindowStationsDir, Directory);
 
     /*
      * If provided, the window station name is always relative to the
@@ -367,10 +382,12 @@ OpenWindowStationW(
     NTSTATUS Status;
     HWINSTA hWinSta;
     UNICODE_STRING WindowStationName;
-    // FIXME: We should cache a per-session directory (see ntuser\winsta.c!UserCreateWinstaDirectory).
-    UNICODE_STRING WindowStationsDir = RTL_CONSTANT_STRING(L"\\Windows\\WindowStations");
+    WCHAR Directory[64];
+    UNICODE_STRING WindowStationsDir;
     OBJECT_ATTRIBUTES ObjectAttributes;
     HANDLE hWindowStationsDir;
+
+    GetStationDirectory(&WindowStationsDir, Directory);
 
     /* Open WindowStations directory */
     InitializeObjectAttributes(&ObjectAttributes,

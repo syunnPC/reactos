@@ -14,8 +14,6 @@
 #include <win32k.h>
 DBG_DEFAULT_CHANNEL(UserSysparams);
 
-SPIVALUES gspv;
-BOOL gbSpiInitialized = FALSE;
 BOOL g_PaintDesktopVersion = FALSE;
 BOOL g_bWindowSnapEnabled = TRUE;
 

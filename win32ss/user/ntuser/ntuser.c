@@ -13,7 +13,6 @@ BOOL FASTCALL RegisterControlAtoms(VOID);
 /* GLOBALS ********************************************************************/
 
 PTHREADINFO gptiCurrent = NULL;
-PPROCESSINFO gppiInputProvider = NULL;
 BOOL g_AlwaysDisplayVersion = FALSE;
 ERESOURCE UserLock;
 ATOM AtomMessage;       // Window Message atom.
@@ -22,8 +21,6 @@ ATOM AtomLayer;         // Window Layer atom.
 ATOM AtomFlashWndState; // Window Flash State atom.
 ATOM AtomDDETrack;      // Window DDE Tracking atom.
 ATOM AtomQOS;           // Window DDE Quality of Service atom.
-HINSTANCE hModClient = NULL;
-BOOL ClientPfnInit = FALSE;
 ATOM gaGuiConsoleWndClass;
 ATOM AtomImeLevel;
 
@@ -73,7 +70,6 @@ InitUserAtoms(VOID)
 
 /* FUNCTIONS ******************************************************************/
 
-CODE_SEG("INIT")
 NTSTATUS
 NTAPI
 InitUserImpl(VOID)
@@ -129,7 +125,7 @@ UserInitialize(VOID)
     if (!NT_SUCCESS(Status)) return Status;
 
     /* Initialize the Video */
-    Status = InitVideo();
+    Status = UserSession()->Id ? STATUS_SUCCESS : InitVideo();
     if (!NT_SUCCESS(Status))
     {
         /* We failed, bugcheck */
@@ -178,10 +174,6 @@ NtUserInitialize(
     TRACE("Enter NtUserInitialize(%lx, %p, %p)\n",
           dwWinVersion, hPowerRequestEvent, hMediaRequestEvent);
 
-    /* Check if we are already initialized */
-    if (gpepCSRSS)
-        return STATUS_UNSUCCESSFUL;
-
     /* Check Windows USER subsystem version */
     if (dwWinVersion != USER_VERSION)
     {
@@ -192,25 +184,24 @@ NtUserInitialize(
     /* Acquire exclusive lock */
     UserEnterExclusive();
 
-    /* Save the EPROCESS of CSRSS */
-    InitCsrProcess(/*PsGetCurrentProcess()*/);
-
-    /* Initialize Power Request List */
-    Status = IntInitWin32PowerManagement(hPowerRequestEvent);
-    if (!NT_SUCCESS(Status))
+    if (gpepCSRSS)
     {
         UserLeave();
-        return Status;
+        return STATUS_UNSUCCESSFUL;
     }
 
-// Initialize Media Change (use hMediaRequestEvent).
-
-    /* Initialize various GDI stuff (DirectX, fonts, language ID etc.) */
-    if (!InitializeGreCSRSS())
-        return STATUS_UNSUCCESSFUL;
-
-    /* Initialize USER */
-    Status = UserInitialize();
+    InitCsrProcess();
+    Status = STATUS_SUCCESS;
+    if (!UserSession()->Id)
+    {
+        Status = IntInitWin32PowerManagement(hPowerRequestEvent);
+        if (NT_SUCCESS(Status) && !InitializeGreCSRSS())
+            Status = STATUS_UNSUCCESSFUL;
+    }
+    if (NT_SUCCESS(Status))
+        Status = UserInitialize();
+    if (!NT_SUCCESS(Status))
+        ResetCsrProcess();
 
     /* Return */
     UserLeave();

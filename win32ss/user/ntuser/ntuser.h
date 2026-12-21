@@ -13,11 +13,7 @@ typedef struct _TL
     TL_FN_FREE pfnFree;
 } TL, *PTL;
 
-extern PSERVERINFO gpsi;
 extern PTHREADINFO gptiCurrent;
-extern PPROCESSINFO gppiList;
-extern PPROCESSINFO ppiScrnSaver;
-extern PPROCESSINFO gppiInputProvider;
 extern BOOL g_AlwaysDisplayVersion;
 extern ATOM gaGuiConsoleWndClass;
 extern ATOM AtomDDETrack;
@@ -25,7 +21,7 @@ extern ATOM AtomQOS;
 extern ATOM AtomImeLevel;
 extern ERESOURCE UserLock;
 
-CODE_SEG("INIT") NTSTATUS NTAPI InitUserImpl(VOID);
+NTSTATUS NTAPI InitUserImpl(VOID);
 VOID FASTCALL CleanupUserImpl(VOID);
 VOID FASTCALL UserEnterShared(VOID);
 VOID FASTCALL UserEnterExclusive(VOID);

@@ -979,6 +979,8 @@
 @ stdcall PsDereferencePrimaryToken(ptr)
 @ stdcall PsDisableImpersonation(ptr ptr)
 @ stdcall PsEstablishWin32Callouts(ptr)
+@ stdcall PsGetWin32SessionData()
+@ stdcall PsSetWin32SessionData(ptr ptr)
 @ stdcall PsGetContextThread(ptr ptr long)
 @ stdcall PsGetCurrentProcess() IoGetCurrentProcess
 @ stdcall PsGetCurrentProcessId()

@@ -128,7 +128,7 @@ enum internal_event_message
 #define POSTEVENT_NWE 14
 #define POSTEVENT_NONE 0xFFFF
 
-extern LIST_ENTRY usmList;
+#define usmList (UserSession()->SentMessages)
 
 BOOL FASTCALL MsqIsHung(PTHREADINFO pti, DWORD TimeOut);
 VOID CALLBACK HungAppSysTimerProc(HWND,UINT,UINT_PTR,DWORD);

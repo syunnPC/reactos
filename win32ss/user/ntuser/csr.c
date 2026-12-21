@@ -12,9 +12,6 @@
 
 DBG_DEFAULT_CHANNEL(UserCsr);
 
-PEPROCESS gpepCSRSS = NULL;
-PVOID CsrApiPort = NULL;
-DWORD gdwPendingSystemThreads = 0;
 
 VOID
 InitCsrProcess(VOID /*IN PEPROCESS CsrProcess*/)

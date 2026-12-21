@@ -456,6 +456,13 @@ MiDereferenceSessionFinal(VOID)
     /* Release the expansion lock */
     MiReleaseExpansionLock(OldIrql);
 
+    if (SessionGlobal->Win32Session.FreeUserData)
+        SessionGlobal->Win32Session.FreeUserData(SessionGlobal->Win32Session.UserData);
+    if (SessionGlobal->Win32Session.HardErrorPort)
+        ObDereferenceObject(SessionGlobal->Win32Session.HardErrorPort);
+    if (SessionGlobal->Win32Session.HardErrorProcess)
+        ObDereferenceObject(SessionGlobal->Win32Session.HardErrorProcess);
+
     /* Check for a win32k unload routine */
     if (SessionGlobal->Win32KDriverUnload)
     {
@@ -901,6 +908,7 @@ MiSessionCreateInternal(OUT PULONG SessionId)
     MmSessionSpace->ResidentProcessCount = 1;
     MmSessionSpace->u.LongFlags = 0;
     MmSessionSpace->SessionId = *SessionId;
+    PspInitializeWin32Session(&SessionGlobal->Win32Session);
     MmSessionSpace->LocaleId = PsDefaultSystemLocaleId;
 #ifdef MI_PRIVATE_SESSION_PXE
     MmSessionSpace->SessionPageDirectoryIndex = PFN_FROM_PPE(MiAddressToPpe(MmSessionSpace));
