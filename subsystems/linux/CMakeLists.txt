@@ -22,6 +22,7 @@ add_library(lxabi MODULE
     signals.c
     frame.c
     socket.c
+    inet.c
     poll.c
     futex.c
     memory.c

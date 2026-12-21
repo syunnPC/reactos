@@ -9,6 +9,8 @@
 #include "nic.h"
 
 #include <debug.h>
+#include <initguid.h>
+#include <devpkey.h>
 
 ULONG DebugTraceLevel = MIN_TRACE;
 
@@ -33,7 +35,11 @@ MiniportHalt(
     ASSERT(Adapter != NULL);
 
     /* First disable sending / receiving */
-    NICDisableTxRx(Adapter);
+    if (Adapter->Powered)
+    {
+        NICDisableInterrupts(Adapter);
+        NICDisableTxRx(Adapter);
+    }
 
     /* Then unregister interrupts */
     NICUnregisterInterrupts(Adapter);
@@ -195,21 +201,12 @@ MiniportInitialize(
         goto Cleanup;
     }
 
-    Status = NICSoftReset(Adapter);
-    if (Status != NDIS_STATUS_SUCCESS)
-    {
-        NDIS_DbgPrint(MIN_TRACE, ("Unable to reset the NIC (0x%x)\n", Status));
-        goto Cleanup;
-    }
-
     Status = NICGetPermanentMacAddress(Adapter, Adapter->PermanentMacAddress);
     if (Status != NDIS_STATUS_SUCCESS)
     {
         NDIS_DbgPrint(MIN_TRACE, ("Unable to get the fixed MAC address (0x%x)\n", Status));
         goto Cleanup;
     }
-
-    RtlCopyMemory(Adapter->MulticastList[0].MacAddress, Adapter->PermanentMacAddress, IEEE_802_ADDR_LENGTH);
 
     NICUpdateMulticastList(Adapter);
 
@@ -224,10 +221,6 @@ MiniportInitialize(
         goto Cleanup;
     }
 
-    /* Enable interrupts on the NIC */
-    Adapter->InterruptMask = DEFAULT_INTERRUPT_MASK;
-    NICApplyInterruptMask(Adapter);
-
     /* Turn on TX and RX now */
     Status = NICEnableTxRx(Adapter);
     if (Status != NDIS_STATUS_SUCCESS)
@@ -236,6 +229,9 @@ MiniportInitialize(
         goto Cleanup;
     }
 
+    Adapter->InterruptMask = DEFAULT_INTERRUPT_MASK;
+    NICApplyInterruptMask(Adapter);
+    DbgPrint("e1000: 8086:%04x link %lu Mbps\n", Adapter->DeviceID, Adapter->LinkSpeedMbps);
     return NDIS_STATUS_SUCCESS;
 
 Cleanup:
@@ -247,6 +243,29 @@ Cleanup:
     MiniportHalt(Adapter);
 
     return Status;
+}
+
+/* A CDDB-only boot has no class installer. Only opt in on images that
+ * provision a single adapter's network class key before PnP runs. */
+static PDRIVER_ADD_DEVICE NdisAddDevice;
+static WCHAR BootClassKey[64];
+
+static NTSTATUS NTAPI
+BootAddDevice(PDRIVER_OBJECT Driver, PDEVICE_OBJECT Pdo)
+{
+    ULONG Length;
+    NTSTATUS Status;
+
+    Status = IoGetDeviceProperty(Pdo, DevicePropertyDriverKeyName, 0, NULL, &Length);
+    if (Status == STATUS_OBJECT_NAME_NOT_FOUND)
+    {
+        Status = IoSetDevicePropertyData(Pdo, &DEVPKEY_Device_Driver, 0, 0,
+                                         DEVPROP_TYPE_STRING,
+                                         (wcslen(BootClassKey) + 1) * sizeof(WCHAR), BootClassKey);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    return NdisAddDevice(Driver, Pdo);
 }
 
 NTSTATUS
@@ -291,5 +310,19 @@ DriverEntry(
         return NDIS_STATUS_FAILURE;
     }
 
+    {
+        UNICODE_STRING Key = {0, sizeof(BootClassKey), BootClassKey};
+        RTL_QUERY_REGISTRY_TABLE Query[] =
+        {
+            {NULL, RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_REQUIRED, L"BootClassKey", &Key},
+            {NULL}
+        };
+        if (NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, RegistryPath->Buffer,
+                                              Query, NULL, NULL)) && Key.Length)
+        {
+            NdisAddDevice = DriverObject->DriverExtension->AddDevice;
+            DriverObject->DriverExtension->AddDevice = BootAddDevice;
+        }
+    }
     return NDIS_STATUS_SUCCESS;
 }

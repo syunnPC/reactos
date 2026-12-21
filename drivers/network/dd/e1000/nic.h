@@ -36,6 +36,8 @@ typedef struct _E1000_ADAPTER
     NDIS_HANDLE AdapterHandle;
     USHORT VendorID;
     USHORT DeviceID;
+    E1000_FAMILY Family;
+    BOOLEAN Powered;
     USHORT SubsystemID;
     USHORT SubsystemVendorID;
 

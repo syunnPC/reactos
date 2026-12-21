@@ -11,7 +11,7 @@
 #include <debug.h>
 
 
-static USHORT SupportedDevices[] =
+static const USHORT SupportedDevices[] =
 {
     /* 8254x Family adapters. Not all of them are tested */
     0x1000,     // Intel 82542
@@ -51,6 +51,22 @@ static USHORT SupportedDevices[] =
     0x108A,     // Intel 82546GB PCI-E
     0x1099,     // Intel 82546GB Quad Copper
     0x10B5,     // Intel 82546GB Quad Copper KSP3
+};
+
+static const USHORT IntegratedDevices[] =
+{
+    0x10EA, /* 82577LM */
+    0x10EB, /* 82577LC */
+    0x1502, /* 82579LM */
+    0x1503, /* 82579V */
+    0x153A, /* I217-LM */
+    0x153B, /* I217-V */
+    0x155A, /* I218-LM */
+    0x1559, /* I218-V */
+    0x156F, /* I219-LM */
+    0x1570, /* I219-V */
+    0x15B7, /* I219-LM */
+    0x15B8, /* I219-V */
 };
 
 static ULONG PacketFilterToMask(ULONG PacketFilter)
@@ -164,7 +180,11 @@ static BOOLEAN E1000ReadEeprom(IN PE1000_ADAPTER Adapter, IN UCHAR Address, USHO
     ULONG Value;
     UINT n;
 
-    E1000WriteUlong(Adapter, E1000_REG_EERD, E1000_EERD_START | ((UINT)Address << E1000_EERD_ADDR_SHIFT));
+    ULONG Done = Adapter->Family == E1000Pcie ? E1000_PCIE_EERD_DONE : E1000_EERD_DONE;
+    ULONG Shift = Adapter->Family == E1000Pcie ? E1000_PCIE_EERD_ADDR_SHIFT : E1000_EERD_ADDR_SHIFT;
+
+    ASSERT(Adapter->Family != E1000Pch);
+    E1000WriteUlong(Adapter, E1000_REG_EERD, E1000_EERD_START | ((UINT)Address << Shift));
 
     for (n = 0; n < MAX_EEPROM_READ_ATTEMPTS; ++n)
     {
@@ -172,10 +192,10 @@ static BOOLEAN E1000ReadEeprom(IN PE1000_ADAPTER Adapter, IN UCHAR Address, USHO
 
         E1000ReadUlong(Adapter, E1000_REG_EERD, &Value);
 
-        if (Value & E1000_EERD_DONE)
+        if (Value & Done)
             break;
     }
-    if (!(Value & E1000_EERD_DONE))
+    if (!(Value & Done))
     {
         NDIS_DbgPrint(MIN_TRACE, ("EEPROM Read incomplete\n"));
         return FALSE;
@@ -223,6 +243,21 @@ NICRecognizeHardware(
         return FALSE;
     }
 
+    if (Adapter->DeviceID == 0x10D3)
+    {
+        Adapter->Family = E1000Pcie;
+        return TRUE;
+    }
+    for (n = 0; n < ARRAYSIZE(IntegratedDevices); ++n)
+    {
+        if (IntegratedDevices[n] == Adapter->DeviceID)
+        {
+            Adapter->Family = E1000Pch;
+            return TRUE;
+        }
+    }
+
+    Adapter->Family = E1000Legacy;
     for (n = 0; n < ARRAYSIZE(SupportedDevices); ++n)
     {
         if (SupportedDevices[n] == Adapter->DeviceID)
@@ -236,6 +271,7 @@ NICRecognizeHardware(
     return FALSE;
 }
 
+#ifndef E1000_HOST_TEST
 NDIS_STATUS
 NTAPI
 NICInitializeAdapterResources(
@@ -275,11 +311,9 @@ NICInitializeAdapterResources(
             break;
         case CmResourceTypeMemory:
             /* Internal registers and memories (including PHY) */
-            if (ResourceDescriptor->u.Memory.Length ==  (128 * 1024))
+            if (!Adapter->IoLength && ResourceDescriptor->u.Memory.Length >= 128 * 1024)
             {
                 ASSERT(Adapter->IoAddress.LowPart == 0);
-                ASSERT(ResourceDescriptor->u.Port.Start.HighPart == 0);
-
 
                 Adapter->IoAddress.QuadPart = ResourceDescriptor->u.Memory.Start.QuadPart;
                 Adapter->IoLength = ResourceDescriptor->u.Memory.Length;
@@ -295,7 +329,8 @@ NICInitializeAdapterResources(
         }
     }
 
-    if (Adapter->IoAddress.QuadPart == 0 || Adapter->IoPortAddress == 0 || Adapter->InterruptVector == 0)
+    if (Adapter->IoAddress.QuadPart == 0 || (Adapter->Family == E1000Legacy && !Adapter->IoPortAddress) ||
+        Adapter->InterruptVector == 0)
     {
         NDIS_DbgPrint(MIN_TRACE, ("Adapter didn't receive enough resources\n"));
         return NDIS_STATUS_RESOURCES;
@@ -315,21 +350,22 @@ NICAllocateIoResources(
 
     NDIS_DbgPrint(MAX_TRACE, ("Called.\n"));
 
-    Status = NdisMRegisterIoPortRange((PVOID*)&Adapter->IoPort,
+    if (Adapter->Family == E1000Legacy)
+    {
+        Status = NdisMRegisterIoPortRange((PVOID*)&Adapter->IoPort,
                                       Adapter->AdapterHandle,
                                       Adapter->IoPortAddress,
                                       Adapter->IoPortLength);
-    if (Status != NDIS_STATUS_SUCCESS)
-    {
-        NDIS_DbgPrint(MIN_TRACE, ("Unable to register IO port range (0x%x)\n", Status));
-        return NDIS_STATUS_RESOURCES;
+        if (Status != NDIS_STATUS_SUCCESS)
+            return Status;
     }
 
     Status = NdisMMapIoSpace((PVOID*)&Adapter->IoBase,
                              Adapter->AdapterHandle,
                              Adapter->IoAddress,
                              Adapter->IoLength);
-
+    if (Status != NDIS_STATUS_SUCCESS)
+        return Status;
 
     NdisMAllocateSharedMemory(Adapter->AdapterHandle,
                               sizeof(E1000_TRANSMIT_DESCRIPTOR) * NUM_TRANSMIT_DESCRIPTORS,
@@ -345,8 +381,7 @@ NICAllocateIoResources(
     for (n = 0; n < NUM_TRANSMIT_DESCRIPTORS; ++n)
     {
         PE1000_TRANSMIT_DESCRIPTOR Descriptor = Adapter->TransmitDescriptors + n;
-        Descriptor->Address = 0;
-        Descriptor->Length = 0;
+        RtlZeroMemory(Descriptor, sizeof(*Descriptor));
     }
 
     NdisMAllocateSharedMemory(Adapter->AdapterHandle,
@@ -504,6 +539,8 @@ NICReleaseIoResources(
 }
 
 
+#endif /* E1000_HOST_TEST */
+
 NDIS_STATUS
 NTAPI
 NICPowerOn(
@@ -518,7 +555,7 @@ NICPowerOn(
         return Status;
     }
 
-    if (!E1000ValidateNvmChecksum(Adapter))
+    if (Adapter->Family != E1000Pch && !E1000ValidateNvmChecksum(Adapter))
     {
         return NDIS_STATUS_INVALID_DATA;
     }
@@ -526,46 +563,114 @@ NICPowerOn(
     return NDIS_STATUS_SUCCESS;
 }
 
+/* The PCH arbitrates LAN access through EXTCNF_CTRL, not the discrete
+ * controller's SWSM EEPROM semaphore. Never clear another owner's flag. */
+static BOOLEAN
+AcquirePch(PE1000_ADAPTER Adapter)
+{
+    ULONG Attempt, Value;
+    for (Attempt = 0; Attempt < 1000; ++Attempt)
+    {
+        E1000ReadUlong(Adapter, E1000_REG_EXTCNF_CTRL, &Value);
+        if (!(Value & E1000_EXTCNF_SWFLAG))
+        {
+            E1000WriteUlong(Adapter, E1000_REG_EXTCNF_CTRL, Value | E1000_EXTCNF_SWFLAG);
+            E1000ReadUlong(Adapter, E1000_REG_EXTCNF_CTRL, &Value);
+            if (Value & E1000_EXTCNF_SWFLAG)
+                return TRUE;
+        }
+        NdisStallExecution(50);
+    }
+    return FALSE;
+}
+
+static VOID
+DriverLoaded(PE1000_ADAPTER Adapter, BOOLEAN Loaded)
+{
+    ULONG Value;
+
+    if (Adapter->Family == E1000Legacy)
+        return;
+    E1000ReadUlong(Adapter, E1000_REG_CTRL_EXT, &Value);
+    if (Loaded)
+        Value |= E1000_CTRL_EXT_DRV_LOAD;
+    else
+        Value &= ~E1000_CTRL_EXT_DRV_LOAD;
+    E1000WriteUlong(Adapter, E1000_REG_CTRL_EXT, Value);
+}
+
 NDIS_STATUS
 NTAPI
-NICSoftReset(
-    IN PE1000_ADAPTER Adapter)
+NICSoftReset(IN PE1000_ADAPTER Adapter)
 {
-    ULONG Value, ResetAttempts;
-    NDIS_DbgPrint(MAX_TRACE, ("Called.\n"));
+    ULONG Value, Attempt, Control, Firmware;
+
+    if (Adapter->Family == E1000Pch && !AcquirePch(Adapter))
+        return NDIS_STATUS_FAILURE;
 
     NICDisableInterrupts(Adapter);
     E1000WriteUlong(Adapter, E1000_REG_RCTL, 0);
-    E1000WriteUlong(Adapter, E1000_REG_TCTL, 0);
-    E1000ReadUlong(Adapter, E1000_REG_CTRL, &Value);
-    /* Write this using IO port, some devices cannot ack this otherwise */
-    E1000WriteIoUlong(Adapter, E1000_REG_CTRL, Value | E1000_CTRL_RST);
-
-
-    for (ResetAttempts = 0; ResetAttempts < MAX_RESET_ATTEMPTS; ResetAttempts++)
+    E1000WriteUlong(Adapter, E1000_REG_TCTL, E1000_TCTL_PSP);
+    E1000ReadUlong(Adapter, E1000_REG_CTRL, &Control);
+    if (Adapter->Family == E1000Legacy)
     {
-        /* Wait 1us after reset (according to manual) */
-        NdisStallExecution(1);
-        E1000ReadUlong(Adapter, E1000_REG_CTRL, &Value);
-
-        if (!(Value & E1000_CTRL_RST))
+        /* Early controllers cannot acknowledge the MMIO reset write. */
+        E1000WriteIoUlong(Adapter, E1000_REG_CTRL, Control | E1000_CTRL_RST);
+    }
+    else
+    {
+        E1000WriteUlong(Adapter, E1000_REG_CTRL, Control | E1000_CTRL_GIO_MASTER_DISABLE);
+        for (Attempt = 0; Attempt < 800; ++Attempt)
         {
-            NDIS_DbgPrint(MAX_TRACE, ("Device is back (%u)\n", ResetAttempts));
-
-            NICDisableInterrupts(Adapter);
-            /* Clear out interrupts (the register is cleared upon read) */
-            E1000ReadUlong(Adapter, E1000_REG_ICR, &Value);
-
-            E1000ReadUlong(Adapter, E1000_REG_CTRL, &Value);
-            Value &= ~(E1000_CTRL_LRST|E1000_CTRL_VME);
-            Value |= (E1000_CTRL_ASDE|E1000_CTRL_SLU);
-            E1000WriteUlong(Adapter, E1000_REG_CTRL, Value);
-
-            return NDIS_STATUS_SUCCESS;
+            E1000ReadUlong(Adapter, E1000_REG_STATUS, &Value);
+            if (!(Value & E1000_STATUS_GIO_MASTER_ENABLE))
+                break;
+            NdisStallExecution(100);
         }
+        if (Value & E1000_STATUS_GIO_MASTER_ENABLE)
+        {
+            E1000WriteUlong(Adapter, E1000_REG_CTRL, Control);
+            goto ResetFailed;
+        }
+        Control &= ~E1000_CTRL_PHY_RST;
+        if (Adapter->Family == E1000Pch)
+        {
+            E1000ReadUlong(Adapter, E1000_REG_FWSM, &Firmware);
+            if (Firmware & E1000_FWSM_RSPCIPHY)
+                Control |= E1000_CTRL_PHY_RST;
+        }
+        E1000WriteUlong(Adapter, E1000_REG_CTRL, Control | E1000_CTRL_RST);
+        /* Allow time for the MAC and NVM autoload before touching CSR space. */
+        NdisMSleep(20000);
     }
 
-    NDIS_DbgPrint(MIN_TRACE, ("Device did not recover\n"));
+    for (Attempt = 0; Attempt < MAX_RESET_ATTEMPTS; ++Attempt)
+    {
+        NdisStallExecution(10);
+        E1000ReadUlong(Adapter, E1000_REG_CTRL, &Control);
+        if (!(Control & E1000_CTRL_RST))
+            break;
+    }
+    if (Control & E1000_CTRL_RST)
+        goto ResetFailed;
+
+    /* A successful software reset clears SWFLAG in hardware. */
+    NICDisableInterrupts(Adapter);
+    E1000ReadUlong(Adapter, E1000_REG_ICR, &Value);
+    Control &= ~(E1000_CTRL_LRST | E1000_CTRL_VME);
+    if (Adapter->Family != E1000Legacy)
+        Control &= ~(E1000_CTRL_GIO_MASTER_DISABLE | E1000_CTRL_PHY_RST);
+    E1000WriteUlong(Adapter, E1000_REG_CTRL, Control | E1000_CTRL_ASDE | E1000_CTRL_SLU);
+    DriverLoaded(Adapter, TRUE);
+    Adapter->Powered = TRUE;
+    return NDIS_STATUS_SUCCESS;
+
+ResetFailed:
+    if (Adapter->Family == E1000Pch)
+    {
+        E1000ReadUlong(Adapter, E1000_REG_EXTCNF_CTRL, &Value);
+        E1000WriteUlong(Adapter, E1000_REG_EXTCNF_CTRL, Value & ~E1000_EXTCNF_SWFLAG);
+    }
     return NDIS_STATUS_FAILURE;
 }
 
@@ -598,7 +703,15 @@ NICEnableTxRx(
     E1000WriteUlong(Adapter, E1000_REG_TADV, 96); // value is in 1.024 of usec
     E1000WriteUlong(Adapter, E1000_REG_TIDV, 16);
 
-    E1000WriteUlong(Adapter, E1000_REG_TCTL, E1000_TCTL_EN | E1000_TCTL_PSP);
+    if (Adapter->Family != E1000Legacy)
+    {
+        E1000ReadUlong(Adapter, E1000_REG_TXDCTL, &Value);
+        E1000WriteUlong(Adapter, E1000_REG_TXDCTL,
+                        (Value & ~E1000_TXDCTL_WTHRESH) | E1000_TXDCTL_WRITEBACK_ONE);
+    }
+    /* Collision threshold 15, full-duplex collision distance 63. */
+    E1000WriteUlong(Adapter, E1000_REG_TCTL,
+                    E1000_TCTL_EN | E1000_TCTL_PSP | (15U << 4) | (63U << 12));
 
     E1000WriteUlong(Adapter, E1000_REG_TIPG, E1000_TIPG_IPGT_DEF | E1000_TIPG_IPGR1_DEF | E1000_TIPG_IPGR2_DEF);
 
@@ -652,6 +765,9 @@ NICDisableTxRx(
     E1000ReadUlong(Adapter, E1000_REG_RCTL, &Value);
     Value &= ~E1000_RCTL_EN;
     E1000WriteUlong(Adapter, E1000_REG_RCTL, Value);
+    DriverLoaded(Adapter, FALSE);
+    E1000ReadUlong(Adapter, E1000_REG_STATUS, &Value);
+    NdisStallExecution(10000);
 
     return NDIS_STATUS_SUCCESS;
 }
@@ -662,59 +778,58 @@ NICGetPermanentMacAddress(
     IN PE1000_ADAPTER Adapter,
     OUT PUCHAR MacAddress)
 {
-    USHORT AddrWord;
-    UINT n;
+    ULONG Low, High, n;
+    USHORT Word;
 
-    NDIS_DbgPrint(MAX_TRACE, ("Called.\n"));
-
-    /* Should we read from RAL/RAH first? */
-    for (n = 0; n < (IEEE_802_ADDR_LENGTH / 2); ++n)
+    if (Adapter->Family == E1000Pch)
     {
-        if (!E1000ReadEeprom(Adapter, (UCHAR)n, &AddrWord))
-            return NDIS_STATUS_FAILURE;
-        Adapter->PermanentMacAddress[n * 2 + 0] = AddrWord & 0xff;
-        Adapter->PermanentMacAddress[n * 2 + 1] = (AddrWord >> 8) & 0xff;
+        /* The integrated LAN NVM is in shared platform flash. */
+        E1000ReadUlong(Adapter, E1000_REG_RAL, &Low);
+        E1000ReadUlong(Adapter, E1000_REG_RAH, &High);
+        if (!(High & E1000_RAH_AV))
+            return NDIS_STATUS_INVALID_DATA;
+        RtlCopyMemory(MacAddress, &Low, 4);
+        RtlCopyMemory(MacAddress + 4, &High, 2);
     }
-
-#if 0
-    NDIS_DbgPrint(MIN_TRACE, ("MAC: %02x:%02x:%02x:%02x:%02x:%02x\n",
-                              Adapter->PermanentMacAddress[0],
-                              Adapter->PermanentMacAddress[1],
-                              Adapter->PermanentMacAddress[2],
-                              Adapter->PermanentMacAddress[3],
-                              Adapter->PermanentMacAddress[4],
-                              Adapter->PermanentMacAddress[5]));
-#endif
+    else
+    {
+        for (n = 0; n < 3; ++n)
+        {
+            if (!E1000ReadEeprom(Adapter, (UCHAR)n, &Word))
+                return NDIS_STATUS_FAILURE;
+            RtlCopyMemory(MacAddress + n * 2, &Word, 2);
+        }
+    }
+    RtlCopyMemory(&Low, MacAddress, 4);
+    High = 0;
+    RtlCopyMemory(&High, MacAddress + 4, 2);
+    if ((Low & 1) || !(Low | High))
+        return NDIS_STATUS_INVALID_DATA;
+    E1000WriteUlong(Adapter, E1000_REG_RAL, Low);
+    E1000WriteUlong(Adapter, E1000_REG_RAH, High | E1000_RAH_AV);
     return NDIS_STATUS_SUCCESS;
 }
 
 NDIS_STATUS
 NTAPI
-NICUpdateMulticastList(
-    IN PE1000_ADAPTER Adapter)
+NICUpdateMulticastList(IN PE1000_ADAPTER Adapter)
 {
-    UINT n;
-    NDIS_DbgPrint(MAX_TRACE, ("Called.\n"));
+    /* Reserve RAR0 for unicast and leave firmware-owned RARs alone.
+     * RCTL.MO=0 selects the high address bits as the hash. */
+    ULONG Table[128] = {0};
+    ULONG Count = Adapter->Family == E1000Pch ? 32 : 128;
+    ULONG n, Hash;
+    PUCHAR Address;
 
-    // FIXME: Use 'Adapter->MulticastListSize'? Check the datasheet
-    for (n = 0; n < MAXIMUM_MULTICAST_ADDRESSES; ++n)
+    for (n = 0; n < Adapter->MulticastListSize; ++n)
     {
-        ULONG Ral = *(ULONG *)Adapter->MulticastList[n].MacAddress;
-        ULONG Rah = *(USHORT *)&Adapter->MulticastList[n].MacAddress[4];
-
-        if (Rah || Ral)
-        {
-            Rah |= E1000_RAH_AV;
-
-            E1000WriteUlong(Adapter, E1000_REG_RAL + (8*n), Ral);
-            E1000WriteUlong(Adapter, E1000_REG_RAH + (8*n), Rah);
-        }
-        else
-        {
-            E1000WriteUlong(Adapter, E1000_REG_RAH + (8*n), 0);
-            E1000WriteUlong(Adapter, E1000_REG_RAL + (8*n), 0);
-        }
+        Address = Adapter->MulticastList[n].MacAddress;
+        Hash = (Address[5] << 8) | Address[4];
+        Hash >>= Count == 32 ? 6 : 4;
+        Table[Hash / 32] |= 1U << (Hash % 32);
     }
+    for (n = 0; n < Count; ++n)
+        E1000WriteUlong(Adapter, E1000_REG_MTA + 4 * n, Table[n]);
 
     return NDIS_STATUS_SUCCESS;
 }
@@ -749,5 +864,5 @@ NICUpdateLinkStatus(
     E1000ReadUlong(Adapter, E1000_REG_STATUS, &DeviceStatus);
     Adapter->MediaState = (DeviceStatus & E1000_STATUS_LU) ? NdisMediaStateConnected : NdisMediaStateDisconnected;
     SpeedIndex = (DeviceStatus & E1000_STATUS_SPEEDMASK) >> E1000_STATUS_SPEEDSHIFT;
-    Adapter->LinkSpeedMbps = SpeedValues[SpeedIndex];
+    Adapter->LinkSpeedMbps = (DeviceStatus & E1000_STATUS_LU) ? SpeedValues[SpeedIndex] : 0;
 }

@@ -10,6 +10,7 @@
 #include "lx.h"
 #include "fileabi.h"
 #include "file.h"
+#include "inet.h"
 #include "tmpfs.h"
 #include "input.h"
 #include "drm.h"
@@ -17,13 +18,8 @@
 
 #define LX_NETLINK 16
 #define LX_KOBJECT_UEVENT 15
-#define LX_STREAM 1
-#define LX_DGRAM 2
 #define LX_SEQPACKET 5
-#define LX_PEEK 2
 #define LX_CTRUNC 8
-#define LX_TRUNC 32
-#define LX_DONTWAIT 64
 #define LX_CMSG_CLOEXEC 0x40000000
 #define LX_RIGHTS_MAX 253
 #define LX_BUFFER_SIZE 212992
@@ -40,17 +36,6 @@ typedef struct
 {
     ULONG Pid, Uid, Gid;
 } LX_CREDENTIAL;
-
-typedef struct
-{
-    PVOID Name;
-    ULONG NameLength;
-    LX_IOVEC *Io;
-    SIZE_T Count;
-    PUCHAR Control;
-    SIZE_T ControlLength;
-    ULONG Flags;
-} LX_MESSAGE;
 
 typedef struct
 {
@@ -579,6 +564,8 @@ CreateSocket(ULONG Domain, ULONG Flags, ULONG Protocol, PLONG Pair)
     ULONG Left, Right;
     LONG Fds[2], Result;
 
+    if (Domain == LX_INET)
+        return Pair ? -95 : LxInetCreate(Flags, Protocol);
     if (Domain == LX_NETLINK)
     {
         if (Pair)
@@ -1135,6 +1122,8 @@ LxSocketEvents(LX_FILE *File, PULONG Available, PULONG Sequence, LX_WAIT_SET *Se
     LX_PACKET Packet;
     LONG Result = 0;
 
+    if (!File->Socket)
+        return LxInetEvents(File, Available, Sequence, Set);
     LxIpcLock();
     Socket = Endpoint(File->Socket, File->Id);
     if (!Socket)
@@ -1406,19 +1395,24 @@ MessageIo(LX_FILE *File, LX_MESSAGE *Message, ULONG Flags, BOOLEAN Write)
             Size += Part;
         }
     }
-    LxIpcLock();
-    Socket = Endpoint(File->Socket, File->Id);
-    if (!Socket)
-        Result = -9;
-    else if (Write && Socket->Local.Family == LX_NETLINK)
-        Result = -95;
-    else if (Write && Length > Limit && Socket->Type != LX_STREAM)
-        Result = -90;
-    else if (Write)
-        Result = SendPacket(File, Socket, Message, Flags, Data, Size);
+    if (!File->Socket)
+        Result = LxInetMessage(File, Message, Flags, Write, Data, min(Length, Limit));
     else
-        Result = ReceivePacket(File, Socket, Message, Flags, Data, min(Length, Limit));
-    LxIpcUnlock();
+    {
+        LxIpcLock();
+        Socket = Endpoint(File->Socket, File->Id);
+        if (!Socket)
+            Result = -9;
+        else if (Write && Socket->Local.Family == LX_NETLINK)
+            Result = -95;
+        else if (Write && Length > Limit && Socket->Type != LX_STREAM)
+            Result = -90;
+        else if (Write)
+            Result = SendPacket(File, Socket, Message, Flags, Data, Size);
+        else
+            Result = ReceivePacket(File, Socket, Message, Flags, Data, min(Length, Limit));
+        LxIpcUnlock();
+    }
     if (Write && Result == -32 && !(Flags & 0x4000))
         LxBrokenPipe();
     if (!Write && Result > 0)
@@ -1604,6 +1598,8 @@ SocketOperation(ULONG Op, ULONG_PTR A, ULONG_PTR B, ULONG_PTR C, ULONG_PTR D, UL
                 Result = -14;
         }
     }
+    else if (!File->Socket)
+        Result = LxInetOperation(File, Op, B, C, D, E);
     else
     {
         LxIpcLock();

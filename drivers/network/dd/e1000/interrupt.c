@@ -48,7 +48,7 @@ MiniportHandleInterrupt(
 {
     ULONG InterruptPending;
     PE1000_ADAPTER Adapter = (PE1000_ADAPTER)MiniportAdapterContext;
-    volatile PE1000_TRANSMIT_DESCRIPTOR TransmitDescriptor;
+    volatile E1000_TRANSMIT_DESCRIPTOR *TransmitDescriptor;
 
     NDIS_DbgPrint(MAX_TRACE, ("Called.\n"));
 
@@ -74,7 +74,7 @@ MiniportHandleInterrupt(
     /* Handling receive interrupts */
     if (InterruptPending & (E1000_IMS_RXDMT0 | E1000_IMS_RXT0))
     {
-        volatile PE1000_RECEIVE_DESCRIPTOR ReceiveDescriptor;
+        volatile E1000_RECEIVE_DESCRIPTOR *ReceiveDescriptor;
         PETH_HEADER EthHeader;
         ULONG BufferOffset;
         BOOLEAN bGotAny = FALSE;
@@ -99,13 +99,12 @@ MiniportHandleInterrupt(
                 break;
             }
 
-            /* Ignoring these flags for now */
-            ReceiveDescriptor->Status &= ~(E1000_RDESC_STATUS_IXSM | E1000_RDESC_STATUS_PIF);
-
-            if (ReceiveDescriptor->Status != (E1000_RDESC_STATUS_EOP | E1000_RDESC_STATUS_DD))
-            {
-                NDIS_DbgPrint(MIN_TRACE, ("Unrecognized ReceiveDescriptor status flag: %u\n", ReceiveDescriptor->Status));
-            }
+            KeMemoryBarrier();
+            if (!(ReceiveDescriptor->Status & E1000_RDESC_STATUS_EOP) ||
+                (ReceiveDescriptor->Errors & 0x97) ||
+                ReceiveDescriptor->Length < sizeof(ETH_HEADER) ||
+                ReceiveDescriptor->Length > Adapter->ReceiveBufferEntrySize)
+                goto NextReceiveDescriptor;
 
             /* Make sure the receive indications are enabled */
             if (!Adapter->PacketFilter)
@@ -139,10 +138,11 @@ NextReceiveDescriptor:
             RxDescTail = CurrRxDesc;
         }
 
+        /* Recycle dropped frames too. */
+        KeMemoryBarrier();
+        E1000WriteUlong(Adapter, E1000_REG_RDT, RxDescTail);
         if (bGotAny)
         {
-            /* Write back new tail value */
-            E1000WriteUlong(Adapter, E1000_REG_RDT, RxDescTail);
 
             NDIS_DbgPrint(MAX_TRACE, ("Rx done (RDH: %u, RDT: %u)\n", RxDescHead, RxDescTail));
 
@@ -153,7 +153,7 @@ NextReceiveDescriptor:
     /* Handling transmit interrupts */
     if (InterruptPending & (E1000_IMS_TXD_LOW | E1000_IMS_TXDW | E1000_IMS_TXQE))
     {
-        PNDIS_PACKET AckPackets[40] = {0};
+        PNDIS_PACKET AckPackets[NUM_TRANSMIT_DESCRIPTORS] = {0};
         ULONG NumPackets = 0, i;
 
         /* Clear out these interrupts */

@@ -12,7 +12,30 @@
 
 #define HW_VENDOR_INTEL     0x8086
 
-#define MAX_RESET_ATTEMPTS  10
+typedef enum
+{
+    E1000Legacy,
+    E1000Pcie,
+    E1000Pch
+} E1000_FAMILY;
+
+#define MAX_RESET_ATTEMPTS  1000
+
+#define E1000_REG_CTRL_EXT          0x0018
+#define E1000_CTRL_EXT_DRV_LOAD     (1U << 28)
+#define E1000_REG_EXTCNF_CTRL       0x0F00
+#define E1000_EXTCNF_SWFLAG         (1U << 5)
+#define E1000_REG_FWSM              0x5B54
+#define E1000_FWSM_RSPCIPHY         (1U << 6)
+#define E1000_CTRL_PHY_RST          (1U << 31)
+#define E1000_CTRL_GIO_MASTER_DISABLE (1U << 2)
+#define E1000_STATUS_GIO_MASTER_ENABLE (1U << 19)
+#define E1000_PCIE_EERD_DONE        (1U << 1)
+#define E1000_PCIE_EERD_ADDR_SHIFT  2
+#define E1000_REG_TXDCTL            0x3828
+#define E1000_TXDCTL_WTHRESH        (0x3FU << 16)
+#define E1000_TXDCTL_WRITEBACK_ONE  (1U << 16)
+#define E1000_REG_MTA               0x5200
 
 #define MAX_PHY_REG_ADDRESS         0x1F
 #define MAX_PHY_READ_ATTEMPTS       1800

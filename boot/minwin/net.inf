@@ -1,0 +1,53 @@
+[AddReg]
+HKLM,"SYSTEM\CurrentControlSet\Services\Ndis","Group",0,"NDIS Wrapper"
+HKLM,"SYSTEM\CurrentControlSet\Services\Ndis","ImagePath",0x20000,"system32\drivers\ndis.sys"
+HKLM,"SYSTEM\CurrentControlSet\Services\Ndis","Start",0x10001,0
+HKLM,"SYSTEM\CurrentControlSet\Services\Ndis","Type",0x10001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\Ndis","ErrorControl",0x10001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\e1000","Group",0,"NDIS"
+HKLM,"SYSTEM\CurrentControlSet\Services\e1000","ImagePath",0x20000,"system32\drivers\e1000.sys"
+HKLM,"SYSTEM\CurrentControlSet\Services\e1000","Start",0x10001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\e1000","Type",0x10001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\e1000","ErrorControl",0x10001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\e1000","DependOnService",0x10000,"Ndis"
+HKLM,"SYSTEM\CurrentControlSet\Services\e1000","BootClassKey",0,"{4D36E972-E325-11CE-BFC1-08002BE10318}\0000"
+HKLM,"SYSTEM\CurrentControlSet\Services\Tdi","Group",0,"TDI"
+HKLM,"SYSTEM\CurrentControlSet\Services\Tdi","ImagePath",0x20000,"system32\drivers\tdi.sys"
+HKLM,"SYSTEM\CurrentControlSet\Services\Tdi","Start",0x10001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\Tdi","Type",0x10001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\Tdi","ErrorControl",0x10001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip","Group",0,"PNP_TDI"
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip","ImagePath",0x20000,"system32\drivers\tcpip.sys"
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip","Start",0x10001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip","Type",0x10001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip","ErrorControl",0x10001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip","DependOnService",0x10000,"Ndis"
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters","DataBasePath",0x20000,"%SystemRoot%\System32\drivers\etc"
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters","Hostname",0,"MinWin"
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters","Domain",0,""
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters","NameServer",0,""
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\PersistentRoutes",,0x10
+
+; Single adapter bootstrap equivalent to the NetCfg installer linkage.
+HKLM,"SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}","Class",0,"Net"
+HKLM,"SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}\0000","DriverDesc",0,"Intel Gigabit Ethernet"
+HKLM,"SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}\0000","NetCfgInstanceId",0,"{44ABFE32-9171-4A6E-A712-5280A59020D1}"
+HKLM,"SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}\0000\Linkage","Export",0,"\Device\{44ABFE32-9171-4A6E-A712-5280A59020D1}"
+HKLM,"SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}\0000\Linkage","RootDevice",0,"{44ABFE32-9171-4A6E-A712-5280A59020D1}"
+HKLM,"SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}\0000\Linkage","UpperBind",0,"Tcpip"
+HKLM,"SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}\{44ABFE32-9171-4A6E-A712-5280A59020D1}\Connection","Name",0,"Ethernet"
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip\Linkage","Bind",0x10000,"\Device\{44ABFE32-9171-4A6E-A712-5280A59020D1}"
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip\Linkage","Export",0x10000,"\Device\Tcpip_{44ABFE32-9171-4A6E-A712-5280A59020D1}"
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{44ABFE32-9171-4A6E-A712-5280A59020D1}","EnableDHCP",0x10001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{44ABFE32-9171-4A6E-A712-5280A59020D1}","IPAddress",0x10000,"0.0.0.0"
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{44ABFE32-9171-4A6E-A712-5280A59020D1}","SubnetMask",0x10000,"0.0.0.0"
+HKLM,"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{44ABFE32-9171-4A6E-A712-5280A59020D1}","DefaultGateway",0x10000,"0.0.0.0"
+
+HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp","Type",0x10001,0x20
+HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp","Start",0x10001,2
+HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp","DependOnService",0x10000,"Tcpip","Afd"
+HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp","ImagePath",0x20000,"%SystemRoot%\system32\svchost.exe -k netsvcs"
+HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp\Parameters","ServiceDll",0x20000,"%SystemRoot%\system32\dhcpcsvc.dll"
+HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp\Parameters\Options",,0x10
+HKLM,"SYSTEM\CurrentControlSet\Services\Dhcp\Configurations",,0x10
+HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Run","MinWin DHCP",0,"mwdhcp.exe"

@@ -55,6 +55,19 @@ DefaultDestDir = 12
 %IntelE1000_108A.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_108A
 %IntelE1000_1099.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_1099
 %IntelE1000_10B5.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_10B5
+%IntelE1000_10D3.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_10D3
+%IntelE1000_10EA.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_10EA
+%IntelE1000_10EB.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_10EB
+%IntelE1000_1502.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_1502
+%IntelE1000_1503.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_1503
+%IntelE1000_153A.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_153A
+%IntelE1000_153B.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_153B
+%IntelE1000_155A.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_155A
+%IntelE1000_1559.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_1559
+%IntelE1000_156F.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_156F
+%IntelE1000_1570.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_1570
+%IntelE1000_15B7.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_15B7
+%IntelE1000_15B8.DeviceDesc% = E1000_Inst.ndi,PCI\VEN_8086&DEV_15B8
 
 ;----------------------------- E1000 DRIVER -----------------------------
 
@@ -91,6 +104,19 @@ ReactOS = "ReactOS Project"
 IntelMfg = "Intel"
 
 ; Localizable
+IntelE1000_10D3.DeviceDesc = "Intel 82574L Gigabit Ethernet Adapter"
+IntelE1000_10EA.DeviceDesc = "Intel 82577LM Gigabit Ethernet Adapter"
+IntelE1000_10EB.DeviceDesc = "Intel 82577LC Gigabit Ethernet Adapter"
+IntelE1000_1502.DeviceDesc = "Intel 82579LM Gigabit Ethernet Adapter"
+IntelE1000_1503.DeviceDesc = "Intel 82579V Gigabit Ethernet Adapter"
+IntelE1000_153A.DeviceDesc = "Intel I217-LM Gigabit Ethernet Adapter"
+IntelE1000_153B.DeviceDesc = "Intel I217-V Gigabit Ethernet Adapter"
+IntelE1000_155A.DeviceDesc = "Intel I218-LM Gigabit Ethernet Adapter"
+IntelE1000_1559.DeviceDesc = "Intel I218-V Gigabit Ethernet Adapter"
+IntelE1000_156F.DeviceDesc = "Intel I219-LM Gigabit Ethernet Adapter"
+IntelE1000_1570.DeviceDesc = "Intel I219-V Gigabit Ethernet Adapter"
+IntelE1000_15B7.DeviceDesc = "Intel I219-LM Gigabit Ethernet Adapter"
+IntelE1000_15B8.DeviceDesc = "Intel I219-V Gigabit Ethernet Adapter"
 IntelE1000_1000.DeviceDesc = "Intel 82542-based PCI Ethernet Adapter"
 IntelE1000_1001.DeviceDesc = "Intel 82543GC Fiber PCI Ethernet Adapter"
 IntelE1000_1004.DeviceDesc = "Intel 82543GC Copper PCI Ethernet Adapter"

@@ -17,7 +17,7 @@ NICTransmitPacket(
     _In_ PHYSICAL_ADDRESS PhysicalAddress,
     _In_ ULONG Length)
 {
-    volatile PE1000_TRANSMIT_DESCRIPTOR TransmitDescriptor;
+    volatile E1000_TRANSMIT_DESCRIPTOR *TransmitDescriptor;
 
     NDIS_DbgPrint(MAX_TRACE, ("Called.\n"));
 
@@ -33,9 +33,10 @@ NICTransmitPacket(
 
     Adapter->CurrentTxDesc = (Adapter->CurrentTxDesc + 1) % NUM_TRANSMIT_DESCRIPTORS;
 
+    KeMemoryBarrier();
     E1000WriteUlong(Adapter, E1000_REG_TDT, Adapter->CurrentTxDesc);
 
-    if (Adapter->CurrentTxDesc == Adapter->LastTxDesc)
+    if ((Adapter->CurrentTxDesc + 1) % NUM_TRANSMIT_DESCRIPTORS == Adapter->LastTxDesc)
     {
         NDIS_DbgPrint(MID_TRACE, ("All TX descriptors are full now\n"));
         Adapter->TxFull = TRUE;
