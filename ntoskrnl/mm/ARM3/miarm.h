@@ -2128,6 +2128,15 @@ MiReserveSystemPtes(
 
 VOID
 NTAPI
+MiReleaseSystemPtesEx(
+    IN PMMPTE StartingPte,
+    IN ULONG NumberOfPtes,
+    IN MMSYSTEM_PTE_POOL_TYPE SystemPtePoolType,
+    IN BOOLEAN AllProcessors
+);
+
+VOID
+NTAPI
 MiReleaseSystemPtes(
     IN PMMPTE StartingPte,
     IN ULONG NumberOfPtes,

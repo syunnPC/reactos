@@ -293,10 +293,10 @@ MmDeleteVirtualMappingEx(
         PointerPte = MiAddressToPte(Address);
         OldPte.u.Long = InterlockedExchangePte(PointerPte, 0);
 
-        KeInvalidateTlbEntry(Address);
-
         if (OldPte.u.Long != 0)
         {
+            KeInvalidateTlbEntry(Address);
+
             /* It must have been present, or not a swap entry */
             ASSERT(OldPte.u.Hard.Valid || !FlagOn(OldPte.u.Long, 0x800));
             if (WasDirty != NULL)

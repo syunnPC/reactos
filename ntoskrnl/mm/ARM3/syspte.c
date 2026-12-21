@@ -260,6 +260,16 @@ MiReleaseSystemPtes(IN PMMPTE StartingPte,
                     IN ULONG NumberOfPtes,
                     IN MMSYSTEM_PTE_POOL_TYPE SystemPtePoolType)
 {
+    MiReleaseSystemPtesEx(StartingPte, NumberOfPtes, SystemPtePoolType, TRUE);
+}
+
+VOID
+NTAPI
+MiReleaseSystemPtesEx(IN PMMPTE StartingPte,
+                      IN ULONG NumberOfPtes,
+                      IN MMSYSTEM_PTE_POOL_TYPE SystemPtePoolType,
+                      IN BOOLEAN AllProcessors)
+{
     KIRQL OldIrql;
     ULONG ClusterSize;
     PMMPTE PreviousPte, NextPte, InsertPte;
@@ -276,7 +286,8 @@ MiReleaseSystemPtes(IN PMMPTE StartingPte,
     //
     RtlZeroMemory(StartingPte, NumberOfPtes * sizeof(MMPTE));
     /* Finish invalidation before the allocator can publish these slots. */
-    KeFlushRangeTb(MiPteToAddress(StartingPte), NumberOfPtes, TRUE, TRUE);
+    ASSERT(AllProcessors || KeGetCurrentIrql() >= DISPATCH_LEVEL);
+    KeFlushRangeTb(MiPteToAddress(StartingPte), NumberOfPtes, AllProcessors, TRUE);
 
     //
     // Acquire the System PTE lock

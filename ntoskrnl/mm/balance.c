@@ -315,15 +315,17 @@ MmRequestPageMemoryConsumer(ULONG Consumer, BOOLEAN CanWait,
 {
     PFN_NUMBER Page;
 
-    /* Delay some requests for the Memory Manager to recover pages (CORE-17624).
-     * FIXME: This is suboptimal.
-     */
-    static INT i = 0;
-    static LARGE_INTEGER TinyTime = {{-1L, -1L}};
-    if (i++ >= 100)
+    /* Wake the balancer only under pressure. A caller may hold a lock
+     * needed for trimming, so never wait for an entire trim pass here. */
+    if (MmAvailablePages < MiMinimumAvailablePages)
     {
-        KeDelayExecutionThread(KernelMode, FALSE, &TinyTime);
-        i = 0;
+        MmRebalanceMemoryConsumers();
+        if (CanWait)
+        {
+            LARGE_INTEGER Delay;
+            Delay.QuadPart = -1;
+            KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+        }
     }
 
     /*

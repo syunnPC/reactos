@@ -588,6 +588,7 @@ MiCopyPfn(
     PMMPFN DestPfn, SrcPfn;
     PVOID DestAddress;
     const VOID* SrcAddress;
+    KIRQL OldIrql;
 
     /* Get the PFNs */
     DestPfn = MiGetPfnEntry(DestPage);
@@ -599,6 +600,10 @@ MiCopyPfn(
     SysPtes = MiReserveSystemPtes(2, SystemPteSpace);
     if (!SysPtes)
         return FALSE;
+
+    /* These temporary addresses never leave this CPU. Keep the thread
+     * here until both translations have been invalidated. */
+    OldIrql = KeRaiseIrqlToDpcLevel();
 
     /* Initialize the destination PTE */
     TempPte = ValidKernelPte;
@@ -638,7 +643,8 @@ MiCopyPfn(
     RtlCopyMemory(DestAddress, SrcAddress, PAGE_SIZE);
 
     /* Now get rid of it */
-    MiReleaseSystemPtes(SysPtes, 2, SystemPteSpace);
+    MiReleaseSystemPtesEx(SysPtes, 2, SystemPteSpace, FALSE);
+    KeLowerIrql(OldIrql);
     return TRUE;
 }
 

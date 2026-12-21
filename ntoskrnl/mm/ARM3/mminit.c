@@ -959,8 +959,8 @@ MiBuildPfnDatabaseFromLoaderBlock(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
                     /* If the page really has no references, mark it as free */
                     if (!Pfn1->u3.e2.ReferenceCount)
                     {
-                        /* Add it to the free list */
-                        Pfn1->u3.e1.CacheAttribute = MiNonCached;
+                        /* Free RAM backs ordinary cached mappings. */
+                        Pfn1->u3.e1.CacheAttribute = MiCached;
                         MiInsertPageInFreeList(PageFrameIndex);
                     }
 

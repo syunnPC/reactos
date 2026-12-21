@@ -631,8 +631,8 @@ MiAddDescriptorToDatabase(
         /* Loop all pages */
         while (PageCount--)
         {
-            /* Add it to the free list */
-            Pfn->u3.e1.CacheAttribute = MI_BOOT_CACHE_ATTRIBUTE;
+            /* Free RAM backs ordinary cached mappings. */
+            Pfn->u3.e1.CacheAttribute = MiCached;
             MiInsertPageInFreeList(BasePage + PageCount);
 
             /* Go to the previous page */
