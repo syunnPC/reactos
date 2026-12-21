@@ -187,6 +187,10 @@ int ros_dbg_log( enum __wine_debug_class cls, struct __wine_debug_channel *chann
     va_list valist;
 
     ret = -1;
+#if !DBG
+    if (cls != __WINE_DBCL_ERR)
+        return ret;
+#endif
     if (__wine_dbg_get_channel_flags(channel) & (1 << cls))
     {
         va_start(valist, format);

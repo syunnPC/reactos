@@ -22,6 +22,13 @@
 #define G6_PIPE_CONF     0x70008
 #define G6_PIPE_FRAME    0x70040
 #define G6_SOURCE        0x6001c
+/* Sandy Bridge PRM, Vol. 3 Part 2, sections 4.6 and 4.7. */
+#define G6_CUR_CTL(p)    (0x70080 + (p) * 0x40)
+#define G6_CUR_BASE(p)   (0x70084 + (p) * 0x40)
+#define G6_CUR_POS(p)    (0x70088 + (p) * 0x40)
+#define G6_CUR_ARGB      0x27
+#define G6_CUR_SIZE      64
+#define G6_CUR_BYTES     (G6_CUR_SIZE * G6_CUR_SIZE * 4)
 #define G6_PLANE         0x70180
 #define G6_LINOFF        0x70184
 #define G6_STRIDE        0x70188
@@ -57,7 +64,7 @@ typedef struct _G6_MODE
 
 typedef struct _G6_STATE
 {
-    ULONG Vga, Plane, Stride, Offset, Tile, Surface, Source, Cursor, CursorBase;
+    ULONG Vga, Plane, Stride, Offset, Tile, Surface, Source, Cursor, CursorBase, CursorPos;
     ULONG Fitter, Position, Size, Pipe, Trans, Tx, Rx, Tu, Port, TransDp;
     ULONG Cpu[6], Pch[6], FdiRatio[4], DpRatio[4];
     ULONG Dpll, Select, Fp0, Fp1, Watermark, LowPower[3];
@@ -73,6 +80,14 @@ typedef enum _G6_GTT_PASS
     G6GttReclaimAny
 } G6_GTT_PASS;
 
+typedef struct _G6_CURSOR
+{
+    ULONG Width, Height;
+    SHORT X, Y;
+    BOOLEAN Enabled;
+    ULONG Image[G6_CUR_SIZE][G6_CUR_SIZE];
+} G6_CURSOR;
+
 typedef struct _G6_DEVICE
 {
     PCWSTR Stage;
@@ -83,7 +98,7 @@ typedef struct _G6_DEVICE
     PHYSICAL_ADDRESS Mmio, Aperture;
     PMDL Pages;
     PULONG SavedPtes;
-    ULONG Address, Length, ApertureSize, StolenSize, StolenBase, ScratchPte;
+    ULONG Address, Length, GttLength, ApertureSize, StolenSize, StolenBase, ScratchPte;
     G6_GTT_PASS GttPass;
     ULONG PteFirst, PteLast, PteIndex, PteWanted, PteRead;
     ULONG Connector, Port, Pipe, Pll, Revision;
@@ -93,6 +108,7 @@ typedef struct _G6_DEVICE
     BOOLEAN HasEdid, PagesInstalled, SharedPll, NativeOwner, Win32Owner, Ready;
     KMUTEX Lock;
     G6_STATE Boot;
+    G6_CURSOR Cursor;
     G6_MODE Modes[G6_MAX_MODES];
     ULONG Count, Current, Previous, Resume;
     PUCHAR Backup;
@@ -104,6 +120,7 @@ VOID G6Write(_In_ PG6_DEVICE Device, _In_ ULONG Register, _In_ ULONG Value);
 VOID G6Delay(_In_ ULONG Microseconds);
 UCHAR G6ReadSequencer(VOID);
 VOID G6WriteSequencer(_In_ UCHAR Value);
+BOOLEAN G6Frame(_In_ PG6_DEVICE Device);
 BOOLEAN G6Wait(_In_ PG6_DEVICE Device, _In_ ULONG Register, _In_ ULONG Mask, _In_ ULONG Value, _In_ ULONG Timeout);
 BOOLEAN G6Discover(_Inout_ PG6_DEVICE Device);
 BOOLEAN G6Connected(_In_ PG6_DEVICE Device);

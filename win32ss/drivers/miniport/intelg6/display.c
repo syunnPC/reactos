@@ -33,7 +33,7 @@ G6Wait(_In_ PG6_DEVICE Device, _In_ ULONG Register, _In_ ULONG Mask, _In_ ULONG 
     return FALSE;
 }
 
-static BOOLEAN
+BOOLEAN
 G6Frame(_In_ PG6_DEVICE Device)
 {
     ULONG Register = G6_PIPE_FRAME + Device->Pipe * 4096;
@@ -67,7 +67,7 @@ G6Pte(_In_ ULONGLONG Physical)
 static VOID
 G6FlushGtt(_In_ PG6_DEVICE Device)
 {
-    G6Read(Device, G6_GGTT + ((Device->Address + Device->Length) >> 10) - 4);
+    G6Read(Device, G6_GGTT + ((Device->Address + Device->GttLength) >> 10) - 4);
     G6Write(Device, 0x101008, 1);
     G6Read(Device, 0x101008);
 }
@@ -79,7 +79,7 @@ G6UnmapPages(_Inout_ PG6_DEVICE Device)
 
     if (!Device->PagesInstalled)
         return;
-    for (Offset = 0; Offset < Device->Length; Offset += PAGE_SIZE)
+    for (Offset = 0; Offset < Device->GttLength; Offset += PAGE_SIZE)
         G6Write(Device, G6_GGTT + ((Device->Address + Offset) >> 10), Device->SavedPtes[Offset >> 12]);
     G6FlushGtt(Device);
     Device->PagesInstalled = FALSE;
@@ -91,13 +91,25 @@ typedef struct _G6_RANGE
 } G6_RANGE;
 
 static VOID
-G6PlaneRanges(_In_ PG6_DEVICE Device, _Out_writes_(2) G6_RANGE *Planes)
+G6PlaneRanges(_In_ PG6_DEVICE Device, _Out_writes_(4) G6_RANGE *Planes)
 {
     ULONG Pipe, Base;
     ULONGLONG Bytes;
 
     for (Pipe = 0; Pipe < 2; ++Pipe)
     {
+        /* Protect the firmware cursor even on the other pipe. Reserve
+         * the largest supported cursor size for any active format. */
+        Planes[2 + Pipe].Start = Planes[2 + Pipe].End = 0;
+        if (G6Read(Device, G6_CUR_CTL(Pipe)) & 0x27)
+        {
+            Base = G6Read(Device, G6_CUR_BASE(Pipe)) & ~0xfffu;
+            if (Base < Device->ApertureSize)
+            {
+                Planes[2 + Pipe].Start = Base;
+                Planes[2 + Pipe].End = Base + 256 * 256 * 4;
+            }
+        }
         Base = Pipe * 4096;
         Planes[Pipe].Start = Planes[Pipe].End = 0;
         if (!(G6Read(Device, G6_PLANE + Base) & G6_ENABLE))
@@ -112,10 +124,14 @@ G6PlaneRanges(_In_ PG6_DEVICE Device, _Out_writes_(2) G6_RANGE *Planes)
 }
 
 static BOOLEAN
-G6OverlapsPlane(_In_reads_(2) const G6_RANGE *Planes, _In_ ULONG Start, _In_ ULONG End)
+G6OverlapsPlane(_In_reads_(4) const G6_RANGE *Planes, _In_ ULONG Start, _In_ ULONG End)
 {
-    return (Start < Planes[0].End && End > Planes[0].Start) ||
-           (Start < Planes[1].End && End > Planes[1].Start);
+    ULONG Index;
+
+    for (Index = 0; Index < 4; ++Index)
+        if (Start < Planes[Index].End && End > Planes[Index].Start)
+            return TRUE;
+    return FALSE;
 }
 
 static BOOLEAN
@@ -131,9 +147,9 @@ G6StolenPte(_In_ PG6_DEVICE Device, _In_ ULONG Entry)
 BOOLEAN
 G6InstallPages(_Inout_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages)
 {
-    G6_RANGE Planes[2];
+    G6_RANGE Planes[4];
     ULONG Base = G6_GGTT + (Device->Address >> 10);
-    ULONG Count = Device->Length / PAGE_SIZE, Index, Entry, Want;
+    ULONG Count = Device->GttLength / PAGE_SIZE, Index, Entry, Want;
 
     if (Device->PagesInstalled)
         return TRUE;
@@ -143,8 +159,8 @@ G6InstallPages(_Inout_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages)
     Device->PteWanted = Device->PteRead = 0;
     G6PlaneRanges(Device, Planes);
     if (!Count || Device->Address < max(0x100000u, Device->StolenSize) ||
-        Device->Address + Device->Length > Device->ApertureSize - PAGE_SIZE ||
-        G6OverlapsPlane(Planes, Device->Address, Device->Address + Device->Length))
+        Device->Address + Device->GttLength > Device->ApertureSize - PAGE_SIZE ||
+        G6OverlapsPlane(Planes, Device->Address, Device->Address + Device->GttLength))
         return FALSE;
 
     for (Index = 0; Index < Count; ++Index)
@@ -181,7 +197,7 @@ G6InstallPages(_Inout_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages)
 BOOLEAN
 G6MapPages(_Inout_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages)
 {
-    G6_RANGE Planes[2];
+    G6_RANGE Planes[4];
     ULONG Floor = max(0x100000u, Device->StolenSize);
     ULONG Guard = Device->ApertureSize - PAGE_SIZE;
     ULONG Offset, Run, Entry, Scratch, Pipe;
@@ -193,7 +209,7 @@ G6MapPages(_Inout_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages)
     G6PlaneRanges(Device, Planes);
     Device->PteFirst = G6Read(Device, G6_GGTT + (Floor >> 10));
     Device->PteLast = Scratch = G6Read(Device, G6_GGTT + (Guard >> 10));
-    for (Pipe = 0; Pipe < 2; ++Pipe)
+    for (Pipe = 0; Pipe < RTL_NUMBER_OF(Planes); ++Pipe)
         if (Planes[Pipe].End > Planes[Pipe].Start &&
             G6Read(Device, G6_GGTT + (Planes[Pipe].Start >> 10)) == Scratch)
             Scratch = 0;
@@ -205,6 +221,10 @@ G6MapPages(_Inout_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages)
     {
         if (Pass == G6GttScratch && !(Scratch & 1))
             continue;
+        /* Only holes and scratch entries may back the optional cursor.
+         * Keep the original scanout-only fallback on a crowded aperture. */
+        if (Pass == G6GttReclaim)
+            Device->GttLength = Device->Length;
         Device->GttPass = Pass;
         Run = 0;
         for (Offset = Guard; Offset > Floor; )
@@ -220,7 +240,7 @@ G6MapPages(_Inout_ PG6_DEVICE Device, _In_ PPFN_NUMBER Pages)
                 continue;
             }
             Run += PAGE_SIZE;
-            if (Run == Device->Length)
+            if (Run == Device->GttLength)
             {
                 Device->Address = Offset;
                 Device->ScratchPte = Scratch;
@@ -243,8 +263,9 @@ G6Save(_In_ PG6_DEVICE Device, _Out_ G6_STATE *State)
     State->Offset = G6Read(Device, G6_LINOFF + Pipe);
     State->Tile = G6Read(Device, G6_TILEOFF + Pipe);
     State->Surface = G6Read(Device, G6_SURFACE + Pipe);
-    State->Cursor = G6Read(Device, 0x70080 + Device->Pipe * 0x40);
-    State->CursorBase = G6Read(Device, 0x70084 + Device->Pipe * 0x40);
+    State->Cursor = G6Read(Device, G6_CUR_CTL(Device->Pipe));
+    State->CursorPos = G6Read(Device, G6_CUR_POS(Device->Pipe));
+    State->CursorBase = G6Read(Device, G6_CUR_BASE(Device->Pipe));
     State->Source = G6Read(Device, G6_SOURCE + Pipe);
     State->Fitter = G6Read(Device, G6_PF_CTL + Fitter);
     State->Position = G6Read(Device, G6_PF_POS + Fitter);
@@ -534,7 +555,7 @@ G6Prepare(_In_ PG6_DEVICE Device, _In_ ULONG Index, _Out_ G6_STATE *State)
     *State = Device->Boot;
     State->Vga |= G6_ENABLE;
     State->Plane = G6_ENABLE | (6 << 26);
-    State->Cursor = State->CursorBase = 0;
+    State->Cursor = State->CursorBase = State->CursorPos = 0;
     State->Surface = Device->Address;
     State->Offset = State->Tile = 0;
     State->Stride = G6Stride(X);
@@ -602,8 +623,9 @@ G6Plane(_In_ PG6_DEVICE Device, _In_ const G6_STATE *State)
     G6Write(Device, G6_TILEOFF + Offset, State->Tile);
     G6Write(Device, G6_SURFACE + Offset, State->Surface);
     G6Read(Device, G6_SURFACE + Offset);
-    G6Write(Device, 0x70080 + Device->Pipe * 0x40, State->Cursor);
-    G6Write(Device, 0x70084 + Device->Pipe * 0x40, State->CursorBase);
+    G6Write(Device, G6_CUR_CTL(Device->Pipe), State->Cursor);
+    G6Write(Device, G6_CUR_POS(Device->Pipe), State->CursorPos);
+    G6Write(Device, G6_CUR_BASE(Device->Pipe), State->CursorBase);
     if (!(State->Vga & G6_ENABLE))
     {
         G6Write(Device, G6_VGA, State->Vga);
@@ -641,8 +663,8 @@ G6Disable(_In_ PG6_DEVICE Device, _In_ BOOLEAN Recovering)
         G6Write(Device, G6_VGA, Value | G6_ENABLE);
         G6Read(Device, G6_VGA);
     }
-    G6Write(Device, 0x70080 + Device->Pipe * 0x40, 0);
-    G6Write(Device, 0x70084 + Device->Pipe * 0x40, 0);
+    G6Write(Device, G6_CUR_CTL(Device->Pipe), 0);
+    G6Write(Device, G6_CUR_BASE(Device->Pipe), 0);
     G6Write(Device, G6_PLANE + Pipe, G6Read(Device, G6_PLANE + Pipe) & ~G6_ENABLE);
     G6Write(Device, G6_SURFACE + Pipe, G6Read(Device, G6_SURFACE + Pipe));
     Value = G6Read(Device, G6_PIPE_CONF + Pipe);

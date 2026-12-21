@@ -114,49 +114,26 @@ DIB_32BPP_BitBltSrcCopy(PBLTINFO BltInfo)
   switch (BltInfo->SourceSurface->iBitmapFormat)
   {
   case BMF_1BPP:
-    DPRINT("1BPP Case Selected with DestRect Width of '%d'.\n",
-           DestWidth);
+  {
+    ULONG Colors[2];
+    LONG Step = bLeftToRight ? -1 : 1;
 
-    if (bLeftToRight || bTopToBottom)
-    DPRINT("bLeftToRight is '%d' and bTopToBottom is '%d'.\n", bLeftToRight, bTopToBottom);
+    Colors[0] = XLATEOBJ_iXlate(BltInfo->XlateSourceToDest, 0);
+    Colors[1] = XLATEOBJ_iXlate(BltInfo->XlateSourceToDest, 1);
+    sy = BltInfo->SourcePoint.y + (bTopToBottom ? DestHeight - 1 : 0);
 
-    sx = BltInfo->SourcePoint.x;
-
-    /* This sets sy to the top line */
-    sy = BltInfo->SourcePoint.y;
-
-    if (bTopToBottom)
+    for (j = 0; j < DestHeight; ++j)
     {
-      /* This sets sy to the bottom line */
-      sy += BltInfo->SourceSurface->lDelta * (DestHeight - 1);
-    }
+      SourceLine = (PBYTE)BltInfo->SourceSurface->pvScan0 + sy * BltInfo->SourceSurface->lDelta;
+      Dest32 = (PDWORD)(DestBits + j * BltInfo->DestSurface->lDelta);
+      sx = BltInfo->SourcePoint.x + (bLeftToRight ? DestWidth - 1 : 0);
+      for (i = 0; i < DestWidth; ++i, sx += Step)
+        Dest32[i] = Colors[(SourceLine[sx >> 3] >> (7 - (sx & 7))) & 1];
 
-    for (j=BltInfo->DestRect.top; j<BltInfo->DestRect.bottom; j++)
-    {
-      sx = BltInfo->SourcePoint.x;
-
-      if (bLeftToRight)
-      {
-        /* This sets the sx to the rightmost pixel */
-        sx += (DestWidth - 1);
-      }
-
-      for (i = BltInfo->DestRect.left; i < BltInfo->DestRect.right; i++)
-      {
-        if (DIB_1BPP_GetPixel(BltInfo->SourceSurface, sx, sy) == 0)
-        {
-          DIB_32BPP_PutPixel(BltInfo->DestSurface, i, j, XLATEOBJ_iXlate(BltInfo->XlateSourceToDest, 0));
-        }
-        else
-        {
-          DIB_32BPP_PutPixel(BltInfo->DestSurface, i, j, XLATEOBJ_iXlate(BltInfo->XlateSourceToDest, 1));
-        }
-
-        DEC_OR_INC(sx, bLeftToRight, 1);
-      }
       DEC_OR_INC(sy, bTopToBottom, 1);
     }
     break;
+  }
 
   case BMF_4BPP:
     DPRINT("4BPP Case Selected with DestRect Width of '%d'.\n",
@@ -382,46 +359,41 @@ DIB_32BPP_BitBltSrcCopy(PBLTINFO BltInfo)
       blDeltaAdjustDone = TRUE;
     }
 
-    /* This tests for whether we can use simplified/quicker code below.
-     * It works for increasing source and destination areas only and there is no overlap and no flip.
-     */
-    if ((BltInfo->XlateSourceToDest == NULL ||
-      (BltInfo->XlateSourceToDest->flXlate & XO_TRIVIAL) != 0) &&
-      (!bTopToBottom && !bLeftToRight))
+    if ((!BltInfo->XlateSourceToDest || (BltInfo->XlateSourceToDest->flXlate & XO_TRIVIAL)) &&
+        !bTopToBottom && !bLeftToRight)
     {
-      DPRINT("XO_TRIVIAL is TRUE.\n");
+      LONG SrcStride = BltInfo->SourceSurface->lDelta;
+      LONG DstStride = BltInfo->DestSurface->lDelta;
+      SIZE_T RowBytes = (SIZE_T)DestWidth * sizeof(ULONG);
 
-      if (BltInfo->DestRect.top < BltInfo->SourcePoint.y)
+      if (!DestWidth || !DestHeight)
+        return TRUE;
+
+      SourceBits = (PBYTE)BltInfo->SourceSurface->pvScan0 +
+                   BltInfo->SourcePoint.y * SrcStride + 4 * BltInfo->SourcePoint.x;
+
+      /* A tightly packed rectangle can move as one overlapping range. */
+      if (SrcStride == DstStride && RowBytes == (SIZE_T)abs(SrcStride))
       {
-        /* SourceBits points to top-left pixel for lDelta < 0 and bottom-left for lDelta > 0 */
-        SourceBits = (PBYTE)BltInfo->SourceSurface->pvScan0
-          + (BltInfo->SourcePoint.y * BltInfo->SourceSurface->lDelta)
-          + 4 * BltInfo->SourcePoint.x;
-        for (j = BltInfo->DestRect.top; j < BltInfo->DestRect.bottom; j++)
+        if (SrcStride < 0)
         {
-          RtlMoveMemory(DestBits, SourceBits, 4 * DestWidth);
-          SourceBits += BltInfo->SourceSurface->lDelta;
-          DestBits += BltInfo->DestSurface->lDelta;
+          SourceBits += (DestHeight - 1) * SrcStride;
+          DestBits += (DestHeight - 1) * DstStride;
         }
+        RtlMoveMemory(DestBits, SourceBits, RowBytes * DestHeight);
+        return TRUE;
       }
-      else
+
+      /* Copy lower rows first when scrolling down, for either pitch sign. */
+      if (BltInfo->DestRect.top > BltInfo->SourcePoint.y)
       {
-        /* SourceBits points to bottom-left pixel for lDelta < 0 and top-left for lDelta > 0 */
-        SourceBits = (PBYTE)BltInfo->SourceSurface->pvScan0
-          + ((BltInfo->SourcePoint.y
-          + DestHeight - 1) * BltInfo->SourceSurface->lDelta)
-          + 4 * BltInfo->SourcePoint.x;
-        /* SourceBits points to bottom-left pixel for lDelta < 0 and top-left for lDelta > 0 */
-        DestBits = (PBYTE)BltInfo->DestSurface->pvScan0
-          + ((BltInfo->DestRect.bottom - 1) * BltInfo->DestSurface->lDelta)
-          + 4 * BltInfo->DestRect.left;
-        for (j = BltInfo->DestRect.bottom - 1; BltInfo->DestRect.top <= j; j--)
-        {
-          RtlMoveMemory(DestBits, SourceBits, 4 * DestWidth);
-          SourceBits -= BltInfo->SourceSurface->lDelta;
-          DestBits -= BltInfo->DestSurface->lDelta;
-        }
+        SourceBits += (DestHeight - 1) * SrcStride;
+        DestBits += (DestHeight - 1) * DstStride;
+        SrcStride = -SrcStride;
+        DstStride = -DstStride;
       }
+      for (j = 0; j < DestHeight; ++j)
+        RtlMoveMemory(DestBits + j * DstStride, SourceBits + j * SrcStride, RowBytes);
     }
     else
     {
@@ -743,20 +715,45 @@ DIB_32BPP_TransparentBlt(SURFOBJ *DestSurf, SURFOBJ *SourceSurf,
   return TRUE;
 }
 
-typedef union {
-  ULONG ul;
-  struct {
-    UCHAR red;
-    UCHAR green;
-    UCHAR blue;
-    UCHAR alpha;
-  } col;
-} NICEPIXEL32;
+/* Each 16-bit lane holds one component and its product by an 8-bit alpha. */
+#define CHANNEL_MASK 0x00ff00ff00ff00ffULL
+#define CHANNEL_ONE  0x0001000100010001ULL
 
-static __inline UCHAR
-Clamp8(ULONG val)
+static __inline ULONGLONG
+ExpandPixel(ULONG Pixel)
 {
-  return (val > 255) ? 255 : (UCHAR)val;
+  return (Pixel | ((ULONGLONG)Pixel << 24)) & CHANNEL_MASK;
+}
+
+static __inline ULONGLONG
+ScalePixel(ULONGLONG Pixel, ULONG Alpha)
+{
+  ULONGLONG Product = Pixel * Alpha;
+
+  /* floor(n / 255) = (n + 1 + (n >> 8)) >> 8 for 0 <= n <= 255^2. */
+  return ((Product + CHANNEL_ONE + ((Product >> 8) & CHANNEL_MASK)) >> 8) & CHANNEL_MASK;
+}
+
+static __inline ULONG
+BlendPixel(ULONG Dest, ULONG Source, ULONG Constant, BOOL PerPixel)
+{
+  ULONGLONG Src = ExpandPixel(Source);
+  ULONGLONG Sum;
+  ULONG Alpha;
+
+  if (Constant != 255)
+    Src = ScalePixel(Src, Constant);
+  Alpha = PerPixel ? (ULONG)(Src >> 48) : Constant;
+  Sum = Src + ScalePixel(ExpandPixel(Dest), 255 - Alpha);
+
+  /* Saturate even malformed, non-premultiplied source pixels. */
+  if (PerPixel)
+  {
+    Sum |= ((Sum >> 8) & CHANNEL_ONE) * 255;
+    Sum &= CHANNEL_MASK;
+  }
+
+  return (ULONG)Sum | (ULONG)(Sum >> 24);
 }
 
 BOOLEAN
@@ -767,8 +764,10 @@ DIB_32BPP_AlphaBlend(SURFOBJ* Dest, SURFOBJ* Source, RECTL* DestRect,
   INT Rows, Cols, SrcX, SrcY;
   register PULONG Dst;
   BLENDFUNCTION BlendFunc;
-  register NICEPIXEL32 DstPixel, SrcPixel;
-  UCHAR Alpha, SrcBpp;
+  ULONG Color;
+  BOOL PerPixel, Direct;
+  LONG Width, Height;
+  UCHAR SrcBpp;
 
   DPRINT("DIB_32BPP_AlphaBlend: SourceRect: (%d,%d)-(%d,%d), DestRect: (%d,%d)-(%d,%d)\n",
     SourceRect->left, SourceRect->top, SourceRect->right, SourceRect->bottom,
@@ -797,40 +796,54 @@ DIB_32BPP_AlphaBlend(SURFOBJ* Dest, SURFOBJ* Source, RECTL* DestRect,
     return FALSE;
   }
 
-  Dst = (PULONG)((ULONG_PTR)Dest->pvScan0 + (DestRect->top * Dest->lDelta) +
-    (DestRect->left << 2));
+  Width = DestRect->right - DestRect->left;
+  Height = DestRect->bottom - DestRect->top;
+  if (Width <= 0 || Height <= 0 || !BlendFunc.SourceConstantAlpha)
+    return TRUE;
+
   SrcBpp = BitsPerFormat(Source->iBitmapFormat);
+  PerPixel = (BlendFunc.AlphaFormat & AC_SRC_ALPHA) != 0;
+  Direct = Source->iBitmapFormat == BMF_32BPP &&
+           (!ColorTranslation || (ColorTranslation->flXlate & XO_TRIVIAL)) &&
+           Width == SourceRect->right - SourceRect->left &&
+           Height == SourceRect->bottom - SourceRect->top;
 
-  Rows = 0;
-   SrcY = SourceRect->top;
-   while (++Rows <= DestRect->bottom - DestRect->top)
+  for (Rows = 0; Rows < Height; ++Rows)
   {
-    Cols = 0;
-    SrcX = SourceRect->left;
-    while (++Cols <= DestRect->right - DestRect->left)
+    Dst = (PULONG)((PBYTE)Dest->pvScan0 + (DestRect->top + Rows) * Dest->lDelta) + DestRect->left;
+    if (Direct)
     {
-      SrcPixel.ul = DIB_GetSource(Source, SrcX, SrcY, ColorTranslation);
-      SrcPixel.col.red = (SrcPixel.col.red * BlendFunc.SourceConstantAlpha) / 255;
-      SrcPixel.col.green = (SrcPixel.col.green * BlendFunc.SourceConstantAlpha)  / 255;
-      SrcPixel.col.blue = (SrcPixel.col.blue * BlendFunc.SourceConstantAlpha) / 255;
-      SrcPixel.col.alpha = (32 == SrcBpp) ?
-                        (SrcPixel.col.alpha * BlendFunc.SourceConstantAlpha) / 255 :
-                        BlendFunc.SourceConstantAlpha ;
+      PULONG Src = (PULONG)((PBYTE)Source->pvScan0 +
+                   (SourceRect->top + Rows) * Source->lDelta) + SourceRect->left;
 
-      Alpha = ((BlendFunc.AlphaFormat & AC_SRC_ALPHA) != 0) ?
-           SrcPixel.col.alpha : BlendFunc.SourceConstantAlpha ;
-
-      DstPixel.ul = *Dst;
-      DstPixel.col.red = Clamp8((DstPixel.col.red * (255 - Alpha)) / 255 + SrcPixel.col.red) ;
-      DstPixel.col.green = Clamp8((DstPixel.col.green * (255 - Alpha)) / 255 + SrcPixel.col.green) ;
-      DstPixel.col.blue = Clamp8((DstPixel.col.blue * (255 - Alpha)) / 255 + SrcPixel.col.blue) ;
-      DstPixel.col.alpha = Clamp8((DstPixel.col.alpha * (255 - Alpha)) / 255 + SrcPixel.col.alpha) ;
-      *Dst++ = DstPixel.ul;
-      SrcX = SourceRect->left + (Cols*(SourceRect->right - SourceRect->left))/(DestRect->right - DestRect->left);
+      if (PerPixel && BlendFunc.SourceConstantAlpha == 255)
+      {
+        for (Cols = 0; Cols < Width; ++Cols)
+        {
+          Color = Src[Cols];
+          if (Color >= 0xff000000)
+            Dst[Cols] = Color;
+          else if (Color)
+            Dst[Cols] = BlendPixel(Dst[Cols], Color, 255, TRUE);
+        }
+      }
+      else
+      {
+        for (Cols = 0; Cols < Width; ++Cols)
+          Dst[Cols] = BlendPixel(Dst[Cols], Src[Cols], BlendFunc.SourceConstantAlpha, PerPixel);
+      }
+      continue;
     }
-    Dst = (PULONG)((ULONG_PTR)Dest->pvScan0 + ((DestRect->top + Rows) * Dest->lDelta) +
-                (DestRect->left << 2));
-    SrcY = SourceRect->top + (Rows*(SourceRect->bottom - SourceRect->top))/(DestRect->bottom - DestRect->top);
+
+    SrcY = SourceRect->top + Rows * (SourceRect->bottom - SourceRect->top) / Height;
+    for (Cols = 0; Cols < Width; ++Cols)
+    {
+      SrcX = SourceRect->left + Cols * (SourceRect->right - SourceRect->left) / Width;
+      Color = DIB_GetSource(Source, SrcX, SrcY, ColorTranslation);
+      if (SrcBpp != 32)
+        Color |= 0xff000000;
+      Dst[Cols] = BlendPixel(Dst[Cols], Color, BlendFunc.SourceConstantAlpha, PerPixel);
+    }
   }
 
   return TRUE;

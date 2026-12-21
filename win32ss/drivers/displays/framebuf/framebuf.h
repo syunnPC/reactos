@@ -28,8 +28,6 @@
 #include <winioctl.h>
 #include <ntddvdeo.h>
 
-//#define EXPERIMENTAL_MOUSE_CURSOR_SUPPORT
-
 typedef struct _PDEV
 {
    HANDLE hDriver;
@@ -51,14 +49,8 @@ typedef struct _PDEV
    HPALETTE DefaultPalette;
    PALETTEENTRY *PaletteEntries;
 
-#ifdef EXPERIMENTAL_MOUSE_CURSOR_SUPPORT
-   VIDEO_POINTER_ATTRIBUTES PointerAttributes;
-   XLATEOBJ *PointerXlateObject;
-   HSURF PointerColorSurface;
-   HSURF PointerMaskSurface;
-   HSURF PointerSaveSurface;
+   PVIDEO_POINTER_ATTRIBUTES Pointer;
    POINTL PointerHotSpot;
-#endif
 
    /* DirectX Support */
    DWORD iDitherFormat;
@@ -74,8 +66,12 @@ typedef struct _PDEV
 #define ALLOC_TAG	'FUBF'
 
 
+VOID IntEnablePointer(PPDEV ppdev);
+VOID IntDisablePointer(PPDEV ppdev);
+BOOL IntRestorePointer(PPDEV ppdev);
+
 VOID
-IntFlushRect(PPDEV ppdev, const RECTL *prcl, const CLIPOBJ *pco);
+IntFlushRect(PPDEV ppdev, const RECTL *prcl, CLIPOBJ *pco);
 
 BOOL APIENTRY
 DrvEnableDirectDraw(

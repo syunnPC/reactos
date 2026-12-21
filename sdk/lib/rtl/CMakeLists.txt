@@ -198,3 +198,8 @@ target_compile_definitions(rtl_vista PRIVATE _WIN32_WINNT=0x600)
 add_pch(rtl_vista rtl_vista.h SOURCE_VISTA)
 add_dependencies(rtl_vista psdk)
 target_link_libraries(rtl_vista PRIVATE pseh)
+
+if(NOT DBG)
+    target_compile_definitions(rtl PRIVATE WINE_NO_TRACE_MSGS WINE_NO_DEBUG_MSGS)
+    target_compile_definitions(rtl_vista PRIVATE WINE_NO_TRACE_MSGS WINE_NO_DEBUG_MSGS)
+endif()

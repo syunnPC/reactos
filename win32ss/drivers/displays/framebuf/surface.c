@@ -35,18 +35,21 @@ IntCopyToScreen(PBYTE Dest, const BYTE *Src, SIZE_T Length)
 #if defined(_M_AMD64) || defined(_M_IX86)
    SIZE_T Count;
 
-   /* The vertical edges of a focus rectangle are one pixel wide. Don't
-    * split each aligned 32-bit pixel into four separate aperture writes. */
-   if (Length == sizeof(ULONG) && !(((ULONG_PTR)Dest | (ULONG_PTR)Src) & 3))
-   {
-      *(volatile ULONG *)Dest = *(const ULONG *)Src;
-      return;
-   }
-
+   /* Keep narrow 32bpp edges and the alignment prefix pixel-sized. */
    while (Length && ((ULONG_PTR)Dest & (sizeof(ULONG_PTR) - 1)))
    {
-      *Dest++ = *Src++;
-      --Length;
+      if (Length >= 4 && !(((ULONG_PTR)Dest | (ULONG_PTR)Src) & 3))
+      {
+         *(volatile ULONG *)Dest = *(const ULONG *)Src;
+         Dest += 4;
+         Src += 4;
+         Length -= 4;
+      }
+      else
+      {
+         *(volatile BYTE *)Dest++ = *Src++;
+         --Length;
+      }
    }
 
    Count = Length / sizeof(ULONG_PTR);
@@ -61,8 +64,17 @@ IntCopyToScreen(PBYTE Dest, const BYTE *Src, SIZE_T Length)
       Src += Count * sizeof(ULONG_PTR);
       Length %= sizeof(ULONG_PTR);
    }
+#ifdef _M_AMD64
+   if (Length >= 4 && !((ULONG_PTR)Src & 3))
+   {
+      *(volatile ULONG *)Dest = *(const ULONG *)Src;
+      Dest += 4;
+      Src += 4;
+      Length -= 4;
+   }
+#endif
    while (Length--)
-      *Dest++ = *Src++;
+      *(volatile BYTE *)Dest++ = *Src++;
 #else
    /* Strict-alignment targets may use wide accesses only on aligned rows. */
    if (!(((ULONG_PTR)Dest | (ULONG_PTR)Src) & 7))
@@ -80,28 +92,14 @@ IntCopyToScreen(PBYTE Dest, const BYTE *Src, SIZE_T Length)
 #endif
 }
 
-VOID
-IntFlushRect(PPDEV ppdev, const RECTL *prcl, const CLIPOBJ *pco)
+static VOID
+IntFlushBounds(PPDEV ppdev, LONG x1, LONG y1, LONG x2, LONG y2)
 {
    SURFOBJ *pso = ppdev->pShadowSurf;
-   LONG x1, x2, y1, y2, y;
+   LONG y;
    SIZE_T Offset, Length;
    PBYTE Dest, Src;
    ULONG PixelSize = ppdev->BitsPerPixel / 8;
-
-   x1 = max(0, min(prcl->left, prcl->right));
-   y1 = max(0, min(prcl->top, prcl->bottom));
-   x2 = min((LONG)ppdev->ScreenWidth, max(prcl->left, prcl->right));
-   y2 = min((LONG)ppdev->ScreenHeight, max(prcl->top, prcl->bottom));
-
-   /* A trivial clip object need not have initialized bounds. */
-   if (pco && pco->iDComplexity != DC_TRIVIAL)
-   {
-      x1 = max(x1, pco->rclBounds.left);
-      y1 = max(y1, pco->rclBounds.top);
-      x2 = min(x2, pco->rclBounds.right);
-      y2 = min(y2, pco->rclBounds.bottom);
-   }
 
    if (x1 >= x2 || y1 >= y2)
       return;
@@ -123,6 +121,58 @@ IntFlushRect(PPDEV ppdev, const RECTL *prcl, const CLIPOBJ *pco)
       Dest += ppdev->ScreenDelta;
       Src += pso->lDelta;
    }
+}
+
+VOID
+IntFlushRect(PPDEV ppdev, const RECTL *prcl, CLIPOBJ *pco)
+{
+   LONG x1, x2, y1, y2;
+
+   x1 = max(0, min(prcl->left, prcl->right));
+   y1 = max(0, min(prcl->top, prcl->bottom));
+   x2 = min((LONG)ppdev->ScreenWidth, max(prcl->left, prcl->right));
+   y2 = min((LONG)ppdev->ScreenHeight, max(prcl->top, prcl->bottom));
+
+   /* A trivial clip object need not have initialized bounds. */
+   if (pco && pco->iDComplexity != DC_TRIVIAL)
+   {
+      x1 = max(x1, pco->rclBounds.left);
+      y1 = max(y1, pco->rclBounds.top);
+      x2 = min(x2, pco->rclBounds.right);
+      y2 = min(y2, pco->rclBounds.bottom);
+   }
+
+   if (x1 >= x2 || y1 >= y2)
+      return;
+
+   if (pco && pco->iDComplexity == DC_COMPLEX)
+   {
+      struct
+      {
+         ULONG Count;
+         RECTL Rects[16];
+      } Batch;
+      ULONG i;
+      BOOL More;
+
+      /* Restart enumeration after Eng* and intersect each visible span
+       * with the dirty rectangle, which can be smaller than the clip. */
+      CLIPOBJ_cEnumStart(pco, FALSE, CT_RECTANGLES, CD_ANY, 0);
+      do
+      {
+         Batch.Count = 0;
+         More = CLIPOBJ_bEnum(pco, sizeof(Batch), &Batch.Count);
+         for (i = 0; i < Batch.Count; ++i)
+         {
+            const RECTL *Rect = &Batch.Rects[i];
+            IntFlushBounds(ppdev, max(x1, Rect->left), max(y1, Rect->top),
+                           min(x2, Rect->right), min(y2, Rect->bottom));
+         }
+      } while (More);
+      return;
+   }
+
+   IntFlushBounds(ppdev, x1, y1, x2, y2);
 }
 
 static VOID
@@ -388,6 +438,7 @@ DrvEnableSurface(
       }
    }
 
+   IntEnablePointer(ppdev);
    ppdev->hSurfEng = hSurface;
    return hSurface;
 
@@ -422,10 +473,7 @@ DrvDisableSurface(
    IntDeleteShadow(ppdev);
    RtlZeroMemory(&ppdev->PointerRect, sizeof(ppdev->PointerRect));
 
-#ifdef EXPERIMENTAL_MOUSE_CURSOR_SUPPORT
-   /* Clear all mouse pointer surfaces. */
-   DrvSetPointerShape(NULL, NULL, NULL, NULL, 0, 0, 0, 0, NULL, 0);
-#endif
+   IntDisablePointer(ppdev);
 
    /*
     * Unmap the framebuffer.
@@ -476,7 +524,7 @@ DrvAssertMode(
       }
 
       IntFlushScreen(ppdev);
-      return TRUE;
+      return IntRestorePointer(ppdev);
    }
    else
    {

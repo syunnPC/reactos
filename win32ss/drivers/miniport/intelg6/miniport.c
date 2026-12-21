@@ -212,26 +212,29 @@ G6Allocate(_Inout_ PG6_DEVICE Device)
 
     Device->Stage = L"pages";
     High.QuadPart = 0xfffffffffLL;
-    Device->Pages = MmAllocatePagesForMdl(Zero, High, Zero, Device->Length);
-    if (!Device->Pages || MmGetMdlByteCount(Device->Pages) != Device->Length ||
+    Device->GttLength = Device->Length + G6_CUR_BYTES;
+    Device->Pages = MmAllocatePagesForMdl(Zero, High, Zero, Device->GttLength);
+    if (Device->Pages && MmGetMdlByteCount(Device->Pages) < Device->GttLength)
+        Device->GttLength = Device->Length;
+    if (!Device->Pages || MmGetMdlByteCount(Device->Pages) < Device->GttLength ||
         !G6PrepareDisplayPages(Device->Pages))
         return FALSE;
-    Device->SavedPtes = ExAllocatePoolWithTag(NonPagedPool, Device->Length / PAGE_SIZE * sizeof(ULONG), G6_TAG);
+    Device->SavedPtes = ExAllocatePoolWithTag(NonPagedPool, Device->GttLength / PAGE_SIZE * sizeof(ULONG), G6_TAG);
     Device->Stage = L"ggtt";
     if (!Device->SavedPtes || !G6MapPages(Device, MmGetMdlPfnArray(Device->Pages)))
         return FALSE;
     Address.QuadPart = Device->Aperture.QuadPart + Device->Address;
     Device->Stage = L"aperture";
     Device->MappingFlags = VIDEO_MEMORY_SPACE_P6CACHE;
-    Device->Pixels = VideoPortGetDeviceBase(Device, Address, Device->Length, Device->MappingFlags);
+    Device->Pixels = VideoPortGetDeviceBase(Device, Address, Device->GttLength, Device->MappingFlags);
     if (!Device->Pixels)
     {
         Device->MappingFlags = 0;
-        Device->Pixels = VideoPortGetDeviceBase(Device, Address, Device->Length, 0);
+        Device->Pixels = VideoPortGetDeviceBase(Device, Address, Device->GttLength, 0);
     }
     if (!Device->Pixels)
         return FALSE;
-    VideoPortZeroDeviceMemory(Device->Pixels, Device->Length);
+    VideoPortZeroDeviceMemory(Device->Pixels, Device->GttLength);
     return TRUE;
 }
 
@@ -333,7 +336,10 @@ G6NativeRequest(_Inout_ PG6_DEVICE Device, _Inout_ BOOT_DISPLAY_REQUEST *Request
             Device->NativeOwner = FALSE;
         }
         else if (Request->Operation == BootDisplayCloseAdapter && Device->Win32Owner)
+        {
             Device->Win32Owner = FALSE;
+            RtlZeroMemory(&Device->Cursor, sizeof(Device->Cursor));
+        }
         else
             return STATUS_DEVICE_NOT_READY;
         Device->Resume = G6_BOOT;
@@ -342,6 +348,7 @@ G6NativeRequest(_Inout_ PG6_DEVICE Device, _Inout_ BOOT_DISPLAY_REQUEST *Request
     if (Request->Operation == BootDisplayCloseAdapter)
     {
         Device->Win32Owner = FALSE;
+        RtlZeroMemory(&Device->Cursor, sizeof(Device->Cursor));
         return G6ReleaseDisplay(Device);
     }
     if (Device->Win32Owner || (!Device->NativeOwner && Request->Operation != BootDisplayAcquire &&
@@ -540,6 +547,14 @@ G6Initialize(_In_ PVOID Context)
 static BOOLEAN NTAPI
 G6ResetHw(_In_ PVOID Context, _In_ ULONG Columns, _In_ ULONG Rows)
 {
+    PG6_DEVICE Device = Context;
+
+    if (Device->Ready && Device->Win32Owner && Device->Current != G6_BOOT &&
+        Device->PowerState == VideoPowerOn && Device->Cursor.Width)
+    {
+        G6Write(Device, G6_CUR_CTL(Device->Pipe), 0);
+        G6Write(Device, G6_CUR_BASE(Device->Pipe), 0);
+    }
     /* INBV can invoke this at HIGH_LEVEL. The PCH sequencer needs a
      * sleeping thread, so leave emergency VGA recovery to the HAL. */
     return FALSE;
@@ -565,6 +580,145 @@ G6ModeInfo(_In_ const BOOT_DISPLAY_MODE *Mode, _Out_ PVIDEO_MODE_INFORMATION Inf
     Info->AttributeFlags = VIDEO_MODE_GRAPHICS | VIDEO_MODE_COLOR | VIDEO_MODE_LINEAR | VIDEO_MODE_NO_OFF_SCREEN;
 }
 
+static VOID
+G6ProgramCursor(_In_ PG6_DEVICE Device)
+{
+    const G6_CURSOR *Cursor = &Device->Cursor;
+    const BOOT_DISPLAY_MODE *Mode = &Device->Modes[Device->Current].Info;
+    LONG X = Cursor->X, Y = Cursor->Y;
+    ULONG Position, Control = 0, Base = 0;
+
+    /* The PRM requires at least one visible pixel. Keep the logical enable
+     * state so a subsequent position update can bring the image back. */
+    if (Cursor->Enabled && X > -(LONG)Cursor->Width && Y > -(LONG)Cursor->Height &&
+        X < (LONG)Mode->Width && Y < (LONG)Mode->Height)
+    {
+        Position = (X < 0 ? 0x8000 - X : X) | ((ULONG)(Y < 0 ? 0x8000 - Y : Y) << 16);
+        G6Write(Device, G6_CUR_POS(Device->Pipe), Position);
+        Control = G6_CUR_ARGB;
+        Base = Device->Address + Device->Length;
+    }
+
+    /* A base write arms the buffered position and control registers. */
+    G6Write(Device, G6_CUR_CTL(Device->Pipe), Control);
+    G6Write(Device, G6_CUR_BASE(Device->Pipe), Base);
+    G6Read(Device, G6_CUR_BASE(Device->Pipe));
+}
+
+static VP_STATUS
+G6PointerIoctl(_Inout_ PG6_DEVICE Device, _Inout_ PVIDEO_REQUEST_PACKET Packet)
+{
+    G6_CURSOR *Cursor = &Device->Cursor;
+    PVIDEO_POINTER_CAPABILITIES Caps = Packet->OutputBuffer;
+    PVIDEO_POINTER_ATTRIBUTES Attr;
+    PVIDEO_POINTER_POSITION Position;
+    ULONG Header = FIELD_OFFSET(VIDEO_POINTER_ATTRIBUTES, Pixels);
+    ULONG Row, Bytes;
+
+    if (!Device->PagesInstalled || Device->GttLength != Device->Length + G6_CUR_BYTES)
+        return ERROR_INVALID_FUNCTION;
+
+    if (Packet->IoControlCode == IOCTL_VIDEO_QUERY_POINTER_CAPABILITIES)
+    {
+        if (Packet->OutputBufferLength < sizeof(*Caps))
+            return ERROR_INSUFFICIENT_BUFFER;
+        Caps->Flags = VIDEO_MODE_COLOR_POINTER | VIDEO_MODE_ASYNC_POINTER;
+        Caps->MaxWidth = Caps->MaxHeight = G6_CUR_SIZE;
+        Caps->HWPtrBitmapStart = Device->Length;
+        Caps->HWPtrBitmapEnd = Device->GttLength - 1;
+        Packet->StatusBlock->Information = sizeof(*Caps);
+        return NO_ERROR;
+    }
+
+    if (Device->Current >= Device->Count)
+        return ERROR_INVALID_FUNCTION;
+
+    switch (Packet->IoControlCode)
+    {
+        case IOCTL_VIDEO_SET_POINTER_ATTR:
+            Attr = Packet->InputBuffer;
+            if (Packet->InputBufferLength < Header)
+                return ERROR_INSUFFICIENT_BUFFER;
+            if (Attr->Flags != VIDEO_MODE_COLOR_POINTER ||
+                !Attr->Width || Attr->Width > G6_CUR_SIZE ||
+                !Attr->Height || Attr->Height > G6_CUR_SIZE ||
+                Attr->WidthInBytes != Attr->Width * 4)
+                return ERROR_INVALID_PARAMETER;
+            if (Packet->InputBufferLength < Header + Attr->Height * Attr->WidthInBytes)
+                return ERROR_INSUFFICIENT_BUFFER;
+
+            /* Retire the previous fetch before reusing the single image. */
+            if (Cursor->Width)
+            {
+                Cursor->Enabled = FALSE;
+                G6ProgramCursor(Device);
+                if (!G6Frame(Device))
+                    return ERROR_DEV_NOT_EXIST;
+            }
+            Cursor->Width = Attr->Width;
+            Cursor->Height = Attr->Height;
+            Cursor->X = Attr->Column;
+            Cursor->Y = Attr->Row;
+            Cursor->Enabled = !!Attr->Enable;
+            RtlZeroMemory(Cursor->Image, sizeof(Cursor->Image));
+            for (Row = 0; Row < Cursor->Height; ++Row)
+                RtlCopyMemory(Cursor->Image[Row], Attr->Pixels + Row * Attr->WidthInBytes, Attr->WidthInBytes);
+            RtlCopyMemory(Device->Pixels + Device->Length, Cursor->Image, G6_CUR_BYTES);
+            KeMemoryBarrier();
+            break;
+
+        case IOCTL_VIDEO_QUERY_POINTER_ATTR:
+            Attr = Packet->OutputBuffer;
+            Bytes = Cursor->Width * 4;
+            if (Packet->OutputBufferLength < Header + Bytes * Cursor->Height)
+                return ERROR_INSUFFICIENT_BUFFER;
+            Attr->Flags = VIDEO_MODE_COLOR_POINTER;
+            Attr->Width = Cursor->Width;
+            Attr->Height = Cursor->Height;
+            Attr->WidthInBytes = Bytes;
+            Attr->Column = Cursor->X;
+            Attr->Row = Cursor->Y;
+            Attr->Enable = Cursor->Enabled;
+            for (Row = 0; Row < Cursor->Height; ++Row)
+                RtlCopyMemory(Attr->Pixels + Row * Bytes, Cursor->Image[Row], Bytes);
+            Packet->StatusBlock->Information = Header + Bytes * Cursor->Height;
+            return NO_ERROR;
+
+        case IOCTL_VIDEO_QUERY_POINTER_POSITION:
+            Position = Packet->OutputBuffer;
+            if (Packet->OutputBufferLength < sizeof(*Position))
+                return ERROR_INSUFFICIENT_BUFFER;
+            Position->Column = Cursor->X;
+            Position->Row = Cursor->Y;
+            Packet->StatusBlock->Information = sizeof(*Position);
+            return NO_ERROR;
+
+        case IOCTL_VIDEO_SET_POINTER_POSITION:
+            Position = Packet->InputBuffer;
+            if (Packet->InputBufferLength < sizeof(*Position))
+                return ERROR_INSUFFICIENT_BUFFER;
+            Cursor->X = Position->Column;
+            Cursor->Y = Position->Row;
+            break;
+
+        case IOCTL_VIDEO_ENABLE_POINTER:
+            if (!Cursor->Width)
+                return ERROR_INVALID_FUNCTION;
+            Cursor->Enabled = TRUE;
+            break;
+
+        case IOCTL_VIDEO_DISABLE_POINTER:
+            Cursor->Enabled = FALSE;
+            break;
+
+        default:
+            return ERROR_INVALID_FUNCTION;
+    }
+
+    G6ProgramCursor(Device);
+    return NO_ERROR;
+}
+
 static VP_STATUS
 G6Ioctl(_Inout_ PG6_DEVICE Device, _Inout_ PVIDEO_REQUEST_PACKET Packet)
 {
@@ -584,6 +738,15 @@ G6Ioctl(_Inout_ PG6_DEVICE Device, _Inout_ PVIDEO_REQUEST_PACKET Packet)
 
     switch (Packet->IoControlCode)
     {
+        case IOCTL_VIDEO_QUERY_POINTER_CAPABILITIES:
+        case IOCTL_VIDEO_SET_POINTER_ATTR:
+        case IOCTL_VIDEO_QUERY_POINTER_ATTR:
+        case IOCTL_VIDEO_SET_POINTER_POSITION:
+        case IOCTL_VIDEO_QUERY_POINTER_POSITION:
+        case IOCTL_VIDEO_ENABLE_POINTER:
+        case IOCTL_VIDEO_DISABLE_POINTER:
+            return G6PointerIoctl(Device, Packet);
+
         case IOCTL_VIDEO_QUERY_NUM_AVAIL_MODES:
             if (Output < sizeof(*Count))
                 break;
@@ -615,11 +778,19 @@ G6Ioctl(_Inout_ PG6_DEVICE Device, _Inout_ PVIDEO_REQUEST_PACKET Packet)
                 return ERROR_INVALID_PARAMETER;
             if (!G6SetMode(Device, Index))
                 return ERROR_DEV_NOT_EXIST;
+            if (Device->Cursor.Width)
+            {
+                Device->Cursor.Enabled = FALSE;
+                G6ProgramCursor(Device);
+            }
             if (!(Flags & VIDEO_MODE_NO_ZERO_MEMORY))
                 VideoPortZeroDeviceMemory(Device->Pixels, Device->Length);
             return NO_ERROR;
         case IOCTL_VIDEO_RESET_DEVICE:
-            return G6SetMode(Device, G6_BOOT) ? NO_ERROR : ERROR_DEV_NOT_EXIST;
+            if (!G6SetMode(Device, G6_BOOT))
+                return ERROR_DEV_NOT_EXIST;
+            Device->Cursor.Enabled = FALSE;
+            return NO_ERROR;
         case IOCTL_VIDEO_MAP_VIDEO_MEMORY:
             if (Input < sizeof(*Memory) || Output < sizeof(*Mapping))
                 break;
@@ -730,6 +901,8 @@ G6SetPower(_In_ PVOID Context, _In_ ULONG Id, _In_ PVIDEO_POWER_MANAGEMENT Power
                 G6UnmapPages(Device);
             Status = ERROR_DEVICE_REINITIALIZATION_NEEDED;
         }
+        else if (Device->Win32Owner && Device->Current != G6_BOOT && Device->Cursor.Enabled)
+            G6ProgramCursor(Device);
     }
     if (Status == NO_ERROR)
         Device->PowerState = Power->PowerState;
