@@ -130,9 +130,6 @@ typedef struct _SPIVALUES
     BOOL bMenuDropAlign;
     DWORD dwMenuShowDelay;
     BOOL bBlockSendInputResets;
-#if(_WIN32_WINNT >= 0x0600)
-    BOOL bClearType;
-#endif
 
     /* Text metrics */
     TEXTMETRICW tmMenuFont;

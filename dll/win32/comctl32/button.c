@@ -441,13 +441,15 @@ BOOL BUTTON_GetIdealSize(BUTTON_INFO *infoPtr, HTHEME theme, SIZE* psize)
                 hPrevFont = SelectObject( hdc, hFont );
         }
     }
-    else
-    {
-        if (infoPtr->font)
-            hPrevFont = SelectObject( hdc, infoPtr->font );
-    }
+    if (!hPrevFont && infoPtr->font)
+        hPrevFont = SelectObject(hdc, infoPtr->font);
 
-    GetTextExtentPoint32W(hdc, text, wcslen(text), &TextSize);
+    if (!GetTextExtentPoint32W(hdc, text, wcslen(text), &TextSize))
+    {
+        if (hPrevFont)
+            SelectObject(hdc, hPrevFont);
+        goto cleanup;
+    }
 
     if (logfont.lfHeight == -1 && logfont.lfWidth == 0 && wcscmp(logfont.lfFaceName, L"Arial") == 0 && wcsicmp(text, L"Start") == 0)
     {
@@ -477,7 +479,9 @@ BOOL BUTTON_GetIdealSize(BUTTON_INFO *infoPtr, HTHEME theme, SIZE* psize)
         RECT rcButtonExtent = {0};
         rcContents.right = ImageSize.cx + TextSize.cx;
         rcContents.bottom = max(ImageSize.cy, TextSize.cy);
-        GetThemeBackgroundExtent(theme, hdc, BP_PUSHBUTTON, PBS_NORMAL, &rcContents, &rcButtonExtent);
+        if (FAILED(GetThemeBackgroundExtent(theme, hdc, BP_PUSHBUTTON, PBS_NORMAL,
+                                            &rcContents, &rcButtonExtent)))
+            goto cleanup;
         ButtonSize.cx = rcButtonExtent.right - rcButtonExtent.left;
         ButtonSize.cy = rcButtonExtent.bottom - rcButtonExtent.top;
     }

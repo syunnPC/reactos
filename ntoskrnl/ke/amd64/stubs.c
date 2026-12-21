@@ -135,8 +135,13 @@ KiIdleLoop(VOID)
         }
         else
         {
-            /* Continue staying idle. Note the HAL returns with interrupts on */
+            /* Remote ready threads wake us with a DISPATCH_LEVEL IPI.
+             * Keep IF clear until the HAL's STI/HLT pair so a wakeup
+             * arriving after the last check stays pending until HLT. */
+            ASSERT(!(__readeflags() & EFLAGS_INTERRUPT_MASK));
+            KeLowerIrql(APC_LEVEL);
             Prcb->PowerState.IdleFunction(&Prcb->PowerState);
+            KfRaiseIrql(DISPATCH_LEVEL);
         }
     }
 }

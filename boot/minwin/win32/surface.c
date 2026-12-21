@@ -30,6 +30,7 @@ typedef struct _CLIENT
     struct _CLIENT *Next;
     ULONG WindowId;
     HWND Window;
+    RECT Bounds;
     WINDOW_STATE State;
     NT_SURFACE_LAYOUT Layout;
     FRAME Frame;
@@ -921,8 +922,24 @@ SurfaceProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
             PaintFrame(Window, &Client->Frame, Client->Frame.Alpha ? DesktopColor() : 0);
             return 0;
         case WM_WINDOWPOSCHANGED:
-            InvalidateOverlays(NULL, NULL);
+        {
+            const WINDOWPOS *Pos = (const WINDOWPOS *)lParam;
+            RECT Previous = Client->Bounds;
+            BOOL Moved;
+
+            if (!IsWindowVisible(Window) || IsIconic(Window) || !GetWindowRect(Window, &Client->Bounds))
+                SetRectEmpty(&Client->Bounds);
+
+            /* Alpha surfaces sample the windows beneath them. Only the old
+             * and new screen rectangles can have changed their background. */
+            Moved = !EqualRect(&Previous, &Client->Bounds);
+            if (Moved && !IsRectEmpty(&Previous))
+                InvalidateOverlays(NULL, &Previous);
+            if ((Moved || !(Pos->flags & SWP_NOZORDER) || (Pos->flags & SWP_FRAMECHANGED)) &&
+                !IsRectEmpty(&Client->Bounds))
+                InvalidateOverlays(NULL, &Client->Bounds);
             break;
+        }
         case WM_MOUSEACTIVATE:
             if (Client->Popup)
                 return MA_NOACTIVATE;
@@ -1010,7 +1027,11 @@ SurfaceProc(HWND Window, UINT Message, WPARAM wParam, LPARAM lParam)
         case WM_NCDESTROY:
             SetWindowLongPtrW(Window, GWLP_USERDATA, 0);
             Client->Window = NULL;
-            InvalidateOverlays(NULL, NULL);
+            if (!IsRectEmpty(&Client->Bounds))
+            {
+                InvalidateOverlays(NULL, &Client->Bounds);
+                SetRectEmpty(&Client->Bounds);
+            }
             if (Client->WindowId)
                 QueueEvent(Client, NtSurfaceCloseRequest, 0, 0, 0, 0);
             break;

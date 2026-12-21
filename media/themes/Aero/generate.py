@@ -269,7 +269,7 @@ strip("sizer", (8, 3), 1, "TaskBar.SizingBarBottom TaskBar.SizingBarTop", "0, 0,
 strip("sizer_v", (3, 8), 1, "TaskBar.SizingBarLeft TaskBar.SizingBarRight", "1, 1, 0, 0")
 # Explorer supplies the official ReactOS icon and localized Start label.
 strip("start", (72, 30), 5, "Start Start::Button Start::Button.PushButton",
-      "16, 16, 4, 4", shadow, "7, 7, 2, 2")
+      "16, 16, 4, 4", shadow, "9, 11, 2, 2")
 strip("band", (64, 28), 6, "TaskBand::Toolbar TaskBand::Toolbar.Button TaskBand::Toolbar.DropDownButton "
       "TaskBand.FlashButton TaskBand.FlashButtonGroupMenu", "6, 6, 4, 4", shadow, "3, 3, 0, 0")
 strip("notify", (24, 24), 6, "TaskBar::Toolbar TaskBar::Toolbar.Button "

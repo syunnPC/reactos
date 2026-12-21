@@ -26,7 +26,7 @@ list(APPEND SOURCE
 list(APPEND PCH_SKIP_SOURCE
     guid.c)
 
-file(GLOB desk_rc_deps resources/*.*)
+file(GLOB desk_rc_deps resources/*.* lang/*.rc)
 add_rc_deps(desk.rc ${desk_rc_deps})
 
 add_library(desk MODULE

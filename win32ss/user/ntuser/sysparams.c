@@ -12,6 +12,11 @@
 // - Save appropriate text metrics.
 
 #include <win32k.h>
+
+#ifndef SPI_GETCLEARTYPE
+#define SPI_GETCLEARTYPE 0x1048
+#define SPI_SETCLEARTYPE 0x1049
+#endif
 DBG_DEFAULT_CHANNEL(UserSysparams);
 
 BOOL g_PaintDesktopVersion = FALSE;
@@ -1432,7 +1437,24 @@ SpiGetSet(UINT uiAction, UINT uiParam, PVOID pvParam, FLONG fl)
         case SPI_GETFONTSMOOTHING:
             return SpiGetInt(pvParam, &gspv.bFontSmoothing, fl);
 
+        case SPI_GETCLEARTYPE:
+        {
+            BOOL Enabled = gspv.bFontSmoothing &&
+                           gspv.uiFontSmoothingType == FE_FONTSMOOTHINGCLEARTYPE;
+            return SpiGetInt(pvParam, &Enabled, fl);
+        }
+
+        case SPI_SETCLEARTYPE:
+            if (!SpiSetDWord(&gspv.uiFontSmoothingType,
+                             pvParam ? FE_FONTSMOOTHINGCLEARTYPE : FE_FONTSMOOTHINGSTANDARD,
+                             KEY_DESKTOP, VAL_FONTSMOOTHINGTYPE, fl))
+                return 0;
+            if (!pvParam)
+                return (UINT_PTR)KEY_DESKTOP;
+            uiParam = TRUE;
+            /* Fall through */
         case SPI_SETFONTSMOOTHING:
+            REQ_INTERACTIVE_WINSTA(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION);
             gspv.bFontSmoothing = !!uiParam;
             if (fl & SPIF_UPDATEINIFILE)
             {
@@ -1748,12 +1770,6 @@ SpiGetSet(UINT uiAction, UINT uiParam, PVOID pvParam, FLONG fl)
         case SPI_SETCLIENTAREAANIMATION:
             return SpiSetBool(&gspv.bClientAreaAnimation, uiParam, KEY_MOUSE, L"", fl);
 
-        case SPI_GETCLEARTYPE:
-            return SpiGetInt(pvParam, &gspv.bClearType, fl);
-
-        case SPI_SETCLEARTYPE:
-            return SpiSetBool(&gspv.bClearType, uiParam, KEY_MOUSE, L"", fl);
-
         case SPI_GETSPEECHRECOGNITION:
             return SpiGetInt(pvParam, &gspv.bSpeechRecognition, fl);
 
@@ -1934,9 +1950,9 @@ SpiGetSetProbeBuffer(UINT uiAction, UINT uiParam, PVOID pvParam)
 #if(_WIN32_WINNT >= 0x0600)
         case SPI_GETDISABLEOVERLAPPEDCONTENT:
         case SPI_GETCLIENTAREAANIMATION:
-        case SPI_GETCLEARTYPE:
         case SPI_GETSPEECHRECOGNITION:
 #endif
+        case SPI_GETCLEARTYPE:
         case SPI_GETFOREGROUNDLOCKTIMEOUT:
         case SPI_GETACTIVEWNDTRKTIMEOUT:
         case SPI_GETFOREGROUNDFLASHCOUNT:

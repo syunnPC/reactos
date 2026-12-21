@@ -485,7 +485,7 @@ RemoveCacheEntries(FT_Face Face)
         FontEntry = CONTAINING_RECORD(CurrentEntry, FONT_CACHE_ENTRY, ListEntry);
         NextEntry = CurrentEntry->Flink;
 
-        if (FontEntry->Hashed.Face == Face)
+        if (!Face || FontEntry->Hashed.Face == Face)
         {
             RemoveCachedEntry(FontEntry);
         }
@@ -958,6 +958,7 @@ InitFontSupport(VOID)
     }
     ExInitializeFastMutex(g_FreeTypeLock);
 
+    /* FreeType's smooth renderer installs FT_LCD_FILTER_DEFAULT at initialization. */
     ulError = FT_Init_FreeType(&g_FreeTypeLibrary);
     if (ulError)
     {
@@ -2709,23 +2710,49 @@ IntEnableFontRendering(BOOL Enable)
     g_RenderingEnabled = Enable;
 }
 
-FT_Render_Mode FASTCALL
-IntGetFontRenderMode(LOGFONTW *logfont)
+static FT_Render_Mode
+IntGetFontRenderMode(PDC dc, const LOGFONTW *logfont)
 {
+    static UINT LastType, LastContrast, LastOrientation;
+    static BOOL LastSmoothing;
+    PSURFACE Surface = dc ? dc->dclevel.pSurface : NULL;
+
+    /* A batch holds pointers into the cache until it releases the FreeType lock. */
+    ASSERT_FREETYPE_LOCK_HELD();
+    if (LastSmoothing != gspv.bFontSmoothing || LastType != gspv.uiFontSmoothingType ||
+        LastContrast != gspv.uiFontSmoothingContrast ||
+        LastOrientation != gspv.uiFontSmoothingOrientation)
+    {
+        RemoveCacheEntries(NULL);
+        LastSmoothing = gspv.bFontSmoothing;
+        LastType = gspv.uiFontSmoothingType;
+        LastContrast = gspv.uiFontSmoothingContrast;
+        LastOrientation = gspv.uiFontSmoothingOrientation;
+    }
+
+    if (!IntIsFontRenderingEnabled())
+        return FT_RENDER_MODE_MONO;
+
     switch (logfont->lfQuality)
     {
-    case ANTIALIASED_QUALITY:
-        break;
-    case NONANTIALIASED_QUALITY:
-        return FT_RENDER_MODE_MONO;
-    case DRAFT_QUALITY:
-        return FT_RENDER_MODE_LIGHT;
-    case CLEARTYPE_QUALITY:
-        if (!gspv.bFontSmoothing)
+        case NONANTIALIASED_QUALITY:
+            return FT_RENDER_MODE_MONO;
+        case ANTIALIASED_QUALITY:
+            return FT_RENDER_MODE_NORMAL;
+        case DRAFT_QUALITY:
+            return FT_RENDER_MODE_LIGHT;
+        case DEFAULT_QUALITY:
+        case PROOF_QUALITY:
+        case CLEARTYPE_QUALITY:
+        case CLEARTYPE_NATURAL_QUALITY:
+            if (!gspv.bFontSmoothing)
+                return FT_RENDER_MODE_MONO;
+            if (gspv.uiFontSmoothingType == FE_FONTSMOOTHINGCLEARTYPE &&
+                !logfont->lfEscapement && !logfont->lfOrientation && Surface &&
+                Surface->SurfObj.iBitmapFormat >= BMF_16BPP &&
+                Surface->SurfObj.iBitmapFormat <= BMF_32BPP)
+                return FT_RENDER_MODE_LCD;
             break;
-        if (!gspv.uiFontSmoothingType)
-            break;
-        return FT_RENDER_MODE_LCD;
     }
     return FT_RENDER_MODE_NORMAL;
 }
@@ -3820,6 +3847,7 @@ IntGetBitmapGlyphWithCache(
     IN FT_GlyphSlot GlyphSlot)
 {
     FT_Glyph GlyphCopy;
+    FT_Render_Mode RenderMode = Cache->Hashed.Aspect.RenderMode;
     INT error;
     PFONT_CACHE_ENTRY NewEntry;
     FT_Bitmap AlignedBitmap;
@@ -3834,7 +3862,9 @@ IntGetBitmapGlyphWithCache(
         return NULL;
     };
 
-    error = FT_Glyph_To_Bitmap(&GlyphCopy, Cache->Hashed.Aspect.RenderMode, 0, 1);
+    if (RenderMode == FT_RENDER_MODE_LCD && GlyphSlot->format != FT_GLYPH_FORMAT_OUTLINE)
+        RenderMode = FT_RENDER_MODE_NORMAL;
+    error = FT_Glyph_To_Bitmap(&GlyphCopy, RenderMode, 0, 1);
     if (error)
     {
         FT_Done_Glyph(GlyphCopy);
@@ -3851,19 +3881,22 @@ IntGetBitmapGlyphWithCache(
     }
 
     BitmapGlyph = (FT_BitmapGlyph)GlyphCopy;
-    FT_Bitmap_New(&AlignedBitmap);
-    if (FT_Bitmap_Convert_ReactOS_Hack(GlyphSlot->library, &BitmapGlyph->bitmap,
-                                       &AlignedBitmap, 4, TRUE))
+    if (BitmapGlyph->bitmap.pixel_mode != FT_PIXEL_MODE_LCD)
     {
-        DPRINT1("Conversion failed\n");
-        ExFreePoolWithTag(NewEntry, TAG_FONT);
-        FT_Bitmap_Done(GlyphSlot->library, &AlignedBitmap);
-        FT_Done_Glyph((FT_Glyph)BitmapGlyph);
-        return NULL;
-    }
+        FT_Bitmap_New(&AlignedBitmap);
+        if (FT_Bitmap_Convert_ReactOS_Hack(GlyphSlot->library, &BitmapGlyph->bitmap,
+                                           &AlignedBitmap, 4, TRUE))
+        {
+            DPRINT1("Conversion failed\n");
+            ExFreePoolWithTag(NewEntry, TAG_FONT);
+            FT_Bitmap_Done(GlyphSlot->library, &AlignedBitmap);
+            FT_Done_Glyph((FT_Glyph)BitmapGlyph);
+            return NULL;
+        }
 
-    FT_Bitmap_Done(GlyphSlot->library, &BitmapGlyph->bitmap);
-    BitmapGlyph->bitmap = AlignedBitmap;
+        FT_Bitmap_Done(GlyphSlot->library, &BitmapGlyph->bitmap);
+        BitmapGlyph->bitmap = AlignedBitmap;
+    }
 
     NewEntry->BitmapGlyph = BitmapGlyph;
     NewEntry->dwHash = Cache->dwHash;
@@ -4941,7 +4974,10 @@ IntGetRealGlyph(
     if (realglyph)
         return realglyph;
 
-    error = FT_Load_Glyph(Cache->Hashed.Face, Cache->Hashed.GlyphIndex, FT_LOAD_DEFAULT);
+    error = FT_Load_Glyph(Cache->Hashed.Face, Cache->Hashed.GlyphIndex,
+                          Cache->Hashed.Aspect.RenderMode == FT_RENDER_MODE_LCD &&
+                          FT_IS_SCALABLE(Cache->Hashed.Face) ?
+                          FT_LOAD_TARGET_LCD | FT_LOAD_NO_BITMAP : FT_LOAD_DEFAULT);
     if (error)
     {
         DPRINT1("WARNING: Failed to load and render glyph! [index: %d]\n", Cache->Hashed.GlyphIndex);
@@ -5006,13 +5042,9 @@ TextIntGetTextExtentPoint(
     nTenthsOfDegrees = IntNormalizeAngle(plf->lfEscapement - plf->lfOrientation);
     bVerticalWriting = ((nTenthsOfDegrees == 90 * 10) || (nTenthsOfDegrees == 270 * 10));
 
-    if (IntIsFontRenderingEnabled())
-        Cache.Hashed.Aspect.RenderMode = (BYTE)IntGetFontRenderMode(plf);
-    else
-        Cache.Hashed.Aspect.RenderMode = (BYTE)FT_RENDER_MODE_MONO;
-
     // NOTE: GetTextExtentPoint32 simply ignores lfEscapement and XFORM.
     IntLockFreeType();
+    Cache.Hashed.Aspect.RenderMode = (BYTE)IntGetFontRenderMode(dc, plf);
     if (!TextIntUpdateSize(TextObj, FontGDI, FALSE))
     {
         IntUnLockFreeType();
@@ -6681,6 +6713,12 @@ typedef struct _TEXT_MASK
 static TEXT_MASK g_TextMasks[TEXT_BATCH_LIMIT];
 static DECLSPEC_ALIGN(64) BYTE g_TextPixels[64 * 1024];
 
+static inline ULONG
+GlyphPixelWidth(const FT_Bitmap *Bitmap)
+{
+    return Bitmap->pixel_mode == FT_PIXEL_MODE_LCD ? Bitmap->width / 3 : Bitmap->width;
+}
+
 static BOOL
 IntDrawTextBatch(PDC dc, TEXT_MASK *Masks, ULONG Count, RECTL *Background,
                  XLATEOBJ *RgbToDst, XLATEOBJ *DstToRgb)
@@ -6747,14 +6785,14 @@ IntDrawTextBatch(PDC dc, TEXT_MASK *Masks, ULONG Count, RECTL *Background,
     /* IntEngMaskBlt consumes this read-only bitmap synchronously. A full
      * SURFACE supplies the engine flags without creating a GDI handle. */
     Mask.SurfObj.iType = STYPE_BITMAP;
-    Mask.SurfObj.iBitmapFormat = BMF_8BPP;
     Mask.SurfObj.fjBitmap = BMF_TOPDOWN;
     for (i = 0; i < Count; ++i)
     {
         FT_Bitmap *Bits = &Masks[i].Glyph->bitmap;
         Mask.SurfObj.pvScan0 = Mask.SurfObj.pvBits = Bits->buffer;
         Mask.SurfObj.lDelta = Bits->pitch;
-        Mask.SurfObj.sizlBitmap.cx = Bits->width;
+        Mask.SurfObj.iBitmapFormat = Bits->pixel_mode == FT_PIXEL_MODE_LCD ? BMF_24BPP : BMF_8BPP;
+        Mask.SurfObj.sizlBitmap.cx = GlyphPixelWidth(Bits);
         Mask.SurfObj.sizlBitmap.cy = Bits->rows;
         Local = Masks[i].Rect;
         RECTL_vOffsetRect(&Local, Offset.x, Offset.y);
@@ -6932,10 +6970,7 @@ IntExtTextOutW(
     Cache.Hashed.Aspect.Emu.Bold = EMUBOLD_NEEDED(FontGDI->OriginalWeight, plf->lfWeight);
     Cache.Hashed.Aspect.Emu.Italic = (plf->lfItalic && !FontGDI->OriginalItalic);
 
-    if (IntIsFontRenderingEnabled())
-        Cache.Hashed.Aspect.RenderMode = (BYTE)IntGetFontRenderMode(plf);
-    else
-        Cache.Hashed.Aspect.RenderMode = (BYTE)FT_RENDER_MODE_MONO;
+    Cache.Hashed.Aspect.RenderMode = (BYTE)IntGetFontRenderMode(dc, plf);
 
     if (!TextIntUpdateSize(TextObj, FontGDI, FALSE))
     {
@@ -6956,6 +6991,9 @@ IntExtTextOutW(
     IntMatrixFromMx(&mat, pmxWorldToDevice);
     FT_Matrix_Multiply(&mat, &Cache.Hashed.matTransform);
     FT_Set_Transform(face, &Cache.Hashed.matTransform, NULL);
+    if (Cache.Hashed.Aspect.RenderMode == FT_RENDER_MODE_LCD &&
+        (mat.xy || mat.yx || mat.xx <= 0 || mat.yy <= 0))
+        Cache.Hashed.Aspect.RenderMode = FT_RENDER_MODE_NORMAL;
 
     /* Is there no transformation? */
     bNoTransform = ((mat.xy == 0) && (mat.yx == 0) &&
@@ -7116,7 +7154,7 @@ IntExtTextOutW(
         DPRINT("X64, Y64: %I64d, %I64d\n", X64, Y64);
         DPRINT("Advance: %d, %d\n", realglyph->root.advance.x, realglyph->root.advance.y);
 
-        glyphSize.cx = realglyph->bitmap.width;
+        glyphSize.cx = GlyphPixelWidth(&realglyph->bitmap);
         glyphSize.cy = realglyph->bitmap.rows;
 
         /* Do chars > space & not DEL & not nbsp have a glyphSize.cx of zero? */

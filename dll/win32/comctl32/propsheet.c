@@ -3356,6 +3356,14 @@ static LRESULT PROPSHEET_Paint(HWND hwnd, HDC hdcParam)
     hdc = hdcParam ? hdcParam : BeginPaint(hwnd, &ps);
     if (!hdc) return 1;
 
+    /* A theme change can reenter painting during sheet creation or teardown. */
+    if (!psInfo)
+    {
+        if (!hdcParam)
+            EndPaint(hwnd, &ps);
+        return 1;
+    }
+
     hdcSrc = CreateCompatibleDC(0);
 
     if (psInfo->ppshheader.dwFlags & PSH_USEHPLWATERMARK) 

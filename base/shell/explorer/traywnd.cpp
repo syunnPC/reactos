@@ -232,13 +232,15 @@ public:
         if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, FALSE))
             return;
 
+        ncm.lfCaptionFont.lfWeight = FW_BOLD;
+        HFONT font = CreateFontIndirect(&ncm.lfCaptionFont);
+        if (!font)
+            return;
+
+        SetFont(font, FALSE);
         if (m_Font)
             DeleteObject(m_Font);
-
-        ncm.lfCaptionFont.lfWeight = FW_BOLD;
-        m_Font = CreateFontIndirect(&ncm.lfCaptionFont);
-
-        SetFont(m_Font, FALSE);
+        m_Font = font;
     }
 
     VOID Initialize()
@@ -258,6 +260,7 @@ public:
 
         BUTTON_IMAGELIST bil = {m_ImageList, {1,1,1,1}, BUTTON_IMAGELIST_ALIGN_LEFT};
         SendMessageW(BCM_SETIMAGELIST, 0, (LPARAM) &bil);
+        UpdateFont();
         UpdateSize();
     }
 
@@ -1074,11 +1077,9 @@ public:
 
     void UpdateFonts()
     {
-        /* There is nothing to do if themes are enabled */
+        m_StartButton.UpdateFont();
         if (m_Theme)
             return;
-
-        m_StartButton.UpdateFont();
 
         NONCLIENTMETRICS ncm = {sizeof(ncm)};
         if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, FALSE))
@@ -1784,11 +1785,15 @@ ChangePos:
 
         if (m_StartButton.m_hWnd != NULL)
         {
+            LONG top = max(0, rowOffset - GetSystemMetrics(SM_CYEDGE) / 2);
+            if (Horizontal && m_Theme)
+                StartSize.cy = min(StartSize.cy, rcClient.bottom - top);
+
             /* Resize and reposition the button */
             dwp = m_StartButton.DeferWindowPos(dwp,
                                                NULL,
                                                0,
-                                               max(0, rowOffset - GetSystemMetrics(SM_CYEDGE) / 2),
+                                               top,
                                                StartSize.cx,
                                                StartSize.cy,
                                                SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2541,6 +2546,13 @@ ChangePos:
         {
             SetWindowStyle(m_hWnd, WS_THICKFRAME | WS_BORDER, WS_THICKFRAME | WS_BORDER);
         }
+        if (m_StartButton.IsWindow())
+        {
+            m_StartButton.SendMessageW(WM_THEMECHANGED);
+            m_StartButton.UpdateFont();
+            m_StartButton.UpdateSize();
+        }
+
         /* The classic frame extends beyond the monitor. Recompute the docked
            rectangle when the theme service starts after Explorer. */
         BOOL adjust = m_Rebar && wasThemed != (m_Theme != NULL);
@@ -2556,6 +2568,8 @@ ChangePos:
             ResizeWorkArea();
             ApplyClipping(TRUE);
         }
+        if (m_Rebar)
+            AlignControls(NULL);
 
         return TRUE;
     }
@@ -2569,6 +2583,12 @@ ChangePos:
             UpdateFonts();
             AlignControls(NULL);
             CheckTrayWndPosition();
+        }
+        else if (m_Rebar && (wParam == 0 || wParam == SPI_SETICONTITLELOGFONT ||
+                             wParam == SPI_SETFONTSMOOTHING || wParam == SPI_SETFONTSMOOTHINGTYPE))
+        {
+            m_StartButton.UpdateFont();
+            AlignControls(NULL);
         }
 
         // Note: We rely on CDesktopBrowser to get this message and call SHSettingsChanged
@@ -2611,6 +2631,9 @@ ChangePos:
 
     LRESULT OnDisplayChange(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
     {
+        m_StartButton.UpdateFont();
+        m_StartButton.UpdateSize();
+
         /* Refresh workareas */
         RecomputeAllWorkareas();
 
@@ -2619,6 +2642,7 @@ ChangePos:
 
         /* Move the tray window to the right position and resize it if necessary */
         CheckTrayWndPosition();
+        AlignControls(NULL);
 
         return TRUE;
     }

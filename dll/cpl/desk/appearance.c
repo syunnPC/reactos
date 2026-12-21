@@ -196,6 +196,14 @@ AppearancePage_OnInit(HWND hwndDlg)
 static VOID
 AppearancePage_OnDestroy(HWND hwndDlg, GLOBALS *g)
 {
+    if (!g)
+        return;
+    if (g->hdcThemePreview)
+        DeleteDC(g->hdcThemePreview);
+    if (g->hbmpThemePreview)
+        DeleteObject(g->hbmpThemePreview);
+    CleanupThemes(g->pThemes);
+    CloseThemePreview();
     HeapFree(GetProcessHeap(), 0, g);
 }
 
@@ -328,9 +336,10 @@ AppearancePageProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
             {
                 case PSN_APPLY:
 
-                    if (g->bThemeChanged)
+                    if (g->bThemeChanged && !ActivateTheme(&g->ActiveTheme))
                     {
-                        ActivateTheme(&g->ActiveTheme);
+                        SetWindowLongPtr(hwndDlg, DWLP_MSGRESULT, PSNRET_INVALID_NOCHANGEPAGE);
+                        return TRUE;
                     }
 
                     if (g->bSchemeChanged)

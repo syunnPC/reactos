@@ -58,16 +58,17 @@ do { \
     SAVE_CHECKBOX_SCH(IDC_EFFAPPEARANCE_FLATMENUS,   bFlatMenus);
 
 #undef SAVE_CHECKBOX
+#undef SAVE_CHECKBOX_SCH
 #undef RSET_COMBOBOX
-
-    g->bSchemeChanged = TRUE;
 }
 
 static VOID
 EffAppearanceDlgSaveCurrentValues(HWND hwndDlg, GLOBALS *g)
 {
-    /* The settings get saved at the end of ApplyScheme() in theme.c,
-     * when clicking Apply in the main dialog. */
+    LRESULT Index = SendDlgItemMessageW(hwndDlg, IDC_EFFAPPEARANCE_SMOOTHINGTYPE,
+                                        CB_GETCURSEL, 0, 0);
+    g->SchemeAdv.Effects.uiFontSmoothingType = Index == 1 ? FE_FONTSMOOTHINGCLEARTYPE
+                                                        : FE_FONTSMOOTHINGSTANDARD;
 }
 
 static VOID
@@ -91,6 +92,8 @@ EffAppearanceDlg_Init(HWND hwndDlg, GLOBALS *g)
 
     /* Copy the current theme values */
     g->SchemeAdv = g->Scheme;
+    if (g->SchemeAdv.Effects.uiFontSmoothingType != FE_FONTSMOOTHINGCLEARTYPE)
+        g->SchemeAdv.Effects.uiFontSmoothingType = FE_FONTSMOOTHINGSTANDARD;
 
 #define INIT_CHECKBOX(__CONTROL_ID, __MEMBER)                           \
 do { \
@@ -197,14 +200,10 @@ EffAppearanceDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
                 case IDC_EFFAPPEARANCE_SMOOTHINGTYPE:
                     if (HIWORD(wParam) == CBN_SELCHANGE)
                     {
-                        INT Index =
-                            SendDlgItemMessageW(hwndDlg, IDC_EFFAPPEARANCE_SMOOTHINGTYPE,
-                                                CB_GETCURSEL, 0, 0);
-
                         g->SchemeAdv.Effects.bMenuFade =
                             SendDlgItemMessageW(hwndDlg, IDC_EFFAPPEARANCE_ANIMATIONTYPE,
                                                 CB_GETCURSEL, 0, 0);
-                        g->SchemeAdv.Effects.uiFontSmoothingType = (Index == CB_ERR) ? 0 : (Index + 1);
+                        EffAppearanceDlgSaveCurrentValues(hwndDlg, g);
 
                         EffAppearanceDlgUpdateControls(hwndDlg, g);
                     }

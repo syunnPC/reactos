@@ -766,6 +766,76 @@ EnumThemeProc(IN LPVOID lpReserved,
     return TRUE;
 }
 
+static const WCHAR ThemeClass[] = L"ReactOS.MinWin.Theme";
+static const WCHAR DwmClass[] = L"ReactOS.Dwm";
+static const WCHAR RunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+static BOOL
+GetHelperPath(PCWSTR Name, PWSTR Path)
+{
+    UINT Length = GetSystemDirectoryW(Path, MAX_PATH);
+    return Length && Length < MAX_PATH && PathAppendW(Path, Name) && PathFileExistsW(Path);
+}
+
+/* Installing and removing the USER hook sends synchronous WM_THEMECHANGED
+ * messages, including to the thread waiting for the helper. */
+static BOOL
+StartHelper(PCWSTR Name, PCWSTR Class)
+{
+    WCHAR Path[MAX_PATH];
+    STARTUPINFOW Startup = {sizeof(Startup)};
+    PROCESS_INFORMATION Process;
+    DWORD Start;
+    MSG Message;
+
+    if (FindWindowW(Class, NULL))
+        return TRUE;
+    if (!GetHelperPath(Name, Path) ||
+        !CreateProcessW(Path, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &Startup, &Process))
+        return FALSE;
+
+    CloseHandle(Process.hThread);
+    Start = GetTickCount();
+    while (!FindWindowW(Class, NULL) && GetTickCount() - Start < 5000)
+    {
+        DWORD Result = MsgWaitForMultipleObjects(1, &Process.hProcess, FALSE, 20, QS_SENDMESSAGE);
+        if (Result == WAIT_OBJECT_0 || Result == WAIT_FAILED)
+            break;
+        if (Result == WAIT_OBJECT_0 + 1)
+            PeekMessageW(&Message, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+    CloseHandle(Process.hProcess);
+    return FindWindowW(Class, NULL) != NULL;
+}
+
+static VOID
+StopHelper(PCWSTR Class)
+{
+    HWND Window = FindWindowW(Class, NULL);
+    if (Window)
+        SendMessageTimeoutW(Window, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG, 3000, NULL);
+}
+
+static VOID
+SetHelperStartup(PCWSTR Name, PCWSTR Value, BOOL Enable)
+{
+    WCHAR Path[MAX_PATH], Command[MAX_PATH + 2];
+
+    if (!Enable)
+        SHDeleteValueW(HKEY_CURRENT_USER, RunKey, Value);
+    else if (GetHelperPath(Name, Path) &&
+             SUCCEEDED(StringCchPrintfW(Command, _countof(Command), L"\"%s\"", Path)))
+        SHSetValueW(HKEY_CURRENT_USER, RunKey, Value, REG_SZ, Command,
+                    (lstrlenW(Command) + 1) * sizeof(WCHAR));
+}
+
+VOID
+CloseThemePreview(VOID)
+{
+    if (!IsThemeActive())
+        StopHelper(ThemeClass);
+}
+
 /*
  * LoadThemes: Returns a list that contains tha classic theme and
  *             the visual styles of the system
@@ -785,6 +855,14 @@ LoadThemes(VOID)
     pClassicTheme = CreateTheme(NULL, pszClassicTheme);
     if (pClassicTheme == NULL) return NULL;
     pClassicTheme->ColoursList = LoadClassicColorSchemes();
+    if (!pClassicTheme->ColoursList)
+    {
+        CleanupThemes(pClassicTheme);
+        return NULL;
+    }
+
+    /* EnumThemes requires an installed USER hook even for an inactive style. */
+    StartHelper(L"aerotheme.exe", ThemeClass);
 
     /* Get path to themes folder */
     ZeroMemory(szThemesPath, sizeof(szThemesPath));
@@ -797,12 +875,6 @@ LoadThemes(VOID)
     if (FAILED(hret))
     {
         pClassicTheme->NextTheme = NULL;
-        if (pClassicTheme->ColoursList == NULL)
-        {
-            free(pClassicTheme->DisplayName);
-            free(pClassicTheme);
-            return NULL;
-        }
     }
 
     return pClassicTheme;
@@ -956,7 +1028,28 @@ ActivateTheme(IN PTHEME_SELECTION pSelectedTheme)
        CloseThemeFile(hThemeFile);
     }
 
-    return SUCCEEDED(hret);
+    if (FAILED(hret))
+        return FALSE;
+
+    if (FindWindowW(ThemeClass, NULL))
+    {
+        BOOL Aero = pSelectedTheme->ThemeActive &&
+                    !lstrcmpiW(PathFindFileNameW(pSelectedTheme->Theme->ThemeFileName),
+                               L"aero.msstyles");
+        if (Aero)
+        {
+            WCHAR Path[MAX_PATH];
+            if (GetHelperPath(L"dwm.exe", Path) && !StartHelper(L"dwm.exe", DwmClass))
+                return FALSE;
+        }
+        else
+            StopHelper(DwmClass);
+        SetHelperStartup(L"aerotheme.exe", L"Aero Visual Style", pSelectedTheme->ThemeActive);
+        SetHelperStartup(L"dwm.exe", L"Desktop Window Manager", Aero);
+        if (!pSelectedTheme->ThemeActive)
+            StopHelper(ThemeClass);
+    }
+    return TRUE;
 }
 
 BOOL
@@ -967,6 +1060,7 @@ LoadSchemeFromTheme(OUT PCOLOR_SCHEME scheme, IN PTHEME_SELECTION pSelectedTheme
     HTHEME hTheme;
     int i;
 
+    StartHelper(L"aerotheme.exe", ThemeClass);
     hret = OpenThemeFile(pSelectedTheme->Theme->ThemeFileName,
                          pSelectedTheme->Color->StyleName,
                          pSelectedTheme->Size->StyleName,
@@ -975,7 +1069,8 @@ LoadSchemeFromTheme(OUT PCOLOR_SCHEME scheme, IN PTHEME_SELECTION pSelectedTheme
 
     if (!SUCCEEDED(hret)) return FALSE;
 
-    hTheme = OpenThemeDataFromFile(hThemeFile, hCPLWindow, L"WINDOW", 0);
+    hTheme = OpenThemeDataFromFile(hThemeFile, NULL, L"WINDOW", 0);
+    CloseThemeFile(hThemeFile);
     if (hTheme == NULL) return FALSE;
 
     /* Load colors */
@@ -1081,6 +1176,7 @@ BOOL ActivateThemeFile(LPCWSTR pwszFile)
 
 cleanup:
     CleanupThemes(pThemes);
+    CloseThemePreview();
 
     return ret;
 }
