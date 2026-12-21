@@ -2413,6 +2413,15 @@ HKLM,"SYSTEM\CurrentControlSet\Services\Schedule","Type",0x00010001,0x00000020
 HKLM,"SYSTEM\CurrentControlSet\Services\Schedule\Parameters","ServiceDll",0x00020000,"%SystemRoot%\system32\schedsvc.dll"
 HKLM,"SYSTEM\CurrentControlSet\Services\Schedule\Parameters","ServiceMain",0x00000000,"SchedServiceMain"
 
+; Application Information
+HKLM,"SYSTEM\CurrentControlSet\Services\Appinfo","DisplayName",0x00000000,"Application Information"
+HKLM,"SYSTEM\CurrentControlSet\Services\Appinfo","ImagePath",0x00020000,"%SystemRoot%\system32\svchost.exe -k Appinfo"
+HKLM,"SYSTEM\CurrentControlSet\Services\Appinfo","ObjectName",0x00000000,"LocalSystem"
+HKLM,"SYSTEM\CurrentControlSet\Services\Appinfo","Start",0x00010001,0x00000002
+HKLM,"SYSTEM\CurrentControlSet\Services\Appinfo","Type",0x00010001,0x00000020
+HKLM,"SYSTEM\CurrentControlSet\Services\Appinfo","ErrorControl",0x00010001,0x00000001
+HKLM,"SYSTEM\CurrentControlSet\Services\Appinfo\Parameters","ServiceDll",0x00020000,"%SystemRoot%\system32\appinfo.dll"
+
 ; Secondary Logon service
 HKLM,"SYSTEM\CurrentControlSet\Services\Seclogon","DependOnService",0x00010000,"RPCSS"
 HKLM,"SYSTEM\CurrentControlSet\Services\Seclogon","Description",0x00000000,%SECLOGON_SERVICE_DESCRIPTION%

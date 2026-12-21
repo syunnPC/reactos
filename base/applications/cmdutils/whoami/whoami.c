@@ -517,12 +517,12 @@ static BOOL LocalGroup(PSID Sid, PWSTR Name, PSID_NAME_USE Use)
         {L"S-1-2-0", L"LOCAL", SidTypeWellKnownGroup},
         {L"S-1-5-4", L"INTERACTIVE", SidTypeWellKnownGroup},
         {L"S-1-5-11", L"Authenticated Users", SidTypeWellKnownGroup},
-        {L"S-1-5-32-544", L"Administrators", SidTypeAlias},
-        {L"S-1-5-32-545", L"Users", SidTypeAlias},
-        {L"S-1-5-32-546", L"Guests", SidTypeAlias},
-        {L"S-1-16-4096", L"Low Mandatory Level", SidTypeLabel},
-        {L"S-1-16-8192", L"Medium Mandatory Level", SidTypeLabel},
-        {L"S-1-16-12288", L"High Mandatory Level", SidTypeLabel}
+        {L"S-1-5-32-544", L"BUILTIN\\Administrators", SidTypeAlias},
+        {L"S-1-5-32-545", L"BUILTIN\\Users", SidTypeAlias},
+        {L"S-1-5-32-546", L"BUILTIN\\Guests", SidTypeAlias},
+        {L"S-1-16-4096", L"Mandatory Label\\Low Mandatory Level", SidTypeLabel},
+        {L"S-1-16-8192", L"Mandatory Label\\Medium Mandatory Level", SidTypeLabel},
+        {L"S-1-16-12288", L"Mandatory Label\\High Mandatory Level", SidTypeLabel}
     };
     DWORD i;
     PWSTR Text;
@@ -649,11 +649,14 @@ int WhoamiGroups(void)
                 StringCchCat(tmpBuffer, _countof(tmpBuffer), WhoamiLoadRcString(IDS_ATTR_GROUP_ENABLED_BY_DEFAULT));
             if (pGroupInfo->Groups[dwIndex].Attributes & SE_GROUP_ENABLED)
                 StringCchCat(tmpBuffer, _countof(tmpBuffer), WhoamiLoadRcString(IDS_ATTR_GROUP_ENABLED));
+            if (pGroupInfo->Groups[dwIndex].Attributes & SE_GROUP_USE_FOR_DENY_ONLY)
+                StringCchCat(tmpBuffer, _countof(tmpBuffer), WhoamiLoadRcString(IDS_ATTR_GROUP_DENY_ONLY));
             if (pGroupInfo->Groups[dwIndex].Attributes & SE_GROUP_OWNER)
                 StringCchCat(tmpBuffer, _countof(tmpBuffer), WhoamiLoadRcString(IDS_ATTR_GROUP_OWNER));
 
             /* remove the last comma (', ' which is 2 wchars) of the buffer, let's keep it simple */
-            tmpBuffer[max(wcslen(tmpBuffer) - 2, 0)] = UNICODE_NULL;
+            if (wcslen(tmpBuffer) >= 2)
+                tmpBuffer[wcslen(tmpBuffer) - 2] = UNICODE_NULL;
 
             WhoamiSetTable(GroupTable, tmpBuffer, PrintingRow, 3);
 

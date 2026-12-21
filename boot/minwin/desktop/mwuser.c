@@ -5,6 +5,86 @@
  */
 #include "accounts.h"
 #include "cad.h"
+#include "../../../base/services/appinfo/policy.h"
+#include "../../../base/services/appinfo/client.h"
+
+static BOOL
+IsElevatedAdmin(VOID)
+{
+    TOKEN_ELEVATION Elevation;
+    BYTE Sid[SECURITY_MAX_SID_SIZE];
+    DWORD Size = sizeof(Sid);
+    BOOL Admin;
+    HANDLE Token;
+
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, Sid, &Size) ||
+        !CheckTokenMembership(NULL, Sid, &Admin) || !Admin ||
+        !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &Token))
+        return FALSE;
+    Admin = GetTokenInformation(Token, TokenElevation, &Elevation, sizeof(Elevation), &Size) &&
+            Elevation.TokenIsElevated;
+    CloseHandle(Token);
+    return Admin;
+}
+
+static int
+UacCommand(int Count, WCHAR **Args)
+{
+    DWORD Value;
+    HKEY Key;
+    LONG Error;
+
+    if (Count == 2 || (Count == 3 && !_wcsicmp(Args[2], L"status")))
+        Value = LuaEnabled();
+    else if (Count == 3 && (!_wcsicmp(Args[2], L"on") || !_wcsicmp(Args[2], L"off")))
+    {
+        if (!IsElevatedAdmin())
+        {
+            wprintf(L"Access denied. Run this command as an elevated administrator.\n");
+            return ERROR_ACCESS_DENIED;
+        }
+        Value = !_wcsicmp(Args[2], L"on");
+        Error = RegCreateKeyExW(HKEY_LOCAL_MACHINE, LUA_POLICY_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &Key, NULL);
+        if (!Error)
+        {
+            Error = RegSetValueExW(Key, L"EnableLUA", 0, REG_DWORD, (PBYTE)&Value, sizeof(Value));
+            if (!Error)
+                Error = RegFlushKey(Key);
+            RegCloseKey(Key);
+        }
+        if (Error)
+        {
+            wprintf(L"Cannot change UAC policy (error %ld).\n", Error);
+            return Error;
+        }
+        wprintf(L"Sign out and back in for the change to take effect.\n");
+    }
+    else
+    {
+        wprintf(L"mwuser uac [on|off|status]\n");
+        return 1;
+    }
+    wprintf(L"User Account Control is %s.\n", Value ? L"on" : L"off");
+    return 0;
+}
+
+static PCWSTR
+SkipArguments(DWORD Count)
+{
+    PCWSTR Command = GetCommandLineW();
+    while (Count--)
+    {
+        BOOL Quote = FALSE;
+        Command += wcsspn(Command, L" \t");
+        while (*Command && (Quote || (*Command != L' ' && *Command != L'\t')))
+        {
+            if (*Command == L'"')
+                Quote = !Quote;
+            ++Command;
+        }
+    }
+    return Command + wcsspn(Command, L" \t");
+}
 
 static int
 SasCommand(int Count, WCHAR **Args)
@@ -106,19 +186,7 @@ Parse(REQUEST *Message, int Count, WCHAR **Args)
                 Password = 3;
             }
             /* Preserve the command's original quoting and argument boundaries. */
-            Command = GetCommandLineW();
-            for (i = 0; i < (Password ? 5 : 4); ++i)
-            {
-                BOOL Quote = FALSE;
-                Command += wcsspn(Command, L" \t");
-                while (*Command && (Quote || (*Command != L' ' && *Command != L'\t')))
-                {
-                    if (*Command == L'"')
-                        Quote = !Quote;
-                    ++Command;
-                }
-            }
-            Command += wcsspn(Command, L" \t");
+            Command = SkipArguments(Password ? 5 : 4);
             if (!*Command || wcslen(Command) >= ARRAYSIZE(Message->Command))
                 return FALSE;
             wcscpy(Message->Command, Command);
@@ -145,11 +213,43 @@ wmain(int Count, WCHAR **Args)
     HANDLE Pipe;
     DWORD Bytes, Error, i;
     BYTE Buffer[4096];
+    if (Count >= 2 && !_wcsicmp(Args[1], L"uac"))
+        return UacCommand(Count, Args);
+    if (Count >= 3 && !_wcsicmp(Args[1], L"elevate"))
+    {
+        APPINFO_REQUEST Request = {0};
+        HANDLE Process;
+        Error = AppInfoResolve(&Request, Args[2], SkipArguments(3), NULL, SW_SHOWNORMAL);
+        if (!Error && IsElevatedAdmin())
+        {
+            STARTUPINFOW Startup = {sizeof(Startup)};
+            PROCESS_INFORMATION Child;
+            WCHAR Command[MAX_PATH + ARRAYSIZE(Request.Arguments) + 4];
+            _swprintf(Command, L"\"%s\" %s", Request.Image, Request.Arguments);
+            if (!CreateProcessW(Request.Image, Command, NULL, NULL, FALSE, CREATE_NEW_CONSOLE,
+                                NULL, Request.Directory, &Startup, &Child))
+                Error = GetLastError();
+            else
+            {
+                Process = Child.hProcess;
+                CloseHandle(Child.hThread);
+            }
+        }
+        else if (!Error)
+            Error = AppInfoElevate(&Request, &Process);
+        if (!Error)
+            CloseHandle(Process);
+        else
+            wprintf(L"Elevation failed (error %lu).\n", Error);
+        return Error;
+    }
     if (Count >= 2 && !_wcsicmp(Args[1], L"sas"))
         return SasCommand(Count, Args);
     if (!Parse(&Message, Count, Args))
     {
         wprintf(L"mwuser list | switch | lock | logoff\n"
+                L"mwuser elevate <command...>\n"
+                L"mwuser uac [on|off|status]\n"
                 L"mwuser sas [on|off|status]\n"
                 L"mwuser add <name> [admin|user|guest] [password]\n"
                 L"mwuser del <name>\n"

@@ -7,11 +7,13 @@
  */
 
 #include "lsasrv.h"
+#include "../../../base/services/appinfo/policy.h"
 
 typedef struct _LSAP_LOGON_SESSION
 {
     LIST_ENTRY Entry;
     LUID LogonId;
+    HANDLE FullToken, TokenSection;
     ULONG LogonType;
     ULONG Session;
     LARGE_INTEGER LogonTime;
@@ -62,6 +64,42 @@ LsapGetLogonSession(IN PLUID LogonId)
     return NULL;
 }
 
+
+/* Only LocalSystem can read this rendezvous. The source handle remains
+ * in LSASS and the service must independently validate the duplicated token. */
+NTSTATUS
+LsapRetainPrimaryToken(PLUID Logon, HANDLE Token)
+{
+    PLSAP_LOGON_SESSION Session = LsapGetLogonSession(Logon);
+    SECURITY_ATTRIBUTES Security = {sizeof(Security)};
+    LUA_TOKEN_REFERENCE *Reference;
+    WCHAR Name[64];
+    HANDLE Section;
+    DWORD Error;
+
+    if (!Session || Session->FullToken)
+        return STATUS_INVALID_PARAMETER;
+    LuaSectionName(Name, *Logon);
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;SY)", SDDL_REVISION_1, &Security.lpSecurityDescriptor, NULL))
+        return STATUS_ACCESS_DENIED;
+    Section = CreateFileMappingW(INVALID_HANDLE_VALUE, &Security, PAGE_READWRITE, 0, sizeof(*Reference), Name);
+    Error = GetLastError();
+    LocalFree(Security.lpSecurityDescriptor);
+    if (!Section)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    if (Error == ERROR_ALREADY_EXISTS || !(Reference = MapViewOfFile(Section, FILE_MAP_WRITE, 0, 0, sizeof(*Reference))))
+    {
+        CloseHandle(Section);
+        return STATUS_ACCESS_DENIED;
+    }
+    Reference->ProcessId = GetCurrentProcessId();
+    Reference->Token = Token;
+    UnmapViewOfFile(Reference);
+    Session->TokenSection = Section;
+    Session->FullToken = Token;
+    return STATUS_SUCCESS;
+}
 
 NTSTATUS
 LsapSetLogonSessionData(
@@ -212,6 +250,13 @@ LsapDeleteLogonSession(IN PLUID LogonId)
 
     TRACE("LsapDeleteLogonSession(0x%08lx%08lx)\n",
           LogonId->HighPart, LogonId->LowPart);
+
+    if (Session->FullToken)
+    {
+        NtClose(Session->TokenSection);
+        NtClose(Session->FullToken);
+        Session->FullToken = Session->TokenSection = NULL;
+    }
 
     /* Tell ntoskrnl to delete the logon session */
     Status = LsapRmDeleteLogonSession(LogonId);

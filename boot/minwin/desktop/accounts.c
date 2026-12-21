@@ -4,6 +4,7 @@
  * PURPOSE:     Local accounts and primary logon tokens
  */
 #include "accounts.h"
+#include "../../../base/services/appinfo/split.h"
 #include <bcrypt.h>
 #include <sddl.h>
 #include <ndk/exfuncs.h>
@@ -270,7 +271,8 @@ InitializeAccounts(VOID)
     BOOLEAN Old;
     SID World = {SID_REVISION, 1, {SECURITY_WORLD_SID_AUTHORITY}, {SECURITY_WORLD_RID}};
 
-    if (!NT_SUCCESS(RtlAdjustPrivilege(SE_CREATE_TOKEN_PRIVILEGE, TRUE, FALSE, &Old)) ||
+    if (!NT_SUCCESS(RtlAdjustPrivilege(SE_TCB_PRIVILEGE, TRUE, FALSE, &Old)) ||
+        !NT_SUCCESS(RtlAdjustPrivilege(SE_CREATE_TOKEN_PRIVILEGE, TRUE, FALSE, &Old)) ||
         !NT_SUCCESS(RtlAdjustPrivilege(SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, TRUE, FALSE, &Old)) ||
         !NT_SUCCESS(RtlAdjustPrivilege(SE_INCREASE_QUOTA_PRIVILEGE, TRUE, FALSE, &Old)) ||
         !ConnectMonitor() || !InitializeProfiles() ||
@@ -345,7 +347,8 @@ CreateLogonToken(SESSION *Session)
     Builtin.Rid[1] = Role == MwGuest ? DOMAIN_ALIAS_RID_GUESTS : DOMAIN_ALIAS_RID_USERS;
     Label.SubAuthority[0] = Role == MwAdmin ? SECURITY_MANDATORY_HIGH_RID :
                             Role == MwGuest ? SECURITY_MANDATORY_LOW_RID : SECURITY_MANDATORY_MEDIUM_RID;
-    User.User.Sid = Owner.Owner = Primary.PrimaryGroup = Session->Sid;
+    User.User.Sid = Primary.PrimaryGroup = Session->Sid;
+    Owner.Owner = Role == MwAdmin ? (PSID)&Admin : Session->Sid;
     User.User.Attributes = 0;
     Dacl.DefaultDacl = (PACL)Security.Acl;
     Expiration.QuadPart = MAXLONGLONG;
@@ -360,6 +363,15 @@ CreateLogonToken(SESSION *Session)
         DbgPrint("mwdesk: NtCreateToken failed %08lx\n", Status);
         DeleteLogon(&Session->Logon);
         return FALSE;
+    }
+    if (Role == MwAdmin)
+    {
+        Status = LuaSplitToken(&Session->Token, &Session->FullToken);
+        if (!NT_SUCCESS(Status))
+        {
+            SetLastError(RtlNtStatusToDosError(Status));
+            return FALSE;
+        }
     }
     return TRUE;
 }

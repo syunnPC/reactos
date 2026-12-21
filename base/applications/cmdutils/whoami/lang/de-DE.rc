@@ -25,6 +25,7 @@ BEGIN
     IDS_ATTR_GROUP_MANDATORY "Verbindliche Gruppe, "
     IDS_ATTR_GROUP_ENABLED_BY_DEFAULT "Standardmäßig aktiviert, "
     IDS_ATTR_GROUP_ENABLED "Aktivierte Gruppe, "
+    IDS_ATTR_GROUP_DENY_ONLY "Gruppe wird nur zum Verweigern verwendet, "
     IDS_ATTR_GROUP_OWNER "Gruppenbesitzer, "
     IDS_UNKNOWN_DESCRIPTION "???"
     IDS_STATE_ENABLED "Aktiviert"

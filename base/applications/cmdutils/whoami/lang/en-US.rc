@@ -25,6 +25,7 @@ BEGIN
     IDS_ATTR_GROUP_MANDATORY "Mandatory group, "
     IDS_ATTR_GROUP_ENABLED_BY_DEFAULT "Enabled by default, "
     IDS_ATTR_GROUP_ENABLED "Enabled group, "
+    IDS_ATTR_GROUP_DENY_ONLY "Group used for deny only, "
     IDS_ATTR_GROUP_OWNER "Group owner, "
     IDS_UNKNOWN_DESCRIPTION "???"
     IDS_STATE_ENABLED "Enabled"

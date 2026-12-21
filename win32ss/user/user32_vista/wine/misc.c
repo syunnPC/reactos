@@ -642,7 +642,8 @@ LRESULT WINAPI ImeWndProcW( HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam )
 #endif
 
 #ifdef __REACTOS__
-//wine/message.c stubs
+#define FNID_CHANGEWINDOWMESSAGEFILTER 0x10000
+BOOL NTAPI NtUserMessageCall(HWND, UINT, WPARAM, LPARAM, ULONG_PTR, DWORD, BOOL);
 typedef struct tagCHANGEFILTERSTRUCT {
     DWORD cbSize;
     DWORD ExtStatus;
@@ -653,8 +654,7 @@ typedef struct tagCHANGEFILTERSTRUCT {
  */
 BOOL WINAPI ChangeWindowMessageFilter( UINT message, DWORD flag )
 {
-    FIXME( "%x %08lx\n", message, flag );
-    return TRUE;
+    return NtUserMessageCall(NULL, message, flag, 0, 0, FNID_CHANGEWINDOWMESSAGEFILTER, FALSE);
 }
 
 /******************************************************************
@@ -662,8 +662,14 @@ BOOL WINAPI ChangeWindowMessageFilter( UINT message, DWORD flag )
  */
 BOOL WINAPI ChangeWindowMessageFilterEx( HWND hwnd, UINT message, DWORD action, CHANGEFILTERSTRUCT *changefilter )
 {
-    FIXME( "%p %x %ld %p\n", hwnd, message, action, changefilter );
-    return TRUE;
+    if (!hwnd || (changefilter && changefilter->cbSize != sizeof(*changefilter)))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return NtUserMessageCall(hwnd, message, action, 0,
+                             changefilter ? (ULONG_PTR)&changefilter->ExtStatus : 0,
+                             FNID_CHANGEWINDOWMESSAGEFILTER, FALSE);
 }
 
 //wine/user_main.c

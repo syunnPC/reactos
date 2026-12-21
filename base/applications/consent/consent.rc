@@ -1,0 +1,40 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#include <windef.h>
+#include <winuser.h>
+#include "resource.h"
+
+#define DETAILS \
+    CONTROL "", IDC_ROSLOGO, "Static", SS_OWNERDRAW, 0, 0, 300, 48 \
+    CONTROL "", IDC_BAR, "Static", SS_OWNERDRAW, 0, 48, 300, 3 \
+    LTEXT "Do you want to allow this program to make changes to this computer?", -1, 10, 60, 280, 19 \
+    LTEXT "Program", -1, 10, 85, 51, 10 \
+    EDITTEXT 101, 65, 82, 224, 14, ES_AUTOHSCROLL | ES_READONLY | NOT WS_TABSTOP \
+    LTEXT "Arguments", -1, 10, 103, 51, 10 \
+    EDITTEXT 102, 65, 100, 224, 26, ES_MULTILINE | ES_READONLY | WS_VSCROLL | NOT WS_TABSTOP \
+    LTEXT "Requested by", -1, 10, 133, 51, 10 \
+    LTEXT "", 103, 67, 133, 220, 10, SS_NOPREFIX
+
+1 DIALOGEX 0, 0, 300, 177
+STYLE DS_CENTER | DS_MODALFRAME | DS_SHELLFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "User Account Control"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    DETAILS
+    PUSHBUTTON "&Yes", IDYES, 183, 153, 51, 15
+    DEFPUSHBUTTON "&No", IDCANCEL, 239, 153, 51, 15
+END
+
+2 DIALOGEX 0, 0, 300, 233
+STYLE DS_CENTER | DS_MODALFRAME | DS_SHELLFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "User Account Control"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    DETAILS
+    GROUPBOX "Administrator credentials", -1, 10, 148, 280, 54
+    LTEXT "&User name", -1, 19, 164, 55, 10
+    EDITTEXT 104, 78, 161, 202, 14, ES_AUTOHSCROLL
+    LTEXT "&Password", -1, 19, 182, 55, 10
+    EDITTEXT 105, 78, 179, 202, 14, ES_PASSWORD | ES_AUTOHSCROLL
+    DEFPUSHBUTTON "&Continue", IDYES, 183, 209, 51, 15
+    PUSHBUTTON "Cancel", IDCANCEL, 239, 209, 51, 15
+END

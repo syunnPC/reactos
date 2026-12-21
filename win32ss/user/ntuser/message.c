@@ -1356,6 +1356,159 @@ co_IntGetPeekMessage( PMSG pMsg,
     return Present;
 }
 
+/* These filters are protected by the USER lock. Window entries use private
+ * integer atoms, so UserRemoveWindowProps also tears down their bitmaps. */
+#define FNID_CHANGEWINDOWMESSAGEFILTER 0x10000
+#define UIPI_ATOM(Msg) ((ATOM)(0x4000 + ((Msg) >> 5)))
+#define UIPI_BIT(Msg) (1UL << ((Msg) & 31))
+
+typedef struct
+{
+    HANDLE Pid;
+    LONGLONG Created;
+    UINT Message;
+} UIPI_FILTER;
+
+static UIPI_FILTER ProcessFilters[256];
+
+static BOOL
+IntProcessIntegrity(PEPROCESS Process, PULONG Level)
+{
+    PTOKEN_MANDATORY_LABEL Label;
+    PACCESS_TOKEN Token = PsReferencePrimaryToken(Process);
+    NTSTATUS Status;
+    if (!Token)
+        return FALSE;
+    Status = SeQueryInformationToken(Token, TokenIntegrityLevel, (PVOID *)&Label);
+    PsDereferencePrimaryToken(Token);
+    if (!NT_SUCCESS(Status))
+        return FALSE;
+    *Level = *RtlSubAuthoritySid(Label->Label.Sid, 0);
+    ExFreePool(Label);
+    return TRUE;
+}
+
+BOOL
+IntUipiCanAccess(PTHREADINFO From, PTHREADINFO To)
+{
+    ULONG Source, Target;
+
+    if (From->ppi == To->ppi)
+        return TRUE;
+    return IntProcessIntegrity(From->ppi->peProcess, &Source) &&
+           IntProcessIntegrity(To->ppi->peProcess, &Target) && Source >= Target;
+}
+
+static UIPI_FILTER *
+IntProcessFilter(PEPROCESS Process, UINT Msg, BOOL Allocate)
+{
+    UINT i;
+    HANDLE Pid = PsGetProcessId(Process);
+    LONGLONG Created = PsGetProcessCreateTimeQuadPart(Process);
+    UIPI_FILTER *Free = NULL;
+    for (i = 0; i < RTL_NUMBER_OF(ProcessFilters); ++i)
+    {
+        UIPI_FILTER *Entry = &ProcessFilters[i];
+        if (Entry->Message == Msg && Entry->Pid == Pid && Entry->Created == Created)
+            return Entry;
+        if (Allocate && !Free)
+        {
+            PEPROCESS Owner;
+            if (!Entry->Pid || !NT_SUCCESS(PsLookupProcessByProcessId(Entry->Pid, &Owner)))
+                Free = Entry;
+            else
+            {
+                if (PsGetProcessCreateTimeQuadPart(Owner) != Entry->Created)
+                    Free = Entry;
+                ObDereferenceObject(Owner);
+            }
+        }
+    }
+    if (Free)
+    {
+        Free->Pid = Pid;
+        Free->Created = Created;
+        Free->Message = Msg;
+    }
+    return Free;
+}
+
+static BOOL
+IntChangeMessageFilter(HWND Handle, UINT Msg, WPARAM Action, ULONG_PTR Result)
+{
+    PEPROCESS Process = PsGetCurrentProcess();
+    UIPI_FILTER *Entry;
+    PWND Window;
+    ULONG Level, Bits, Status = 0;
+
+    if (Msg > MAXUSHORT || Action > 2 || (!Handle && !Action))
+    {
+        EngSetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!IntProcessIntegrity(Process, &Level) || Level < SECURITY_MANDATORY_MEDIUM_RID)
+    {
+        EngSetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    Entry = IntProcessFilter(Process, Msg, !Handle && Action == 1);
+    if (!Handle)
+    {
+        if (Action == 1 && !Entry)
+        {
+            EngSetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (Action == 2 && Entry)
+            Entry->Pid = NULL;
+        return TRUE;
+    }
+
+    Window = UserGetWindowObject(Handle);
+    if (!Window || Window->head.pti->ppi->peProcess != Process)
+    {
+        EngSetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    Bits = HandleToUlong(UserGetProp(Window, UIPI_ATOM(Msg), TRUE));
+    if (Entry)
+        Status = 3; /* MSGFLTINFO_ALLOWED_HIGHER */
+    else if (Action == 1 && (Bits & UIPI_BIT(Msg)))
+        Status = 1;
+    else if (Action == 2 && !(Bits & UIPI_BIT(Msg)))
+        Status = 2;
+    if (Result && !NT_SUCCESS(MmCopyToCaller((PVOID)Result, &Status, sizeof(Status))))
+    {
+        EngSetLastError(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (Action == 1)
+        Bits |= UIPI_BIT(Msg);
+    else
+        Bits &= ~UIPI_BIT(Msg);
+    if (Bits)
+        return UserSetProp(Window, UIPI_ATOM(Msg), UlongToHandle(Bits), TRUE);
+    UserRemoveProp(Window, UIPI_ATOM(Msg), TRUE);
+    return TRUE;
+}
+
+static BOOL
+IntAllowMessage(PTHREADINFO To, PWND Window, UINT Msg)
+{
+    PTHREADINFO From = PsGetCurrentThreadWin32Thread();
+    if (!From || From->ppi == To->ppi || IntUipiCanAccess(From, To))
+        return TRUE;
+    if (From->rpdesk == To->rpdesk && Msg <= MAXUSHORT)
+    {
+        if (Msg == WM_NULL || Msg == WM_MOVE || Msg == WM_SIZE || Msg == WM_GETTEXT ||
+            Msg == WM_GETTEXTLENGTH || IntProcessFilter(To->ppi->peProcess, Msg, FALSE) ||
+            (Window && (HandleToUlong(UserGetProp(Window, UIPI_ATOM(Msg), TRUE)) & UIPI_BIT(Msg))))
+            return TRUE;
+    }
+    EngSetLastError(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+
 BOOL FASTCALL
 UserPostThreadMessage( PTHREADINFO pti,
                        UINT Msg,
@@ -1363,6 +1516,9 @@ UserPostThreadMessage( PTHREADINFO pti,
                        LPARAM lParam )
 {
     MSG Message;
+
+    if (!IntAllowMessage(pti, NULL, Msg))
+        return FALSE;
 
     if (is_pointer_message(Msg, wParam))
     {
@@ -1463,6 +1619,8 @@ UserPostMessage( HWND Wnd,
             return FALSE;
         }
 
+        if (!IntAllowMessage(Window->head.pti, Window, Msg))
+            return FALSE;
         pti = Window->head.pti;
 
         if ( pti->TIF_flags & TIF_INCLEANUP )
@@ -1533,6 +1691,9 @@ co_IntSendMessageTimeoutSingle( HWND hWnd,
         TRACE("SendMessageTimeoutSingle: Invalid handle 0x%p!\n",hWnd);
         return FALSE;
     }
+
+    if (!IntAllowMessage(Window->head.pti, Window, Msg))
+        return FALSE;
 
     UserRefObjectCo(Window, &Ref);
 
@@ -1808,6 +1969,9 @@ co_IntSendMessageWithCallBack(HWND hWnd,
         TRACE("SendMessageWithCallBack: Invalid handle 0x%p\n",hWnd);
         return FALSE;
     }
+
+    if (!IntAllowMessage(Window->head.pti, Window, Msg))
+        return FALSE;
 
     UserRefObjectCo(Window, &Ref);
 
@@ -2541,8 +2705,22 @@ NtUserMessageCall( HWND hWnd,
 
     UserEnterExclusive();
 
+    if ((dwType == FNID_SCROLLBAR || dwType == FNID_DESKTOP || dwType == FNID_MENU ||
+         dwType == FNID_MESSAGEWND || dwType == FNID_DEFWINDOWPROC) && hWnd)
+    {
+        Window = UserGetWindowObject(hWnd);
+        if (!Window || !IntAllowMessage(Window->head.pti, Window, Msg))
+        {
+            UserLeave();
+            return FALSE;
+        }
+    }
+
     switch(dwType)
     {
+    case FNID_CHANGEWINDOWMESSAGEFILTER:
+        Ret = IntChangeMessageFilter(hWnd, Msg, wParam, ResultInfo);
+        break;
     case FNID_SCROLLBAR:
         {
            lResult = ScrollBarWndProc(hWnd, Msg, wParam, lParam);

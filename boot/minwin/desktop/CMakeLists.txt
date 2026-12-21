@@ -30,7 +30,7 @@ target_include_directories(mwuser PRIVATE ${REACTOS_SOURCE_DIR}/dll/win32/msgina
 add_importlibs(mwuser advapi32 msvcrt kernel32)
 add_dependencies(mwuser psdk)
 
-add_executable(mwdesk WIN32 EXCLUDE_FROM_ALL mwdesk.c accounts.c userprof.c mwlogon.c mwlogon.rc
+add_executable(mwdesk WIN32 EXCLUDE_FROM_ALL mwdesk.c accounts.c ${REACTOS_SOURCE_DIR}/base/services/appinfo/broker.c userprof.c mwlogon.c mwlogon.rc
     ${rosapps}/lib/vfdlib/vfdfat.c)
 target_include_directories(mwdesk PRIVATE ${rosapps}/include/vfd ${REACTOS_SOURCE_DIR}/dll/win32/msgina)
 set_module_type(mwdesk win32gui UNICODE ENTRYPOINT SessionMain 0)
@@ -39,7 +39,7 @@ add_importlibs(mwdesk user32 gdi32 advapi32 bcrypt msvcrt kernel32 ntdll)
 add_dependencies(mwdesk psdk)
 
 set(desktop
-    mwdesk mwuser rosbrand whoami mbedtls taskmgr calc notepad cmd
+    mwdesk mwuser consent appinfo rosbrand whoami mbedtls taskmgr calc notepad cmd
     rshell browseui shdocvw shell32 shlwapi shcore comctl32 comdlg32
     ole32 oleaut32 combase coml2 kernelbase_ros uxtheme setupapi
     psapi mpr winspool winmm userenv netapi32 secur32 crypt32

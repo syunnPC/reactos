@@ -27,6 +27,7 @@ BEGIN
     IDS_ATTR_GROUP_MANDATORY "Grup obligatoriu, "
     IDS_ATTR_GROUP_ENABLED_BY_DEFAULT "Activat implicit, "
     IDS_ATTR_GROUP_ENABLED "Grup activat, "
+    IDS_ATTR_GROUP_DENY_ONLY "Grup folosit doar pentru refuzul accesului, "
     IDS_ATTR_GROUP_OWNER "Posesorul grupului, "
     IDS_UNKNOWN_DESCRIPTION "???"
     IDS_STATE_ENABLED "Activat"

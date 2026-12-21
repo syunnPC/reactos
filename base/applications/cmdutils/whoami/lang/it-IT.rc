@@ -32,6 +32,7 @@ BEGIN
     IDS_ATTR_GROUP_MANDATORY "Gruppo obbligatorio, "
     IDS_ATTR_GROUP_ENABLED_BY_DEFAULT "Abilitato per impostazione predefinita, "
     IDS_ATTR_GROUP_ENABLED "Gruppo abilitato, "
+    IDS_ATTR_GROUP_DENY_ONLY "Gruppo usato solo per negare l’accesso, "
     IDS_ATTR_GROUP_OWNER "Gruppo proprietario, "
     IDS_UNKNOWN_DESCRIPTION "???"
     IDS_STATE_ENABLED "Abilitato"

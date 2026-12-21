@@ -1,0 +1,6 @@
+spec2def(appinfo.dll appinfo.spec ADD_IMPORTLIB)
+add_library(appinfo MODULE appinfo.c broker.c ${CMAKE_CURRENT_BINARY_DIR}/appinfo.def)
+set_module_type(appinfo win32dll UNICODE)
+add_importlibs(appinfo user32 gdi32 advapi32 userenv msvcrt kernel32 ntdll)
+add_dependencies(appinfo psdk)
+add_cd_file(TARGET appinfo DESTINATION reactos/system32 FOR all)

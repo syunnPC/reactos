@@ -12,6 +12,8 @@
 #include <win32k.h>
 DBG_DEFAULT_CHANNEL(UserHook);
 
+BOOL IntUipiCanAccess(PTHREADINFO From, PTHREADINFO To);
+
 typedef struct _HOOKPACK
 {
   PHOOK pHk;
@@ -1250,6 +1252,17 @@ co_HOOK_CallHooks( INT HookId,
          /* Hook->Thread is null, we hax around this with Hook->head.pti. */
           ptiHook = Hook->head.pti;
 
+          /* Low-level hooks run on the input thread. Compare the installer
+           * with the foreground application receiving the input. */
+          if (HookId == WH_KEYBOARD_LL || HookId == WH_MOUSE_LL)
+          {
+             if (gpqForeground && gpqForeground->spwndActive &&
+                 !IntUipiCanAccess(ptiHook, gpqForeground->spwndActive->head.pti))
+                 continue;
+          }
+          else if (!IntUipiCanAccess(ptiHook, pti))
+             continue;
+
           if ( (pti->TIF_flags & TIF_DISABLEHOOKS) || (ptiHook->TIF_flags & TIF_INCLEANUP))
           {
              TRACE("Next Hook %p, %p\n", ptiHook->rpdesk, pdo);
@@ -1498,6 +1511,12 @@ NtUserSetWindowsHookEx( HINSTANCE Mod,
 
        if (ptiHook->ppi != pti->ppi)
        {
+          if (!IntUipiCanAccess(pti, ptiHook))
+          {
+             EngSetLastError(ERROR_ACCESS_DENIED);
+             goto Cleanup;
+          }
+
           if ( !Mod &&
               (HookId == WH_GETMESSAGE ||
                HookId == WH_CALLWNDPROC ||

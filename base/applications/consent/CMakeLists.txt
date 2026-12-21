@@ -1,0 +1,6 @@
+add_executable(consent WIN32 consent.c consent.rc)
+set_module_type(consent win32gui UNICODE)
+target_include_directories(consent PRIVATE ${REACTOS_SOURCE_DIR}/dll/win32/msgina)
+add_importlibs(consent user32 gdi32 advapi32 msvcrt kernel32)
+add_dependencies(consent psdk)
+add_cd_file(TARGET consent DESTINATION reactos/system32 FOR all)

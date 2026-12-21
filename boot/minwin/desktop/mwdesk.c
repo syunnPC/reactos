@@ -4,6 +4,7 @@
  * PURPOSE:     Interactive logon and desktop session controller
  */
 #include "accounts.h"
+#include "../../../base/services/appinfo/broker.h"
 #include "resource.h"
 #include <undocuser.h>
 #include <reactos/libs/ntcon.h>
@@ -37,7 +38,8 @@ typedef struct
 
 #define CONTROL_SLOTS 4
 static CLIENT Clients[CONTROL_SLOTS];
-static HANDLE Pending[CONTROL_SLOTS];
+static HANDLE Pending[CONTROL_SLOTS + 1], ElevationDone;
+static APPINFO_CLIENT *Elevation;
 static DWORD Commands;
 
 typedef struct _RETIRED_LOGON
@@ -194,6 +196,8 @@ EndSession(SESSION *Session)
         CloseDesktop(Session->Desktop);
     if (Session->Environment)
         RtlDestroyEnvironment(Session->Environment);
+    if (Session->FullToken)
+        CloseHandle(Session->FullToken);
     if (Session->Token)
     {
         RETIRED_LOGON *Entry = LocalAlloc(LMEM_FIXED, sizeof(*Entry));
@@ -217,6 +221,8 @@ static BOOL
 NewSession(SESSION *Session, ACCOUNT *Account)
 {
     SECURITY Security;
+    BYTE Administrators[SECURITY_MAX_SID_SIZE];
+    DWORD Size = sizeof(Administrators);
     Session->Account = *Account;
     if (!CreateLogonToken(Session))
     {
@@ -224,7 +230,9 @@ NewSession(SESSION *Session, ACCOUNT *Account)
         return FALSE;
     }
     if (!PrepareProfile(Session) ||
-        !SecurityFor(&Security, Session->Sid, GENERIC_ALL, 0))
+        !SecurityFor(&Security, Session->Sid, GENERIC_ALL, 0) ||
+        !CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, Administrators, &Size) ||
+        !AddAccessAllowedAce((PACL)Security.Acl, ACL_REVISION, GENERIC_ALL, Administrators))
         return FALSE;
 
     _swprintf(Session->DesktopName, L"WinSta0\\User_%lu_%08lx", Account->Rid, Session->Logon.LowPart);
@@ -518,6 +526,55 @@ ControlThread(PVOID Context)
     return 0;
 }
 
+/* The listener never retains session pointers across logoff or user switches. */
+static DWORD
+RequestElevation(APPINFO_CLIENT *Client)
+{
+    Elevation = Client;
+    SetEvent(Pending[CONTROL_SLOTS]);
+    WaitForSingleObject(ElevationDone, INFINITE);
+    return Client->Reply.Error;
+}
+
+static DWORD
+Authorize(CONSENT_DATA *Data, PVOID Context, PHANDLE Token, PVOID *Environment)
+{
+    SESSION *Admin = Context;
+    DWORD Error;
+
+    if (!Data->Credentials)
+    {
+        if (!Current->FullToken)
+            return ERROR_ACCESS_DENIED;
+        *Token = Current->FullToken;
+        *Environment = Current->Environment;
+        return ERROR_SUCCESS;
+    }
+    Error = Authenticate(Data->User, Data->Password, &Admin->Account);
+    SecureZeroMemory(Data->Password, sizeof(Data->Password));
+    if (Error || Admin->Account.Role != MwAdmin)
+        return ERROR_LOGON_FAILURE;
+    if (!CreateLogonToken(Admin) || !PrepareProfile(Admin))
+        return ERROR_GEN_FAILURE;
+    *Token = Admin->FullToken ? Admin->FullToken : Admin->Token;
+    *Environment = Admin->Environment;
+    return ERROR_SUCCESS;
+}
+
+static DWORD
+Elevate(APPINFO_CLIENT *Client)
+{
+    SESSION Admin = {0};
+    DWORD Error;
+    if (!Current || !EqualSid(Current->Sid, ((PTOKEN_USER)Client->User)->User.Sid) ||
+        !RtlEqualLuid(&Current->Logon, &Client->Statistics.AuthenticationId))
+        return ERROR_ACCESS_DENIED;
+    Error = AppInfoLaunch(Client, Winlogon, Current->Desktop, Current->DesktopName,
+                          Current->Account.Name, Current->Job, Authorize, &Admin);
+    EndSession(&Admin);
+    return Error;
+}
+
 static BOOL
 StartControl(VOID)
 {
@@ -528,6 +585,11 @@ StartControl(VOID)
     if (!SecurityFor(&Security, &Authenticated, FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES,
                      0))
         return FALSE;
+    Pending[CONTROL_SLOTS] = CreateEventW(NULL, FALSE, FALSE, NULL);
+    ElevationDone = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!Pending[CONTROL_SLOTS] || !ElevationDone || !(Thread = AppInfoListen(RequestElevation)))
+        return FALSE;
+    CloseHandle(Thread);
     for (i = 0; i < ARRAYSIZE(Clients); ++i)
     {
         CLIENT *Client = &Clients[i];
@@ -558,7 +620,12 @@ RunDesktop(HWND Dialog)
         Result = MsgWaitForMultipleObjects(ARRAYSIZE(Pending), Pending, FALSE, 500, QS_ALLINPUT);
         if (Result == WAIT_FAILED)
             return GetLastError();
-        if (Result < WAIT_OBJECT_0 + ARRAYSIZE(Pending))
+        if (Result == WAIT_OBJECT_0 + CONTROL_SLOTS)
+        {
+            Elevation->Reply.Error = Elevate(Elevation);
+            SetEvent(ElevationDone);
+        }
+        else if (Result < WAIT_OBJECT_0 + CONTROL_SLOTS)
         {
             CLIENT *Client = &Clients[Result - WAIT_OBJECT_0];
             if (Client->Output)

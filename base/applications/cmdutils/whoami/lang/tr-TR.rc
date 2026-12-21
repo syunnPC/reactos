@@ -27,6 +27,7 @@ BEGIN
     IDS_ATTR_GROUP_MANDATORY "Zorunlu grup, "
     IDS_ATTR_GROUP_ENABLED_BY_DEFAULT "Varsayılan olarak etkin, "
     IDS_ATTR_GROUP_ENABLED "Etkin grup, "
+    IDS_ATTR_GROUP_DENY_ONLY "Grup yalnızca reddetmek için kullanılır, "
     IDS_ATTR_GROUP_OWNER "Grup sahibi, "
     IDS_UNKNOWN_DESCRIPTION "???"
     IDS_STATE_ENABLED "Etkin"

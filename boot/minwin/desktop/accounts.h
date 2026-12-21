@@ -56,7 +56,7 @@ typedef struct
     ACCOUNT Account;
     WCHAR SidString[96], DesktopName[64], Profile[MAX_PATH];
     PSID Sid;
-    HANDLE Token, Job, Shell[2];
+    HANDLE Token, FullToken, Job, Shell[2];
     HDESK Desktop;
     LUID Logon;
     PWSTR Environment;

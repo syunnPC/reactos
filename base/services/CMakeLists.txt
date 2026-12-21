@@ -1,3 +1,4 @@
+add_subdirectory(appinfo)
 
 add_subdirectory(audiosrv)
 add_subdirectory(browser)

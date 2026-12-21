@@ -27,6 +27,7 @@ BEGIN
     IDS_ATTR_GROUP_MANDATORY "Обязательная группа, "
     IDS_ATTR_GROUP_ENABLED_BY_DEFAULT "Включена по умолчанию, "
     IDS_ATTR_GROUP_ENABLED "Включенная группа, "
+    IDS_ATTR_GROUP_DENY_ONLY "Группа используется только для запрета, "
     IDS_ATTR_GROUP_OWNER "Владелец группы, "
     IDS_UNKNOWN_DESCRIPTION "???"
     IDS_STATE_ENABLED "Включен"

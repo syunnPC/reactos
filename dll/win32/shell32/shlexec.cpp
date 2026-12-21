@@ -21,6 +21,7 @@
  */
 
 #include "precomp.h"
+#include "../../../base/services/appinfo/client.h"
 #include <winbase_undoc.h>
 #include <undocshell.h>
 
@@ -566,156 +567,39 @@ static HRESULT SHELL_GetPathFromIDListForExecuteW(LPCITEMIDLIST pidl, LPWSTR psz
     return hr;
 }
 
-static HWND SHELL_GetUsableDialogOwner(HWND hWnd)
+static BOOL
+ShellRequiresElevation(PCWSTR Path, TOKEN_ELEVATION_TYPE Type)
 {
-    // Explicitly block the shell desktop listview from becoming the owner (IContextMenu calling ShellExecute)
-    HWND hProgman = GetShellWindow();
-    if (hWnd && IsWindowVisible(hWnd) && hWnd != GetDesktopWindow() &&
-        hWnd != hProgman && !IsChild(hProgman, hWnd))
-    {
-        return hWnd;
-    }
-    return NULL;
+    ACTCTXW Context = { sizeof(Context) };
+    ACTIVATION_CONTEXT_RUN_LEVEL_INFORMATION Level = {};
+    Context.lpSource = Path;
+    Context.dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID;
+    Context.lpResourceName = MAKEINTRESOURCEW(1);
+    HANDLE Handle = CreateActCtxW(&Context);
+    if (Handle == INVALID_HANDLE_VALUE)
+        return FALSE;
+    BOOL Success = QueryActCtxW(0, Handle, NULL, RunlevelInformationInActivationContext,
+                                &Level, sizeof(Level), NULL);
+    ReleaseActCtx(Handle);
+    return Success && (Level.RunLevel == ACTCTX_RUN_LEVEL_REQUIRE_ADMIN ||
+                       (Level.RunLevel == ACTCTX_RUN_LEVEL_HIGHEST_AVAILABLE &&
+                        Type == TokenElevationTypeLimited));
 }
 
-/*************************************************************************
- *    PromptAndRunProcessAs [Internal]
- */
-typedef struct _RUNASDLGDATA
+static DWORD
+ShellResolveCommand(APPINFO_REQUEST *Request, PCWSTR Command, DWORD Show)
 {
-    LPWSTR Name, Domain;
-    BOOL Safer;
-    UINT LogonFlags;
-    WCHAR NameBuffer[MAX_PATH];
-    WCHAR Password[MAX_PATH];
-} RUNASDLGDATA;
-
-static
-INT_PTR
-CALLBACK
-RunAsDlgProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
-{
-    RUNASDLGDATA *pData = (RUNASDLGDATA *)GetWindowLongPtrW(hwnd, DWLP_USER);
-    switch (uMsg)
-    {
-        case WM_INITDIALOG:
-        {
-            SetWindowLongPtrW(hwnd, DWLP_USER, (LPARAM)(pData = (RUNASDLGDATA *)lParam));
-            SendDlgItemMessageW(hwnd, IDC_RUNAS_NAME, EM_LIMITTEXT, _countof(pData->NameBuffer)-1, 0);
-            SendDlgItemMessageW(hwnd, IDC_RUNAS_PWD, EM_LIMITTEXT, _countof(pData->Password)-1, 0);
-            SendDlgItemMessageW(hwnd, IDC_RUNAS_OTHER, BM_CLICK, 0, 0);
-
-            HWND hCtl = GetDlgItem(hwnd, IDC_RUNAS_CURRENT);
-            WCHAR fmtbuf[200], buf[_countof(fmtbuf) + _countof(pData->NameBuffer)];
-            DWORD cch = _countof(pData->NameBuffer);
-            if (GetUserNameW(pData->NameBuffer, &cch))
-            {
-                SendMessageW(hCtl, WM_GETTEXT, _countof(fmtbuf), (LPARAM)buf);
-                StringCchPrintfW(fmtbuf, _countof(fmtbuf), buf, L"(%s)"); // Change "Blah blah %s" to "Blah blah (%s)"
-                StringCchPrintfW(buf, _countof(buf), fmtbuf, pData->NameBuffer);
-                SendMessageW(hCtl, WM_SETTEXT, 0, (LPARAM)buf);
-                SendDlgItemMessageW(hwnd, IDC_RUNAS_NAME, CB_ADDSTRING, 0, (LPARAM)pData->NameBuffer);
-            }
-            SendDlgItemMessageW(hwnd, IDC_RUNAS_NAME, CB_SETCURSEL, 0, 0);
-            return TRUE;
-        }
-
-        case WM_COMMAND:
-            switch (LOWORD(wParam))
-            {
-                case IDCANCEL:
-                    EndDialog(hwnd, IDCANCEL);
-                    break;
-
-                case IDOK:
-                {
-                    SendDlgItemMessageW(hwnd, IDC_RUNAS_NAME, WM_GETTEXT, _countof(pData->NameBuffer), (LPARAM)pData->NameBuffer);
-                    SendDlgItemMessageW(hwnd, IDC_RUNAS_PWD, WM_GETTEXT, _countof(pData->Password), (LPARAM)pData->Password);
-                    pData->Name = pData->NameBuffer;
-                    pData->Domain = wcsstr(pData->Name, L"\\");
-                    if (pData->Domain)
-                    {
-                        LPWSTR tmp = pData->Domain + 1;
-                        pData->Domain[0] = UNICODE_NULL;
-                        pData->Domain = pData->Name;
-                        pData->Name = tmp;
-                    }
-                    pData->LogonFlags = GetKeyState(VK_SHIFT) < 0 ? LOGON_NETCREDENTIALS_ONLY : LOGON_WITH_PROFILE;
-                    pData->Safer = IsDlgButtonChecked(hwnd, IDC_RUNAS_SAFER);
-                    if (!IsDlgButtonChecked(hwnd, IDC_RUNAS_OTHER))
-                        pData->Name = NULL;
-                    EndDialog(hwnd, IDOK);
-                    break;
-                }
-
-                case IDC_RUNAS_BROWSE:
-                    return SHELL_ErrorBox(hwnd, ERROR_NOT_SUPPORTED); // TODO
-            }
-            break;
-    }
-    return FALSE;
-}
-
-static
-HRESULT
-PromptAndRunProcessAs(
-    _In_opt_ HWND hwnd,
-    _In_ LPWSTR Cmd,
-    _In_ DWORD CreationFlags,
-    _In_opt_ LPWSTR Env,
-    _In_opt_ LPCWSTR Dir,
-    _In_ STARTUPINFOW *pSI,
-    _Out_ PROCESS_INFORMATION *pPI)
-{
-    RUNASDLGDATA data;
-    UINT error;
-    INT_PTR dlgret;
-    hwnd = SHELL_GetUsableDialogOwner(hwnd);
-
-again:
-    dlgret = DialogBoxParamW(shell32_hInstance, MAKEINTRESOURCEW(IDD_RUN_AS),
-                             hwnd, RunAsDlgProc, (LPARAM)&data);
-    if (dlgret == IDOK && data.Name)
-    {
-        if (CreateProcessWithLogonW(data.Name, data.Domain, data.Password, data.LogonFlags,
-                                    NULL, Cmd, CreationFlags, Env, Dir, pSI, pPI))
-            error = ERROR_SUCCESS;
-        else
-            error = GetLastError();
-        switch (error)
-        {
-            case ERROR_LOGON_FAILURE:
-            case ERROR_NO_SUCH_USER:
-            case ERROR_INVALID_ACCOUNT_NAME:
-            case ERROR_ACCOUNT_DISABLED:
-            case ERROR_ACCOUNT_RESTRICTION:
-            case ERROR_INVALID_LOGON_HOURS:
-            case ERROR_PASSWORD_EXPIRED:
-                SHELL_ErrorBox(hwnd, error);
-                goto again;
-        }
-    }
-    else if (dlgret == IDOK)
-    {
-        // TODO: Use the Safer API if requested to
-        if (CreateProcessW(NULL, Cmd, NULL, NULL, FALSE, CreationFlags, Env, Dir, pSI, pPI))
-            error = ERROR_SUCCESS;
-        else
-            error = GetLastError();
-    }
-    else if (dlgret == IDCANCEL)
-    {
-        SetLastError(ERROR_CANCELLED);
-        pPI->hProcess = NULL;
-        return S_FALSE;
-    }
-    else
-    {
-        pPI->hProcess = NULL;
-        return E_FAIL;
-    }
-    SecureZeroMemory(&data, sizeof(data));
-    return HRESULT_FROM_WIN32(error);
+    WCHAR Image[MAX_PATH];
+    BOOL Quoted = *Command == L'"';
+    if (Quoted)
+        ++Command;
+    SIZE_T Length = wcscspn(Command, Quoted ? L"\"" : L" \t");
+    if (!Length || Length >= ARRAYSIZE(Image) || (Quoted && !Command[Length]))
+        return ERROR_INVALID_PARAMETER;
+    CopyMemory(Image, Command, Length * sizeof(WCHAR));
+    Image[Length] = UNICODE_NULL;
+    Command += Length + Quoted;
+    return AppInfoResolve(Request, Image, Command + wcsspn(Command, L" \t"), NULL, Show);
 }
 
 /*************************************************************************
@@ -785,22 +669,40 @@ static UINT_PTR SHELL_ExecuteW(const WCHAR *lpCmd, WCHAR *env, BOOL shWait,
             startup.dwFlags |= STARTF_SHELLPRIVATE;
     }
 
-    BOOL createdProcess;
-    if (psei->lpVerb && !StrCmpIW(L"runas", psei->lpVerb))
+    APPINFO_REQUEST Request = {};
+    TOKEN_ELEVATION_TYPE Type = TokenElevationTypeDefault;
+    TOKEN_ELEVATION Elevation = {};
+    HANDLE Token;
+    DWORD Size;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &Token))
     {
-        HRESULT hr = PromptAndRunProcessAs(psei->hwnd, (LPWSTR)lpCmd, dwCreationFlags,
-                                                 env, lpDirectory, &startup, &info);
-        createdProcess = hr == S_OK;
-        if (hr == S_FALSE)
-        {
-            retval = 33; // Pretend cancel is success.
-            goto done;
-        }
+        GetTokenInformation(Token, TokenElevationType, &Type, sizeof(Type), &Size);
+        GetTokenInformation(Token, TokenElevation, &Elevation, sizeof(Elevation), &Size);
+        CloseHandle(Token);
     }
-    else
+    DWORD Error = ShellResolveCommand(&Request, lpCmd, startup.wShowWindow);
+    BOOL Elevate = !Elevation.TokenIsElevated &&
+                   ((psei->lpVerb && !StrCmpIW(L"runas", psei->lpVerb)) ||
+                    (Request.Image[0] && ShellRequiresElevation(Request.Image, Type)));
+    BOOL createdProcess = FALSE;
+    if (!Elevate)
     {
         createdProcess = CreateProcessW(NULL, (LPWSTR)lpCmd, NULL, NULL, FALSE,
                                         dwCreationFlags, env, lpDirectory, &startup, &info);
+        Elevate = !createdProcess && GetLastError() == ERROR_ELEVATION_REQUIRED;
+    }
+    if (Elevate)
+    {
+        ZeroMemory(&info, sizeof(info));
+        if (!Error)
+            Error = AppInfoElevate(&Request, &info.hProcess);
+        if (Error)
+        {
+            lasterror = Error;
+            retval = SE_ERR_ACCESSDENIED;
+            goto done;
+        }
+        createdProcess = TRUE;
     }
 
     if (createdProcess)
@@ -816,7 +718,8 @@ static UINT_PTR SHELL_ExecuteW(const WCHAR *lpCmd, WCHAR *env, BOOL shWait,
             psei_out->hProcess = info.hProcess;
         else
             CloseHandle( info.hProcess );
-        CloseHandle( info.hThread );
+        if (info.hThread)
+            CloseHandle( info.hThread );
     }
     else if ((retval = lasterror = GetLastError()) >= 32)
     {
@@ -832,9 +735,9 @@ done:
     {
         if (!SetCurrentDirectoryW(curdir))
             ERR("cannot return to directory %s\n", debugstr_w(curdir));
-        if (lasterror)
-            RestoreLastError(lasterror);
     }
+    if (lasterror)
+        RestoreLastError(lasterror);
     return retval;
 }
 
@@ -2558,6 +2461,8 @@ static BOOL SHELL_execute(LPSHELLEXECUTEINFOW sei, SHELL_ExecuteW32 execfunc)
         retval = execfunc(wcmd, NULL, FALSE, &sei_tmp, sei);
         if (retval > 32)
             return TRUE;
+        if (retval == SE_ERR_ACCESSDENIED)
+            return FALSE;
     }
 
     /* Else, try to find the executable */

@@ -7,9 +7,12 @@
  */
 
 #include "lsasrv.h"
+#include "../../../base/services/appinfo/split.h"
 
 #include <ndk/sefuncs.h>
 #include <ndk/umfuncs.h>
+
+NTSTATUS LsapRetainPrimaryToken(PLUID Logon, HANDLE Token);
 
 typedef enum _LSA_TOKEN_INFORMATION_TYPE
 {
@@ -1406,7 +1409,8 @@ LsapLogonUser(PLSA_API_MSG RequestMsg,
     PUNICODE_STRING MachineName = NULL;
     PVOID LocalAuthInfo = NULL;
     PTOKEN_GROUPS LocalGroups = NULL;
-    HANDLE TokenHandle = NULL;
+    HANDLE TokenHandle = NULL, FullToken = NULL;
+    BOOL Administrator = FALSE;
     ULONG i;
     ULONG PackageId;
     SECURITY_LOGON_TYPE LogonType;
@@ -1632,6 +1636,31 @@ LsapLogonUser(PLSA_API_MSG RequestMsg,
 
         TokenInfo1 = (PLSA_TOKEN_INFORMATION_V1)TokenInformation;
 
+        if (LogonType == Interactive)
+        {
+            SID Authority = {SID_REVISION, 0, {SECURITY_MANDATORY_LABEL_AUTHORITY}};
+            ULONG Count = TokenInfo1->Groups->GroupCount;
+
+            for (i = 0; i < Count; ++i)
+            {
+                PSID_AND_ATTRIBUTES Group = &TokenInfo1->Groups->Groups[i];
+                if ((Group->Attributes & (SE_GROUP_ENABLED | SE_GROUP_MANDATORY)) &&
+                    EqualSid(Group->Sid, LsapAdministratorsSid))
+                    Administrator = TRUE;
+            }
+            Status = LsapAppendSidToGroups(&TokenInfo1->Groups, &Authority,
+                                           Administrator ? SECURITY_MANDATORY_HIGH_RID :
+                                                           SECURITY_MANDATORY_MEDIUM_RID);
+            if (!NT_SUCCESS(Status))
+                goto done;
+            if (TokenInfo1->Groups->GroupCount == Count)
+            {
+                Status = STATUS_INVALID_PARAMETER;
+                goto done;
+            }
+            TokenInfo1->Groups->Groups[Count].Attributes = SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED;
+        }
+
         /* Set up a security descriptor for token object itself */
         Status = LsapCreateTokenSd(&TokenInfo1->User, &TokenSd, &TokenSdSize);
         if (!NT_SUCCESS(Status))
@@ -1705,6 +1734,22 @@ LsapLogonUser(PLSA_API_MSG RequestMsg,
         goto done;
     }
 
+    if (Administrator)
+    {
+        Status = LuaSplitToken(&TokenHandle, &FullToken);
+        if (!NT_SUCCESS(Status))
+            goto done;
+        if (FullToken)
+        {
+            Status = LsapRetainPrimaryToken(&RequestMsg->LogonUser.Reply.LogonId, FullToken);
+            if (!NT_SUCCESS(Status))
+            {
+                NtClose(FullToken);
+                goto done;
+            }
+        }
+    }
+
     /*
      * Duplicate the token handle into the client process.
      * This must be the last step because we cannot
@@ -1716,7 +1761,7 @@ LsapLogonUser(PLSA_API_MSG RequestMsg,
                                &RequestMsg->LogonUser.Reply.Token,
                                0,
                                0,
-                               DUPLICATE_SAME_ACCESS | DUPLICATE_SAME_ATTRIBUTES | DUPLICATE_CLOSE_SOURCE);
+                               DUPLICATE_SAME_ACCESS | DUPLICATE_SAME_ATTRIBUTES);
     if (!NT_SUCCESS(Status))
     {
         ERR("NtDuplicateObject failed (Status 0x%08lx)\n", Status);
