@@ -198,6 +198,8 @@ WinLdrInitSystemHive(
     PVOID ChunkBase;
     PCSTR HiveName;
     BOOLEAN Success;
+    BOOLEAN PersistentHive = FALSE;
+    SIZE_T SavedOptionsLen = 0;
     BAD_HIVE_REASON Reason;
     PCWSTR SystemFileSystem = NULL;
     ULONG FileId;
@@ -214,8 +216,11 @@ WinLdrInitSystemHive(
 
         /* Keep loading the driver for the boot media, even when SYSTEM
          * resides on a different file system. */
+        if (LoaderBlock->LoadOptions)
+            SavedOptionsLen = strlen(LoaderBlock->LoadOptions);
         if (WinLdrFindPersistentHive(LoaderBlock->LoadOptions, SearchPath, sizeof(SearchPath)))
         {
+            PersistentHive = TRUE;
             if (NT_SUCCESS(RtlStringCbPrintfA(BootHive, sizeof(BootHive), "%ssystem32\\config\\SYSTEM", SystemRoot)) &&
                 ArcOpen(BootHive, OpenReadOnly, &FileId) == ESUCCESS)
             {
@@ -230,6 +235,7 @@ WinLdrInitSystemHive(
         }
     }
 
+RetryBootHive:
     TRACE("WinLdrInitSystemHive: loading hive %s%s\n", SearchPath, HiveName);
     Success = WinLdrLoadSystemHive(LoaderBlock, SearchPath, HiveName, &Reason);
     if (!Success)
@@ -242,7 +248,7 @@ WinLdrInitSystemHive(
         }
 
         /* We are failing for other reason, bail out */
-        UiMessageBox("Could not load %s hive!", HiveName);
+        UiMessageBox("Could not load %s hive! (%s)", HiveName, SearchPath);
         return FALSE;
     }
 
@@ -279,7 +285,18 @@ LoadAlternateHive:
         Success = WinLdrLoadSystemHive(LoaderBlock, SearchPath, HiveName, &Reason);
         if (!Success)
         {
-            UiMessageBox("Could not load %s hive!", HiveName);
+            if (PersistentHive && (!LoaderBlock->LoadOptions || !NtLdrGetOption(LoaderBlock->LoadOptions, "PERSIST=")))
+            {
+                PersistentHive = FALSE;
+                SystemFileSystem = NULL;
+                if (LoaderBlock->LoadOptions)
+                    LoaderBlock->LoadOptions[SavedOptionsLen] = ANSI_NULL;
+                HiveName = "SYSTEM";
+                RtlStringCbCopyA(SearchPath, sizeof(SearchPath), SystemRoot);
+                RtlStringCbCatA(SearchPath, sizeof(SearchPath), "system32\\config\\");
+                goto RetryBootHive;
+            }
+            UiMessageBox("Could not load %s hive! (%s)", HiveName, SearchPath);
             return FALSE;
         }
 
@@ -287,7 +304,18 @@ LoadAlternateHive:
         Success = RegImportBinaryHive(VaToPa(LoaderBlock->RegistryBase), LoaderBlock->RegistryLength, SearchPath, TRUE);
         if (!Success)
         {
-            UiMessageBox("Importing binary hive failed!");
+            if (PersistentHive && (!LoaderBlock->LoadOptions || !NtLdrGetOption(LoaderBlock->LoadOptions, "PERSIST=")))
+            {
+                PersistentHive = FALSE;
+                SystemFileSystem = NULL;
+                if (LoaderBlock->LoadOptions)
+                    LoaderBlock->LoadOptions[SavedOptionsLen] = ANSI_NULL;
+                HiveName = "SYSTEM";
+                RtlStringCbCopyA(SearchPath, sizeof(SearchPath), SystemRoot);
+                RtlStringCbCatA(SearchPath, sizeof(SearchPath), "system32\\config\\");
+                goto RetryBootHive;
+            }
+            UiMessageBox("Importing binary hive failed! (%s)", SearchPath);
             return FALSE;
         }
 

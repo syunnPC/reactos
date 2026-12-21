@@ -49,6 +49,7 @@ typedef struct tagFILEDATA
 } FILEDATA;
 
 static FILEDATA FileData[MAX_FDS];
+static DEVICE* MountedDevice[MAX_FDS];
 static LIST_ENTRY DeviceListHead;
 
 #define IS_VALID_FILEID(FileId) \
@@ -216,6 +217,27 @@ NormalizeArcDeviceName(
     return NormName;
 }
 
+static VOID
+FsEnsureMounted(
+    _Inout_ DEVICE* pDevice,
+    _In_ ULONG DeviceId)
+{
+    if (pDevice->FileFuncTable && MountedDevice[DeviceId] == pDevice)
+        return;
+
+    pDevice->FileFuncTable = NULL;
+    MountedDevice[DeviceId] = NULL;
+    for (ULONG fs = 0; fs < _countof(FileSystems); ++fs)
+    {
+        pDevice->FileFuncTable = FileSystems[fs](DeviceId);
+        if (pDevice->FileFuncTable)
+        {
+            MountedDevice[DeviceId] = pDevice;
+            break;
+        }
+    }
+}
+
 ARC_STATUS ArcOpen(CHAR* Path, OPENMODE OpenMode, ULONG* FileId)
 {
     ARC_STATUS Status;
@@ -328,16 +350,8 @@ ARC_STATUS ArcOpen(CHAR* Path, OPENMODE OpenMode, ULONG* FileId)
     }
 
     /* The device is accessed using filesystem semantics.
-     * Try to detect the file system if not already done. */
-    if (!pDevice->FileFuncTable && (pDevice->ReferenceCount <= 1))
-    {
-        for (ULONG fs = 0; fs < _countof(FileSystems); ++fs)
-        {
-            pDevice->FileFuncTable = FileSystems[fs](DeviceId);
-            if (pDevice->FileFuncTable)
-                break;
-        }
-    }
+     * Re-mount if never mounted or another device reused this DeviceId slot. */
+    FsEnsureMounted(pDevice, DeviceId);
     if (!pDevice->FileFuncTable)
     {
         /* Error, unable to detect the file system */
@@ -554,18 +568,7 @@ FsGetVolumeSize(
 
     *VolumeSize = 0;
 
-    // TODO: Mount the device, if not already done?
-#if 1 // FIXME: TEMP HACK!
-    if (!pDevice->FileFuncTable && (pDevice->ReferenceCount <= 1))
-    {
-        for (ULONG fs = 0; fs < _countof(FileSystems); ++fs)
-        {
-            pDevice->FileFuncTable = FileSystems[fs](DeviceId);
-            if (pDevice->FileFuncTable)
-                break;
-        }
-    }
-#endif
+    FsEnsureMounted(pDevice, DeviceId);
     // TODO: Use a virtual table function member for easily handling other file systems.
 
     /* Check that the device is mounted (non-NULL FileFuncTable)
