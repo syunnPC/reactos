@@ -10,6 +10,7 @@
 
 #include <freeldr.h>
 #include "winldr.h"
+#include "ntldropts.h"
 #include "registry.h"
 #include <internal/cmboot.h>
 
@@ -18,6 +19,9 @@ DBG_DEFAULT_CHANNEL(WINDOWS);
 
 // The only global var here, used to mark mem pages as NLS in WinLdrSetupMemoryLayout()
 ULONG TotalNLSSize = 0;
+
+ULONG ArcGetDiskCount(VOID);
+PARC_DISK_SIGNATURE_EX ArcGetDiskInfo(ULONG Index);
 
 static BOOLEAN
 WinLdrGetNLSNames(
@@ -75,9 +79,11 @@ WinLdrLoadSystemHive(
 
     /* Get the file length */
     Status = ArcGetFileInformation(FileId, &FileInfo);
-    if (Status != ESUCCESS)
+    if (Status != ESUCCESS || FileInfo.EndingAddress.HighPart ||
+        FileInfo.EndingAddress.LowPart < sizeof(HBASE_BLOCK) ||
+        FileInfo.EndingAddress.LowPart > MAXULONG - 2 * MM_PAGE_SIZE)
     {
-        WARN("Hive file has 0 size!\n");
+        WARN("Invalid hive file size!\n");
         *Reason = CorruptHive;
         ArcClose(FileId);
         return FALSE;
@@ -106,7 +112,8 @@ WinLdrLoadSystemHive(
 
     /* Finally read from file to the memory */
     Status = ArcRead(FileId, HiveDataPhysical, HiveFileSize, &BytesRead);
-    if (Status != ESUCCESS)
+    if (Status != ESUCCESS || BytesRead != HiveFileSize ||
+        ((PHBASE_BLOCK)HiveDataPhysical)->Length > HiveFileSize - sizeof(HBASE_BLOCK))
     {
         WARN("Error while reading '%s', Status: %u\n", FullHiveName, Status);
         *Reason = CorruptHive;
@@ -121,17 +128,79 @@ WinLdrLoadSystemHive(
     return TRUE;
 }
 
+static BOOLEAN
+WinLdrFileExists(PCSTR Directory, PCSTR Name)
+{
+    CHAR Path[MAX_PATH];
+    ULONG FileId;
+
+    if (!NT_SUCCESS(RtlStringCbPrintfA(Path, sizeof(Path), "%s%s", Directory, Name)) ||
+        ArcOpen(Path, OpenReadOnly, &FileId) != ESUCCESS)
+        return FALSE;
+    ArcClose(FileId);
+    return TRUE;
+}
+
+/* A drive letter is not meaningful until the I/O manager assigns it. */
+static BOOLEAN
+WinLdrFindPersistentHive(PSTR Options, PSTR Path, SIZE_T Size)
+{
+    CHAR Device[96];
+    PCSTR Selector, Disk;
+    ULONG i, Partition, Length;
+
+    if (!Options || !NtLdrGetOption(Options, "MININT"))
+        return FALSE;
+
+    Selector = NtLdrGetOptionEx(Options, "PERSIST=", &Length);
+    for (i = 0; i < ArcGetDiskCount(); ++i)
+    {
+        Disk = ArcGetDiskInfo(i)->ArcName;
+        if (!strstr(Disk, "rdisk("))
+            continue;
+        for (Partition = 0; Partition <= 128; ++Partition)
+        {
+            if (!NT_SUCCESS(RtlStringCbPrintfA(Device, sizeof(Device), "%spartition(%lu)", Disk, Partition)))
+                break;
+            if (Selector)
+            {
+                if (Length != strlen(Device) + 8 || _strnicmp(Selector + 8, Device, Length - 8))
+                    continue;
+            }
+            else if (!WinLdrFileExists(Device, "\\ReactOS.persist"))
+                continue;
+
+            if (NT_SUCCESS(RtlStringCbPrintfA(Path, Size, "%s\\ReactOS\\Config\\", Device)) &&
+                (WinLdrFileExists(Path, "SYSTEM") || WinLdrFileExists(Path, "SYSTEM.ALT")))
+            {
+                /* Bind writeback to the same device that supplied SYSTEM. */
+                if (!Selector)
+                {
+                    if (strlen(Options) + sizeof(" PERSISTARC=") + strlen(Device) > MAX_OPTIONS_LENGTH + 1)
+                        return FALSE;
+                    strcat(Options, " PERSISTARC=");
+                    strcat(Options, Device);
+                }
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
 BOOLEAN
 WinLdrInitSystemHive(
     IN OUT PLOADER_PARAMETER_BLOCK LoaderBlock,
     IN PCSTR SystemRoot,
     IN BOOLEAN Setup)
 {
-    CHAR SearchPath[1024];
+    CHAR SearchPath[1024], BootHive[MAX_PATH];
     PVOID ChunkBase;
     PCSTR HiveName;
     BOOLEAN Success;
     BAD_HIVE_REASON Reason;
+    PCWSTR SystemFileSystem = NULL;
+    ULONG FileId;
 
     /* Load the corresponding text-mode setup system hive or the standard hive */
     if (Setup)
@@ -141,9 +210,24 @@ WinLdrInitSystemHive(
     }
     else
     {
-        RtlStringCbCopyA(SearchPath, sizeof(SearchPath), SystemRoot);
-        RtlStringCbCatA(SearchPath, sizeof(SearchPath), "system32\\config\\");
         HiveName = "SYSTEM";
+
+        /* Keep loading the driver for the boot media, even when SYSTEM
+         * resides on a different file system. */
+        if (WinLdrFindPersistentHive(LoaderBlock->LoadOptions, SearchPath, sizeof(SearchPath)))
+        {
+            if (NT_SUCCESS(RtlStringCbPrintfA(BootHive, sizeof(BootHive), "%ssystem32\\config\\SYSTEM", SystemRoot)) &&
+                ArcOpen(BootHive, OpenReadOnly, &FileId) == ESUCCESS)
+            {
+                SystemFileSystem = FsGetServiceName(FileId);
+                ArcClose(FileId);
+            }
+        }
+        else
+        {
+            RtlStringCbCopyA(SearchPath, sizeof(SearchPath), SystemRoot);
+            RtlStringCbCatA(SearchPath, sizeof(SearchPath), "system32\\config\\");
+        }
     }
 
     TRACE("WinLdrInitSystemHive: loading hive %s%s\n", SearchPath, HiveName);
@@ -215,6 +299,9 @@ LoadAlternateHive:
         ChunkBase = VaToPa(LoaderBlock->RegistryBase);
         ((PHBASE_BLOCK)ChunkBase)->BootRecover = HBOOT_BOOT_RECOVERED_BY_ALTERNATE_HIVE;
     }
+
+    if (SystemFileSystem)
+        BootFileSystem = SystemFileSystem;
 
     // FIXME: Load SYSTEM.SAV if GUI setup installation is still in progress
 

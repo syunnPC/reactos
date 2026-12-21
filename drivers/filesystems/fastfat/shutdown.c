@@ -223,7 +223,9 @@ Return Value:
                 //  clean incase there is a stale Bpb in the cache.
                 //
 
-                if (!FlagOn(Vcb->VcbState, VCB_STATE_FLAG_MOUNTED_DIRTY)) {
+                //  Leave the FAT and FSInfo untouched on a clean mount.
+                if (FlagOn(Vcb->VcbState, VCB_STATE_FLAG_VOLUME_DIRTY) &&
+                    !FlagOn(Vcb->VcbState, VCB_STATE_FLAG_MOUNTED_DIRTY)) {
 
                     CcPurgeCacheSection( &Vcb->SectionObjectPointers,
                                          NULL,

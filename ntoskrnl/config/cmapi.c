@@ -82,7 +82,6 @@ CmpDoFlushAll(IN BOOLEAN ForceFlush)
 {
     PLIST_ENTRY NextEntry;
     PCMHIVE Hive;
-    NTSTATUS Status;
     BOOLEAN Result = TRUE;
 
     /* Make sure that the registry isn't read-only now */
@@ -98,7 +97,8 @@ CmpDoFlushAll(IN BOOLEAN ForceFlush)
     {
         /* Get the hive */
         Hive = CONTAINING_RECORD(NextEntry, CMHIVE, HiveList);
-        if (!(Hive->Hive.HiveFlags & HIVE_NOLAZYFLUSH))
+        if (!(Hive->Hive.HiveFlags & HIVE_NOLAZYFLUSH) ||
+            (ForceFlush && Hive->FileHandles[HFILE_TYPE_PRIMARY]))
         {
             /* Acquire the flusher lock */
             CmpLockHiveFlusherExclusive(Hive);
@@ -115,11 +115,11 @@ CmpDoFlushAll(IN BOOLEAN ForceFlush)
             if (ForceFlush || !HvHiveWillShrink(&Hive->Hive))
             {
                 /* Do the sync */
-                Status = HvSyncHive(&Hive->Hive);
-
-                /* If something failed - set the flag and continue looping */
-                if (!NT_SUCCESS(Status))
+                if (!HvSyncHive(&Hive->Hive))
+                {
+                    DPRINT1("Failed to flush %wZ\n", &Hive->FileFullPath);
                     Result = FALSE;
+                }
             }
             else
             {
@@ -1955,7 +1955,8 @@ CmFlushKey(IN PCM_KEY_CONTROL_BLOCK Kcb,
     if (CmHive == CmiVolatileHive)
     {
         /* Flush all the hives instead */
-        CmpDoFlushAll(FALSE);
+        if (!CmpDoFlushAll(FALSE))
+            Status = STATUS_REGISTRY_IO_FAILED;
     }
     else
     {
@@ -2213,6 +2214,7 @@ CmUnloadKey(
     PHHIVE Hive;
     PCMHIVE CmHive;
     HCELL_INDEX Cell;
+    NTSTATUS Status;
 
     DPRINT("CmUnloadKey(%p, %lx)\n", Kcb, Flags);
 
@@ -2267,8 +2269,14 @@ CmUnloadKey(
     /* Set the loading flag */
     CmHive->HiveIsLoading = TRUE;
 
-    /* Flush the hive */
-    CmFlushKey(Kcb, TRUE);
+    /* Keep the hive mounted if the last write could not be committed. */
+    Status = CmFlushKey(Kcb, TRUE);
+    if (!NT_SUCCESS(Status))
+    {
+        Hive->HiveFlags &= ~HIVE_IS_UNLOADING;
+        CmHive->HiveIsLoading = FALSE;
+        return Status;
+    }
 
     /* Unlink the hive from the master hive */
     if (!CmpUnlinkHiveFromMaster(CmHive, Cell))
@@ -2346,7 +2354,8 @@ CmpEnumerateOpenSubKeys(
     PCM_KEY_CONTROL_BLOCK ParentKcb;
     ULONG ParentKeyCount;
     ULONG i, j;
-    ULONG SubKeys = 0;
+    ULONG SubKeys;
+    BOOLEAN Removed;
 
     DPRINT("CmpEnumerateOpenSubKeys() called\n");
 
@@ -2360,6 +2369,9 @@ CmpEnumerateOpenSubKeys(
         return 0;
     }
 
+Rescan:
+    Removed = FALSE;
+    SubKeys = 0;
     /* Enumerate all hash lists */
     for (i = 0; i < CmpHashTableSize; i++)
     {
@@ -2432,6 +2444,7 @@ CmpEnumerateOpenSubKeys(
 
                         /* Remove the current cache entry */
                         CmpCleanUpKcbCacheWithLock(CachedKcb, TRUE);
+                        Removed = TRUE;
 
                         /* Restart, because the hash list has changed */
                         Entry = CmpCacheTable[i].Entry;
@@ -2444,6 +2457,11 @@ CmpEnumerateOpenSubKeys(
             Entry = Entry->NextHash;
         }
     }
+
+    /* Removing a cached child can release the last reference to a parent
+     * counted earlier in the scan. Stop as soon as no entries are removed. */
+    if (SubKeys && Removed)
+        goto Rescan;
 
     if (SubKeys > 0)
         DPRINT1("Open sub keys: %u\n", SubKeys);

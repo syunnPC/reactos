@@ -884,6 +884,277 @@ CmpLinkHiveToMaster(IN PUNICODE_STRING LinkName,
     return STATUS_SUCCESS;
 }
 
+/* FreeLdr can identify the volume before drive letters exist. */
+static WCHAR CmpPersistArc[128];
+static BOOLEAN CmpPersistExplicit;
+static WCHAR CmpPersistPath[] = L"\\??\\?:\\ReactOS\\Config\\";
+
+static VOID
+CmpCapturePersistDevice(PCWSTR Options)
+{
+    SIZE_T Length;
+
+    while (*Options)
+    {
+        Length = wcscspn(Options, L" ");
+        CmpPersistExplicit = !_wcsnicmp(Options, L"PERSIST=", 8);
+        if (CmpPersistExplicit || !_wcsnicmp(Options, L"PERSISTARC=", 11))
+        {
+            Options += CmpPersistExplicit ? 8 : 11;
+            Length = wcscspn(Options, L" ");
+            wcscpy(CmpPersistArc, L"\\ArcName\\");
+            if (Length && Length < RTL_NUMBER_OF(CmpPersistArc) - wcslen(CmpPersistArc) &&
+                wcscspn(Options, L"\\/ :") == Length)
+                wcsncat(CmpPersistArc, Options, Length);
+            return;
+        }
+        Options += Length;
+        if (*Options)
+            ++Options;
+    }
+}
+
+static NTSTATUS
+CmpOpenPersistFile(HANDLE Root, PCWSTR Path, ACCESS_MASK Access, ULONG Disposition,
+                   ULONG Options, PHANDLE File)
+{
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attributes;
+    IO_STATUS_BLOCK IoStatus;
+    NTSTATUS Status;
+    FILE_BASIC_INFORMATION Basic;
+
+    RtlInitUnicodeString(&Name, Path);
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, Root, NULL);
+    Status = ZwCreateFile(File, Access | SYNCHRONIZE | FILE_READ_ATTRIBUTES, &Attributes,
+                          &IoStatus, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          Disposition, Options | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+                          NULL, 0);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = ZwQueryInformationFile(*File, &IoStatus, &Basic, sizeof(Basic), FileBasicInformation);
+    if (NT_SUCCESS(Status) && (Basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        Status = STATUS_ACCESS_DENIED;
+    if (!NT_SUCCESS(Status))
+        ZwClose(*File);
+    return Status;
+}
+
+/* Publish a complete, flushed copy without replacing an existing hive. */
+static NTSTATUS
+CmpSeedHive(HANDLE Directory, PCWSTR Name, PVOID Buffer)
+{
+    WCHAR Source[64] = L"\\SystemRoot\\System32\\Config\\";
+    WCHAR Temporary[32];
+    union
+    {
+        FILE_RENAME_INFORMATION Info;
+        UCHAR Storage[sizeof(FILE_RENAME_INFORMATION) + 32 * sizeof(WCHAR)];
+    } Rename = {0};
+    FILE_DISPOSITION_INFORMATION Delete = {TRUE};
+    HANDLE Input, Output;
+    IO_STATUS_BLOCK IoStatus;
+    NTSTATUS Status;
+    ULONG Length;
+
+    Status = CmpOpenPersistFile(Directory, Name, FILE_READ_DATA | FILE_WRITE_DATA,
+                                FILE_OPEN, FILE_NON_DIRECTORY_FILE, &Output);
+    if (NT_SUCCESS(Status))
+    {
+        ZwClose(Output);
+        /* Never overlay a different SYSTEM image with the boot hive. */
+        if (!CmpPersistArc[0] && !wcscmp(Name, L"SYSTEM"))
+            return STATUS_WRONG_VOLUME;
+        return STATUS_SUCCESS;
+    }
+    if (Status != STATUS_OBJECT_NAME_NOT_FOUND)
+        return Status;
+
+    wcscat(Source, Name);
+    Status = CmpOpenPersistFile(NULL, Source, FILE_READ_DATA, FILE_OPEN, FILE_NON_DIRECTORY_FILE, &Input);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    /* An interrupted first boot may have left a partial staging file. */
+    _snwprintf(Temporary, RTL_NUMBER_OF(Temporary), L"%s.%08lx.new",
+               Name, (ULONG)KeQueryInterruptTime());
+    Status = CmpOpenPersistFile(Directory, Temporary, FILE_WRITE_DATA | DELETE,
+                                FILE_CREATE, FILE_NON_DIRECTORY_FILE, &Output);
+    if (NT_SUCCESS(Status))
+    {
+        for (;;)
+        {
+            Status = ZwReadFile(Input, NULL, NULL, NULL, &IoStatus, Buffer, HBLOCK_SIZE, NULL, NULL);
+            if (Status == STATUS_END_OF_FILE || (NT_SUCCESS(Status) && !IoStatus.Information))
+            {
+                Status = ZwFlushBuffersFile(Output, &IoStatus);
+                break;
+            }
+            if (!NT_SUCCESS(Status))
+                break;
+            Length = (ULONG)IoStatus.Information;
+            Status = ZwWriteFile(Output, NULL, NULL, NULL, &IoStatus, Buffer, Length, NULL, NULL);
+            if (!NT_SUCCESS(Status))
+                break;
+            if (IoStatus.Information != Length)
+            {
+                Status = STATUS_DISK_FULL;
+                break;
+            }
+        }
+        if (NT_SUCCESS(Status))
+        {
+            Rename.Info.RootDirectory = Directory;
+            Rename.Info.FileNameLength = (ULONG)wcslen(Name) * sizeof(WCHAR);
+            RtlCopyMemory(Rename.Info.FileName, Name, Rename.Info.FileNameLength);
+            Status = ZwSetInformationFile(Output, &IoStatus, &Rename,
+                                          sizeof(Rename), FileRenameInformation);
+        }
+        if (!NT_SUCCESS(Status))
+            ZwSetInformationFile(Output, &IoStatus, &Delete, sizeof(Delete), FileDispositionInformation);
+        ZwClose(Output);
+    }
+    ZwClose(Input);
+    return Status;
+}
+
+static BOOLEAN
+CmpPreparePersistVolume(HANDLE Root, PDEVICE_OBJECT Selected, PVOID Buffer)
+{
+    PFILE_FS_VOLUME_INFORMATION Volume = Buffer;
+    PFILE_OBJECT File;
+    HANDLE Marker, ReactOS, Config;
+    IO_STATUS_BLOCK IoStatus;
+    ULONG i;
+    NTSTATUS Status;
+    BOOLEAN Match;
+
+    if (Selected)
+    {
+        Status = ObReferenceObjectByHandle(Root, 0, IoFileObjectType, KernelMode, (PVOID *)&File, NULL);
+        if (!NT_SUCCESS(Status))
+            return FALSE;
+        Match = (IoGetRelatedDeviceObject(File) == Selected);
+        ObDereferenceObject(File);
+        if (!Match)
+            return FALSE;
+    }
+
+    if (!CmpPersistExplicit)
+    {
+        Status = CmpOpenPersistFile(Root, L"ReactOS.persist", FILE_READ_DATA,
+                                    FILE_OPEN, FILE_NON_DIRECTORY_FILE, &Marker);
+        if (!NT_SUCCESS(Status))
+        {
+            Status = ZwQueryVolumeInformationFile(Root, &IoStatus, Volume, HBLOCK_SIZE, FileFsVolumeInformation);
+            if (!NT_SUCCESS(Status) || Volume->VolumeLabelLength != sizeof(L"REACTOS_DATA") - sizeof(WCHAR) ||
+                _wcsnicmp(Volume->VolumeLabel, L"REACTOS_DATA", Volume->VolumeLabelLength / sizeof(WCHAR)))
+                return FALSE;
+
+            /* Make the label selection visible to ARC file systems on subsequent boots. */
+            Status = CmpOpenPersistFile(Root, L"ReactOS.persist", FILE_WRITE_DATA,
+                                        FILE_CREATE, FILE_NON_DIRECTORY_FILE, &Marker);
+            if (!NT_SUCCESS(Status))
+                return FALSE;
+        }
+        ZwClose(Marker);
+    }
+
+    Status = CmpOpenPersistFile(Root, L"ReactOS", FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY,
+                                FILE_OPEN_IF, FILE_DIRECTORY_FILE, &ReactOS);
+    if (!NT_SUCCESS(Status))
+        return FALSE;
+    Status = CmpOpenPersistFile(ReactOS, L"Config", FILE_LIST_DIRECTORY | FILE_ADD_FILE,
+                                FILE_OPEN_IF, FILE_DIRECTORY_FILE, &Config);
+    ZwClose(ReactOS);
+    if (!NT_SUCCESS(Status))
+        return FALSE;
+
+    for (i = 0; i < CM_NUMBER_OF_MACHINE_HIVES; ++i)
+    {
+        if (CmpMachineHiveList[i].HHiveFlags & HIVE_VOLATILE)
+            continue;
+        Status = CmpSeedHive(Config, CmpMachineHiveList[i].Name, Buffer);
+        if (!NT_SUCCESS(Status))
+        {
+            DPRINT1("CM: Cannot prepare %S hive (0x%lx)\n", CmpMachineHiveList[i].Name, Status);
+            break;
+        }
+    }
+    ZwClose(Config);
+    return NT_SUCCESS(Status);
+}
+
+static VOID
+CmpFindPersistVolume(VOID)
+{
+    PCMHIVE System = CmpMachineHiveList[3].CmHive;
+    WCHAR Drive[] = L"\\??\\A:\\";
+    WCHAR Path[64];
+    UNICODE_STRING Name;
+    PFILE_OBJECT File = NULL;
+    PDEVICE_OBJECT Device = NULL;
+    HANDLE Root;
+    PVOID Buffer;
+    BOOLEAN HardErrors, Found;
+    NTSTATUS Status;
+
+    /* File system recognition can load a driver and query the registry.
+     * Do not wait for a mount while holding the exclusive registry lock. */
+    CmpUnlockRegistry();
+    HardErrors = IoSetThreadHardErrorMode(FALSE);
+    Found = FALSE;
+    if (CmpPersistArc[0])
+    {
+        RtlInitUnicodeString(&Name, CmpPersistArc);
+        if (!NT_SUCCESS(IoGetDeviceObjectPointer(&Name, FILE_READ_DATA, &File, &Device)))
+            goto Done;
+    }
+    Buffer = ExAllocatePoolWithTag(PagedPool, HBLOCK_SIZE, TAG_CM);
+    if (Buffer)
+    {
+        for (; Drive[4] <= L'Z'; ++Drive[4])
+        {
+            Status = CmpOpenPersistFile(NULL, Drive, FILE_LIST_DIRECTORY, FILE_OPEN, FILE_DIRECTORY_FILE, &Root);
+            if (!NT_SUCCESS(Status))
+                continue;
+            Found = CmpPreparePersistVolume(Root, Device, Buffer);
+            ZwClose(Root);
+            if (Found)
+                break;
+        }
+        ExFreePoolWithTag(Buffer, TAG_CM);
+    }
+    if (File)
+        ObDereferenceObject(File);
+
+Done:
+    IoSetThreadHardErrorMode(HardErrors);
+    CmpLockRegistryExclusive();
+    if (!Found)
+        return;
+
+    CmpPersistPath[4] = Drive[4];
+    wcscpy(Path, CmpPersistPath);
+    wcscat(Path, L"SYSTEM");
+    if (!RtlCreateUnicodeString(&Name, Path))
+    {
+        CmpPersistPath[4] = L'?';
+        return;
+    }
+    RtlFreeUnicodeString(&System->FileFullPath);
+    System->FileFullPath = Name;
+    System->Hive.HiveFlags &= ~HIVE_VOLATILE;
+    System->Hive.HiveFlags |= HIVE_NOLAZYFLUSH;
+    CmpShareSystemHives = FALSE;
+    Status = RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, L"\\Registry\\Machine\\Hardware",
+                                   L"PersistRoot", REG_SZ, Drive + 4, sizeof(L"X:\\"));
+    if (!NT_SUCCESS(Status))
+        DPRINT1("CM: Failed to publish persistence volume (0x%lx)\n", Status);
+    DPRINT1("CM: Persistent registry on %S\n", CmpPersistPath);
+}
+
 CODE_SEG("INIT")
 BOOLEAN
 NTAPI
@@ -925,6 +1196,9 @@ CmpInitializeSystemHive(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
     CmpLoadOptions.Buffer[LoadString.Length] = UNICODE_NULL;
     CmpLoadOptions.Length += sizeof(WCHAR);
+
+    if (CmpMiniNTBoot)
+        CmpCapturePersistDevice(CmpLoadOptions.Buffer);
 
     /* Get the System Hive base address */
     HiveBase = LoaderBlock->RegistryBase;
@@ -1194,6 +1468,9 @@ CmpGetRegistryPath(VOID)
 {
     PCWSTR ConfigPath;
 
+    if (CmpPersistPath[4] != L'?')
+        return CmpPersistPath;
+
     /* Check if we are booted in setup */
     if (!ExpInTextModeSetup)
     {
@@ -1430,13 +1707,15 @@ CmpLoadHiveThread(IN PVOID StartContext)
                 //ASSERT(FALSE);
             //}
 
-            /* FreeLdr has recovered the hive with a log, we must do a flush */
-            if (CmHive->Hive.BaseBlock->BootRecover == HBOOT_BOOT_RECOVERED_BY_HIVE_LOG)
+            /* Commit the recovered image to both files. */
+            if (CmHive->Hive.BaseBlock->BootRecover == HBOOT_BOOT_RECOVERED_BY_HIVE_LOG ||
+                CmHive->Hive.BaseBlock->BootRecover == HBOOT_BOOT_RECOVERED_BY_ALTERNATE_HIVE)
             {
                 DPRINT1("FreeLdr recovered the hive (hive 0x%p)\n", CmHive);
-                RtlSetAllBits(&CmHive->Hive.DirtyVector);
-                CmHive->Hive.DirtyCount = CmHive->Hive.DirtyVector.SizeOfBitMap;
-                HvSyncHive((PHHIVE)CmHive);
+                CmHive->Hive.DirtyCount = CmHive->Hive.Storage[Stable].Length;
+                RtlSetBits(&CmHive->Hive.DirtyVector, 0, CmHive->Hive.DirtyCount);
+                if (!HvSyncHive(&CmHive->Hive))
+                    DPRINT1("CM: Failed to commit recovered SYSTEM hive\n");
             }
             else
             {
@@ -1497,6 +1776,9 @@ CmpInitializeHiveList(VOID)
     PSECURITY_DESCRIPTOR SecurityDescriptor;
 
     PAGED_CODE();
+
+    if (CmpMiniNTBoot && !CmpVolatileBoot && !ExpInTextModeSetup)
+        CmpFindPersistVolume();
 
     /* Reenable hive writes now */
     CmpNoWrite = FALSE;
@@ -2178,7 +2460,9 @@ CmShutdownSystem(VOID)
 
     /* Flush all hives */
     CmpLockRegistryExclusive();
-    CmpDoFlushAll(TRUE);
+    if (!CmpDoFlushAll(TRUE))
+        DPRINT1("CM: Registry shutdown flush failed\n");
+    CmpNoWrite = TRUE;
 
     /* Close all hive files */
     ListEntry = CmpHiveListHead.Flink;

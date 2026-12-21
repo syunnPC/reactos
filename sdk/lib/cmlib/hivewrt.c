@@ -361,6 +361,10 @@ HvpWriteHive(
         return FALSE;
     }
 
+    /* Persist the interrupted-write indicator before overwriting any bin. */
+    if (!RegistryHive->FileFlush(RegistryHive, FileType, NULL, 0))
+        return FALSE;
+
     /* Write the whole primary hive, block by block */
     BlockIndex = 0;
     while (BlockIndex < RegistryHive->Storage[Stable].Length)
@@ -470,6 +474,8 @@ HvSyncHive(
     BOOLEAN HardErrors;
 #endif
 
+    PHBASE_BLOCK Header = RegistryHive->BaseBlock;
+
     ASSERT(!RegistryHive->ReadOnly);
     ASSERT(RegistryHive->Signature == HV_HHIVE_SIGNATURE);
 
@@ -493,6 +499,9 @@ HvSyncHive(
         return TRUE;
     }
 
+    if (Header->Sequence1 != Header->Sequence2)
+        return FALSE;
+
 #if !defined(CMLIB_HOST) && !defined(_BLDR_)
     /* Disable hard errors before syncing the hive */
     HardErrors = IoSetThreadHardErrorMode(FALSE);
@@ -509,10 +518,7 @@ HvSyncHive(
         if (!HvpWriteLog(RegistryHive))
         {
             DPRINT1("Failed to write a log whilst syncing the hive\n");
-#if !defined(CMLIB_HOST) && !defined(_BLDR_)
-            IoSetThreadHardErrorMode(HardErrors);
-#endif
-            return FALSE;
+            goto Failure;
         }
     }
 #endif
@@ -520,10 +526,7 @@ HvSyncHive(
     if (!HvpWriteHive(RegistryHive, TRUE, HFILE_TYPE_PRIMARY))
     {
         DPRINT1("Failed to write the primary hive\n");
-#if !defined(CMLIB_HOST) && !defined(_BLDR_)
-        IoSetThreadHardErrorMode(HardErrors);
-#endif
-        return FALSE;
+        goto Failure;
     }
 
 #if (NTDDI_VERSION < NTDDI_VISTA)
@@ -533,10 +536,7 @@ HvSyncHive(
         if (!HvpWriteHive(RegistryHive, TRUE, HFILE_TYPE_ALTERNATE))
         {
             DPRINT1("Failed to write the alternate hive\n");
-#if !defined(CMLIB_HOST) && !defined(_BLDR_)
-            IoSetThreadHardErrorMode(HardErrors);
-#endif
-            return FALSE;
+            goto Failure;
         }
     }
 #endif
@@ -549,6 +549,17 @@ HvSyncHive(
     IoSetThreadHardErrorMode(HardErrors);
 #endif
     return TRUE;
+
+Failure:
+    /* Only the in-memory header is rolled back. Leave the dirty vector
+     * intact so a later flush can retry the complete transaction. */
+    Header->Sequence1 = Header->Sequence2;
+    Header->Type = HFILE_TYPE_PRIMARY;
+    Header->CheckSum = HvpHiveHeaderChecksum(Header);
+#if !defined(CMLIB_HOST) && !defined(_BLDR_)
+    IoSetThreadHardErrorMode(HardErrors);
+#endif
+    return FALSE;
 }
 
 /**

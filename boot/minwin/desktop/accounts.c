@@ -84,7 +84,10 @@ LogonRequest(RM_API_NUMBER Operation, PLUID Logon)
 NTSTATUS
 DeleteLogon(PLUID Logon)
 {
-    return LogonRequest(RmDeleteLogonSession, Logon);
+    NTSTATUS Status = LogonRequest(RmDeleteLogonSession, Logon);
+    if (Status != STATUS_BAD_LOGON_SESSION_STATE)
+        ReleaseProfile(Logon);
+    return Status;
 }
 
 static VOID
@@ -189,12 +192,10 @@ Store(RECORD *Record, PCWSTR Password, BOOL New)
 static BOOL
 ValidName(PCWSTR Name)
 {
-    WCHAR Path[48];
     if (!*Name || !_wcsicmp(Name, L"Default") || !_wcsicmp(Name, L"Public") ||
         wcsspn(Name, L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != wcslen(Name))
         return FALSE;
-    _swprintf(Path, L"C:\\Users\\%s", Name);
-    return !RtlIsDosDeviceName_U(Path);
+    return !RtlIsDosDeviceName_U(Name);
 }
 
 DWORD
@@ -227,7 +228,9 @@ ChangeAccount(REQUEST *Request, PSID Caller, BOOL Admin)
         Record.Account.Role = Request->Role;
         wcscpy(Record.Account.Name, Request->Name);
         Error = RegSetValueExW(Accounts, L"@Next", 0, REG_DWORD, (PBYTE)&Next, sizeof(Next));
-        return Error ? Error : Store(&Record, Request->Password, TRUE);
+        if (!Error)
+            Error = Store(&Record, Request->Password, TRUE);
+        return Error ? Error : RegFlushKey(Accounts);
     }
     if (Error)
         return Error;
@@ -244,13 +247,16 @@ ChangeAccount(REQUEST *Request, PSID Caller, BOOL Admin)
             RegDeleteValueW(Uid, Sid);
             RegDeleteValueW(Gid, Sid);
         }
-        return Error;
+        return Error ? Error : RegFlushKey(Accounts);
     }
     if (!ConvertStringSidToSidW(Sid, &User))
         return ERROR_INVALID_SID;
     Own = EqualSid(User, Caller);
     LocalFree(User);
-    return (Admin || Own) ? Store(&Record, Request->Password, FALSE) : ERROR_ACCESS_DENIED;
+    if (!Admin && !Own)
+        return ERROR_ACCESS_DENIED;
+    Error = Store(&Record, Request->Password, FALSE);
+    return Error ? Error : RegFlushKey(Accounts);
 }
 
 BOOL
@@ -267,7 +273,7 @@ InitializeAccounts(VOID)
     if (!NT_SUCCESS(RtlAdjustPrivilege(SE_CREATE_TOKEN_PRIVILEGE, TRUE, FALSE, &Old)) ||
         !NT_SUCCESS(RtlAdjustPrivilege(SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, TRUE, FALSE, &Old)) ||
         !NT_SUCCESS(RtlAdjustPrivilege(SE_INCREASE_QUOTA_PRIVILEGE, TRUE, FALSE, &Old)) ||
-        !ConnectMonitor() ||
+        !ConnectMonitor() || !InitializeProfiles() ||
         !NT_SUCCESS(BCryptOpenAlgorithmProvider(&Sha256, BCRYPT_SHA256_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG)))
         return FALSE;
     if (!SecurityFor(&Security, NULL, 0, 0) ||
@@ -289,7 +295,7 @@ InitializeAccounts(VOID)
     for (i = 0; i < ARRAYSIZE(Defaults); ++i)
         if (Store(&Defaults[i], L"", TRUE))
             return FALSE;
-    return TRUE;
+    return !RegFlushKey(Accounts);
 }
 
 BOOL

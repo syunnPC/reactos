@@ -91,7 +91,7 @@ CmpFileRead(IN PHHIVE RegistryHive,
                         Buffer, (ULONG)BufferLength, &_FileOffset, NULL);
     /* We do synchronous I/O for simplicity - see CmpOpenHiveFiles. */
     ASSERT(Status != STATUS_PENDING);
-    return NT_SUCCESS(Status) ? TRUE : FALSE;
+    return NT_SUCCESS(Status) && IoStatusBlock.Information == BufferLength;
 }
 
 BOOLEAN
@@ -124,7 +124,7 @@ CmpFileWrite(IN PHHIVE RegistryHive,
      * then waiting for all writes to complete at once.
      */
     ASSERT(Status != STATUS_PENDING);
-    return NT_SUCCESS(Status) ? TRUE : FALSE;
+    return NT_SUCCESS(Status) && IoStatusBlock.Information == BufferLength;
 }
 
 BOOLEAN

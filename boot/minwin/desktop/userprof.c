@@ -49,6 +49,76 @@ ScratchDrive(VOID)
     return Mounted;
 }
 
+/* The configuration manager records this boot's choice in the volatile
+ * HARDWARE hive. Never reuse a drive letter left in a saved profile. */
+static WCHAR PersistRoot[4];
+
+static BOOL
+WritableDrive(WCHAR Letter)
+{
+    WCHAR Path[] = L"?:\\";
+    UINT Type;
+    HANDLE Directory;
+
+    Path[0] = Letter;
+    Type = GetDriveTypeW(Path);
+    if (Type != DRIVE_FIXED && Type != DRIVE_REMOVABLE)
+        return FALSE;
+    Directory = CreateFileW(Path, FILE_ADD_SUBDIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (Directory == INVALID_HANDLE_VALUE)
+        return FALSE;
+    CloseHandle(Directory);
+    return TRUE;
+}
+
+static WCHAR
+FindPersistentRoot(VOID)
+{
+    WCHAR System[MAX_PATH], Root[4];
+    DWORD Size = sizeof(Root), Type, Drives, Mode;
+    WCHAR Letter = 0;
+    HKEY Key;
+
+    Mode = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    if (GetWindowsDirectoryW(System, ARRAYSIZE(System)) && WritableDrive(System[0]))
+        Letter = System[0];
+    else if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE", 0, KEY_QUERY_VALUE, &Key))
+    {
+        Drives = GetLogicalDrives();
+        if (!RegQueryValueExW(Key, L"PersistRoot", NULL, &Type, (PBYTE)Root, &Size) &&
+            Type == REG_SZ && Size == sizeof(Root) && Root[0] >= L'A' && Root[0] <= L'Z' &&
+            Root[1] == L':' && Root[2] == L'\\' && !Root[3] &&
+            (Drives & (1UL << (Root[0] - L'A'))) && WritableDrive(Root[0]))
+            Letter = Root[0];
+        RegCloseKey(Key);
+    }
+    SetErrorMode(Mode);
+    return Letter;
+}
+
+BOOL
+InitializeProfiles(VOID)
+{
+    DWORD Error;
+    HKEY Key;
+    WCHAR Letter = FindPersistentRoot();
+
+    Error = RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ReactOS\\MinWin", 0, NULL, 0,
+                            KEY_SET_VALUE, NULL, &Key, NULL);
+    if (Error)
+        return FALSE;
+    if (Letter)
+    {
+        _swprintf(PersistRoot, L"%c:\\", Letter);
+        Error = RegSetValueExW(Key, L"PersistRoot", 0, REG_SZ, (PBYTE)PersistRoot, sizeof(PersistRoot));
+    }
+    else
+        RegDeleteValueW(Key, L"PersistRoot");
+    RegCloseKey(Key);
+    return !Error;
+}
+
 static BOOL
 SetVariable(SESSION *Session, PCWSTR Name, PCWSTR Value)
 {
@@ -61,12 +131,23 @@ SetVariable(SESSION *Session, PCWSTR Name, PCWSTR Value)
 static BOOL
 BuildEnvironment(SESSION *Session)
 {
-    WCHAR Drive[] = L"C:", Roaming[MAX_PATH], Local[MAX_PATH], Temp[MAX_PATH];
+    WCHAR Drive[] = L"?:", Roaming[MAX_PATH], Local[MAX_PATH], Temp[MAX_PATH];
+    WCHAR Home[MAX_PATH], *Cursor;
+
     Drive[0] = Session->Profile[0];
+    if (PersistRoot[0])
+    {
+        _swprintf(Home, L"/mnt/%c%s/LinuxHome", RtlDowncaseUnicodeChar(Drive[0]), Session->Profile + 2);
+        for (Cursor = Home; *Cursor; ++Cursor)
+            if (*Cursor == L'\\')
+                *Cursor = L'/';
+    }
     _swprintf(Roaming, L"%s\\AppData\\Roaming", Session->Profile);
     _swprintf(Local, L"%s\\AppData\\Local", Session->Profile);
     _swprintf(Temp, L"%s\\Temp", Local);
     return NT_SUCCESS(RtlCreateEnvironment(TRUE, &Session->Environment)) &&
+           (!PersistRoot[0] || (SetVariable(Session, L"REACTOS_PERSIST_ROOT", PersistRoot) &&
+                                SetVariable(Session, L"HOME", Home))) &&
            SetVariable(Session, L"USERNAME", Session->Account.Name) &&
            SetVariable(Session, L"USERDOMAIN", L"MINWIN") &&
            SetVariable(Session, L"USERPROFILE", Session->Profile) &&
@@ -202,6 +283,8 @@ LoadProfile(SESSION *Session, WCHAR System)
         if (!Error)
         {
             Error = ProtectHive(User, &Security.Descriptor);
+            if (!Error)
+                Error = RegFlushKey(User);
             RegCloseKey(User);
         }
     }
@@ -213,52 +296,103 @@ LoadProfile(SESSION *Session, WCHAR System)
     return !Error;
 }
 
+/* Run-as commands and interactive logons may share one HKU mount. */
+typedef struct _PROFILE_LOGON
+{
+    struct _PROFILE_LOGON *Next;
+    LUID Logon;
+    WCHAR Sid[96];
+} PROFILE_LOGON;
+
+static PROFILE_LOGON *Profiles;
+
+VOID
+ReleaseProfile(PLUID Logon)
+{
+    PROFILE_LOGON **Link, *Entry, *Other;
+    HKEY Key;
+    BOOLEAN Old;
+    DWORD Error;
+
+    for (Link = &Profiles; (Entry = *Link) != NULL; Link = &Entry->Next)
+    {
+        if (!RtlEqualLuid(&Entry->Logon, Logon))
+            continue;
+        *Link = Entry->Next;
+        Error = RegOpenKeyExW(HKEY_USERS, Entry->Sid, 0, KEY_READ, &Key);
+        if (!Error)
+        {
+            Error = RegFlushKey(Key);
+            RegCloseKey(Key);
+        }
+        for (Other = Profiles; Other; Other = Other->Next)
+            if (!wcscmp(Entry->Sid, Other->Sid))
+                break;
+        if (!Error && !Other &&
+            NT_SUCCESS(RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, TRUE, FALSE, &Old)))
+        {
+            Error = RegUnLoadKeyW(HKEY_USERS, Entry->Sid);
+            RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE, Old, FALSE, &Old);
+        }
+        if (Error)
+            DbgPrint("mwdesk: profile cleanup failed %lu\n", Error);
+        LocalFree(Entry);
+        break;
+    }
+}
+
 BOOL
 PrepareProfile(SESSION *Session)
 {
     HKEY Key;
-    WCHAR System[MAX_PATH], Root[MAX_PATH], Path[MAX_PATH];
-    DWORD Size;
+    WCHAR System[MAX_PATH], Root[MAX_PATH], Path[MAX_PATH], Expected[MAX_PATH];
+    DWORD Size, Type;
     BOOL Result, Existing;
-    WCHAR Scratch;
+    WCHAR Drive;
+    PROFILE_LOGON *Entry;
 
     if (!GetWindowsDirectoryW(System, ARRAYSIZE(System)))
         return FALSE;
+    Drive = PersistRoot[0] ? PersistRoot[0] : ScratchDrive();
+    if (!Drive)
+        return FALSE;
+
     _swprintf(Path, MW_PROFILES L"\\%s", Session->SidString);
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, Path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &Key, NULL))
         return FALSE;
+    _swprintf(Root, L"%c:\\Users", Drive);
+    _swprintf(Expected, L"%s\\%s", Root, Session->Account.Name);
     Size = sizeof(Session->Profile);
-    Existing = !RegQueryValueExW(Key, L"ProfileImagePath", NULL, NULL, (PBYTE)Session->Profile, &Size) &&
-               Size >= 3 * sizeof(WCHAR) && Size < 150 * sizeof(WCHAR) &&
-               !Session->Profile[Size / sizeof(WCHAR) - 1] &&
-               GetFileAttributesW(Session->Profile) != INVALID_FILE_ATTRIBUTES;
-    if (!Existing)
+    Existing = !RegQueryValueExW(Key, L"ProfileImagePath", NULL, &Type, (PBYTE)Session->Profile, &Size) &&
+               Type == REG_SZ && Size >= 3 * sizeof(WCHAR) && Size < 150 * sizeof(WCHAR) &&
+               !(Size % sizeof(WCHAR)) && !Session->Profile[Size / sizeof(WCHAR) - 1];
+    if (Existing)
     {
-        _swprintf(Root, L"%c:\\Users", System[0]);
-        Result = CreateFolders(Session, Root, System[0]);
-        if (!Result)
-        {
-            Size = GetTempPathW(100, Root);
-            if (Size && Size < 100)
-            {
-                wcscat(Root, L"Profiles");
-                Result = CreateFolders(Session, Root, System[0]);
-            }
-        }
-        if (!Result && (Scratch = ScratchDrive()))
-        {
-            _swprintf(Root, L"%c:\\Users", Scratch);
-            Result = CreateFolders(Session, Root, System[0]);
-        }
-        if (!Result)
-        {
-            RegCloseKey(Key);
-            DbgPrint("mwdesk: failed to create user profile, error %lu\n", GetLastError());
-            return FALSE;
-        }
+        Session->Profile[0] = Drive;
+        if (_wcsicmp(Session->Profile, Expected))
+            _swprintf(Expected, L"%s\\%s.%lu", Root, Session->Account.Name, Session->Account.Rid);
+        Existing = !_wcsicmp(Session->Profile, Expected) &&
+                   GetFileAttributesW(Session->Profile) != INVALID_FILE_ATTRIBUTES;
     }
-    Result = SetString(Key, L"ProfileImagePath", Session->Profile) &&
-             SetString(Key, L"MinWinUserName", Session->Account.Name);
+    Result = (Existing || CreateFolders(Session, Root, System[0])) &&
+             SetString(Key, L"ProfileImagePath", Session->Profile) &&
+             SetString(Key, L"MinWinUserName", Session->Account.Name) &&
+             !RegFlushKey(Key);
     RegCloseKey(Key);
-    return Result && LoadProfile(Session, System[0]) && BuildEnvironment(Session);
+    if (!Result)
+        return FALSE;
+
+    Entry = LocalAlloc(LMEM_FIXED, sizeof(*Entry));
+    if (!Entry)
+        return FALSE;
+    if (!LoadProfile(Session, System[0]))
+    {
+        LocalFree(Entry);
+        return FALSE;
+    }
+    Entry->Logon = Session->Logon;
+    wcscpy(Entry->Sid, Session->SidString);
+    Entry->Next = Profiles;
+    Profiles = Entry;
+    return BuildEnvironment(Session);
 }

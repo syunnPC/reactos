@@ -112,7 +112,8 @@ HvMarkCellDirty(
     BOOLEAN HoldingLock)
 {
     ULONG CellBlock;
-    ULONG CellLastBlock;
+    ULONG CellLastBlock, Length;
+    LONG Size;
 
     ASSERT(RegistryHive->ReadOnly == FALSE);
 
@@ -122,12 +123,18 @@ HvMarkCellDirty(
     if (HvGetCellType(CellIndex) != Stable)
         return TRUE;
 
-    CellBlock     = HvGetCellBlock(CellIndex);
-    CellLastBlock = HvGetCellBlock(CellIndex + HBLOCK_SIZE - 1);
+    /* A cell can span multiple blocks, including a block-aligned start. */
+    if (CellIndex >= RegistryHive->BaseBlock->Length)
+        return FALSE;
+    Size = HvpGetCellHeader(RegistryHive, CellIndex)->Size;
+    Length = Size < 0 ? 0U - (ULONG)Size : (ULONG)Size;
+    if (!Length || Length > RegistryHive->BaseBlock->Length - CellIndex)
+        return FALSE;
+    CellBlock = HvGetCellBlock(CellIndex);
+    CellLastBlock = HvGetCellBlock(CellIndex + Length - 1);
 
-    RtlSetBits(&RegistryHive->DirtyVector,
-               CellBlock, CellLastBlock - CellBlock);
-    RegistryHive->DirtyCount++;
+    RtlSetBits(&RegistryHive->DirtyVector, CellBlock, CellLastBlock - CellBlock + 1);
+    RegistryHive->DirtyCount += CellLastBlock - CellBlock + 1;
 
     /*
      * FIXME: Querying a lazy flush operation is needed to

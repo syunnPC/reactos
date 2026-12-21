@@ -34,7 +34,6 @@ CmpDoFlushNextHive(_In_  BOOLEAN ForceFlush,
                    _Out_ PBOOLEAN Error,
                    _Out_ PULONG DirtyCount)
 {
-    NTSTATUS Status;
     PLIST_ENTRY NextEntry;
     PCMHIVE CmHive;
     BOOLEAN Result;
@@ -45,7 +44,7 @@ CmpDoFlushNextHive(_In_  BOOLEAN ForceFlush,
     *DirtyCount = 0;
 
     /* Don't do anything if we're not supposed to */
-    if (CmpNoWrite) return TRUE;
+    if (CmpNoWrite || HvShutdownComplete) return FALSE;
 
     /* Make sure we have to flush at least one hive */
     if (!HiveCount) HiveCount = 1;
@@ -60,9 +59,6 @@ CmpDoFlushNextHive(_In_  BOOLEAN ForceFlush,
         if (!(CmHive->Hive.HiveFlags & HIVE_NOLAZYFLUSH) &&
             (CmHive->FlushCount != CmpLazyFlushCount))
         {
-            /* Great success! */
-            Result = TRUE;
-
             /* One less to flush */
             HiveCount--;
 
@@ -79,15 +75,13 @@ CmpDoFlushNextHive(_In_  BOOLEAN ForceFlush,
                 /* Do the sync */
                 DPRINT("Flushing: %wZ\n", &CmHive->FileFullPath);
                 DPRINT("Handle: %p\n", CmHive->FileHandles[HFILE_TYPE_PRIMARY]);
-                Status = HvSyncHive(&CmHive->Hive);
-                if (!NT_SUCCESS(Status))
+                CmpLockHiveFlusherExclusive(CmHive);
+                Result = HvSyncHive(&CmHive->Hive);
+                CmpUnlockHiveFlusher(CmHive);
+                if (!Result)
                 {
-                    /* Let them know we failed */
-                    DPRINT1("Failed to flush %wZ on handle %p (status 0x%08lx)\n",
-                        &CmHive->FileFullPath,  CmHive->FileHandles[HFILE_TYPE_PRIMARY], Status);
+                    DPRINT1("Failed to flush %wZ\n", &CmHive->FileFullPath);
                     *Error = TRUE;
-                    Result = FALSE;
-                    break;
                 }
                 CmHive->FlushCount = CmpLazyFlushCount;
             }
@@ -174,7 +168,7 @@ VOID
 NTAPI
 CmpLazyFlushWorker(IN PVOID Parameter)
 {
-    BOOLEAN ForceFlush, Result, MoreWork = FALSE;
+    BOOLEAN ForceFlush, Error, MoreWork = FALSE;
     ULONG DirtyCount = 0;
     PAGED_CODE();
 
@@ -203,7 +197,7 @@ CmpLazyFlushWorker(IN PVOID Parameter)
     }
 
     /* Flush the next hive */
-    MoreWork = CmpDoFlushNextHive(ForceFlush, &Result, &DirtyCount);
+    MoreWork = CmpDoFlushNextHive(ForceFlush, &Error, &DirtyCount);
     if (!MoreWork)
     {
         /* We're done */
@@ -221,7 +215,7 @@ CmpLazyFlushWorker(IN PVOID Parameter)
     DPRINT("Lazy flush done. More work to be done: %s. Entries still dirty: %u.\n",
         MoreWork ? "Yes" : "No", DirtyCount);
 
-    if (MoreWork)
+    if (MoreWork || DirtyCount || Error)
     {
         /* Relaunch the flush timer, so the remaining hives get flushed */
         CmpLazyFlush();
@@ -258,9 +252,6 @@ CmpCmdInit(IN BOOLEAN SetupBoot)
     CmpNoWrite = CmpMiniNTBoot;
     CmpWasSetupBoot = SetupBoot;
 
-    /* Testing: Force Lazy Flushing */
-    CmpHoldLazyFlush = FALSE;
-
     /* Setup the system hives list if this is not a Setup boot */
     if (!SetupBoot)
         CmpInitializeHiveList();
@@ -269,6 +260,10 @@ CmpCmdInit(IN BOOLEAN SetupBoot)
      * all other hives will be loaded with full access */
     if (CmpMiniNTBoot)
         CmpShareSystemHives = FALSE;
+
+    /* Flush early changes only after the hive handles are installed. */
+    CmpHoldLazyFlush = FALSE;
+    CmpLazyFlush();
 }
 
 NTSTATUS
@@ -438,6 +433,8 @@ CmpShutdownWorkers(VOID)
 {
     /* Stop lazy flushing */
     PAGED_CODE();
+    CmpHoldLazyFlush = TRUE;
+    KeCancelTimer(&CmpEnableLazyFlushTimer);
     KeCancelTimer(&CmpLazyFlushTimer);
 }
 

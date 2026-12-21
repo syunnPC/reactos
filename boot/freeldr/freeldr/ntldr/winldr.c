@@ -1701,7 +1701,10 @@ LoadAndBootWindows(
 
     /* Load the system hive */
     UiUpdateProgressBar(15, "Loading system hive...");
+    /* Phase 1 copies the normalized options into the loader block. */
+    LoaderBlock->LoadOptions = BootOptions;
     Success = WinLdrInitSystemHive(LoaderBlock, BootPath, FALSE);
+    LoaderBlock->LoadOptions = NULL;
     TRACE("SYSTEM hive %s\n", (Success ? "loaded" : "not loaded"));
     /* Bail out if failure */
     if (!Success)
