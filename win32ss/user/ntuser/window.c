@@ -656,14 +656,21 @@ LRESULT co_UserFreeWindow(PWND Window,
 
    /* don't remove the WINDOWSTATUS_DESTROYING bit */
 
-   /* reset shell window handles */
-   if (ThreadData->rpdesk)
+   if (ThreadData->pDeskInfo)
    {
-      if (UserHMGetHandle(Window) == ThreadData->rpdesk->rpwinstaParent->ShellWindow)
-         ThreadData->rpdesk->rpwinstaParent->ShellWindow = NULL;
-
-      if (UserHMGetHandle(Window) == ThreadData->rpdesk->rpwinstaParent->ShellListView)
-         ThreadData->rpdesk->rpwinstaParent->ShellListView = NULL;
+      PDESKTOPINFO Desk = ThreadData->pDeskInfo;
+      if (Window == Desk->spwndShell)
+      {
+         Desk->hShellWindow = NULL;
+         Desk->spwndShell = NULL;
+         Desk->ppiShellProcess = NULL;
+      }
+      if (Window == Desk->spwndBkGnd)
+         Desk->spwndBkGnd = NULL;
+      if (UserHMGetHandle(Window) == Desk->hProgmanWindow)
+         Desk->hProgmanWindow = NULL;
+      if (UserHMGetHandle(Window) == Desk->hTaskManWindow)
+         Desk->hTaskManWindow = NULL;
    }
 
    if (ThreadData->spwndDefaultIme &&
@@ -3683,25 +3690,8 @@ NtUserSetParent(HWND hWndChild, HWND hWndNewParent)
  */
 HWND FASTCALL UserGetShellWindow(VOID)
 {
-   PWINSTATION_OBJECT WinStaObject;
-   HWND Ret;
-
-   NTSTATUS Status = IntValidateWindowStationHandle(PsGetCurrentProcess()->Win32WindowStation,
-                     UserMode,
-                     0,
-                     &WinStaObject,
-                     0);
-
-   if (!NT_SUCCESS(Status))
-   {
-      SetLastNtError(Status);
-      return NULL;
-   }
-
-   Ret = (HWND)WinStaObject->ShellWindow;
-
-   ObDereferenceObject(WinStaObject);
-   return Ret;
+   PDESKTOPINFO Desk = GetW32ThreadInfo()->pDeskInfo;
+   return Desk ? Desk->hShellWindow : NULL;
 }
 
 /*
@@ -3716,11 +3706,9 @@ HWND FASTCALL UserGetShellWindow(VOID)
 BOOL APIENTRY
 NtUserSetShellWindowEx(HWND hwndShell, HWND hwndListView)
 {
-   PWINSTATION_OBJECT WinStaObject;
    PWND WndShell, WndListView;
    BOOL Ret = FALSE;
    USER_REFERENCE_ENTRY Ref;
-   NTSTATUS Status;
    PTHREADINFO ti;
 
    TRACE("Enter NtUserSetShellWindowEx\n");
@@ -3736,26 +3724,10 @@ NtUserSetShellWindowEx(HWND hwndShell, HWND hwndListView)
       goto Exit; // Return FALSE
    }
 
-   Status = IntValidateWindowStationHandle(PsGetCurrentProcess()->Win32WindowStation,
-                     UserMode,
-                     0,
-                     &WinStaObject,
-                     0);
-
-   if (!NT_SUCCESS(Status))
-   {
-      SetLastNtError(Status);
-      goto Exit; // Return FALSE
-   }
-
-   /*
-    * Test if we are permitted to change the shell window.
-    */
-   if (WinStaObject->ShellWindow)
-   {
-      ObDereferenceObject(WinStaObject);
-      goto Exit; // Return FALSE
-   }
+   ti = GetW32ThreadInfo();
+   if (!ti->pDeskInfo || ti->pDeskInfo->hShellWindow ||
+       WndShell->head.rpdesk != ti->rpdesk || WndListView->head.rpdesk != ti->rpdesk)
+      goto Exit;
 
    /*
     * Move shell window into background.
@@ -3772,14 +3744,12 @@ NtUserSetShellWindowEx(HWND hwndShell, HWND hwndListView)
 
       if (WndListView->ExStyle & WS_EX_TOPMOST)
       {
-         ObDereferenceObject(WinStaObject);
          goto Exit; // Return FALSE
       }
    }
 
    if (WndShell->ExStyle & WS_EX_TOPMOST)
    {
-      ObDereferenceObject(WinStaObject);
       goto Exit; // Return FALSE
    }
 
@@ -3787,23 +3757,15 @@ NtUserSetShellWindowEx(HWND hwndShell, HWND hwndListView)
    WndShell->state2 |= WNDS2_BOTTOMMOST;
    co_WinPosSetWindowPos(WndShell, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
 
-   WinStaObject->ShellWindow = hwndShell;
-   WinStaObject->ShellListView = hwndListView;
-
-   ti = GetW32ThreadInfo();
-   if (ti->pDeskInfo)
-   {
-       ti->pDeskInfo->hShellWindow = hwndShell;
-       ti->pDeskInfo->spwndShell = WndShell;
-       ti->pDeskInfo->spwndBkGnd = WndListView;
-       ti->pDeskInfo->ppiShellProcess = ti->ppi;
-   }
+   ti->pDeskInfo->hShellWindow = hwndShell;
+   ti->pDeskInfo->spwndShell = WndShell;
+   ti->pDeskInfo->spwndBkGnd = WndListView;
+   ti->pDeskInfo->ppiShellProcess = ti->ppi;
 
    UserRegisterHotKey(WndShell, SC_TASKLIST, MOD_CONTROL, VK_ESCAPE);
 
    UserDerefObjectCo(WndShell);
 
-   ObDereferenceObject(WinStaObject);
    Ret = TRUE;
 
 Exit:
@@ -3828,7 +3790,7 @@ static LONG_PTR
 co_IntSetWindowLongPtr(HWND hWnd, DWORD Index, LONG_PTR NewValue, BOOL Ansi, ULONG Size, BOOL bAlter)
 {
    PWND Window, Parent;
-   PWINSTATION_OBJECT WindowStation;
+   PDESKTOPINFO Desk;
    LONG_PTR OldValue;
    STYLESTRUCT Style;
 
@@ -3897,12 +3859,9 @@ co_IntSetWindowLongPtr(HWND hWnd, DWORD Index, LONG_PTR NewValue, BOOL Ansi, ULO
             /*
              * Remove extended window style bit WS_EX_TOPMOST for shell windows.
              */
-            WindowStation = Window->head.pti->rpdesk->rpwinstaParent;
-            if(WindowStation)
-            {
-               if (hWnd == WindowStation->ShellWindow || hWnd == WindowStation->ShellListView)
-                  Style.styleNew &= ~WS_EX_TOPMOST;
-            }
+            Desk = Window->head.pti->pDeskInfo;
+            if (Desk && (Window == Desk->spwndShell || Window == Desk->spwndBkGnd))
+                Style.styleNew &= ~WS_EX_TOPMOST;
             /* WS_EX_WINDOWEDGE depends on some other styles */
             if (IntCheckFrameEdge(Window->style, NewValue))
                Style.styleNew |= WS_EX_WINDOWEDGE;

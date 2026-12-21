@@ -54,24 +54,6 @@ void BlankArgument(int argc, WCHAR* argv[])
 
 /* helper functions; let's keep it tidy to avoid redundancies */
 
-LPWSTR WhoamiGetUser(EXTENDED_NAME_FORMAT NameFormat)
-{
-    LPWSTR UsrBuf = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, MAX_PATH);
-    ULONG UsrSiz = MAX_PATH;
-
-    if (UsrBuf == NULL)
-        return NULL;
-
-    if (GetUserNameExW(NameFormat, UsrBuf, &UsrSiz))
-    {
-        LCMapStringW(LOCALE_USER_DEFAULT, LCMAP_LOWERCASE, UsrBuf, UsrSiz, UsrBuf, MAX_PATH);
-        return UsrBuf;
-    }
-
-    HeapFree(GetProcessHeap(), 0, UsrBuf);
-    return NULL;
-}
-
 BOOL WhoamiFree(VOID* Buffer)
 {
     return HeapFree(GetProcessHeap(), 0, Buffer);
@@ -116,6 +98,56 @@ VOID* WhoamiGetTokenInfo(TOKEN_INFORMATION_CLASS TokenType)
     }
 
     return pTokenInfo;
+}
+
+/* MinWin publishes a SID-indexed profile name without running LSASS. */
+static BOOL ProfileName(PWSTR Buffer)
+{
+    PTOKEN_USER User = WhoamiGetTokenInfo(TokenUser);
+    WCHAR Path[MAX_PATH], Name[33];
+    DWORD Type, Size = sizeof(Name);
+    PWSTR Sid;
+    HKEY Key;
+    BOOL Success = FALSE;
+    if (!User)
+        return FALSE;
+    if (ConvertSidToStringSidW(User->User.Sid, &Sid))
+    {
+        if (SUCCEEDED(StringCchPrintfW(Path, ARRAYSIZE(Path),
+                L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\%s", Sid)) &&
+            !RegOpenKeyExW(HKEY_LOCAL_MACHINE, Path, 0, KEY_QUERY_VALUE, &Key))
+        {
+            if (!RegQueryValueExW(Key, L"MinWinUserName", NULL, &Type, (PBYTE)Name, &Size) &&
+                Type == REG_SZ && Size >= sizeof(WCHAR) && Size % sizeof(WCHAR) == 0 &&
+                !Name[Size / sizeof(WCHAR) - 1])
+                Success = SUCCEEDED(StringCchPrintfW(Buffer, MAX_PATH, L"MINWIN\\%s", Name));
+            RegCloseKey(Key);
+        }
+        LocalFree(Sid);
+    }
+    WhoamiFree(User);
+    return Success;
+}
+
+LPWSTR WhoamiGetUser(EXTENDED_NAME_FORMAT NameFormat)
+{
+    LPWSTR UsrBuf = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, MAX_PATH * sizeof(WCHAR));
+    ULONG UsrSiz = MAX_PATH;
+
+    if (UsrBuf == NULL)
+        return NULL;
+
+    if (NameFormat == NameSamCompatible && ProfileName(UsrBuf))
+        return UsrBuf;
+
+    if (GetUserNameExW(NameFormat, UsrBuf, &UsrSiz))
+    {
+        LCMapStringW(LOCALE_USER_DEFAULT, LCMAP_LOWERCASE, UsrBuf, UsrSiz, UsrBuf, MAX_PATH);
+        return UsrBuf;
+    }
+
+    HeapFree(GetProcessHeap(), 0, UsrBuf);
+    return NULL;
 }
 
 LPWSTR WhoamiLoadRcString(UINT ResId)
@@ -477,6 +509,38 @@ int WhoamiUser(void)
     return 0;
 }
 
+static BOOL LocalGroup(PSID Sid, PWSTR Name, PSID_NAME_USE Use)
+{
+    static const struct { PCWSTR Sid, Name; SID_NAME_USE Type; } Names[] =
+    {
+        {L"S-1-1-0", L"Everyone", SidTypeWellKnownGroup},
+        {L"S-1-2-0", L"LOCAL", SidTypeWellKnownGroup},
+        {L"S-1-5-4", L"INTERACTIVE", SidTypeWellKnownGroup},
+        {L"S-1-5-11", L"Authenticated Users", SidTypeWellKnownGroup},
+        {L"S-1-5-32-544", L"Administrators", SidTypeAlias},
+        {L"S-1-5-32-545", L"Users", SidTypeAlias},
+        {L"S-1-5-32-546", L"Guests", SidTypeAlias},
+        {L"S-1-16-4096", L"Low Mandatory Level", SidTypeLabel},
+        {L"S-1-16-8192", L"Medium Mandatory Level", SidTypeLabel},
+        {L"S-1-16-12288", L"High Mandatory Level", SidTypeLabel}
+    };
+    DWORD i;
+    PWSTR Text;
+    if (!ConvertSidToStringSidW(Sid, &Text))
+        return FALSE;
+    for (i = 0; i < ARRAYSIZE(Names); ++i)
+    {
+        if (!wcscmp(Text, Names[i].Sid))
+        {
+            StringCchCopyW(Name, 255, Names[i].Name);
+            *Use = Names[i].Type;
+            break;
+        }
+    }
+    LocalFree(Text);
+    return i != ARRAYSIZE(Names);
+}
+
 int WhoamiGroups(void)
 {
     DWORD dwIndex = 0;
@@ -530,13 +594,18 @@ int WhoamiGroups(void)
         cchGroupName  = _countof(szGroupName);
         cchDomainName = _countof(szDomainName);
 
-        LookupAccountSidW(NULL,
+        if (!LookupAccountSidW(NULL,
                           pGroupInfo->Groups[dwIndex].Sid,
                           (LPWSTR)&szGroupName,
                           &cchGroupName,
                           (LPWSTR)&szDomainName,
                           &cchDomainName,
-                          &Use);
+                          &Use))
+        {
+            cchDomainName = 0;
+            if (!LocalGroup(pGroupInfo->Groups[dwIndex].Sid, szGroupName, &Use))
+                continue;
+        }
 
         /* the original tool seems to limit the list to these kind of SID items */
         if ((Use == SidTypeWellKnownGroup || Use == SidTypeAlias ||
@@ -592,6 +661,7 @@ int WhoamiGroups(void)
         }
     }
 
+    GroupTable->Rows = PrintingRow;
     WhoamiPrintTable(GroupTable);
 
     /* cleanup our allocations */
@@ -630,6 +700,22 @@ int WhoamiPriv(void)
                                    &pPrivInfo->Privileges[dwIndex].Luid,
                                    NULL,
                                    &PrivNameSize);
+
+        if (!ret && !PrivNameSize)
+        {
+            WCHAR Text[32];
+            DWORD Id = pPrivInfo->Privileges[dwIndex].Luid.LowPart;
+            PCWSTR Name = Id == 23 ? SE_CHANGE_NOTIFY_NAME : Id == 19 ? SE_SHUTDOWN_NAME :
+                          Id == 17 ? SE_BACKUP_NAME : Id == 18 ? SE_RESTORE_NAME :
+                          Id == 9 ? SE_TAKE_OWNERSHIP_NAME : NULL;
+            StringCchPrintfW(Text, ARRAYSIZE(Text), L"LUID %lu", Id);
+            WhoamiSetTable(PrivTable, Name ? (PWSTR)Name : Text, dwIndex + 1, 0);
+            WhoamiSetTable(PrivTable, WhoamiLoadRcString(IDS_UNKNOWN_DESCRIPTION), dwIndex + 1, 1);
+            WhoamiSetTable(PrivTable, WhoamiLoadRcString(
+                (pPrivInfo->Privileges[dwIndex].Attributes & SE_PRIVILEGE_ENABLED) ?
+                IDS_STATE_ENABLED : IDS_STATE_DISABLED), dwIndex + 1, 2);
+            continue;
+        }
 
         PrivName = HeapAlloc(GetProcessHeap(), 0, ++PrivNameSize * sizeof(WCHAR));
 

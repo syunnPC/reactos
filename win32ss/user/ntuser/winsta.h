@@ -40,8 +40,6 @@ typedef struct _WINSTATION_OBJECT
 
     /* ReactOS-specific */
     struct _DESKTOP* ActiveDesktop;
-    HANDLE         ShellWindow;
-    HANDLE         ShellListView;
 } WINSTATION_OBJECT, *PWINSTATION_OBJECT;
 
 #ifndef _WIN64

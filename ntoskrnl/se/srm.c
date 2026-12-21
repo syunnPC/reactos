@@ -713,7 +713,7 @@ SepRmDeleteLogonSession(
     /* Loop over the existing logon sessions */
     for (SessionToDelete = *LogonSession;
          SessionToDelete != NULL;
-         SessionToDelete = SessionToDelete->Next)
+         LogonSession = &SessionToDelete->Next, SessionToDelete = *LogonSession)
     {
         /*
          * Does the actual logon session exist in the

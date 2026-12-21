@@ -11,6 +11,8 @@
 #include <ndk/sefuncs.h>
 #include <winbase.h>
 #include <ndk/psfuncs.h>
+#include <ndk/obfuncs.h>
+#include <ndk/sefuncs.h>
 #include <ndk/rtlfuncs.h>
 #include <reactos/libs/ntsurface.h>
 #include <stdio.h>
@@ -82,6 +84,28 @@ SurfacePortName(PUNICODE_STRING Name, PWSTR Buffer)
 {
     ULONG Session = NtCurrentPeb()->SessionId;
 
+    TOKEN_STATISTICS Statistics;
+    HANDLE Token;
+    ULONG Size;
+
+    /* The smallest caller buffer has 64 WCHARs, including the terminator. */
+    if (NT_SUCCESS(NtOpenProcessToken(NtCurrentProcess(), TOKEN_QUERY, &Token)))
+    {
+        NTSTATUS Status = NtQueryInformationToken(Token, TokenStatistics, &Statistics, sizeof(Statistics), &Size);
+        NtClose(Token);
+        if (NT_SUCCESS(Status) &&
+            (Statistics.AuthenticationId.HighPart || Statistics.AuthenticationId.LowPart != 0x3e7))
+        {
+            if (Session)
+                _swprintf(Buffer, L"\\Sessions\\%lu\\BaseNamedObjects\\Surf.%08lx%08lx", Session,
+                          Statistics.AuthenticationId.HighPart, Statistics.AuthenticationId.LowPart);
+            else
+                _swprintf(Buffer, L"\\BaseNamedObjects\\Surf.%08lx%08lx",
+                          Statistics.AuthenticationId.HighPart, Statistics.AuthenticationId.LowPart);
+            RtlInitUnicodeString(Name, Buffer);
+            return;
+        }
+    }
     if (Session)
         _swprintf(Buffer, L"\\Sessions\\%lu\\BaseNamedObjects\\ReactOS.Surface", Session);
     else

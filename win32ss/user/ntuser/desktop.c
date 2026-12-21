@@ -509,6 +509,37 @@ GetSystemVersionString(OUT PWSTR pwszzVersion,
 }
 
 
+/* CSRSS can resolve a desktop on behalf of a process with another token. */
+static NTSTATUS
+IntCheckStartupAccess(PEPROCESS Process, HANDLE Handle, POBJECT_TYPE Type, ACCESS_MASK Access)
+{
+    SECURITY_SUBJECT_CONTEXT Subject = {0};
+    PSECURITY_DESCRIPTOR Descriptor;
+    PPRIVILEGE_SET Privileges = NULL;
+    BOOLEAN Allocated;
+    ACCESS_MASK Granted;
+    PVOID Object;
+    NTSTATUS Status;
+
+    Status = ObReferenceObjectByHandle(Handle, 0, Type, UserMode, &Object, NULL);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = ObGetObjectSecurity(Object, &Descriptor, &Allocated);
+    if (NT_SUCCESS(Status))
+    {
+        Subject.PrimaryToken = PsReferencePrimaryToken(Process);
+        SeAccessCheck(Descriptor, &Subject, FALSE, Access, 0, &Privileges,
+                      &Type->TypeInfo.GenericMapping, UserMode, &Granted, &Status);
+        if (Privileges)
+            SeFreePrivileges(Privileges);
+        PsDereferencePrimaryToken(Subject.PrimaryToken);
+        ObReleaseObjectSecurity(Descriptor, Allocated);
+    }
+    ObDereferenceObject(Object);
+    return Status;
+}
+
 /*
  * IntResolveDesktop
  *
@@ -599,6 +630,7 @@ IntResolveDesktop(
     const UNICODE_STRING WinSta0Name = RTL_CONSTANT_STRING(L"WinSta0");
     PWINSTATION_OBJECT WinStaObject;
     HWINSTA hTempWinSta = NULL;
+    BOOLEAN bCheckDesktop = FALSE;
     BOOLEAN bUseDefaultWinSta = FALSE;
     BOOLEAN bInteractive = FALSE;
     BOOLEAN bAccessAllowed = FALSE;
@@ -990,6 +1022,13 @@ IntResolveDesktop(
                 bAccessAllowed = TRUE;
                 Status = STATUS_SUCCESS;
             }
+            else if (!bUseDefaultWinSta && DesktopName.Length)
+            {
+                /* An inactive logon may start a process on its own named desktop. */
+                Status = IntCheckStartupAccess(Process, hTempWinSta, ExWindowStationObjectType,
+                                               WINSTA_READATTRIBUTES);
+                bCheckDesktop = bAccessAllowed = NT_SUCCESS(Status);
+            }
         }
         else
         {
@@ -1000,8 +1039,12 @@ IntResolveDesktop(
     }
 
     /* If we failed, bail out if we were not trying to open the default window station */
-    if (!NT_SUCCESS(Status) && !bUseDefaultWinSta) // if (!bAccessAllowed)
+    if (!NT_SUCCESS(Status) && !bUseDefaultWinSta)
+    {
+        if (hTempWinSta)
+            ObCloseHandle(hTempWinSta, UserMode);
         goto Quit;
+    }
 
     if (/* bAccessAllowed && */ bInteractive || !bAccessAllowed)
     {
@@ -1215,6 +1258,10 @@ IntResolveDesktop(
             goto Quit;
         }
     }
+
+    if (bCheckDesktop)
+        Status = IntCheckStartupAccess(Process, hDesktop, ExDesktopObjectType,
+                                       DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW);
 
 Quit:
     /* Release the object attributes */
@@ -3142,6 +3189,9 @@ NtUserSwitchDesktop(HDESK hdesk)
 
     /* Set the global state */
     gpdeskInputDesktop = pdesk;
+    gpqForeground = pdesk->ActiveMessageQueue;
+    gpqForegroundPrev = NULL;
+    ptiLastInput = NULL;
 
     /* Show the new desktop window */
     co_IntShowDesktop(pdesk, UserGetSystemMetrics(SM_CXSCREEN), UserGetSystemMetrics(SM_CYSCREEN), bRedrawDesktop);

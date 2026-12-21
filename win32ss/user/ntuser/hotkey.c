@@ -162,7 +162,7 @@ UnregisterThreadHotKeys(PTHREADINFO pti)
  * Checks if given key and modificators have corresponding hotkey
  */
 static PHOT_KEY FASTCALL
-IsHotKey(UINT fsModifiers, WORD wVk)
+IsHotKey(UINT fsModifiers, WORD wVk, PDESKTOP Desktop)
 {
     PHOT_KEY pHotKey = gphkFirst;
 
@@ -171,8 +171,13 @@ IsHotKey(UINT fsModifiers, WORD wVk)
         if (pHotKey->fsModifiers == fsModifiers &&
             pHotKey->vk == wVk)
         {
-            /* We have found it */
-            return pHotKey;
+            /* System and logon hotkeys must work across desktop switches. */
+            PTHREADINFO Owner;
+            if (pHotKey->pWnd == PWND_BOTTOM)
+                return pHotKey;
+            Owner = pHotKey->pti ? pHotKey->pti : pHotKey->pWnd->head.pti;
+            if (Owner->rpdesk == Desktop || (Owner->ppi && Owner->ppi->peProcess->UniqueProcessId == gpidLogon))
+                return pHotKey;
         }
 
         /* Move to the next entry */
@@ -216,7 +221,7 @@ co_UserProcessHotKeys(WORD wVk, BOOL bIsDown)
         else
         {
             /* Regular key down -- check for hotkey, and reset mod candidates */
-            pHotKey = IsHotKey(fModifiers, wVk);
+            pHotKey = IsHotKey(fModifiers, wVk, gpdeskInputDesktop);
             gfsModOnlyCandidate = 0;
         }
     }
@@ -225,7 +230,7 @@ co_UserProcessHotKeys(WORD wVk, BOOL bIsDown)
         if (IsModifier)
         {
             /* Modifier key up -- modifier-only keys are triggered here */
-            pHotKey = IsHotKey(gfsModOnlyCandidate, 0);
+            pHotKey = IsHotKey(gfsModOnlyCandidate, 0, gpdeskInputDesktop);
             gfsModOnlyCandidate = 0;
         }
         else
@@ -255,7 +260,7 @@ co_UserProcessHotKeys(WORD wVk, BOOL bIsDown)
         if (pHotKey->id == IDHK_WINKEY)
         {
             ASSERT(!bIsDown);
-            pWnd = ValidateHwndNoErr(InputWindowStation->ShellWindow);
+            pWnd = (gpdeskInputDesktop ? gpdeskInputDesktop->pDeskInfo->spwndShell : NULL);
             if (pWnd)
             {
                TRACE("System Hot key Id %d Key %u\n", pHotKey->id, wVk );
@@ -298,8 +303,7 @@ co_UserProcessHotKeys(WORD wVk, BOOL bIsDown)
 
             if (pWnd)
             {
-                //  pWnd->head.rpdesk->pDeskInfo->spwndShell needs testing.
-                if (pWnd == ValidateHwndNoErr(InputWindowStation->ShellWindow) && pHotKey->id == SC_TASKLIST)
+                if (pWnd == (gpdeskInputDesktop ? gpdeskInputDesktop->pDeskInfo->spwndShell : NULL) && pHotKey->id == SC_TASKLIST)
                 {
                     UserPostMessage(UserHMGetHandle(pWnd), WM_SYSCOMMAND, SC_TASKLIST, 0);
                     co_IntShellHookNotify(HSHELL_TASKMAN, 0, 0);
@@ -467,7 +471,7 @@ UserRegisterHotKey(PWND pWnd,
         return FALSE;
 
     /* Check whether we modify an existing hotkey */
-    if (IsHotKey(fsModifiers, vk))
+    if (IsHotKey(fsModifiers, vk, pHotKeyThread->rpdesk))
     {
         EngSetLastError(ERROR_HOTKEY_ALREADY_REGISTERED);
         WARN("Hotkey already exists\n");
@@ -507,7 +511,8 @@ UserUnregisterHotKey(PWND pWnd, int id)
         phkNext = pHotKey->pNext;
 
         /* Should we delete this hotkey? */
-        if (pHotKey->pWnd == pWnd && pHotKey->id == id)
+        if (pHotKey->pWnd == pWnd && pHotKey->id == id &&
+            (pWnd || pHotKey->pti == gptiCurrent))
         {
             /* Update next ptr for previous hotkey and free memory */
             *pLink = phkNext;
