@@ -2433,7 +2433,7 @@ SmpLoadDataFromRegistry(OUT PUNICODE_STRING InitialCommand)
         return Status;
     }
 
-    if (SmpMinWin)
+    /* ImageTypes maps optional subsystems in both native and Windows sessions. */
     {
         RTL_QUERY_REGISTRY_TABLE ImageTypes[] = {{SmpConfigureImageType, RTL_QUERY_REGISTRY_NOEXPAND}, {NULL}};
 
@@ -2441,7 +2441,10 @@ SmpLoadDataFromRegistry(OUT PUNICODE_STRING InitialCommand)
             RTL_REGISTRY_CONTROL, L"Session Manager\\SubSystems\\ImageTypes", ImageTypes, NULL, NULL);
         if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_NOT_FOUND)
             DPRINT1("SMSS: Cannot read subsystem image types, status %lx\n", Status);
+    }
 
+    if (SmpMinWin)
+    {
         /* CSRSS registers the default hard error port during initialization. */
         SmpWindowsRequired = SmpFindRegistryValue(&SmpSubSystemsToLoad, L"Windows") != NULL;
         if (!SmpWindowsRequired)

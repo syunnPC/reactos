@@ -12,6 +12,7 @@
 #include <winnls.h>
 #include <ndk/exfuncs.h>
 #include <reactos/rosbrand.h>
+#include "logonui.h"
 
 typedef struct _DISPLAYSTATUSMSG
 {
@@ -96,27 +97,9 @@ DrawBrandingBitmap(
     _Inout_ LPDRAWITEMSTRUCT DrawItem,
     _Inout_ HBITMAP *BitmapHandle)
 {
-    HGDIOBJ hOld;
-    HDC hdcMem;
-    BITMAP bm;
-
     if (!*BitmapHandle)
-    {
         LoadBrandingBitmaps();
-        if (!*BitmapHandle)
-            return FALSE;
-    }
-
-    hdcMem = CreateCompatibleDC(DrawItem->hDC);
-    if (!hdcMem)
-        return FALSE;
-
-    GetObject(*BitmapHandle, sizeof(bm), &bm);
-    hOld = SelectObject(hdcMem, *BitmapHandle);
-    BitBlt(DrawItem->hDC, 0, 0, bm.bmWidth, bm.bmHeight, hdcMem, 0, 0, SRCCOPY);
-    SelectObject(hdcMem, hOld);
-    DeleteDC(hdcMem);
-    return TRUE;
+    return DrawLogonBitmap(DrawItem->hDC, &DrawItem->rcItem, *BitmapHandle);
 }
 
 BOOL
@@ -791,7 +774,8 @@ ChangePasswordDialogProc(
             LPDRAWITEMSTRUCT lpDis = (LPDRAWITEMSTRUCT)lParam;
             if (lpDis->CtlID == IDC_ROSLOGO)
                 return DrawBrandingBitmap(lpDis, &hBanner);
-            /* This dialog doesn't have IDC_BAR */
+            if (lpDis->CtlID == IDC_BAR)
+                return DrawBrandingBitmap(lpDis, &hBannerLine);
             return FALSE;
         }
 
@@ -1061,6 +1045,9 @@ SecurityDialogProc(
 
     switch (uMsg)
     {
+        case WM_CTLCOLORBTN:
+            return LogonButtonColor(hwndDlg, (HDC)wParam);
+
         case WM_INITDIALOG:
         {
             pgContext = (PGINA_CONTEXT)lParam;
@@ -1076,7 +1063,8 @@ SecurityDialogProc(
             LPDRAWITEMSTRUCT lpDis = (LPDRAWITEMSTRUCT)lParam;
             if (lpDis->CtlID == IDC_ROSLOGO)
                 return DrawBrandingBitmap(lpDis, &hBanner);
-            /* This dialog doesn't have IDC_BAR */
+            if (lpDis->CtlID == IDC_BAR)
+                return DrawBrandingBitmap(lpDis, &hBannerLine);
             return FALSE;
         }
         case WM_COMMAND:
@@ -1193,15 +1181,16 @@ DoLogon(
     BOOL result = FALSE;
     NTSTATUS Status, SubStatus = STATUS_SUCCESS;
 
-    if (GetTextboxText(hwndDlg, IDC_LOGON_USERNAME, &UserName) && *UserName == '\0')
+    if (!GetTextboxText(hwndDlg, IDC_LOGON_USERNAME, &UserName) || *UserName == '\0')
         goto done;
 
-    if (GetTextboxText(hwndDlg, IDC_LOGON_DOMAIN, &Domain) && *Domain == '\0')
+    if (!GetTextboxText(hwndDlg, IDC_LOGON_DOMAIN, &Domain) || *Domain == '\0')
         goto done;
 
     if (!GetTextboxText(hwndDlg, IDC_LOGON_PASSWORD, &Password))
         goto done;
 
+    SetDlgItemTextW(hwndDlg, IDC_LOGON_PASSWORD, L"");
     Status = DoLoginTasks(pgContext, UserName, Domain, Password, &SubStatus);
     if (Status == STATUS_LOGON_FAILURE)
     {
@@ -1393,6 +1382,9 @@ LogonDialogProc(
 
     switch (uMsg)
     {
+        case WM_CTLCOLORBTN:
+            return LogonButtonColor(hwndDlg, (HDC)wParam);
+
         case WM_INITDIALOG:
         {
             /* FIXME: take care of NoDomainUI */
@@ -1400,6 +1392,9 @@ LogonDialogProc(
             SetWindowLongPtrW(hwndDlg, GWLP_USERDATA, (LONG_PTR)pgContext);
 
             SetWelcomeText(hwndDlg);
+            SetLogonOptions(hwndDlg, FALSE, 23);
+            SendDlgItemMessageW(hwndDlg, IDC_LOGON_USERNAME, EM_SETLIMITTEXT, _countof(pgContext->UserName) - 1, 0);
+            SendDlgItemMessageW(hwndDlg, IDC_LOGON_PASSWORD, EM_SETLIMITTEXT, _countof(pgContext->Password) - 1, 0);
 
             if (pgContext->bAutoAdminLogon ||
                 !pgContext->bDontDisplayLastUserName)
@@ -1411,9 +1406,6 @@ LogonDialogProc(
                 SetDlgItemTextW(hwndDlg, IDC_LOGON_PASSWORD, pgContext->Password);
 
             SetDomainComboBox(GetDlgItem(hwndDlg, IDC_LOGON_DOMAIN), pgContext);
-
-            if (pgContext->bDisableCAD)
-                EnableWindow(GetDlgItem(hwndDlg, IDCANCEL), FALSE);
 
             if (!pgContext->bShutdownWithoutLogon)
                 EnableWindow(GetDlgItem(hwndDlg, IDC_LOGON_SHUTDOWN), FALSE);
@@ -1454,11 +1446,22 @@ LogonDialogProc(
                     }
                     return TRUE;
 
+                case IDC_LOGON_OPTIONS:
+                    SetLogonOptions(hwndDlg, !IsWindowVisible(GetDlgItem(hwndDlg, IDC_LOGON_DOMAIN)), 23);
+                    return TRUE;
+
                 case IDCANCEL:
+                    SetDlgItemTextW(hwndDlg, IDC_LOGON_PASSWORD, L"");
+                    if (pgContext->bDisableCAD)
+                    {
+                        SetFocus(GetDlgItem(hwndDlg, IDC_LOGON_PASSWORD));
+                        return TRUE;
+                    }
                     EndDialog(hwndDlg, WLX_SAS_ACTION_NONE);
                     return TRUE;
 
                 case IDC_LOGON_SHUTDOWN:
+                    SetDlgItemTextW(hwndDlg, IDC_LOGON_PASSWORD, L"");
                     if (OnShutDown(hwndDlg, pgContext,
                                    WLX_SHUTDOWN_STATE_DISCONNECT | WLX_SHUTDOWN_STATE_LOGOFF) == IDOK)
                     {
@@ -1685,6 +1688,9 @@ UnlockDialogProc(
 
     switch (uMsg)
     {
+        case WM_CTLCOLORBTN:
+            return LogonButtonColor(hwndDlg, (HDC)wParam);
+
         case WM_INITDIALOG:
         {
             pgContext = (PGINA_CONTEXT)lParam;
@@ -1706,7 +1712,8 @@ UnlockDialogProc(
             LPDRAWITEMSTRUCT lpDis = (LPDRAWITEMSTRUCT)lParam;
             if (lpDis->CtlID == IDC_ROSLOGO)
                 return DrawBrandingBitmap(lpDis, &hBanner);
-            /* This dialog doesn't have IDC_BAR */
+            if (lpDis->CtlID == IDC_BAR)
+                return DrawBrandingBitmap(lpDis, &hBannerLine);
             return FALSE;
         }
 
@@ -1794,7 +1801,8 @@ LockedDialogProc(
             LPDRAWITEMSTRUCT lpDis = (LPDRAWITEMSTRUCT)lParam;
             if (lpDis->CtlID == IDC_ROSLOGO)
                 return DrawBrandingBitmap(lpDis, &hBanner);
-            /* This dialog doesn't have IDC_BAR */
+            if (lpDis->CtlID == IDC_BAR)
+                return DrawBrandingBitmap(lpDis, &hBannerLine);
             return FALSE;
         }
         case WM_DESTROY:

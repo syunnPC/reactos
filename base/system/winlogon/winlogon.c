@@ -13,6 +13,7 @@
 #include "winlogon.h"
 
 #include <ndk/cmfuncs.h>
+#include <tlhelp32.h>
 
 /* GLOBALS ******************************************************************/
 
@@ -42,111 +43,77 @@ WlStrDup(
 }
 
 
-static
-BOOL
-StartServicesManager(VOID)
+static BOOL
+StartSystemProcess(PCWSTR Name)
 {
-    STARTUPINFOW StartupInfo = { sizeof(StartupInfo) };
-    PROCESS_INFORMATION ProcessInformation;
-    LPCWSTR ServiceString = L"services.exe";
-    BOOL res;
+    STARTUPINFOW Startup = {sizeof(Startup)};
+    PROCESS_INFORMATION Process;
+    WCHAR Path[MAX_PATH];
+    UINT Length;
 
-    /* Start the service control manager (services.exe) */
-    TRACE("WL: Creating new process - %S\n", ServiceString);
-    res = CreateProcessW(ServiceString,
-                         NULL,
-                         NULL,
-                         NULL,
-                         FALSE,
-                         DETACHED_PROCESS,
-                         NULL,
-                         NULL,
-                         &StartupInfo,
-                         &ProcessInformation);
-    if (!res)
+    Length = GetSystemDirectoryW(Path, ARRAYSIZE(Path));
+    if (!Length || Length >= ARRAYSIZE(Path) ||
+        FAILED(StringCchCatW(Path, ARRAYSIZE(Path), L"\\")) ||
+        FAILED(StringCchCatW(Path, ARRAYSIZE(Path), Name)) ||
+        !CreateProcessW(Path, NULL, NULL, NULL, FALSE, DETACHED_PROCESS,
+                        NULL, NULL, &Startup, &Process))
     {
-        ERR("WL: Failed to execute services (error %lu)\n", GetLastError());
+        ERR("WL: Failed to start %S (error %lu)\n", Name, GetLastError());
         return FALSE;
     }
-
-    TRACE("WL: Created new process - %S\n", ServiceString);
-
-    CloseHandle(ProcessInformation.hThread);
-    CloseHandle(ProcessInformation.hProcess);
-
-    TRACE("WL: StartServicesManager() done.\n");
-
+    CloseHandle(Process.hThread);
+    CloseHandle(Process.hProcess);
     return TRUE;
 }
 
-
-static
-BOOL
-StartLsass(VOID)
+static BOOL
+StartSystemServices(VOID)
 {
-    STARTUPINFOW StartupInfo = { sizeof(StartupInfo) };
-    PROCESS_INFORMATION ProcessInformation;
-    LPCWSTR ServiceString = L"lsass.exe";
-    BOOL res;
+    PROCESSENTRY32W Entry = {sizeof(Entry)};
+    BOOL Services = FALSE, Lsass = FALSE;
+    DWORD SessionId;
+    HANDLE Snapshot;
 
-    /* Start the local security authority subsystem (lsass.exe) */
-    TRACE("WL: Creating new process - %S\n", ServiceString);
-    res = CreateProcessW(ServiceString,
-                         NULL,
-                         NULL,
-                         NULL,
-                         FALSE,
-                         DETACHED_PROCESS,
-                         NULL,
-                         NULL,
-                         &StartupInfo,
-                         &ProcessInformation);
+    /* A session-zero logon process may reconnect to already running servers. */
+    Snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (Snapshot == INVALID_HANDLE_VALUE)
+        return FALSE;
+    if (!Process32FirstW(Snapshot, &Entry))
+    {
+        CloseHandle(Snapshot);
+        return FALSE;
+    }
+    do
+    {
+        if (_wcsicmp(Entry.szExeFile, L"services.exe") && _wcsicmp(Entry.szExeFile, L"lsass.exe"))
+            continue;
+        if (!ProcessIdToSessionId(Entry.th32ProcessID, &SessionId) || SessionId != 0)
+            continue;
+        if (!_wcsicmp(Entry.szExeFile, L"services.exe"))
+            Services = TRUE;
+        else
+            Lsass = TRUE;
+    } while (Process32NextW(Snapshot, &Entry));
+    CloseHandle(Snapshot);
 
-    TRACE("WL: Created new process - %S\n", ServiceString);
-
-    CloseHandle(ProcessInformation.hThread);
-    CloseHandle(ProcessInformation.hProcess);
-
-    return res;
+    return (Services || StartSystemProcess(L"services.exe")) &&
+           (Lsass || StartSystemProcess(L"lsass.exe"));
 }
 
-
-static
-VOID
+static BOOL
 WaitForLsass(VOID)
 {
-    HANDLE hEvent;
-    DWORD dwError;
+    HANDLE Event;
+    DWORD Result;
 
-    hEvent = CreateEventW(NULL,
-                          TRUE,
-                          FALSE,
-                          L"LSA_RPC_SERVER_ACTIVE");
-    if (hEvent == NULL)
-    {
-        dwError = GetLastError();
-        TRACE("WL: Failed to create the notification event (Error %lu)\n", dwError);
-
-        if (dwError == ERROR_ALREADY_EXISTS)
-        {
-            hEvent = OpenEventW(SYNCHRONIZE,
-                                FALSE,
-                                L"LSA_RPC_SERVER_ACTIVE");
-            if (hEvent == NULL)
-            {
-               ERR("WL: Could not open the notification event (Error %lu)\n", GetLastError());
-               return;
-            }
-        }
-    }
-
-    TRACE("WL: Wait for the LSA server!\n");
-    WaitForSingleObject(hEvent, INFINITE);
-    TRACE("WL: LSA server running!\n");
-
-    CloseHandle(hEvent);
+    /* LSASS publishes this event in session zero's base named objects. */
+    Event = CreateEventW(NULL, TRUE, FALSE, L"Global\\LSA_RPC_SERVER_ACTIVE");
+    if (!Event)
+        return FALSE;
+    Result = WaitForSingleObject(Event, INFINITE);
+    CloseHandle(Event);
+    return Result == WAIT_OBJECT_0;
 }
-
 
 static
 VOID
@@ -445,6 +412,7 @@ WinMain(
     NTSTATUS Status;
 #endif
     ULONG HardErrorResponse;
+    DWORD SessionId;
     MSG Msg;
 
     UNREFERENCED_PARAMETER(hPrevInstance);
@@ -498,29 +466,15 @@ WinMain(
         ExitProcess(1);
     }
 
-    if (!StartRpcServer())
+    /* The remote registry endpoint, SCM and LSASS are machine-wide. */
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &SessionId) ||
+        (SessionId == 0 && (!StartRpcServer() || !StartSystemServices())) ||
+        !WaitForLsass())
     {
-        ERR("WL: Could not start the RPC server\n");
+        ERR("WL: Could not initialize system services (error %lu)\n", GetLastError());
         NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
         ExitProcess(1);
     }
-
-    if (!StartServicesManager())
-    {
-        ERR("WL: Could not start services.exe\n");
-        NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
-        ExitProcess(1);
-    }
-
-    if (!StartLsass())
-    {
-        ERR("WL: Failed to start lsass.exe service (error %lu)\n", GetLastError());
-        NtRaiseHardError(STATUS_SYSTEM_PROCESS_TERMINATED, 0, 0, NULL, OptionOk, &HardErrorResponse);
-        ExitProcess(1);
-    }
-
-    /* Wait for the LSA server */
-    WaitForLsass();
 
     /* Init Notifications */
     InitNotifications();

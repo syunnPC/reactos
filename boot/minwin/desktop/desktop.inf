@@ -2,6 +2,7 @@
 Signature = "$Windows NT$"
 
 [AddReg]
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon","DisableCAD",0x00010001,1
 HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager","MinWinShell",0x00000000,"\SystemRoot\System32\mwdesk.exe"
 HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\Environment","ComSpec",0x00020000,"%SystemRoot%\system32\cmd.exe"
 HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\Environment","USERPROFILE",0x00020000,"%SystemDrive%\Users\Default"

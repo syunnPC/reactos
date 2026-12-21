@@ -1346,7 +1346,7 @@ DispatchSAS(
 
                     wlxAction = (DWORD)Session->Gina.Functions.WlxLoggedOutSAS(
                         Session->Gina.Context,
-                        Session->SASAction,
+                        dwSasType,
                         &Session->LogonId,
                         LogonSid,
                         &Session->Options,
@@ -1573,9 +1573,9 @@ SASWindowProc(
 
             /* Save the Session pointer */
             SetWindowLongPtrW(hwndDlg, GWLP_USERDATA, (LONG_PTR)Session);
-            if (GetSetupType())
-                return TRUE;
-            return RegisterHotKeys(Session, hwndDlg);
+            if (!GetSetupType() && !RegisterHotKeys(Session, hwndDlg))
+                return -1;
+            return 0;
         }
         case WM_DESTROY:
         {

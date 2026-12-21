@@ -4,6 +4,50 @@
  * PURPOSE:     Local account and session commands
  */
 #include "accounts.h"
+#include "cad.h"
+
+static int
+SasCommand(int Count, WCHAR **Args)
+{
+    BYTE Sid[SECURITY_MAX_SID_SIZE];
+    DWORD Size = sizeof(Sid), Disable;
+    BOOL Admin;
+    HKEY Key;
+    LONG Error;
+
+    if (Count == 2 || (Count == 3 && !_wcsicmp(Args[2], L"status")))
+        Disable = IsSasDisabled();
+    else if (Count == 3 && (!_wcsicmp(Args[2], L"on") || !_wcsicmp(Args[2], L"off")))
+    {
+        if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, Sid, &Size) ||
+            !CheckTokenMembership(NULL, Sid, &Admin) || !Admin)
+        {
+            wprintf(L"Access denied. Only administrators can change the SAS requirement.\n");
+            return 1;
+        }
+
+        Disable = !_wcsicmp(Args[2], L"off");
+        Error = RegCreateKeyExW(HKEY_LOCAL_MACHINE, CAD_POLICY_KEY, 0, NULL, 0,
+                                KEY_SET_VALUE, NULL, &Key, NULL);
+        if (!Error)
+        {
+            Error = RegSetValueExW(Key, L"DisableCAD", 0, REG_DWORD, (PBYTE)&Disable, sizeof(Disable));
+            RegCloseKey(Key);
+        }
+        if (Error)
+        {
+            wprintf(L"Cannot change the SAS policy (error %ld).\n", Error);
+            return 1;
+        }
+    }
+    else
+    {
+        wprintf(L"mwuser sas [on|off|status]\n");
+        return 1;
+    }
+    wprintf(L"Ctrl+Alt+Delete is %srequired to log on.\n", Disable ? L"not " : L"");
+    return 0;
+}
 
 static BOOL
 Parse(REQUEST *Message, int Count, WCHAR **Args)
@@ -101,9 +145,12 @@ wmain(int Count, WCHAR **Args)
     HANDLE Pipe;
     DWORD Bytes, Error, i;
     BYTE Buffer[4096];
+    if (Count >= 2 && !_wcsicmp(Args[1], L"sas"))
+        return SasCommand(Count, Args);
     if (!Parse(&Message, Count, Args))
     {
         wprintf(L"mwuser list | switch | lock | logoff\n"
+                L"mwuser sas [on|off|status]\n"
                 L"mwuser add <name> [admin|user|guest] [password]\n"
                 L"mwuser del <name>\n"
                 L"mwuser passwd <name> [newpass]\n"

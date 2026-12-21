@@ -13,6 +13,8 @@
 #define IDC_LOGON_PASSWORD       1202
 #define IDC_LOGON_DOMAIN         1203
 #define IDC_LOGON_SHUTDOWN       1204
+#define IDC_LOGON_OPTIONS        1205
+#define IDC_LOGON_DOMAINLABEL    1206
 
 #define IDD_SECURITY             1300
 #define IDC_SECURITY_MESSAGE     1301
@@ -22,6 +24,7 @@
 #define IDC_SECURITY_SHUTDOWN    1305
 #define IDC_SECURITY_CHANGEPWD   1306
 #define IDC_SECURITY_TASKMGR     1307
+#define IDC_SECURITY_SWITCH      1308
 
 #define IDD_LOCKED               1400
 #define IDC_LOCKED_MESSAGE       1401

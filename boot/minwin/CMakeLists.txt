@@ -19,13 +19,11 @@ else()
     set(serial_options "${debug_options} /MINWINCONSOLE=COM2")
 endif()
 
-set(boot_entries "")
-set(boot_sections "")
 macro(add_minwin_entry id title options)
     string(APPEND boot_entries "${id}=\"ReactOS MinWin (${title})\"\n")
     string(APPEND boot_sections "\n[${id}]\nBootType=Windows2003\n"
         "SystemPath=${boot_device}\\reactos\n"
-        "Options=${boot_options}/FASTDETECT /DETECTHAL /MININT${options}\n")
+        "Options=${boot_options}/FASTDETECT /DETECTHAL /MININT${extra_boot_options}${options}\n")
 endmacro()
 
 function(add_minwin_profiles prefix title boot_device boot_options)
@@ -42,16 +40,7 @@ function(add_minwin_profiles prefix title boot_device boot_options)
     set(boot_sections "${boot_sections}" PARENT_SCOPE)
 endfunction()
 
-add_minwin_profiles(MinWin "RAM disk" "ramdisk(0)" "/RDPATH=${ramdisk_image} /RDEXPORTASCD ")
-if(direct_boot)
-    add_minwin_profiles(MinWin_Direct "Direct boot" "" "")
-endif()
-set(freeldr_ini ${CMAKE_CURRENT_BINARY_DIR}/freeldr.ini)
-configure_file(freeldr.ini.in ${freeldr_ini} @ONLY NEWLINE_STYLE UNIX)
-
-set(boot_files
-    "${boot_dir}/empty"
-    "freeldr.ini=${freeldr_ini}")
+set(boot_files "${boot_dir}/empty")
 set(files
     "reactos/reactos.bmp=${REACTOS_SOURCE_DIR}/base/system/userinit/res/rosbitmap.bmp"
     "reactos/TEMP=${boot_dir}/empty"
@@ -151,9 +140,21 @@ list(PREPEND registry ${CMAKE_CURRENT_BINARY_DIR}/hardware.inf)
 list(APPEND registry ${CMAKE_CURRENT_SOURCE_DIR}/minwin.inf)
 function(add_minwin_image target)
     set(image ${REACTOS_BINARY_DIR}/${target}.iso)
-    if(target STREQUAL "minwin")
+    set(image_dir ${CMAKE_CURRENT_BINARY_DIR}/${target})
+    file(MAKE_DIRECTORY "${image_dir}")
+    set(boot_entries "")
+    set(boot_sections "")
+    add_minwin_profiles(MinWin "RAM disk" "ramdisk(0)" "/RDPATH=${ramdisk_image} /RDEXPORTASCD ")
+    if(direct_boot)
+        add_minwin_profiles(MinWin_Direct "Direct boot" "" "")
+    endif()
+    configure_file(${CMAKE_CURRENT_FUNCTION_LIST_DIR}/freeldr.ini.in ${image_dir}/freeldr.ini @ONLY NEWLINE_STYLE UNIX)
+    list(APPEND boot_files "freeldr.ini=${image_dir}/freeldr.ini")
+
+    set(hives)
+    if(NOT "win32k" IN_LIST ARGN)
         list(APPEND system_files ntcomp)
-        list(APPEND registry ${CMAKE_CURRENT_SOURCE_DIR}/native.inf)
+        list(APPEND registry ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/native.inf)
         list(APPEND files "reactos/system32/$<TARGET_FILE_NAME:ntcomp>=$<TARGET_FILE:ntcomp>")
     endif()
     if(TARGET isoboot)
@@ -161,21 +162,24 @@ function(add_minwin_image target)
     endif()
 
     foreach(hive system software default sam security)
-        list(APPEND hives ${CMAKE_CURRENT_BINARY_DIR}/${hive})
-        list(APPEND files "reactos/system32/config/${hive}=${CMAKE_CURRENT_BINARY_DIR}/${hive}")
+        list(APPEND hives ${image_dir}/${hive})
+        list(APPEND files "reactos/system32/config/${hive}=${image_dir}/${hive}")
     endforeach()
+    if("mwdesk" IN_LIST ARGN)
+        list(APPEND files "Users/Default/NTUSER.DAT=${image_dir}/default")
+    endif()
     add_custom_command(
         OUTPUT ${hives}
-        COMMAND native-mkhive -h:SYSTEM,SOFTWARE,DEFAULT,SAM,SECURITY -d:${CMAKE_CURRENT_BINARY_DIR} ${registry}
+        COMMAND native-mkhive -h:SYSTEM,SOFTWARE,DEFAULT,SAM,SECURITY -d:${image_dir} ${registry}
         DEPENDS native-mkhive ${registry}
         VERBATIM)
     add_custom_target(${target}_hives DEPENDS ${hives})
 
     # Keep the system files on the outer ISO only for direct boot.
-    set(live_image ${CMAKE_CURRENT_BINARY_DIR}/${ramdisk_image})
-    set(live_manifest ${CMAKE_CURRENT_BINARY_DIR}/liveimg.$<CONFIG>.lst)
+    set(live_image ${image_dir}/${ramdisk_image})
+    set(live_manifest ${image_dir}/liveimg.$<CONFIG>.lst)
     set(live_entries ${files})
-    if(MINWIN_LINUX_ROOTFS)
+    if(MINWIN_LINUX_ROOTFS AND "elfss" IN_LIST system_files)
         file(REAL_PATH "${MINWIN_LINUX_ROOTFS}" rootfs)
         if(NOT EXISTS "${rootfs}/usr/share/doc/NOTICE.linux.txt")
             message(FATAL_ERROR "MINWIN_LINUX_ROOTFS requires package and license attributions in usr/share/doc/NOTICE.linux.txt")
@@ -205,7 +209,7 @@ function(add_minwin_image target)
     list(APPEND files "${ramdisk_image}=${live_image}")
     list(PREPEND files ${boot_files})
     list(JOIN files "\n" file_list)
-    set(manifest ${CMAKE_CURRENT_BINARY_DIR}/${target}.$<CONFIG>.lst)
+    set(manifest ${image_dir}/${target}.$<CONFIG>.lst)
     file(GENERATE OUTPUT ${manifest} CONTENT "${file_list}\n")
     add_custom_target(${target}
         BYPRODUCTS ${live_image}
@@ -223,3 +227,4 @@ endfunction()
 add_minwin_image(minwin)
 add_subdirectory(win32)
 add_subdirectory(desktop)
+include(features.cmake)

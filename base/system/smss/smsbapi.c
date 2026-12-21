@@ -49,7 +49,7 @@ SmpSbCreateSessionEx(IN ULONG MuSessionId,
     /* CSRSS registers once for both windowed and console applications. */
     if (!Subsystem && ImageType == IMAGE_SUBSYSTEM_WINDOWS_CUI)
         Subsystem = SmpLocateKnownSubSysByType(MuSessionId, IMAGE_SUBSYSTEM_WINDOWS_GUI);
-    if (!Subsystem && SmpMinWin)
+    if (!Subsystem)
     {
         Status = SmpLoadDeferredSubsystem(MuSessionId, NULL, ImageType);
         if (!NT_SUCCESS(Status))

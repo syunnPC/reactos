@@ -26,19 +26,20 @@ list(APPEND registry ${rosapps}/drivers/vfd/vfd_reg.inf)
 
 add_executable(mwuser EXCLUDE_FROM_ALL mwuser.c)
 set_module_type(mwuser win32cui UNICODE)
-add_importlibs(mwuser msvcrt kernel32)
+target_include_directories(mwuser PRIVATE ${REACTOS_SOURCE_DIR}/dll/win32/msgina)
+add_importlibs(mwuser advapi32 msvcrt kernel32)
 add_dependencies(mwuser psdk)
 
 add_executable(mwdesk WIN32 EXCLUDE_FROM_ALL mwdesk.c accounts.c userprof.c mwlogon.c mwlogon.rc
     ${rosapps}/lib/vfdlib/vfdfat.c)
-target_include_directories(mwdesk PRIVATE ${rosapps}/include/vfd)
+target_include_directories(mwdesk PRIVATE ${rosapps}/include/vfd ${REACTOS_SOURCE_DIR}/dll/win32/msgina)
 set_module_type(mwdesk win32gui UNICODE ENTRYPOINT SessionMain 0)
 target_link_libraries(mwdesk ntcon smlib)
 add_importlibs(mwdesk user32 gdi32 advapi32 bcrypt msvcrt kernel32 ntdll)
 add_dependencies(mwdesk psdk)
 
 set(desktop
-    mwdesk mwuser whoami mbedtls taskmgr calc notepad cmd
+    mwdesk mwuser rosbrand whoami mbedtls taskmgr calc notepad cmd
     rshell browseui shdocvw shell32 shlwapi shcore comctl32 comdlg32
     ole32 oleaut32 combase coml2 kernelbase_ros uxtheme setupapi
     psapi mpr winspool winmm userenv netapi32 secur32 crypt32
@@ -58,7 +59,6 @@ endif()
 foreach(module IN LISTS desktop)
     list(APPEND files "reactos/system32/$<TARGET_FILE_NAME:${module}>=$<TARGET_FILE:${module}>")
 endforeach()
-list(APPEND files "Users/Default/NTUSER.DAT=${CMAKE_CURRENT_BINARY_DIR}/default")
 list(APPEND files "reactos/explorer.exe=$<TARGET_FILE:explorer>")
 
 get_property(controls GLOBAL PROPERTY LIVECD_FILE_LIST)
@@ -110,5 +110,11 @@ list(JOIN classes "\n" classes)
 list(JOIN metrics "\n" metrics)
 file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/defaults.inf CONTENT "[AddReg]\n${classes}\n${metrics}\n")
 list(APPEND registry ${CMAKE_CURRENT_BINARY_DIR}/defaults.inf ${CMAKE_CURRENT_SOURCE_DIR}/desktop.inf)
-include(../net.cmake)
-add_minwin_image(minwin_desktop ${windows} ${display_drivers} ${desktop} explorer vfddrv minwin_desktop_links)
+list(APPEND desktop explorer vfddrv minwin_desktop_links)
+function(add_desktop_image)
+    include(../net.cmake)
+    list(APPEND system_files snmpapi)
+    list(APPEND files "reactos/system32/$<TARGET_FILE_NAME:snmpapi>=$<TARGET_FILE:snmpapi>")
+    add_minwin_image(minwin_desktop ${windows} ${display_drivers} ${desktop})
+endfunction()
+add_desktop_image()

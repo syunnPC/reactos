@@ -4,6 +4,7 @@
  * PURPOSE:     Interactive logon and desktop session controller
  */
 #include "accounts.h"
+#include "resource.h"
 #include <undocuser.h>
 #include <reactos/libs/ntcon.h>
 #include <reactos/subsys/sm/smmsg.h>
@@ -11,6 +12,11 @@
 BOOL WINAPI SetWindowStationUser(HWINSTA, PLUID, PSID, DWORD);
 BOOL WINAPI LockWindowStation(HWINSTA);
 
+VOID ShowCredentials(VOID);
+INT_PTR ShowSecurity(PCWSTR Name, BOOL CanSwitch);
+
+#define SAS_HOTKEY 1
+static BOOL SingleSession, SurfaceManager;
 static HWINSTA Station;
 static HDESK Winlogon;
 static SESSION Sessions[MW_MAX_ACCOUNTS], *Current;
@@ -264,7 +270,7 @@ CheckShell(SESSION *Session)
 {
     DWORD i, Now = GetTickCount();
     WCHAR Command[MAX_PATH];
-    for (i = 0; i < ARRAYSIZE(Session->Shell); ++i)
+    for (i = SurfaceManager ? 0 : 1; i < ARRAYSIZE(Session->Shell); ++i)
     {
         if (Session->Shell[i])
         {
@@ -280,7 +286,7 @@ CheckShell(SESSION *Session)
         Session->Shell[i] = Launch(Session, Command, NULL);
         Session->Restart[i] = Now + 3000;
     }
-    return Session->Shell[0] && Session->Shell[1];
+    return (!SurfaceManager || Session->Shell[0]) && Session->Shell[1];
 }
 
 DWORD
@@ -296,6 +302,8 @@ SignIn(PCWSTR Name, PCWSTR Password)
     New = !Session;
     if (New)
     {
+        if (SingleSession && Sessions[0].Account.Rid)
+            return ERROR_BUSY;
         Session = FindSession(0);
         if (!Session)
             return ERROR_TOO_MANY_SESS;
@@ -351,11 +359,63 @@ RunAs(CLIENT *Client)
 }
 
 static DWORD
+LeaveDesktop(OPERATION Operation)
+{
+    SESSION *Session = Current;
+    LUID None = {0};
+
+    if (Operation == MwSwitch && SingleSession)
+        return ERROR_ACCESS_DENIED;
+    if (!SwitchDesktop(Winlogon))
+        return ERROR_GEN_FAILURE;
+    SetWindowStationUser(Station, &None, NULL, 0);
+    Current = NULL;
+    if (Operation == MwLogoff)
+        EndSession(Session);
+    ShowLogon(Operation == MwLock ? Session->Account.Name : NULL);
+    return ERROR_SUCCESS;
+}
+
+static VOID
+HandleSas(HWND Dialog)
+{
+    INT_PTR Action;
+    WCHAR Command[MAX_PATH];
+    HANDLE Process;
+
+    if (!Current)
+    {
+        if (!IsWindowVisible(Dialog))
+            ShowCredentials();
+        return;
+    }
+    if (!SwitchDesktop(Winlogon))
+        return;
+    Action = ShowSecurity(Current->Account.Name, !SingleSession);
+    if (Action == IDC_SECURITY_LOCK || Action == IDC_SECURITY_SWITCH)
+    {
+        LeaveDesktop(Action == IDC_SECURITY_LOCK ? MwLock : MwSwitch);
+        return;
+    }
+    if (!SwitchDesktop(Current->Desktop))
+    {
+        LeaveDesktop(MwLock);
+        return;
+    }
+    if (Action == IDC_SECURITY_TASKMGR)
+    {
+        ExpandEnvironmentStringsW(L"%SystemRoot%\\system32\\taskmgr.exe", Command, ARRAYSIZE(Command));
+        Process = Launch(Current, Command, NULL);
+        if (Process)
+            CloseHandle(Process);
+    }
+}
+
+static DWORD
 Dispatch(CLIENT *Client)
 {
     PSID Sid = ((PTOKEN_USER)Client->Identity)->User.Sid;
     SESSION *Session = Current;
-    LUID None = {0};
     if (Client->Request.Name[ARRAYSIZE(Client->Request.Name) - 1] ||
         Client->Request.Password[ARRAYSIZE(Client->Request.Password) - 1] ||
         Client->Request.Command[ARRAYSIZE(Client->Request.Command) - 1])
@@ -376,14 +436,7 @@ Dispatch(CLIENT *Client)
             if (!Session || !EqualSid(Sid, Session->Sid) ||
                 !RtlEqualLuid(&Client->Caller.AuthenticationId, &Session->Logon))
                 return ERROR_ACCESS_DENIED;
-            if (!SwitchDesktop(Winlogon))
-                return ERROR_GEN_FAILURE;
-            SetWindowStationUser(Station, &None, NULL, 0);
-            Current = NULL;
-            if (Client->Request.Operation == MwLogoff)
-                EndSession(Session);
-            ShowLogon(Client->Request.Operation == MwLock ? Session->Account.Name : NULL);
-            return ERROR_SUCCESS;
+            return LeaveDesktop(Client->Request.Operation);
         default:
             return ERROR_INVALID_PARAMETER;
     }
@@ -531,6 +584,11 @@ RunDesktop(HWND Dialog)
         {
             if (Message.message == WM_QUIT)
                 return Message.wParam;
+            if (Message.hwnd == Dialog && Message.message == WM_HOTKEY && Message.wParam == SAS_HOTKEY)
+            {
+                HandleSas(Dialog);
+                continue;
+            }
             if (!IsDialogMessageW(Dialog, &Message))
             {
                 TranslateMessage(&Message);
@@ -544,7 +602,14 @@ VOID WINAPI
 SessionMain(VOID)
 {
     HWND Dialog;
-    DWORD Code = ERROR_GEN_FAILURE;
+    DWORD Code = ERROR_GEN_FAILURE, Size, Value;
+    WCHAR Path[MAX_PATH];
+
+    Size = sizeof(Value);
+    SingleSession = !RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ReactOS\\MinWin", L"SingleSession",
+                                  RRF_RT_REG_DWORD, NULL, &Value, &Size) && Value;
+    ExpandEnvironmentStringsW(L"%SystemRoot%\\system32\\mwsurf.exe", Path, ARRAYSIZE(Path));
+    SurfaceManager = GetFileAttributesW(Path) != INVALID_FILE_ATTRIBUTES;
     if (!InitializeDesktop())
         DbgPrint("mwdesk: station initialization failed %lu\n", GetLastError());
     else if (!InitializeAccounts())
@@ -553,10 +618,13 @@ SessionMain(VOID)
         DbgPrint("mwdesk: pipe initialization failed %lu\n", GetLastError());
     else if (!(Dialog = InitializeLogon()))
         DbgPrint("mwdesk: dialog initialization failed %lu\n", GetLastError());
+    else if (!RegisterHotKey(Dialog, SAS_HOTKEY, MOD_CONTROL | MOD_ALT, VK_DELETE))
+        DbgPrint("mwdesk: SAS registration failed %lu\n", GetLastError());
     else
     {
         StartDhcp();
         Code = RunDesktop(Dialog);
+        UnregisterHotKey(Dialog, SAS_HOTKEY);
     }
     RegisterLogonProcess(GetCurrentProcessId(), FALSE);
     ExitProcess(Code);

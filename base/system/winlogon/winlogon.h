@@ -220,7 +220,6 @@ typedef enum _LOGON_STATE
 typedef struct _WLSESSION
 {
     GINAINSTANCE Gina;
-    DWORD SASAction;
     BOOL SuppressStatus;
     BOOL TaskManHotkey;
     BOOL LockWkStaHotkey;

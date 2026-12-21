@@ -25,6 +25,7 @@
  */
 
 #include "msgina.h"
+#include "cad.h"
 
 #include <winsvc.h>
 #include <userenv.h>
@@ -154,7 +155,6 @@ GetRegistrySettings(PGINA_CONTEXT pgContext)
 {
     HKEY hKey = NULL;
     DWORD dwValue, dwSize;
-    DWORD dwDisableCAD = 0;
     LONG rc;
 
     rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
@@ -172,15 +172,6 @@ GetRegistrySettings(PGINA_CONTEXT pgContext)
     if (rc == ERROR_SUCCESS)
         pgContext->bAutoAdminLogon = !!dwValue;
     TRACE("bAutoAdminLogon: %s\n", pgContext->bAutoAdminLogon ? "TRUE" : "FALSE");
-
-    // TODO: What to do also depends whether we are on Terminal Services.
-    rc = ReadRegDwordValue(hKey, L"DisableCAD", &dwDisableCAD);
-    if (rc == ERROR_SUCCESS)
-    {
-        if (dwDisableCAD != 0)
-            pgContext->bDisableCAD = TRUE;
-    }
-    TRACE("bDisableCAD: %s\n", pgContext->bDisableCAD ? "TRUE" : "FALSE");
 
     // NOTE: The default value is always read from the registry (Workstation: TRUE; Server: FALSE).
     // TODO: Set it to TRUE always on SafeMode. Keep it FALSE for remote sessions.
@@ -935,6 +926,7 @@ WlxDisplaySASNotice(
         pgContext->bAutoAdminLogon = FALSE;
     }
 
+    pgContext->bDisableCAD = IsSasDisabled();
     if (pgContext->bDisableCAD)
     {
         pgContext->pWlxFuncs->WlxSasNotify(pgContext->hWlx, WLX_SAS_TYPE_CTRL_ALT_DEL);
@@ -1011,6 +1003,7 @@ WlxDisplayLockedNotice(PVOID pWlxContext)
 
     TRACE("WlxDisplayLockedNotice()\n");
 
+    pgContext->bDisableCAD = IsSasDisabled();
     if (pgContext->bDisableCAD)
     {
         pgContext->pWlxFuncs->WlxSasNotify(pgContext->hWlx, WLX_SAS_TYPE_CTRL_ALT_DEL);

@@ -3,6 +3,7 @@ set_module_type(psxss nativecui)
 target_link_libraries(psxss smlib)
 add_importlibs(psxss ntdll)
 add_dependencies(psxss psdk)
+add_cd_file(TARGET psxss DESTINATION reactos/system32 FOR all)
 
 add_library(psxrt STATIC EXCLUDE_FROM_ALL runtime.c file.c path.c stdio.c process.c spawn.c
     pthread.c signal.c poll.c termios.c)
