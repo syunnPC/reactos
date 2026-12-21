@@ -74,6 +74,11 @@ foreach(font arial.ttf arialbd.ttf cour.ttf FSEX301-L2.ttf lucon.ttf Marlett.ttf
              tahoma.ttf tahomabd.ttf times.ttf UniVGA16.ttf)
     list(APPEND files "reactos/Fonts/${font}=${REACTOS_SOURCE_DIR}/media/fonts/${font}")
 endforeach()
+foreach(notice Arial/LICENSE.txt CourierNew/COPYING.txt CourierNew/README.txt
+               Fixedsys/README.txt LucidaConsole/LICENSE.txt MicrosoftSansSerif/LICENSE_OFL.txt
+               Tahoma/LICENSE.txt TimesNewRoman/LICENSE.txt UniVGA/README.txt)
+    list(APPEND files "reactos/licenses/fonts/${notice}=${REACTOS_SOURCE_DIR}/media/fonts/doc/${notice}")
+endforeach()
 
 # Use the same kernel and server command lines as the full system.
 set(subsystems "[AddReg]")

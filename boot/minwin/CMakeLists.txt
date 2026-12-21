@@ -175,10 +175,23 @@ function(add_minwin_image target)
         VERBATIM)
     add_custom_target(${target}_hives DEPENDS ${hives})
 
+    set(notices)
+    set(destinations)
+    foreach(document NOTICE COPYING COPYING.LIB CREDITS)
+        string(TOLOWER "${document}" key)
+        list(APPEND destinations "${key}")
+        list(APPEND notices "${document}=${REACTOS_SOURCE_DIR}/${document}")
+    endforeach()
+    list(APPEND notices
+        "reactos/licenses/libpng.txt=${REACTOS_SOURCE_DIR}/dll/3rdparty/libpng/docs/LICENSE"
+        "reactos/licenses/libxml2.txt=${REACTOS_SOURCE_DIR}/sdk/lib/3rdparty/libxml2/COPYING"
+        "reactos/licenses/lwip.txt=${REACTOS_SOURCE_DIR}/drivers/network/tcpip/lwip/COPYING"
+        "reactos/licenses/zlib.txt=${REACTOS_SOURCE_DIR}/sdk/lib/3rdparty/zlib/LICENSE")
+
     # Keep the system files on the outer ISO only for direct boot.
     set(live_image ${image_dir}/${ramdisk_image})
     set(live_manifest ${image_dir}/liveimg.$<CONFIG>.lst)
-    set(live_entries ${files})
+    set(live_entries ${files} ${notices})
     if(MINWIN_LINUX_ROOTFS AND "elfss" IN_LIST system_files)
         file(REAL_PATH "${MINWIN_LINUX_ROOTFS}" rootfs)
         if(NOT EXISTS "${rootfs}/usr/share/doc/NOTICE.linux.txt")
@@ -207,7 +220,7 @@ function(add_minwin_image target)
     if(direct_boot)
         set(files ${live_entries})
     else()
-        set(files "")
+        set(files ${notices})
     endif()
     list(APPEND files "${ramdisk_image}=${live_image}")
     list(PREPEND files ${boot_files})
